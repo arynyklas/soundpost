@@ -27,7 +27,7 @@ Rows of Phase 0 and Phase 1 owners are itemized now, from the spec text only. Ro
 - **source**: references separated by `;`.
   - `alias#§token`: a heading (`§7.1`, `§C05`, `§Upload arm`) or table row (`§R11`) of the aliased document.
   - `alias#task-<n.m>`: the heading `Task <n.m>` of the aliased document (for the plan: `plan#task-1.3`). Prefer it, or `§`, for the plan: both survive edits of the plan's lines.
-  - `alias#L<n>"snippet"`: the snippet (no `"`, `|` or `;` in it) must still appear in the aliased document; the line number is only a hint, so a line that moved still resolves and a line whose text was edited or removed fails the check.
+  - `alias#L<n>"snippet"`: the snippet (no `"`, `|` or `;` in it) must appear within 60 lines of line `n` and under the same heading as line `n`; the number is only a hint, so a line that moved a little still resolves, and a snippet that was edited, removed or moved to another section fails the check.
   - `decision:D<n>`: an owner decision (not resolvable here; the form is checked).
   - `ruling:R-<n>`: a controller ruling listed below (the README must list it).
 - **testable statement**: an observable behaviour, in the words of the source.
@@ -47,33 +47,33 @@ Rows of Phase 0 and Phase 1 owners are itemized now, from the spec text only. Ro
 A test cites rows with a comment line directly above its `#[test]` function (other comments and attributes may sit between):
 
 ```
-// obligation: D7.1-2, I-sim-3 kind=sim
+// obligation: D7.1-2, I-sim-3 kind=sim suite=<name>
 ```
 
-`kind=` is `production` (the default), `sim`, `process-kill` or `qualification`; no test name or comment may claim more evidence than its kind. A TLA+ invariant cites with `\* obligation: <ID>` directly above its definition and has kind `model`. Rows of a task that has not landed take no citation; citing an unknown ID, a retired or inventory row or the wrong kind fails the check.
+`kind=` is `production` (the default), `sim`, `process-kill` or `qualification`; no test name or comment may claim more evidence than its kind. A `sim` or `process-kill` citation must also name a suite registered with that kind in [suites.md](suites.md) (`suite=<name>`): the suite is the simulator campaign or the `CrashPoints` harness registry that runs the test, and until a task registers one, rows that need those kinds stay uncited. A TLA+ invariant cites with `\* obligation: <ID>` directly above its definition and has kind `model`. A cited Rust test is identified by its file, the inline modules around it and its name (`path::module::name`); the gate runs it by its exact libtest path. Rows of a task that has not landed take no citation; citing an unknown ID, a retired or inventory row or the wrong kind fails the check.
 
 ## Commands
 
-- `cargo xtask obligations check`: parses the ledger and the citations of the tree. Fails on a row of a landed task without a citing test or without one of its listed kinds, a citation of an unknown ID or of a row whose task has not landed or of the wrong kind, a duplicate ID, a source reference that no longer resolves, a tests column that differs from the citations, an inventory row of a phase that has started, and a discrepancy without a ruling, spec text or existing regression test.
-- `cargo xtask obligations run --phase N [--build-digest HEX]`: the phase gate. Every row owned by phase N or earlier must be itemized and cited; every cited test is executed by the runner of its evidence kind (`cargo test` name filters on a lab VM for `sim`, `process-kill` and `production test`), a filter that matches zero tests is a failure, and `target/obligations-phase-N.json` records row, test, result and build digest. A kind with no registered runner fails with `runner not available`: TLC (`model`) registers with Task 0.10, drills (`qualification`) with Task 1.9. The digest comes from `--build-digest` or `SP_BUILD_DIGEST`.
+- `cargo xtask obligations check`: parses the ledger and the citations of the tree. Fails on a missing or empty source inventory (requirements, design, contracts, protocol, infrastructure, decisions), a decision that is skipped below the highest of `decisions.md` or cited but not in it, a row of a landed task without a citing test or without one of its listed kinds, a citation of an unknown ID or of a row whose task has not landed or of the wrong kind or of an unregistered suite, a duplicate ID, a source reference that no longer resolves, a tests column that differs from the citations, an inventory row of a phase that has started, and a discrepancy whose ruling is not exact, whose spec text does not resolve or whose regression test is not a test citing its obligation.
+- `cargo xtask obligations run --phase N --build-digest HEX`: the phase gate. Every row owned by phase N or earlier must be itemized and cited; every cited test is executed by the runner of its evidence kind (`cargo test --exact` on the full test path on a lab VM for `sim`, `process-kill` and `production test`), a test with no libtest line for its exact path, an ignored test and a non-zero Cargo exit that no cited test explains are failures, and `target/obligations-phase-N.json` records row, test, kind, runner, result and build digest. A kind with no registered runner fails with `runner not available` and nothing runs for that kind: TLC (`model`) registers with Task 0.10, drills (`qualification`) with Task 1.9. The digest comes from `--build-digest` or `SP_BUILD_DIGEST`; a gate without one fails.
 
 ## Discrepancies
 
 `discrepancies.md` holds one record per difference between the Go reference and the Rust build:
 
 ```
-| ID | observation | spec text | ruling | regression test |
+| ID | observation | spec text | ruling | obligation | regression test |
 ```
 
-The ID is `X-<area>-<n>`; the spec text is a source reference (the passage that decides it); the ruling is `Rust matches spec`, `Go matches spec` or `spec silent: owner D<n>` (the owner decision that amends the spec); the regression test is `path::name` of an existing test. A record without all four fails the check.
+The ID is `X-<area>-<n>` and unique; the spec text is a source reference (the passage that decides it); the ruling is exactly `Rust matches spec`, `Go matches spec`, `spec silent: owner D<n>` (a decision of the inventory that amends the spec) or `controller ruling R-<n>` (a ruling listed below); the obligation is the ID of the evidence row of a task that owns the difference, and the regression test is `path::module::name` of a test that cites that obligation, so the phase gate runs it like any cited test. Go output never supplies an expected value: it only exposes a difference that the spec text then decides.
 
 ## Controller rulings
 
 Rulings of 2026-11-29 on spec ambiguities and conflicts found while itemizing the ledger. They are controller rulings; the owner may veto. Rows cite them as `ruling:R-<n>` and say "controller ruling R-<n>".
 
-- R-1: (D16) the plan's certified-frontier rule supersedes D16 for the uncertified region (nothing released depended on it); inside the certified prefix D16's "a complete record failing its checksum is corruption" holds.
-- R-2: (D15) D15 carries over: open verifies the generation root, the mutable files by their own protocols and the sealed files written since the last fully verified point (a durable, checksummed verified-set record per write domain); full re-verification runs in the background; a missing or corrupt verified-set record forces full verification before readiness.
-- R-3: (D10) D10, which postdates the design, binds: the release is linux/amd64 only; Windows, arm64 and macOS rows are `out_of_release_scope` citing D10.
+- R-1: (D16) D16 is a delegated (lane-level) decision, not an owner decision. This controller ruling supersedes its restriction on discarding a complete checksum-bad final record for the region beyond the certified frontier, because no release depended on those frames; no owner approval is needed. Inside the certified prefix D16's rule holds: a complete record failing its checksum is corruption.
+- R-2: (D15) D15 carries over. The verified point is, per write domain, a durable cut plus the verified sealed files, each with its digest, under a checksum tied to the node-local generation root (manifest) digest. Open verifies the generation root, the mutable files by their own protocols and every sealed file written or changed since the verified point (new content and changed content alike). A record that is absent, cannot be read, fails its checksum or has a foreign format forces full verification before readiness. A background pass fully re-verifies every sealed file at every startup and at least daily, and a mismatch fails the store closed; bit rot in an already verified file is therefore found by the background pass after readiness, not at open.
+- R-3: (D10) D10, which postdates the design, binds: the release is linux/amd64 only; Windows, arm64 and macOS rows are `out_of_release_scope` citing D10; the required Linux browser SDK qualification rows stay required.
 - R-4: canonical JSON bytes are defined in Task 1.1: if an SDK or documented consumer computes or exposes the batch hash, that consumer's rule is the rule and is documented in `docs/protocol`; if the hash is server-internal, RFC 8785 (JCS). Task 1.1 owns rows `P-ingest-1` and `D6-6`.
 - R-5: `cursor.index` is a decimal string (the ingestion-v1 uint64 rule); Phase 3 verifies it against SDK parsing.
 - R-6: a `read_at_least` that cannot reach its cursor in time answers `stale`, retryable (D64); the HTTP mapping is Phase 3.

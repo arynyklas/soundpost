@@ -46,6 +46,16 @@ const CITATION_ROOTS: [&str; 3] = ["crates", "xtask", "models"];
 /// Directory names never searched (build output, vendored sources, test fixtures).
 const SKIPPED_DIRS: [&str; 4] = ["target", "vendor", "fixtures", ".git"];
 
+/// The ledger files that must exist and carry rows: every source inventory.
+const REQUIRED_FILES: [&str; 6] = [
+    "requirements",
+    "design",
+    "contracts",
+    "protocol",
+    "infrastructure",
+    "decisions",
+];
+
 const RUST_CITE: &str = "// obligation:";
 const TLA_CITE: &str = "\\* obligation:";
 
@@ -159,7 +169,8 @@ impl Row {
     }
 }
 
-/// One record of `discrepancies.md`: a difference found against the Go reference and what was ruled.
+/// One record of `discrepancies.md`: a difference found against the Go reference, the ruling against spec text, the
+/// obligation that owns it and the regression test (a cited test of that obligation) that the gate runs.
 #[derive(Debug)]
 struct Discrepancy {
     id: String,
@@ -167,30 +178,39 @@ struct Discrepancy {
     observation: String,
     spec_text: String,
     ruling: String,
+    obligation: String,
     regression: String,
 }
 
-/// A test (or TLA+ invariant) citing one or more rows.
+/// A test (or TLA+ invariant) citing one or more rows. A Rust test is identified by its file, the inline modules
+/// around it and its name; the runnable path adds the modules its file stands for.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct Citation {
     ids: Vec<String>,
     file: String,
+    modules: Vec<String>,
     name: String,
     kind: Kind,
+    suite: Option<String>,
     line: usize,
 }
 
 impl Citation {
+    /// The path of the test inside its file: `gate::the_test`.
+    fn path(&self) -> String {
+        let mut parts = self.modules.clone();
+        parts.push(self.name.clone());
+        parts.join("::")
+    }
+
     fn key(&self) -> String {
-        format!("{}::{}", self.file, self.name)
+        format!("{}::{}", self.file, self.path())
     }
 }
 
 #[derive(Default)]
 struct Scan {
     citations: Vec<Citation>,
-    /// Every `#[test]` function: `(file, name)`.
-    tests: BTreeSet<(String, String)>,
     errors: Vec<String>,
 }
 
@@ -200,6 +220,10 @@ struct Ledger {
     landed: BTreeSet<(u8, u8)>,
     phase: u8,
     aliases: BTreeMap<String, String>,
+    /// The controller rulings the README lists (`- R-<n>:`).
+    rulings: BTreeSet<u32>,
+    /// Registered simulator and crash-point suites (`suites.md`): name to kind.
+    suites: BTreeMap<String, Kind>,
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -332,13 +356,18 @@ fn parse_row(file: &str, line: usize, cells: &[String], errors: &mut Vec<String>
     })
 }
 
-fn parse_readme(
-    text: &str,
-    errors: &mut Vec<String>,
-) -> (BTreeSet<(u8, u8)>, u8, BTreeMap<String, String>) {
+struct Readme {
+    landed: BTreeSet<(u8, u8)>,
+    phase: u8,
+    aliases: BTreeMap<String, String>,
+    rulings: BTreeSet<u32>,
+}
+
+fn parse_readme(text: &str, errors: &mut Vec<String>) -> Readme {
     let mut landed = BTreeSet::new();
     let mut phase = None;
     let mut aliases = BTreeMap::new();
+    let mut rulings = BTreeSet::new();
     let mut saw_landed = false;
     for line in text.lines() {
         let line = line.trim();
@@ -365,6 +394,11 @@ fn parse_readme(
                     "{DIR}/README.md: `Current phase:` must be a number 0 to 8"
                 )),
             }
+        } else if let Some(r) = line.strip_prefix("- R-")
+            && let Some((n, _)) = r.split_once(':')
+            && let Ok(n) = n.parse::<u32>()
+        {
+            rulings.insert(n);
         } else if let Some(c) = cells(line)
             && let [alias, path] = c.as_slice()
         {
@@ -380,7 +414,12 @@ fn parse_readme(
     if phase.is_none() {
         errors.push(format!("{DIR}/README.md: no `Current phase:` line"));
     }
-    (landed, phase.unwrap_or(0), aliases)
+    Readme {
+        landed,
+        phase: phase.unwrap_or(0),
+        aliases,
+        rulings,
+    }
 }
 
 fn parse_discrepancy(
@@ -389,9 +428,9 @@ fn parse_discrepancy(
     errors: &mut Vec<String>,
 ) -> Option<Discrepancy> {
     let at = format!("{DIR}/discrepancies.md:{line}");
-    let [id, observation, spec_text, ruling, regression] = cells else {
+    let [id, observation, spec_text, ruling, obligation, regression] = cells else {
         errors.push(format!(
-            "{at}: a discrepancy has {} cells, expected 5 (ID, observation, spec text, ruling, regression test)",
+            "{at}: a discrepancy has {} cells, expected 6 (ID, observation, spec text, ruling, obligation, regression test)",
             cells.len()
         ));
         return None;
@@ -406,8 +445,40 @@ fn parse_discrepancy(
         observation: observation.clone(),
         spec_text: spec_text.clone(),
         ruling: ruling.clone(),
+        obligation: obligation.clone(),
         regression: regression.clone(),
     })
+}
+
+/// `suites.md` row: `| suite | evidence kind | owning task |`, kind `sim` or `process-kill`.
+fn parse_suite(
+    file: &str,
+    line: usize,
+    cells: &[String],
+    errors: &mut Vec<String>,
+) -> Option<(String, Kind)> {
+    let at = format!("{file}:{line}");
+    let [name, kind, owner] = cells else {
+        errors.push(format!(
+            "{at}: a suite row has {} cells, expected 3 (suite, evidence kind, owning task)",
+            cells.len()
+        ));
+        return None;
+    };
+    let name_ok = !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
+    let kind = Kind::from_cell(kind).filter(|k| matches!(k, Kind::Sim | Kind::ProcessKill));
+    match (name_ok, kind, parse_task(owner)) {
+        (true, Some(kind), Some(_)) => Some((name.clone(), kind)),
+        _ => {
+            errors.push(format!(
+                "{at}: a suite is a lowercase name, kind `sim` or `process-kill` and an owning task"
+            ));
+            None
+        }
+    }
 }
 
 fn read(path: &Path) -> Result<String, String> {
@@ -416,15 +487,22 @@ fn read(path: &Path) -> Result<String, String> {
 
 fn load(root: &Path, errors: &mut Vec<String>) -> Ledger {
     let dir = root.join(DIR);
-    let (landed, phase, aliases) = match read(&dir.join("README.md")) {
+    let readme = match read(&dir.join("README.md")) {
         Ok(text) => parse_readme(&text, errors),
         Err(e) => {
             errors.push(e);
-            (BTreeSet::new(), 0, BTreeMap::new())
+            Readme {
+                landed: BTreeSet::new(),
+                phase: 0,
+                aliases: BTreeMap::new(),
+                rulings: BTreeSet::new(),
+            }
         }
     };
     let mut rows = Vec::new();
     let mut discrepancies = Vec::new();
+    let mut suites = BTreeMap::new();
+    let mut rows_per_file: BTreeMap<String, usize> = BTreeMap::new();
     let mut files: Vec<PathBuf> = match fs::read_dir(&dir) {
         Ok(entries) => entries
             .filter_map(Result::ok)
@@ -455,20 +533,27 @@ fn load(root: &Path, errors: &mut Vec<String>) -> Ledger {
             }
         };
         let is_disc = name == "discrepancies.md";
+        let is_suites = name == "suites.md";
         let prefix = ledger_prefix(&stem);
-        if !is_disc && prefix.is_none() {
+        if !is_disc && !is_suites && prefix.is_none() {
             errors.push(format!(
-                "{rel}: not a ledger file (requirements, design, contracts, protocol, infrastructure, decisions, discrepancies)"
+                "{rel}: not a ledger file (requirements, design, contracts, protocol, infrastructure, decisions, discrepancies, suites)"
             ));
             continue;
         }
         for (i, line) in text.lines().enumerate() {
             let line_no = i + 1;
             let Some(c) = cells(line) else { continue };
-            if is_separator(&c) || c.first().is_some_and(|f| f == "ID") {
+            if is_separator(&c) || c.first().is_some_and(|f| f == "ID" || f == "suite") {
                 continue;
             }
-            if is_disc {
+            if is_suites {
+                if let Some((suite, kind)) = parse_suite(&rel, line_no, &c, errors)
+                    && suites.insert(suite.clone(), kind).is_some()
+                {
+                    errors.push(format!("{rel}:{line_no}: duplicate suite {suite}"));
+                }
+            } else if is_disc {
                 if let Some(d) = parse_discrepancy(line_no, &c, errors) {
                     discrepancies.push(d);
                 }
@@ -480,16 +565,26 @@ fn load(root: &Path, errors: &mut Vec<String>) -> Ledger {
                         row.id
                     ));
                 }
+                *rows_per_file.entry(stem.clone()).or_default() += 1;
                 rows.push(row);
             }
+        }
+    }
+    for required in REQUIRED_FILES {
+        if rows_per_file.get(required).copied().unwrap_or(0) == 0 {
+            errors.push(format!(
+                "{DIR}/{required}.md: no rows; every source inventory is required"
+            ));
         }
     }
     Ledger {
         rows,
         discrepancies,
-        landed,
-        phase,
-        aliases,
+        landed: readme.landed,
+        phase: readme.phase,
+        aliases: readme.aliases,
+        rulings: readme.rulings,
+        suites,
     }
 }
 
@@ -499,13 +594,19 @@ fn load(root: &Path, errors: &mut Vec<String>) -> Ledger {
 struct Docs<'a> {
     root: &'a Path,
     cache: BTreeMap<String, Result<Vec<String>, String>>,
+    /// The decisions the inventory (`decisions.md`) covers.
+    decisions: BTreeSet<u32>,
+    /// The rulings the README lists.
+    rulings: BTreeSet<u32>,
 }
 
 impl<'a> Docs<'a> {
-    fn new(root: &'a Path) -> Docs<'a> {
+    fn new(root: &'a Path, decisions: BTreeSet<u32>, rulings: BTreeSet<u32>) -> Docs<'a> {
         Docs {
             root,
             cache: BTreeMap::new(),
+            decisions,
+            rulings,
         }
     }
 
@@ -529,30 +630,19 @@ impl<'a> Docs<'a> {
         reference: &str,
     ) -> Result<(), String> {
         if let Some(d) = reference.strip_prefix("decision:") {
-            let ok = d
-                .strip_prefix('D')
-                .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()));
-            return if ok {
-                Ok(())
-            } else {
-                Err(format!("`{reference}` is not decision:D<number>"))
+            return match d.strip_prefix('D').and_then(|n| n.parse::<u32>().ok()) {
+                Some(n) if self.decisions.contains(&n) => Ok(()),
+                Some(n) => Err(format!(
+                    "`{reference}`: D{n} is not in the decision inventory (decisions.md)"
+                )),
+                None => Err(format!("`{reference}` is not decision:D<number>")),
             };
         }
         if let Some(r) = reference.strip_prefix("ruling:") {
-            let ok = r
-                .strip_prefix("R-")
-                .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()));
-            if !ok {
-                return Err(format!("`{reference}` is not ruling:R-<number>"));
-            }
-            let marker = format!("- {r}:");
-            let lines = self
-                .lines(&format!("{DIR}/README.md"))
-                .map_err(|e| format!("`{reference}`: {e}"))?;
-            return if lines.iter().any(|l| l.trim_start().starts_with(&marker)) {
-                Ok(())
-            } else {
-                Err(format!("`{reference}`: the README lists no ruling `{r}`"))
+            return match r.strip_prefix("R-").and_then(|n| n.parse::<u32>().ok()) {
+                Some(n) if self.rulings.contains(&n) => Ok(()),
+                Some(n) => Err(format!("`{reference}`: the README lists no ruling `R-{n}`")),
+                None => Err(format!("`{reference}` is not ruling:R-<number>")),
             };
         }
         let (alias, anchor) = reference
@@ -624,8 +714,21 @@ fn has_section(lines: &[String], token: &str) -> bool {
     })
 }
 
-/// `L<n>"snippet"`: the snippet must appear in the document. The line number is a hint: a line that moved still
-/// resolves, a line whose text was edited or removed does not.
+/// How far from its hint line a quoted snippet may sit.
+const LINE_WINDOW: usize = 60;
+
+/// The heading line at or above `index`.
+fn heading_of(lines: &[String], index: usize) -> Option<&str> {
+    lines[..=index.min(lines.len().saturating_sub(1))]
+        .iter()
+        .rev()
+        .find(|l| l.trim_start().starts_with('#'))
+        .map(|l| l.trim())
+}
+
+/// `L<n>"snippet"`: the snippet must appear within `LINE_WINDOW` lines of line `n` and under the same heading as
+/// line `n`. The number is a hint, so a line that moved a little still resolves; a line whose text was edited or
+/// removed, or that moved to another section, does not.
 fn line_ref(lines: &[String], rest: &str) -> Result<(), String> {
     let (num, snippet) = rest
         .split_once('"')
@@ -639,16 +742,19 @@ fn line_ref(lines: &[String], rest: &str) -> Result<(), String> {
     if snippet.is_empty() {
         return Err("the snippet is empty".to_owned());
     }
-    if lines.iter().any(|l| l.contains(snippet)) {
-        return Ok(());
+    if n == 0 || n > lines.len() {
+        return Err(format!("there is no line {n}"));
     }
-    match n.checked_sub(1).and_then(|i| lines.get(i)) {
-        Some(_) => Err(format!(
-            "line {n} no longer contains `{snippet}`, and the text is nowhere else"
-        )),
-        None => Err(format!(
-            "there is no line {n}, and `{snippet}` is nowhere in the document"
-        )),
+    let hint = n - 1;
+    let section = heading_of(lines, hint);
+    let low = hint.saturating_sub(LINE_WINDOW);
+    let high = (hint + LINE_WINDOW).min(lines.len() - 1);
+    if (low..=high).any(|i| lines[i].contains(snippet) && heading_of(lines, i) == section) {
+        Ok(())
+    } else {
+        Err(format!(
+            "`{snippet}` is not within {LINE_WINDOW} lines of line {n} under its heading"
+        ))
     }
 }
 
@@ -754,9 +860,12 @@ fn next_function(lines: &[&str], start: usize) -> Option<(String, bool)> {
     None
 }
 
-fn parse_citation(rest: &str, tla: bool, at: &str) -> Result<(Vec<String>, Kind), String> {
+type ParsedCitation = (Vec<String>, Kind, Option<String>);
+
+fn parse_citation(rest: &str, tla: bool, at: &str) -> Result<ParsedCitation, String> {
     let mut ids = Vec::new();
     let mut kind = if tla { Kind::Model } else { Kind::Production };
+    let mut suite = None;
     for token in rest
         .split(|c: char| c == ',' || c.is_whitespace())
         .filter(|t| !t.is_empty())
@@ -771,6 +880,8 @@ fn parse_citation(rest: &str, tla: bool, at: &str) -> Result<(Vec<String>, Kind)
                 return Err(format!("{at}: only a TLA+ invariant has kind model"));
             }
             kind = parsed;
+        } else if let Some(s) = token.strip_prefix("suite=") {
+            suite = Some(s.to_owned());
         } else if valid_id(token) {
             ids.push(token.to_owned());
         } else {
@@ -780,23 +891,131 @@ fn parse_citation(rest: &str, tla: bool, at: &str) -> Result<(Vec<String>, Kind)
     if ids.is_empty() {
         return Err(format!("{at}: a citation names no obligation ID"));
     }
-    Ok((ids, kind))
+    Ok((ids, kind, suite))
+}
+
+/// The inline `mod` names enclosing the start of each line. A light lexer: comments, string literals, raw strings and
+/// character literals are skipped, so braces inside them do not count.
+fn module_chains(lines: &[&str]) -> Vec<Vec<String>> {
+    let mut chains = Vec::with_capacity(lines.len());
+    let mut stack: Vec<(String, usize)> = Vec::new();
+    let mut depth = 0usize;
+    let mut block_comment = 0usize;
+    let mut in_string = false;
+    let mut raw_hashes: Option<usize> = None;
+    for line in lines {
+        chains.push(stack.iter().map(|(n, _)| n.clone()).collect());
+        let chars: Vec<char> = line.chars().collect();
+        let mut code = String::new();
+        let mut i = 0;
+        while i < chars.len() {
+            let c = chars[i];
+            let next = chars.get(i + 1).copied();
+            if block_comment > 0 {
+                if c == '*' && next == Some('/') {
+                    block_comment -= 1;
+                    i += 2;
+                } else if c == '/' && next == Some('*') {
+                    block_comment += 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            if let Some(h) = raw_hashes {
+                if c == '"' && chars.len() > i + h && chars[i + 1..=i + h].iter().all(|x| *x == '#')
+                {
+                    raw_hashes = None;
+                    i += 1 + h;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            if in_string {
+                if c == '\\' {
+                    i += 2;
+                } else {
+                    if c == '"' {
+                        in_string = false;
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+            match c {
+                '/' if next == Some('/') => break,
+                '/' if next == Some('*') => {
+                    block_comment = 1;
+                    i += 2;
+                    continue;
+                }
+                '"' => in_string = true,
+                'r' if i == 0 || !(chars[i - 1].is_alphanumeric() || chars[i - 1] == '_') => {
+                    let hashes = chars[i + 1..].iter().take_while(|x| **x == '#').count();
+                    if chars.get(i + 1 + hashes) == Some(&'"') {
+                        raw_hashes = Some(hashes);
+                        i += 2 + hashes;
+                        continue;
+                    }
+                    code.push(c);
+                }
+                '\'' => {
+                    if next == Some('\\') {
+                        let mut j = i + 2;
+                        while j < chars.len() && chars[j] != '\'' {
+                            j += 1;
+                        }
+                        i = j + 1;
+                        continue;
+                    }
+                    if chars.get(i + 2) == Some(&'\'') {
+                        i += 3;
+                        continue;
+                    }
+                }
+                '{' => {
+                    let words: Vec<&str> = code.split_whitespace().collect();
+                    if let [.., "mod", name] = words.as_slice() {
+                        stack.push(((*name).to_owned(), depth));
+                    }
+                    depth += 1;
+                    code.clear();
+                }
+                '}' => {
+                    depth = depth.saturating_sub(1);
+                    while stack.last().is_some_and(|(_, d)| *d == depth) {
+                        stack.pop();
+                    }
+                    code.clear();
+                }
+                ';' => code.clear(),
+                _ => code.push(c),
+            }
+            i += 1;
+        }
+    }
+    chains
 }
 
 fn scan_rust(file: &str, text: &str, scan: &mut Scan) {
     let lines: Vec<&str> = text.lines().collect();
+    let chains = module_chains(&lines);
     for (i, raw) in lines.iter().enumerate() {
         let t = raw.trim();
         let at = format!("{file}:{}", i + 1);
         if let Some(rest) = t.strip_prefix(RUST_CITE) {
             match parse_citation(rest, false, &at) {
                 Err(e) => scan.errors.push(e),
-                Ok((ids, kind)) => match next_function(&lines, i + 1) {
+                Ok((ids, kind, suite)) => match next_function(&lines, i + 1) {
                     Some((name, true)) => scan.citations.push(Citation {
                         ids,
                         file: file.to_owned(),
+                        modules: chains[i].clone(),
                         name,
                         kind,
+                        suite,
                         line: i + 1,
                     }),
                     Some((name, false)) => scan.errors.push(format!(
@@ -808,12 +1027,6 @@ fn scan_rust(file: &str, text: &str, scan: &mut Scan) {
                 },
             }
         }
-        if t.starts_with("#[")
-            && is_test_attribute(t)
-            && let Some((name, true)) = next_function(&lines, i)
-        {
-            scan.tests.insert((file.to_owned(), name));
-        }
     }
 }
 
@@ -824,7 +1037,7 @@ fn scan_tla(file: &str, text: &str, scan: &mut Scan) {
             continue;
         };
         let at = format!("{file}:{}", i + 1);
-        let (ids, kind) = match parse_citation(rest, true, &at) {
+        let (ids, kind, suite) = match parse_citation(rest, true, &at) {
             Ok(v) => v,
             Err(e) => {
                 scan.errors.push(e);
@@ -840,13 +1053,18 @@ fn scan_tla(file: &str, text: &str, scan: &mut Scan) {
             .map(|(head, _)| head.split('(').next().unwrap_or("").trim().to_owned())
             .filter(|n| !n.is_empty() && n.chars().all(|c| c.is_alphanumeric() || c == '_'));
         match name {
-            Some(name) => scan.citations.push(Citation {
+            Some(name) if suite.is_none() => scan.citations.push(Citation {
                 ids,
                 file: file.to_owned(),
+                modules: Vec::new(),
                 name,
                 kind,
+                suite,
                 line: i + 1,
             }),
+            Some(_) => scan.errors.push(format!(
+                "{at}: `suite=` belongs to sim and process-kill citations only"
+            )),
             None => scan.errors.push(format!(
                 "{at}: a TLA+ citation must sit directly above an invariant definition `Name ==`"
             )),
@@ -880,9 +1098,67 @@ fn is_landed(ledger: &Ledger, owner: Owner) -> bool {
     matches!(owner, Owner::Task(p, t) if ledger.landed.contains(&(p, t)))
 }
 
+/// The decisions the inventory covers: every `decision:D<n>` in a source cell of `decisions.md`.
+fn known_decisions(ledger: &Ledger) -> BTreeSet<u32> {
+    let mut out = BTreeSet::new();
+    for row in ledger
+        .rows
+        .iter()
+        .filter(|r| r.file.ends_with("/decisions.md"))
+    {
+        for r in references(&row.source) {
+            if let Some(n) = r
+                .strip_prefix("decision:D")
+                .and_then(|n| n.parse::<u32>().ok())
+            {
+                out.insert(n);
+            }
+        }
+    }
+    out
+}
+
+/// A sim or process-kill citation must belong to a registered suite of the same kind.
+fn validate_suite(ledger: &Ledger, c: &Citation, errors: &mut Vec<String>) {
+    let at = format!("{}:{}", c.file, c.line);
+    match (c.kind, &c.suite) {
+        (Kind::Sim | Kind::ProcessKill, None) => errors.push(format!(
+            "{at}: {} is {} evidence and must name a registered suite (`suite=<name>`, see suites.md)",
+            c.key(),
+            c.kind.cell()
+        )),
+        (Kind::Sim | Kind::ProcessKill, Some(s)) => match ledger.suites.get(s) {
+            Some(k) if *k == c.kind => {}
+            Some(k) => errors.push(format!(
+                "{at}: suite {s} is registered as {} evidence, not {}",
+                k.cell(),
+                c.kind.cell()
+            )),
+            None => errors.push(format!("{at}: suite {s} is not registered in suites.md")),
+        },
+        (_, Some(s)) => errors.push(format!(
+            "{at}: `suite={s}` belongs to sim and process-kill citations only"
+        )),
+        (_, None) => {}
+    }
+}
+
 fn validate(root: &Path, ledger: &Ledger, scan: &Scan) -> Vec<String> {
     let mut errors = Vec::new();
-    let mut docs = Docs::new(root);
+    let decisions = known_decisions(ledger);
+    if let Some(max) = decisions.last() {
+        let missing: Vec<String> = (1..=*max)
+            .filter(|n| !decisions.contains(n))
+            .map(|n| format!("D{n}"))
+            .collect();
+        if !missing.is_empty() {
+            errors.push(format!(
+                "{DIR}/decisions.md: no row for {}",
+                missing.join(", ")
+            ));
+        }
+    }
+    let mut docs = Docs::new(root, decisions, ledger.rulings.clone());
 
     let mut by_id: BTreeMap<&str, &Row> = BTreeMap::new();
     for row in &ledger.rows {
@@ -895,8 +1171,9 @@ fn validate(root: &Path, ledger: &Ledger, scan: &Scan) -> Vec<String> {
             ));
         }
     }
+    let mut seen_discrepancies: BTreeSet<&str> = BTreeSet::new();
     for d in &ledger.discrepancies {
-        if by_id.contains_key(d.id.as_str()) {
+        if by_id.contains_key(d.id.as_str()) || !seen_discrepancies.insert(d.id.as_str()) {
             errors.push(format!(
                 "{DIR}/discrepancies.md:{}: duplicate ID {}",
                 d.line, d.id
@@ -916,6 +1193,7 @@ fn validate(root: &Path, ledger: &Ledger, scan: &Scan) -> Vec<String> {
     }
 
     for c in &scan.citations {
+        validate_suite(ledger, c, &mut errors);
         for id in &c.ids {
             let at = format!("{}:{}", c.file, c.line);
             let Some(row) = by_id.get(id.as_str()) else {
@@ -948,7 +1226,7 @@ fn validate(root: &Path, ledger: &Ledger, scan: &Scan) -> Vec<String> {
     }
 
     for d in &ledger.discrepancies {
-        validate_discrepancy(ledger, d, scan, &mut docs, &mut errors);
+        validate_discrepancy(ledger, d, &cited_by, &mut docs, &mut errors);
     }
     errors
 }
@@ -961,6 +1239,13 @@ fn validate_row(
     errors: &mut Vec<String>,
 ) {
     let at = row.at();
+    if row.file.ends_with("/decisions.md") {
+        let number = row.id[1..].split('-').next().unwrap_or("");
+        let wanted = format!("decision:D{number}");
+        if !references(&row.source).contains(&wanted.as_str()) {
+            errors.push(format!("{at}: {} must cite {wanted}", row.id));
+        }
+    }
     let refs = references(&row.source);
     if refs.is_empty() {
         errors.push(format!("{at}: {} has no source reference", row.id));
@@ -1039,7 +1324,7 @@ fn validate_row(
 fn validate_discrepancy(
     ledger: &Ledger,
     d: &Discrepancy,
-    scan: &Scan,
+    cited_by: &BTreeMap<&str, Vec<&Citation>>,
     docs: &mut Docs,
     errors: &mut Vec<String>,
 ) {
@@ -1047,15 +1332,19 @@ fn validate_discrepancy(
     if d.observation.is_empty() {
         errors.push(format!("{at}: {} has no observation", d.id));
     }
-    let ruling = d.ruling.to_lowercase();
-    let ruled = ruling == "rust matches spec"
-        || ruling == "go matches spec"
-        || (ruling.starts_with("spec silent")
-            && ruling.contains(" d")
-            && ruling.chars().any(|c| c.is_ascii_digit()));
+    let ruled = d.ruling == "Rust matches spec"
+        || d.ruling == "Go matches spec"
+        || d.ruling
+            .strip_prefix("spec silent: owner D")
+            .and_then(|n| n.parse::<u32>().ok())
+            .is_some_and(|n| docs.decisions.contains(&n))
+        || d.ruling
+            .strip_prefix("controller ruling R-")
+            .and_then(|n| n.parse::<u32>().ok())
+            .is_some_and(|n| ledger.rulings.contains(&n));
     if !ruled {
         errors.push(format!(
-            "{at}: {} has no ruling (`Rust matches spec`, `Go matches spec`, or `spec silent: owner D<n>`)",
+            "{at}: {} has no ruling (exactly `Rust matches spec`, `Go matches spec`, `spec silent: owner D<n>` with a decision of the inventory, or `controller ruling R-<n>` with a ruling of the README)",
             d.id
         ));
     }
@@ -1068,15 +1357,26 @@ fn validate_discrepancy(
             errors.push(format!("{at}: {}: stale spec text reference: {e}", d.id));
         }
     }
-    let regression = d.regression.trim();
-    let exists = regression
-        .split_once("::")
-        .is_some_and(|(file, name)| scan.tests.contains(&(file.to_owned(), name.to_owned())));
-    if !exists {
-        errors.push(format!(
-            "{at}: {} names no existing regression test (`path::name` of a #[test] function; found `{regression}`)",
-            d.id
-        ));
+    match ledger.rows.iter().find(|r| r.id == d.obligation) {
+        Some(row)
+            if matches!(row.evidence, Evidence::Kinds(_))
+                && matches!(row.owner, Owner::Task(..)) =>
+        {
+            let cited = cited_by
+                .get(row.id.as_str())
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            if !cited.iter().any(|c| c.key() == d.regression.trim()) {
+                errors.push(format!(
+                    "{at}: {} regression test `{}` is not a test citing obligation {}",
+                    d.id, d.regression, d.obligation
+                ));
+            }
+        }
+        _ => errors.push(format!(
+            "{at}: {} names no evidence obligation owned by a task (found `{}`)",
+            d.id, d.obligation
+        )),
     }
 }
 
@@ -1124,12 +1424,12 @@ fn check(root: &Path) -> Result<String, String> {
 // ---------------------------------------------------------------------------------------------------------------
 // The phase gate
 
-/// One execution of one cited test.
+/// One execution of one cited test: its file and its path inside the file (`gate::the_test`).
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct Job {
     kind: Kind,
     file: String,
-    name: String,
+    path: String,
 }
 
 #[derive(Clone, Debug)]
@@ -1159,6 +1459,7 @@ impl Outcome {
 
 /// Runs the cited tests of one evidence kind.
 trait Runner {
+    fn name(&self) -> &'static str;
     fn run(&self, root: &Path, jobs: &[Job]) -> Vec<Outcome>;
 }
 
@@ -1172,11 +1473,37 @@ fn registry() -> BTreeMap<Kind, Box<dyn Runner>> {
     runners
 }
 
-/// Runs cited Rust tests with `cargo test`, one invocation per test target.
+/// Runs cited Rust tests with `cargo test`, one invocation per test target, each test by its exact libtest path.
 struct CargoRunner;
 
-/// The package and `cargo test` target selector of the test target a file belongs to.
-fn cargo_target(root: &Path, file: &str) -> Result<(String, Vec<String>), String> {
+/// The test target a file belongs to: its package, the `cargo test` selector and the module path the file stands for.
+struct Target {
+    package: String,
+    selector: Vec<String>,
+    modules: Vec<String>,
+}
+
+/// The module path of a file inside its test target: `src/deps.rs` is `deps`, `src/a/mod.rs` is `a`, crate roots
+/// (`main.rs`, `lib.rs`, `tests/x.rs`, `src/bin/x.rs`) are empty.
+fn file_modules(parts: &[String]) -> Vec<String> {
+    let tail: &[String] = match parts {
+        [f, bin, _name, rest @ ..] if f == "src" && bin == "bin" => rest,
+        [f, rest @ ..] if f == "src" => rest,
+        [f, _target, rest @ ..] if f == "tests" => rest,
+        _ => &[],
+    };
+    let mut out = Vec::new();
+    for (i, part) in tail.iter().enumerate() {
+        let stem = part.trim_end_matches(".rs");
+        if i + 1 == tail.len() && matches!(stem, "main" | "lib" | "mod") {
+            continue;
+        }
+        out.push(stem.to_owned());
+    }
+    out
+}
+
+fn cargo_target(root: &Path, file: &str) -> Result<Target, String> {
     for ancestor in Path::new(file).ancestors().skip(1) {
         let manifest = root.join(ancestor).join("Cargo.toml");
         if !manifest.is_file() {
@@ -1218,7 +1545,11 @@ fn cargo_target(root: &Path, file: &str) -> Result<(String, Vec<String>), String
                 ));
             }
         };
-        return Ok((package.to_owned(), selector));
+        return Ok(Target {
+            package: package.to_owned(),
+            selector,
+            modules: file_modules(&parts),
+        });
     }
     Err(format!("no Cargo package contains {file}"))
 }
@@ -1228,31 +1559,76 @@ fn tail(text: &str) -> String {
     lines[lines.len().saturating_sub(5)..].join(" | ")
 }
 
+/// The outcome of one test given the libtest lines of its invocation.
+fn judge(full: &str, results: &[(&str, &str)], cargo_succeeded: bool, stderr: &str) -> Outcome {
+    let matched: Vec<&str> = results
+        .iter()
+        .filter(|(path, _)| *path == full)
+        .map(|(_, status)| *status)
+        .collect();
+    if matched.is_empty() {
+        if cargo_succeeded {
+            Outcome::fail(
+                "not run",
+                format!("no libtest line for the exact path `{full}`"),
+            )
+        } else {
+            Outcome::fail(
+                "fail",
+                format!(
+                    "cargo test failed before running `{full}`: {}",
+                    tail(stderr)
+                ),
+            )
+        }
+    } else if matched.iter().all(|s| *s == "ok") {
+        Outcome::pass()
+    } else if matched.contains(&"ignored") && matched.iter().all(|s| *s == "ok" || *s == "ignored")
+    {
+        Outcome::fail("not run", format!("`{full}` is ignored"))
+    } else {
+        Outcome::fail("fail", format!("`{full}` reported {}", matched.join(", ")))
+    }
+}
+
 impl Runner for CargoRunner {
+    fn name(&self) -> &'static str {
+        "cargo"
+    }
+
     fn run(&self, root: &Path, jobs: &[Job]) -> Vec<Outcome> {
         let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
         let mut outcomes: Vec<Option<Outcome>> = vec![None; jobs.len()];
-        let mut groups: BTreeMap<(String, Vec<String>), Vec<usize>> = BTreeMap::new();
+        type Members = Vec<(usize, String)>;
+        let mut groups: BTreeMap<(String, Vec<String>), Members> = BTreeMap::new();
         for (i, job) in jobs.iter().enumerate() {
             match cargo_target(root, &job.file) {
-                Ok(target) => groups.entry(target).or_default().push(i),
+                Ok(target) => {
+                    let mut parts = target.modules;
+                    parts.push(job.path.clone());
+                    groups
+                        .entry((target.package, target.selector))
+                        .or_default()
+                        .push((i, parts.join("::")));
+                }
                 Err(e) => outcomes[i] = Some(Outcome::fail("fail", e)),
             }
         }
-        for ((package, selector), indices) in groups {
-            let names: BTreeSet<&str> = indices.iter().map(|&i| jobs[i].name.as_str()).collect();
+        for ((package, selector), members) in groups {
+            let paths: BTreeSet<&str> = members.iter().map(|(_, p)| p.as_str()).collect();
             let mut command = Command::new(&cargo);
             command
                 .current_dir(root)
                 .args(["test", "--locked", "--offline", "-p", package.as_str()])
                 .args(&selector)
-                .arg("--")
-                .args(&names);
+                .args(["--", "--exact"])
+                .args(&paths);
             let output = match command.output() {
                 Ok(o) => o,
                 Err(e) => {
-                    for &i in &indices {
-                        outcomes[i] = Some(Outcome::fail("fail", format!("cannot run cargo: {e}")));
+                    for (i, _) in &members {
+                        outcomes[*i] =
+                            Some(Outcome::fail("fail", format!("cannot run cargo: {e}")));
                     }
                     continue;
                 }
@@ -1268,39 +1644,25 @@ impl Runner for CargoRunner {
                     results.push((path.trim(), status.trim_end_matches(',')));
                 }
             }
-            for &i in &indices {
-                let name = jobs[i].name.as_str();
-                let matched: Vec<&str> = results
-                    .iter()
-                    .filter(|(path, _)| *path == name || path.ends_with(&format!("::{name}")))
-                    .map(|(_, status)| *status)
-                    .collect();
-                outcomes[i] = Some(if matched.is_empty() {
-                    if output.status.success() {
-                        Outcome::fail(
-                            "not run",
-                            format!(
-                                "the filter `{name}` matched zero tests in {package} {}",
-                                selector.join(" ")
-                            ),
-                        )
-                    } else {
-                        Outcome::fail(
-                            "fail",
-                            format!(
-                                "cargo test failed before running `{name}`: {}",
-                                tail(&stderr)
-                            ),
-                        )
-                    }
-                } else if matched.iter().all(|s| *s == "ok") {
-                    Outcome::pass()
-                } else if matched.contains(&"ignored")
-                    && matched.iter().all(|s| *s == "ok" || *s == "ignored")
-                {
-                    Outcome::fail("not run", format!("`{name}` is ignored"))
+            let succeeded = output.status.success();
+            let judged: Vec<(usize, Outcome)> = members
+                .iter()
+                .map(|(i, full)| (*i, judge(full, &results, succeeded, &stderr)))
+                .collect();
+            // A non-zero exit that no judged test explains (a failing sibling, a missing line) is itself a failure.
+            let explained = judged.iter().any(|(_, o)| !o.pass);
+            for (i, outcome) in judged {
+                outcomes[i] = Some(if outcome.pass && !succeeded && !explained {
+                    Outcome::fail(
+                        "fail",
+                        format!(
+                            "cargo test exited with {} although the test reported ok: {}",
+                            output.status,
+                            tail(&stderr)
+                        ),
+                    )
                 } else {
-                    Outcome::fail("fail", format!("`{name}` reported {}", matched.join(", ")))
+                    outcome
                 });
             }
         }
@@ -1332,29 +1694,46 @@ struct Entry {
     row: String,
     test: Option<String>,
     kind: Option<Kind>,
+    runner: String,
     result: String,
     detail: String,
+}
+
+impl Entry {
+    /// An entry for a gate finding that has no test behind it.
+    fn finding(row: &str, kind: Option<Kind>, result: &str, detail: String) -> Entry {
+        Entry {
+            row: row.to_owned(),
+            test: None,
+            kind,
+            runner: "none".to_owned(),
+            result: result.to_owned(),
+            detail,
+        }
+    }
 }
 
 fn write_result(
     root: &Path,
     phase: u8,
-    digest: Option<&str>,
+    digest: &str,
     entries: &[Entry],
 ) -> Result<PathBuf, String> {
-    let mut json = format!("{{\n  \"phase\": {phase},\n  \"build_digest\": ");
-    json.push_str(&digest.map_or_else(|| "null".to_owned(), json_str));
-    json.push_str(",\n  \"entries\": [");
+    let mut json = format!(
+        "{{\n  \"phase\": {phase},\n  \"build_digest\": {},\n  \"entries\": [",
+        json_str(digest)
+    );
     for (i, e) in entries.iter().enumerate() {
         json.push_str(if i == 0 { "\n    " } else { ",\n    " });
         json.push_str(&format!(
-            "{{\"row\": {}, \"test\": {}, \"kind\": {}, \"result\": {}, \"detail\": {}}}",
+            "{{\"row\": {}, \"test\": {}, \"kind\": {}, \"runner\": {}, \"result\": {}, \"detail\": {}}}",
             json_str(&e.row),
             e.test
                 .as_deref()
                 .map_or_else(|| "null".to_owned(), json_str),
             e.kind
                 .map_or_else(|| "null".to_owned(), |k| json_str(k.cell())),
+            json_str(&e.runner),
             json_str(&e.result),
             json_str(&e.detail)
         ));
@@ -1395,12 +1774,18 @@ fn run_phase(root: &Path, args: &[String]) -> Result<String, String> {
         }
     }
     let phase = phase.ok_or_else(|| USAGE.to_owned())?;
+    let digest = digest.ok_or_else(|| {
+        "a gate records the evidence identity: pass --build-digest <hex> or set SP_BUILD_DIGEST"
+            .to_owned()
+    })?;
 
     let (ledger, scan, mut errors) = check_all(root);
     if !errors.is_empty() {
         return Err(fail(errors));
     }
 
+    let runners = registry();
+    let runner_of = |kind: Kind| runners.get(&kind).map_or("none", |r| r.name()).to_owned();
     let mut entries: Vec<Entry> = Vec::new();
     let mut jobs: BTreeSet<Job> = BTreeSet::new();
     for row in &ledger.rows {
@@ -1415,13 +1800,7 @@ fn run_phase(root: &Path, args: &[String]) -> Result<String, String> {
                     row.id
                 );
                 errors.push(msg.clone());
-                entries.push(Entry {
-                    row: row.id.clone(),
-                    test: None,
-                    kind: None,
-                    result: "unitemized".to_owned(),
-                    detail: msg,
-                });
+                entries.push(Entry::finding(&row.id, None, "unitemized", msg));
             }
             Evidence::Kinds(kinds) => {
                 let cites: Vec<&Citation> = scan
@@ -1432,39 +1811,26 @@ fn run_phase(root: &Path, args: &[String]) -> Result<String, String> {
                 if cites.is_empty() {
                     let msg = format!("{} is uncited", row.id);
                     errors.push(msg.clone());
-                    entries.push(Entry {
-                        row: row.id.clone(),
-                        test: None,
-                        kind: None,
-                        result: "uncited".to_owned(),
-                        detail: msg,
-                    });
+                    entries.push(Entry::finding(&row.id, None, "uncited", msg));
                 }
                 for kind in kinds {
                     if !cites.is_empty() && !cites.iter().any(|c| c.kind == *kind) {
                         let msg = format!("{} has no {} evidence cited", row.id, kind.cell());
                         errors.push(msg.clone());
-                        entries.push(Entry {
-                            row: row.id.clone(),
-                            test: None,
-                            kind: Some(*kind),
-                            result: "uncited".to_owned(),
-                            detail: msg,
-                        });
+                        entries.push(Entry::finding(&row.id, Some(*kind), "uncited", msg));
                     }
                 }
                 for c in cites {
                     jobs.insert(Job {
                         kind: c.kind,
                         file: c.file.clone(),
-                        name: c.name.clone(),
+                        path: c.path(),
                     });
                 }
             }
         }
     }
 
-    let runners = registry();
     let mut outcomes: BTreeMap<Job, Outcome> = BTreeMap::new();
     for kind in [
         Kind::Model,
@@ -1505,7 +1871,7 @@ fn run_phase(root: &Path, args: &[String]) -> Result<String, String> {
             let job = Job {
                 kind: c.kind,
                 file: c.file.clone(),
-                name: c.name.clone(),
+                path: c.path(),
             };
             let outcome = outcomes
                 .get(&job)
@@ -1531,21 +1897,17 @@ fn run_phase(root: &Path, args: &[String]) -> Result<String, String> {
                 row: row.id.clone(),
                 test: Some(c.key()),
                 kind: Some(c.kind),
+                runner: runner_of(c.kind),
                 result: outcome.result,
                 detail: outcome.detail,
             });
         }
     }
 
-    let path = write_result(root, phase, digest.as_deref(), &entries)?;
+    let path = write_result(root, phase, &digest, &entries)?;
     if errors.is_empty() {
-        let note = if digest.is_none() {
-            " (no build digest recorded)"
-        } else {
-            ""
-        };
         Ok(format!(
-            "ok phase {phase}: {passed} cited tests passed, written to {}{note}",
+            "ok phase {phase}: {passed} cited tests passed, written to {}",
             path.display()
         ))
     } else {

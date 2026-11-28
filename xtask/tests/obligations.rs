@@ -7,17 +7,22 @@ use std::process::Command;
 
 const HEADER: &str = "| ID | source | statement | evidence kind | owning task | tests |\n|---|---|---|---|---|---|\n";
 
+const DISCREPANCY_HEADER: &str = "| ID | observation | spec text | ruling | obligation | regression test |\n|---|---|---|---|---|---|\n";
+
 /// The spec document every fixture row points at: line 2 is a heading, line 3 carries the snippet.
 const SPEC: &str =
     "# Spec\n## 6. Wire admission\nLine three says an ACK waits for durable commit.\n";
+
+const SOURCE: &str = "spec#§6; spec#L3\"ACK waits for durable commit\"";
 
 struct Tree {
     dir: PathBuf,
 }
 
 impl Tree {
-    /// A repository with the README (`landed` tasks, current `phase`), the spec, an empty discrepancy table and the
-    /// crate `x` whose test file is `crates/x/tests/t.rs`.
+    /// A repository with the README (`landed` tasks, current `phase`), the spec, an empty discrepancy table, the
+    /// suites `s1` (sim) and `s2` (process-kill), every source inventory with one row, and the crate `x` whose test
+    /// file is `crates/x/tests/t.rs`.
     fn new(name: &str, landed: &str, phase: u8) -> Tree {
         let dir =
             std::env::temp_dir().join(format!("xtask-obligations-{name}-{}", std::process::id()));
@@ -28,9 +33,25 @@ impl Tree {
             &format!("# Obligations\n\nLanded tasks: {landed}\nCurrent phase: {phase}\n\n| alias | path |\n|---|---|\n| `spec` | `docs/spec.md` |\n"),
         );
         tree.write("docs/spec.md", SPEC);
+        tree.write("docs/obligations/discrepancies.md", DISCREPANCY_HEADER);
         tree.write(
-            "docs/obligations/discrepancies.md",
-            "| ID | observation | spec text | ruling | regression test |\n|---|---|---|---|---|\n",
+            "docs/obligations/suites.md",
+            "| suite | evidence kind | owning task |\n|---|---|---|\n| s1 | sim | 0.8 |\n| s2 | process-kill | 0.8 |\n",
+        );
+        for (file, id) in [
+            ("requirements", "R01-1"),
+            ("design", "D6-1"),
+            ("contracts", "C01-1"),
+            ("protocol", "P-ingest-1"),
+        ] {
+            tree.write(
+                &format!("docs/obligations/{file}.md"),
+                &format!("{HEADER}| {id} | spec#§6 | a statement | inventory | P5 | — |\n"),
+            );
+        }
+        tree.write(
+            "docs/obligations/decisions.md",
+            &format!("{HEADER}| O1-1 | decision:D1 | a statement | inventory | P5 | — |\n"),
         );
         tree.write(
             "crates/x/Cargo.toml",
@@ -45,10 +66,14 @@ impl Tree {
         fs::write(path, text).expect("write file");
     }
 
+    /// The infrastructure ledger: `rows` plus a base inventory row so that the file is never empty.
     fn ledger(&self, rows: &[String]) {
         self.write(
             "docs/obligations/infrastructure.md",
-            &format!("{HEADER}{}\n", rows.join("\n")),
+            &format!(
+                "{HEADER}{}\n| I-base-1 | spec#§6 | a statement | inventory | P5 | — |\n",
+                rows.join("\n")
+            ),
         );
     }
 
@@ -94,9 +119,7 @@ impl Drop for Tree {
 }
 
 fn row(id: &str, kind: &str, owner: &str, tests: &str) -> String {
-    format!(
-        "| {id} | spec#§6; spec#L3\"ACK waits for durable commit\" | the statement of {id} | {kind} | {owner} | {tests} |"
-    )
+    format!("| {id} | {SOURCE} | the statement of {id} | {kind} | {owner} | {tests} |")
 }
 
 fn assert_fails(result: (bool, String), needle: &str) {
@@ -165,13 +188,12 @@ fn a_wrong_evidence_kind_fails() {
         "is production test evidence but I-x-1 asks for sim evidence",
     );
 
-    // The same test, declared as the kind the row asks for, passes.
-    tree.tests(&[("I-x-1 kind=sim", "cited")]);
+    // The same test, declared as the kind the row asks for (in a registered suite), passes.
+    tree.tests(&[("I-x-1 kind=sim suite=s1", "cited")]);
     assert_passes(tree.check());
 
     // A TLA+ invariant is model evidence, never sim evidence.
     tree.write("models/m/M.tla", "\\* obligation: I-x-1\nInv == TRUE\n");
-    tree.tests(&[("I-x-1 kind=sim", "cited")]);
     tree.ledger(&[row(
         "I-x-1",
         "sim",
@@ -194,7 +216,7 @@ fn a_row_needs_every_listed_evidence_kind() {
         "0.2",
         &format!("{T}::cited"),
     )]);
-    tree.tests(&[("I-x-1 kind=sim", "cited")]);
+    tree.tests(&[("I-x-1 kind=sim suite=s1", "cited")]);
     assert_fails(tree.check(), "I-x-1 has no process-kill evidence cited");
 
     tree.ledger(&[row(
@@ -204,8 +226,8 @@ fn a_row_needs_every_listed_evidence_kind() {
         &format!("{T}::cited, {T}::killed"),
     )]);
     tree.tests(&[
-        ("I-x-1 kind=sim", "cited"),
-        ("I-x-1 kind=process-kill", "killed"),
+        ("I-x-1 kind=sim suite=s1", "cited"),
+        ("I-x-1 kind=process-kill suite=s2", "killed"),
     ]);
     assert_passes(tree.check());
 }
@@ -275,7 +297,10 @@ fn a_stale_source_reference_fails() {
     assert_fails(tree.check(), "stale source reference");
 
     // `§7` is not satisfied by `7.1`, `§7.1` is.
-    tree.write("docs/spec.md", "# Spec\n### 7.1 Stable write ordering\n");
+    tree.write(
+        "docs/spec.md",
+        "# Spec\n## 6. Wire admission\n### 7.1 Stable write ordering\n",
+    );
     tree.ledger(&[stale("spec#§7")]);
     assert_fails(tree.check(), "no heading or table row `7`");
     tree.ledger(&[stale("spec#§7.1")]);
@@ -284,19 +309,60 @@ fn a_stale_source_reference_fails() {
 
 // obligation: I-oblig-6
 #[test]
-fn an_owner_decision_reference_is_checked_for_its_form() {
-    let tree = Tree::new("decision", "0.2, 0.7", 0);
-    tree.ledger(&[row("I-x-1", "production test", "0.8", "—").replace("spec#§6", "decision:D110")]);
+fn a_quoted_snippet_must_sit_near_its_line_under_the_same_heading() {
+    let tree = Tree::new("window", "0.2, 0.7", 0);
+    let with =
+        |source: &str| format!("| I-x-1 | {source} | a statement | production test | 0.8 | — |");
+
+    // Same text in another section: not the passage the row cites.
+    tree.write(
+        "docs/spec.md",
+        "# Spec\n## 6. Wire admission\n## A\nalpha\n## B\nbeta\n",
+    );
+    tree.ledger(&[with("spec#L6\"beta\"")]);
     assert_passes(tree.check());
-    tree.ledger(&[row("I-x-1", "production test", "0.8", "—").replace("spec#§6", "decision:110")]);
+    tree.ledger(&[with("spec#L4\"beta\"")]);
+    assert_fails(
+        tree.check(),
+        "is not within 60 lines of line 4 under its heading",
+    );
+
+    // Same section but far from the hint.
+    let filler = "filler\n".repeat(100);
+    tree.write(
+        "docs/spec.md",
+        &format!("# Spec\n## 6. Wire admission\n## A\nalpha\n{filler}beta\n"),
+    );
+    tree.ledger(&[with("spec#L4\"beta\"")]);
+    assert_fails(
+        tree.check(),
+        "is not within 60 lines of line 4 under its heading",
+    );
+    tree.ledger(&[with("spec#L100\"beta\"")]);
+    assert_passes(tree.check());
+}
+
+// obligation: I-oblig-6
+#[test]
+fn an_owner_decision_reference_must_be_in_the_decision_inventory() {
+    let tree = Tree::new("decision", "0.2, 0.7", 0);
+    let with = |source: &str| row("I-x-1", "production test", "0.8", "—").replace(SOURCE, source);
+    tree.ledger(&[with("decision:D1")]);
+    assert_passes(tree.check());
+    tree.ledger(&[with("decision:110")]);
     assert_fails(tree.check(), "is not decision:D<number>");
+    tree.ledger(&[with("decision:D9999")]);
+    assert_fails(tree.check(), "D9999 is not in the decision inventory");
 }
 
 // obligation: I-oblig-6
 #[test]
 fn a_task_anchor_and_a_ruling_reference_resolve_by_text() {
     let tree = Tree::new("anchors", "0.2, 0.7", 0);
-    tree.write("docs/spec.md", "# Spec\n### Task 1.3: Roots\n");
+    tree.write(
+        "docs/spec.md",
+        "# Spec\n## 6. Wire admission\n### Task 1.3: Roots\n",
+    );
     let with =
         |source: &str| format!("| I-x-1 | {source} | a statement | production test | 0.8 | — |");
     tree.ledger(&[with("spec#task-1.3")]);
@@ -318,61 +384,107 @@ fn a_task_anchor_and_a_ruling_reference_resolve_by_text() {
 
 // obligation: I-oblig-7, O110-10
 #[test]
-fn a_discrepancy_needs_a_ruling_spec_text_and_an_existing_regression_test() {
+fn a_discrepancy_needs_an_exact_ruling_spec_text_and_a_cited_regression_test() {
     let tree = Tree::new("discrepancy", "0.2, 0.7", 0);
-    tree.ledger(&[]);
-    tree.tests(&[("", "regression")]);
-    let table = |ruling: &str, spec: &str, regression: &str| {
+    tree.ledger(&[row(
+        "I-x-1",
+        "production test",
+        "0.2",
+        &format!("{T}::regression"),
+    )]);
+    tree.tests(&[("I-x-1", "regression"), ("", "unrelated")]);
+    let table = |ruling: &str, spec: &str, obligation: &str, regression: &str| {
         format!(
-            "| ID | observation | spec text | ruling | regression test |\n|---|---|---|---|---|\n| X-hash-1 | the Go build differs | {spec} | {ruling} | {regression} |\n"
+            "{DISCREPANCY_HEADER}| X-hash-1 | the Go build differs | {spec} | {ruling} | {obligation} | {regression} |\n"
         )
     };
     let good_spec = "spec#L3\"ACK waits for durable commit\"";
     let good_test = format!("{T}::regression");
+    let write = |t: String| tree.write("docs/obligations/discrepancies.md", &t);
 
-    tree.write(
-        "docs/obligations/discrepancies.md",
-        &table("Rust matches spec", good_spec, &good_test),
-    );
+    write(table("Rust matches spec", good_spec, "I-x-1", &good_test));
     assert_passes(tree.check());
-    tree.write(
-        "docs/obligations/discrepancies.md",
-        &table("spec silent: owner D112", good_spec, &good_test),
-    );
+    write(table("Go matches spec", good_spec, "I-x-1", &good_test));
+    assert_passes(tree.check());
+    write(table(
+        "spec silent: owner D1",
+        good_spec,
+        "I-x-1",
+        &good_test,
+    ));
     assert_passes(tree.check());
 
+    // Only the exact grammar is a ruling, and its decision must be in the inventory.
+    for bad in [
+        "pending",
+        "",
+        "spec silent discussion 1",
+        "spec silent: owner D99",
+        "spec silent: owner D",
+        "rust matches spec",
+        "controller ruling R-1",
+    ] {
+        write(table(bad, good_spec, "I-x-1", &good_test));
+        assert_fails(tree.check(), "X-hash-1 has no ruling");
+    }
+    let readme = fs::read_to_string(tree.dir.join("docs/obligations/README.md")).expect("readme");
     tree.write(
-        "docs/obligations/discrepancies.md",
-        &table("pending", good_spec, &good_test),
+        "docs/obligations/README.md",
+        &format!("{readme}\n- R-1: a ruling\n"),
     );
-    assert_fails(tree.check(), "X-hash-1 has no ruling");
-    tree.write(
-        "docs/obligations/discrepancies.md",
-        &table("", good_spec, &good_test),
-    );
-    assert_fails(tree.check(), "X-hash-1 has no ruling");
+    write(table(
+        "controller ruling R-1",
+        good_spec,
+        "I-x-1",
+        &good_test,
+    ));
+    assert_passes(tree.check());
 
-    tree.write(
-        "docs/obligations/discrepancies.md",
-        &table("Go matches spec", "", &good_test),
-    );
+    write(table("Go matches spec", "", "I-x-1", &good_test));
     assert_fails(tree.check(), "X-hash-1 has no spec text reference");
-    tree.write(
-        "docs/obligations/discrepancies.md",
-        &table("Go matches spec", "spec#L3\"changed\"", &good_test),
-    );
+    write(table(
+        "Go matches spec",
+        "spec#L3\"changed\"",
+        "I-x-1",
+        &good_test,
+    ));
+    assert_fails(tree.check(), "stale spec text reference");
+    write(table(
+        "Go matches spec",
+        "decision:D9999",
+        "I-x-1",
+        &good_test,
+    ));
     assert_fails(tree.check(), "stale spec text reference");
 
-    tree.write(
-        "docs/obligations/discrepancies.md",
-        &table("Go matches spec", good_spec, "—"),
-    );
-    assert_fails(tree.check(), "names no existing regression test");
-    tree.write(
-        "docs/obligations/discrepancies.md",
-        &table("Go matches spec", good_spec, &format!("{T}::missing")),
-    );
-    assert_fails(tree.check(), "names no existing regression test");
+    // The record names an obligation, and the regression test is a test citing it.
+    write(table("Go matches spec", good_spec, "I-nope-1", &good_test));
+    assert_fails(tree.check(), "names no evidence obligation owned by a task");
+    write(table("Go matches spec", good_spec, "I-base-1", &good_test));
+    assert_fails(tree.check(), "names no evidence obligation owned by a task");
+    write(table("Go matches spec", good_spec, "I-x-1", "—"));
+    assert_fails(tree.check(), "is not a test citing obligation I-x-1");
+    write(table(
+        "Go matches spec",
+        good_spec,
+        "I-x-1",
+        &format!("{T}::unrelated"),
+    ));
+    assert_fails(tree.check(), "is not a test citing obligation I-x-1");
+    write(table(
+        "Go matches spec",
+        good_spec,
+        "I-x-1",
+        &format!("{T}::missing"),
+    ));
+    assert_fails(tree.check(), "is not a test citing obligation I-x-1");
+
+    // A discrepancy ID is unique.
+    write(format!(
+        "{}| X-hash-1 | again | {good_spec} | Go matches spec | I-x-1 | {good_test} |\n",
+        table("Go matches spec", good_spec, "I-x-1", &good_test)
+    ));
+    assert_fails(tree.check(), "duplicate ID X-hash-1");
 }
 
 // obligation: I-oblig-10
@@ -462,9 +574,8 @@ fn an_inventory_row_of_a_started_phase_fails() {
 #[test]
 fn a_retired_row_must_say_what_retired_it() {
     let tree = Tree::new("retired", "0.2, 0.7", 0);
-    let retired =
-        |statement: &str| format!("| I-x-1 | decision:D109 | {statement} | retired | — | — |");
-    tree.ledger(&[retired("Retired by D109: Go-only mechanism")]);
+    let retired = |statement: &str| format!("| I-x-1 | spec#§6 | {statement} | retired | — | — |");
+    tree.ledger(&[retired("Retired by D1: Go-only mechanism")]);
     assert_passes(tree.check());
     tree.ledger(&[retired("No longer needed")]);
     assert_fails(tree.check(), "must start `Retired by");
@@ -474,10 +585,98 @@ fn a_retired_row_must_say_what_retired_it() {
 #[test]
 fn a_row_must_be_in_the_ledger_file_of_its_prefix() {
     let tree = Tree::new("prefix", "0.2, 0.7", 0);
-    tree.ledger(&[row("D6-1", "production test", "0.8", "—")]);
+    tree.ledger(&[row("D6-2", "production test", "0.8", "—")]);
     assert_fails(tree.check(), "belongs in the ledger file of its prefix");
     tree.ledger(&[row("not an id", "production test", "0.8", "—")]);
     assert_fails(tree.check(), "is not a valid obligation ID");
+}
+
+// obligation: I-oblig-12
+#[test]
+fn sim_and_process_kill_citations_need_a_registered_suite_of_their_kind() {
+    let tree = Tree::new("suites", "0.2, 0.7", 0);
+    tree.ledger(&[row("I-x-1", "sim", "0.2", &format!("{T}::cited"))]);
+
+    tree.tests(&[("I-x-1 kind=sim", "cited")]);
+    assert_fails(tree.check(), "must name a registered suite");
+    tree.tests(&[("I-x-1 kind=sim suite=nope", "cited")]);
+    assert_fails(tree.check(), "suite nope is not registered in suites.md");
+    tree.tests(&[("I-x-1 kind=sim suite=s2", "cited")]);
+    assert_fails(
+        tree.check(),
+        "suite s2 is registered as process-kill evidence, not sim",
+    );
+    tree.tests(&[("I-x-1 kind=sim suite=s1", "cited")]);
+    assert_passes(tree.check());
+
+    // A suite names simulator or crash-point evidence only.
+    tree.ledger(&[row(
+        "I-x-1",
+        "production test",
+        "0.2",
+        &format!("{T}::cited"),
+    )]);
+    tree.tests(&[("I-x-1 suite=s1", "cited")]);
+    assert_fails(
+        tree.check(),
+        "belongs to sim and process-kill citations only",
+    );
+
+    // A model checker or drill is not a suite either.
+    tree.write(
+        "docs/obligations/suites.md",
+        "| suite | evidence kind | owning task |\n|---|---|---|\n| s1 | model | 0.8 |\n",
+    );
+    assert_fails(tree.check(), "a suite is a lowercase name");
+}
+
+// obligation: I-oblig-14
+#[test]
+fn an_empty_ledger_or_a_missing_source_inventory_fails() {
+    let tree = Tree::new("inventories", "0.2, 0.7", 0);
+    tree.ledger(&[]);
+    assert_passes(tree.check());
+
+    // A source inventory with no rows.
+    tree.write("docs/obligations/design.md", HEADER);
+    assert_fails(
+        tree.check(),
+        "design.md: no rows; every source inventory is required",
+    );
+    // A source inventory that is gone.
+    fs::remove_file(tree.dir.join("docs/obligations/contracts.md")).expect("remove");
+    assert_fails(
+        tree.check(),
+        "contracts.md: no rows; every source inventory is required",
+    );
+    // The whole ledger empty.
+    for file in [
+        "requirements",
+        "design",
+        "contracts",
+        "protocol",
+        "infrastructure",
+        "decisions",
+    ] {
+        tree.write(&format!("docs/obligations/{file}.md"), HEADER);
+    }
+    assert_fails(tree.check(), "infrastructure.md: no rows");
+}
+
+// obligation: I-oblig-14
+#[test]
+fn the_decision_inventory_covers_every_decision_up_to_the_highest() {
+    let tree = Tree::new("decisions", "0.2, 0.7", 0);
+    tree.write(
+        "docs/obligations/decisions.md",
+        &format!("{HEADER}| O1-1 | decision:D1 | a statement | inventory | P5 | — |\n| O3-1 | decision:D3 | a statement | inventory | P5 | — |\n"),
+    );
+    assert_fails(tree.check(), "no row for D2");
+    tree.write(
+        "docs/obligations/decisions.md",
+        &format!("{HEADER}| O1-1 | decision:D1 | a statement | inventory | P5 | — |\n| O2-1 | decision:D1 | a statement | inventory | P5 | — |\n"),
+    );
+    assert_fails(tree.check(), "O2-1 must cite decision:D2");
 }
 
 // obligation: I-oblig-11
@@ -501,7 +700,7 @@ fn the_repository_ledger_passes_check() {
 }
 
 // The gate executes cited tests through `cargo test`; these tests put a fake `cargo` (a shell script that prints the
-// libtest lines for the filters it is given) in its place.
+// libtest lines for the exact paths it is given, as far as `$0.tests` lists them) in its place.
 #[cfg(unix)]
 mod gate {
     use super::*;
@@ -511,7 +710,7 @@ mod gate {
     // A freshly written script must not be exec'd while another test thread is forking with its write fd open.
     static SERIAL: Mutex<()> = Mutex::new(());
 
-    const FAKE_CARGO: &str = "#!/bin/sh\necho \"$@\" >> \"$0.log\"\nseen=0\nfor a in \"$@\"; do\n  if [ \"$seen\" = 1 ]; then\n    case \"$a\" in\n      zero_*) ;;\n      failing_*) echo \"test t::tests::$a ... FAILED\" ;;\n      ignored_*) echo \"test t::tests::$a ... ignored, not run\" ;;\n      *) echo \"test t::tests::$a ... ok\" ;;\n    esac\n  fi\n  if [ \"$a\" = \"--\" ]; then seen=1; fi\ndone\nexit 0\n";
+    const FAKE_CARGO: &str = "#!/bin/sh\necho \"$@\" >> \"$0.log\"\nseen=0\nfor a in \"$@\"; do\n  if [ \"$seen\" = 1 ] && [ \"$a\" != \"--exact\" ]; then\n    if grep -qx \"$a\" \"$0.tests\"; then\n      case \"$a\" in\n        *failing_*) echo \"test $a ... FAILED\" ;;\n        *ignored_*) echo \"test $a ... ignored, not run\" ;;\n        *) echo \"test $a ... ok\" ;;\n      esac\n    fi\n  fi\n  if [ \"$a\" = \"--\" ]; then seen=1; fi\ndone\nif [ -f \"$0.exit\" ]; then exit \"$(cat \"$0.exit\")\"; fi\nexit 0\n";
 
     struct Gate {
         tree: Tree,
@@ -527,14 +726,21 @@ mod gate {
             let cargo = tree.dir.join("cargo");
             fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755))
                 .expect("chmod fake cargo");
-            Gate {
+            let gate = Gate {
                 tree,
                 cargo,
                 _guard: guard,
-            }
+            };
+            gate.exists(&[]);
+            gate
         }
 
-        fn run(&self, args: &[&str]) -> (bool, String) {
+        /// The exact libtest paths the fake harness knows: any other filter matches no test.
+        fn exists(&self, paths: &[&str]) {
+            self.tree.write("cargo.tests", &paths.join("\n"));
+        }
+
+        fn run_raw(&self, args: &[&str]) -> (bool, String) {
             let out = Command::new(env!("CARGO_BIN_EXE_xtask"))
                 .args(["obligations", "run"])
                 .args(args)
@@ -550,6 +756,13 @@ mod gate {
                 String::from_utf8_lossy(&out.stderr)
             );
             (out.status.success(), text)
+        }
+
+        /// A gate run with a build digest.
+        fn run(&self, args: &[&str]) -> (bool, String) {
+            let mut all = args.to_vec();
+            all.extend(["--build-digest", "d1"]);
+            self.run_raw(&all)
         }
 
         fn result_file(&self, phase: u8) -> String {
@@ -580,26 +793,46 @@ mod gate {
             row("I-x-2", "production test", "1.4", "—"),
         ]);
         gate.tree.tests(&[("I-x-1", "first"), ("I-x-1", "second")]);
+        gate.exists(&["first", "second"]);
 
         // Phase 0 does not need the phase 1 row; the cited tests ran through one cargo invocation per target.
-        let (ok, text) = gate.run(&["--phase", "0", "--build-digest", "abc123"]);
+        let (ok, text) = gate.run_raw(&["--phase", "0", "--build-digest", "abc123"]);
         assert!(ok, "{text}");
         assert!(text.contains("2 cited tests passed"), "{text}");
         let log = gate.cargo_log();
         assert_eq!(log.lines().count(), 1, "{log}");
         assert!(
-            log.contains("test --locked --offline -p x --test t -- first second"),
+            log.contains("test --locked --offline -p x --test t -- --exact first second"),
             "{log}"
         );
         let json = gate.result_file(0);
         assert!(json.contains("\"build_digest\": \"abc123\""), "{json}");
         assert!(json.contains("\"row\": \"I-x-1\""), "{json}");
         assert!(json.contains("crates/x/tests/t.rs::first"), "{json}");
+        assert!(json.contains("\"runner\": \"cargo\""), "{json}");
         assert!(json.contains("\"result\": \"pass\""), "{json}");
         assert!(!json.contains("I-x-2"), "{json}");
 
         // Phase 1 includes the uncited phase 1 row, so its gate fails and says so.
         assert_fails(gate.run(&["--phase", "1"]), "I-x-2 is uncited");
+    }
+
+    // obligation: I-oblig-8
+    #[test]
+    fn a_gate_without_a_build_digest_fails() {
+        let gate = Gate::new("gate-digest", "0.2, 0.7", 0);
+        gate.tree.ledger(&[row(
+            "I-x-1",
+            "production test",
+            "0.2",
+            &format!("{T}::first"),
+        )]);
+        gate.tree.tests(&[("I-x-1", "first")]);
+        gate.exists(&["first"]);
+        assert_fails(
+            gate.run_raw(&["--phase", "0"]),
+            "pass --build-digest <hex> or set SP_BUILD_DIGEST",
+        );
     }
 
     // obligation: I-oblig-8
@@ -614,10 +847,11 @@ mod gate {
         )]);
         gate.tree
             .tests(&[("I-x-1", "zero_matches"), ("I-x-1", "runs")]);
+        gate.exists(&["runs"]);
         let (ok, text) = gate.run(&["--phase", "0"]);
         assert!(!ok, "{text}");
         assert!(
-            text.contains("the filter `zero_matches` matched zero tests"),
+            text.contains("no libtest line for the exact path `zero_matches`"),
             "{text}"
         );
         assert!(gate.result_file(0).contains("\"result\": \"not run\""));
@@ -635,6 +869,7 @@ mod gate {
         )]);
         gate.tree
             .tests(&[("I-x-1", "failing_one"), ("I-x-1", "ignored_one")]);
+        gate.exists(&["failing_one", "ignored_one"]);
         let (ok, text) = gate.run(&["--phase", "0"]);
         assert!(!ok, "{text}");
         assert!(text.contains("`failing_one` reported FAILED"), "{text}");
@@ -660,6 +895,115 @@ mod gate {
         let (ok, text) = gate.run(&["--phase", "1"]);
         assert!(ok, "{text}");
         assert_fails(gate.run(&["--phase", "2"]), "itemize it before the gate");
+    }
+
+    // obligation: I-oblig-13
+    #[test]
+    fn a_cfg_disabled_test_is_not_credited_for_a_same_named_test_in_another_module() {
+        let gate = Gate::new("gate-same-name", "0.2, 0.7", 0);
+        gate.tree.ledger(&[row(
+            "I-x-1",
+            "production test",
+            "0.2",
+            &format!("{T}::a::same"),
+        )]);
+        gate.tree.write(
+            "crates/x/tests/t.rs",
+            "mod a {\n    // obligation: I-x-1\n    #[cfg(any())]\n    #[test]\n    fn same() {}\n}\nmod b {\n    #[test]\n    fn same() {}\n}\n",
+        );
+        // The real test is `b::same`; `a::same` is compiled out.
+        gate.exists(&["b::same"]);
+        assert_passes(gate.tree.check());
+        let (ok, text) = gate.run(&["--phase", "0"]);
+        assert!(!ok, "{text}");
+        assert!(
+            text.contains("no libtest line for the exact path `a::same`"),
+            "{text}"
+        );
+        assert!(
+            gate.cargo_log().contains("-- --exact a::same"),
+            "{}",
+            gate.cargo_log()
+        );
+
+        // Citing the module that really runs the test passes, by its exact path.
+        gate.tree.ledger(&[row(
+            "I-x-1",
+            "production test",
+            "0.2",
+            &format!("{T}::b::same"),
+        )]);
+        gate.tree.write(
+            "crates/x/tests/t.rs",
+            "mod a {\n    #[cfg(any())]\n    #[test]\n    fn same() {}\n}\nmod b {\n    // obligation: I-x-1\n    #[test]\n    fn same() {}\n}\n",
+        );
+        let (ok, text) = gate.run(&["--phase", "0"]);
+        assert!(ok, "{text}");
+    }
+
+    // obligation: I-oblig-13
+    #[test]
+    fn a_test_is_identified_by_the_modules_of_its_file_and_of_its_source() {
+        let gate = Gate::new("gate-modules", "0.2, 0.7", 0);
+        gate.tree.write("crates/x/src/lib.rs", "");
+        gate.tree.write(
+            "crates/x/src/deps.rs",
+            "mod tests {\n    const A: &str = \"}}\";\n    const B: char = '}';\n    const C: &str = r#\"}\"#;\n    // obligation: I-x-1\n    #[test]\n    fn unit() {}\n}\n",
+        );
+        gate.tree.ledger(&[row(
+            "I-x-1",
+            "production test",
+            "0.2",
+            "crates/x/src/deps.rs::tests::unit",
+        )]);
+        gate.exists(&["deps::tests::unit"]);
+        assert_passes(gate.tree.check());
+        let (ok, text) = gate.run(&["--phase", "0"]);
+        assert!(ok, "{text}");
+        assert!(
+            gate.cargo_log()
+                .contains("-p x --lib -- --exact deps::tests::unit"),
+            "{}",
+            gate.cargo_log()
+        );
+    }
+
+    // obligation: I-oblig-13
+    #[test]
+    fn a_non_zero_cargo_exit_fails_even_when_every_cited_line_says_ok() {
+        let gate = Gate::new("gate-exit", "0.2, 0.7", 0);
+        gate.tree.ledger(&[row(
+            "I-x-1",
+            "production test",
+            "0.2",
+            &format!("{T}::first"),
+        )]);
+        gate.tree.tests(&[("I-x-1", "first")]);
+        gate.exists(&["first"]);
+        gate.tree.write("cargo.exit", "101");
+        let (ok, text) = gate.run(&["--phase", "0"]);
+        assert!(!ok, "{text}");
+        assert!(text.contains("cargo test exited with"), "{text}");
+    }
+
+    // obligation: I-oblig-13
+    #[test]
+    fn a_failing_sibling_explains_a_non_zero_exit_and_the_passing_test_still_passes() {
+        let gate = Gate::new("gate-sibling", "0.2, 0.7", 0);
+        gate.tree.ledger(&[row(
+            "I-x-1",
+            "production test",
+            "0.2",
+            &format!("{T}::first, {T}::failing_one"),
+        )]);
+        gate.tree
+            .tests(&[("I-x-1", "first"), ("I-x-1", "failing_one")]);
+        gate.exists(&["first", "failing_one"]);
+        gate.tree.write("cargo.exit", "101");
+        let (ok, text) = gate.run(&["--phase", "0"]);
+        assert!(!ok, "{text}");
+        assert!(text.contains("`failing_one` reported FAILED"), "{text}");
+        assert!(!text.contains("cargo test exited with"), "{text}");
     }
 
     // obligation: I-oblig-9
@@ -689,10 +1033,12 @@ mod gate {
             ),
             "{text}"
         );
+        let json = gate.result_file(0);
         assert!(
-            gate.result_file(0)
-                .contains("\"result\": \"runner not available\"")
+            json.contains("\"result\": \"runner not available\""),
+            "{json}"
         );
+        assert!(json.contains("\"runner\": \"none\""), "{json}");
         assert_eq!(
             gate.cargo_log(),
             "",
@@ -711,10 +1057,11 @@ mod gate {
             &format!("{T}::a_sim, {T}::a_kill, {T}::a_plain"),
         )]);
         gate.tree.tests(&[
-            ("I-x-1 kind=sim", "a_sim"),
-            ("I-x-1 kind=process-kill", "a_kill"),
+            ("I-x-1 kind=sim suite=s1", "a_sim"),
+            ("I-x-1 kind=process-kill suite=s2", "a_kill"),
             ("I-x-1", "a_plain"),
         ]);
+        gate.exists(&["a_sim", "a_kill", "a_plain"]);
         let (ok, text) = gate.run(&["--phase", "0"]);
         assert!(ok, "{text}");
         assert!(text.contains("3 cited tests passed"), "{text}");
