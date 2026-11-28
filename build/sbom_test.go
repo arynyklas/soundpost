@@ -158,3 +158,20 @@ func TestStdlibLicenseSourceNamesTheShippedLicenseDigest(t *testing.T) {
 		t.Fatalf("stdlib license source %q does not name the digest prefix %x of third_party/format/go124/LICENSE", source, sum[:4])
 	}
 }
+
+// The Rust crates section of THIRD_PARTY_NOTICES belongs to `cargo xtask notices`; renderNotices carries it over.
+func TestRustNoticesSectionIsCarriedOverUnchanged(t *testing.T) {
+	root := t.TempDir()
+	if got := rustNoticesTail(root); got != "" {
+		t.Fatalf("no notices file: tail %q, want empty", got)
+	}
+	write(t, filepath.Join(root, "THIRD_PARTY_NOTICES"), "Go part\n")
+	if got := rustNoticesTail(root); got != "" {
+		t.Fatalf("no Rust section: tail %q, want empty", got)
+	}
+	rust := "\n== Rust crates (Cargo.lock, vendor/) ==\nrow\r\n\n----- vendor/a/LICENSE -----\ntext\n"
+	write(t, filepath.Join(root, "THIRD_PARTY_NOTICES"), "Go part\n"+rust)
+	if got, want := rustNoticesTail(root), strings.ReplaceAll(rust, "\r\n", "\n"); got != want {
+		t.Fatalf("tail %q, want %q", got, want)
+	}
+}

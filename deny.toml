@@ -1,0 +1,34 @@
+# cargo-deny policy (docs/support/rust-dependencies.md). Run: `cargo deny check`.
+# Licenses are the project's allow list; anything else (GPL, AGPL, LGPL, unknown, no license) is refused.
+# The advisory database is a lab-local checkout (see the ledger document), never fetched during a check on a build VM.
+
+[graph]
+# The product targets of rust-toolchain.toml; platform-specific dependencies of other targets are not checked.
+targets = ["x86_64-unknown-linux-musl", "x86_64-pc-windows-msvc"]
+
+[licenses]
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Zlib",
+]
+# A license text that cargo-deny cannot match to an allowed SPDX id at this confidence is not accepted.
+confidence-threshold = 0.93
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []
+
+[advisories]
+unmaintained = "workspace"
+yanked = "warn"
