@@ -15,14 +15,13 @@ It prints `ok <version>` and exits 0, or prints `error: ...` to stderr and exits
 ```
 cf0d1dc00dbccc0bc63ec0bdb3da8bafe3e969cb3fbfa36dc5e6205467a50fea  rust-1.100.1-x86_64-unknown-linux-gnu.tar.xz
 077a34ee391534782ff4b33e7d47f9517f694b92ae7c60e2a8526cce043da8ad  rust-std-1.100.1-x86_64-unknown-linux-musl.tar.xz
-d0c5ef973943cc926f5d57716ffbaec82f94f30557da4607a668ba9b09b922a6  rust-std-1.100.1-x86_64-pc-windows-msvc.tar.xz
 ```
 
-URL of each: `https://static.rust-lang.org/dist/<archive name>`. The Windows std archive is kept for the Windows build and is not installed on the Linux lab VMs (its target is named in `rust-toolchain.toml`; `verify` checks only the Linux targets' installation).
+URL of each: `https://static.rust-lang.org/dist/<archive name>`. The release is linux/amd64 only (decision D10): the Windows target and its std archive are out_of_release_scope and are neither pinned nor installed; `verify` checks the installation of each pinned target.
 
 ## Offline install (user level, under `/home/sp`)
 
-1. On a VM with egress, download the three archives and their `.sha256` files into `~/dist/rust/1.100.1/`; compare with the table above (`sha256sum -c *.sha256`). Copy them to the other VMs by `scp` through a workstation.
+1. On a VM with egress, download the two archives and their `.sha256` files into `~/dist/rust/1.100.1/`; compare with the table above (`sha256sum -c *.sha256`). Copy them to the other VMs by `scp` through a workstation.
 2. On each VM, as the build user, with `V=1.100.1`, `H=x86_64-unknown-linux-gnu`, `M=x86_64-unknown-linux-musl`, `D=$HOME/dist/rust/$V`, `P=$HOME/.rust/$V`:
 
 ```

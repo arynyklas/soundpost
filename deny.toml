@@ -4,7 +4,7 @@
 
 [graph]
 # The product targets of rust-toolchain.toml; platform-specific dependencies of other targets are not checked.
-targets = ["x86_64-unknown-linux-musl", "x86_64-pc-windows-msvc"]
+targets = ["x86_64-unknown-linux-musl"]
 
 [licenses]
 allow = [
