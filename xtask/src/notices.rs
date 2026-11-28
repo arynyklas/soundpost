@@ -1,16 +1,11 @@
-//! `cargo xtask notices [--check]`: the Rust crates section of `THIRD_PARTY_NOTICES`, generated from `Cargo.lock` and
-//! the license files vendored under `vendor/`.
-//!
-//! The rest of the file is owned by `go run ./build notices` (which carries this section over unchanged while the Go
-//! reference lives). This command replaces everything from the `== Rust crates (` line to the end of the file and
-//! leaves what precedes it byte for byte alone.
+//! `cargo xtask notices [--check]`: the Rust crates notices (`THIRD_PARTY_NOTICES-rust`), generated from
+//! `Cargo.lock` and the license files vendored under `vendor/`. The Go notices file is owned by
+//! `go run ./build notices` and is not touched.
 
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
-/// Start of the first line of the section; the Go generator finds the section by `"\n" + this`.
-const MARKER_PREFIX: &str = "== Rust crates (";
 const MARKER: &str = "== Rust crates (Cargo.lock, vendor/) ==";
 
 /// A vendored crate as the notices list it.
@@ -193,13 +188,9 @@ fn render_section(crates: &[Crate]) -> String {
     out
 }
 
-/// `existing` with its Rust crates section (if any) replaced by `section`.
-pub fn splice(existing: &str, section: &str) -> String {
-    let before = existing
-        .find(&format!("\n{MARKER_PREFIX}"))
-        .map_or(existing, |i| &existing[..i]);
-    format!("{}\n\n{section}", before.trim_end_matches('\n'))
-}
+/// The Rust notices file at the repository root; the Go notices stay in `THIRD_PARTY_NOTICES` until the Phase 8
+/// cutover merges the two.
+const OUTPUT: &str = "THIRD_PARTY_NOTICES-rust";
 
 /// `cargo xtask notices [--check]`.
 pub fn run(root: &Path, args: &[String]) -> Result<String, String> {
@@ -208,28 +199,24 @@ pub fn run(root: &Path, args: &[String]) -> Result<String, String> {
         [flag] if flag == "--check" => true,
         _ => return Err("usage: cargo xtask notices [--check]".into()),
     };
-    let read = |name: &str| {
-        fs::read_to_string(root.join(name)).map_err(|e| format!("cannot read {name}: {e}"))
-    };
-    let crates = vendored_crates(root, &read("Cargo.lock")?)?;
-    let have = read("THIRD_PARTY_NOTICES")?.replace("\r\n", "\n");
-    let want = splice(&have, &render_section(&crates));
+    let lock = fs::read_to_string(root.join("Cargo.lock"))
+        .map_err(|e| format!("cannot read Cargo.lock: {e}"))?;
+    let crates = vendored_crates(root, &lock)?;
+    let want = render_section(&crates);
     if check {
+        let have = fs::read_to_string(root.join(OUTPUT))
+            .map_err(|e| format!("cannot read {OUTPUT}: {e}"))?
+            .replace("\r\n", "\n");
         return if have == want {
-            Ok(format!(
-                "ok THIRD_PARTY_NOTICES lists {} Rust crates",
-                crates.len()
-            ))
+            Ok(format!("ok {OUTPUT} lists {} Rust crates", crates.len()))
         } else {
-            Err("THIRD_PARTY_NOTICES differs from a fresh `cargo xtask notices` generation".into())
+            Err(format!(
+                "{OUTPUT} differs from a fresh `cargo xtask notices` generation"
+            ))
         };
     }
-    fs::write(root.join("THIRD_PARTY_NOTICES"), &want)
-        .map_err(|e| format!("cannot write THIRD_PARTY_NOTICES: {e}"))?;
-    Ok(format!(
-        "wrote THIRD_PARTY_NOTICES with {} Rust crates",
-        crates.len()
-    ))
+    fs::write(root.join(OUTPUT), &want).map_err(|e| format!("cannot write {OUTPUT}: {e}"))?;
+    Ok(format!("wrote {OUTPUT} with {} Rust crates", crates.len()))
 }
 
 #[cfg(test)]
@@ -260,18 +247,6 @@ mod tests {
         assert!(section.contains("c 1.0.0 | license NOASSERTION | text no\n"));
         assert_eq!(section.matches("MIT text").count(), 1);
         assert!(section.contains("\n----- vendor/a/LICENSE, vendor/b/LICENSE -----\nMIT text\n"));
-    }
-
-    #[test]
-    fn splice_keeps_the_go_part_and_replaces_only_the_rust_section() {
-        let go = "Soundpost third-party notices\n\n== Go modules and runtime ==\nx\n";
-        let one = format!("{MARKER}\none\n");
-        let two = format!("{MARKER}\ntwo\n");
-        let first = splice(go, &one);
-        assert_eq!(first, format!("{go}\n{one}"));
-        let second = splice(&first, &two);
-        assert_eq!(second, format!("{go}\n{two}"));
-        assert_eq!(splice(&second, &two), second);
     }
 
     #[test]
