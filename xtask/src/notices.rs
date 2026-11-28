@@ -263,6 +263,7 @@ mod tests {
         }
     }
 
+    // obligation: I-notice-1
     #[test]
     fn identical_texts_are_carried_once_under_every_file() {
         let section = render_section(&[
@@ -277,6 +278,7 @@ mod tests {
         assert!(section.contains("\n----- vendor/a/LICENSE, vendor/b/LICENSE -----\nMIT text\n"));
     }
 
+    // obligation: I-notice-2
     #[test]
     fn license_file_names() {
         for yes in [
@@ -295,11 +297,13 @@ mod tests {
         }
     }
 
+    // obligation: I-notice-1
     #[test]
     fn crlf_license_text_becomes_lf() {
         assert_eq!(lf("a\r\nb\r\n\r\n"), "a\nb\n");
     }
 
+    // obligation: I-notice-2
     #[test]
     fn only_license_files_are_scanned_and_top_level_license_directories_are_walked() {
         let dir = std::env::temp_dir().join(format!("xtask-notices-scan-{}", std::process::id()));
@@ -332,6 +336,7 @@ mod tests {
         );
     }
 
+    // obligation: I-notice-2
     #[test]
     fn a_license_file_path_must_stay_inside_the_crate() {
         for ok in ["LICENSE", "docs/LICENSE.txt"] {

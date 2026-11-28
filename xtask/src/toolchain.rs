@@ -307,6 +307,7 @@ mod tests {
         ]
     }
 
+    // obligation: I-tc-1
     #[test]
     fn refuses_a_different_rustc() {
         let fx = Fixture::new("different", "1.99.0");
@@ -317,6 +318,7 @@ mod tests {
         );
     }
 
+    // obligation: I-tc-1
     #[test]
     fn accepts_the_pinned_rustc() {
         let fx = Fixture::new("pinned", "1.100.1");
@@ -324,6 +326,7 @@ mod tests {
         verify_install(&fx.rustc, "1.100.1", &targets(), &doc()).expect("healthy install");
     }
 
+    // obligation: I-tc-2
     #[test]
     fn refuses_a_receipt_with_another_checksum() {
         let fx = Fixture::new("checksum", "1.100.1");
@@ -336,6 +339,7 @@ mod tests {
         );
     }
 
+    // obligation: I-tc-2
     #[test]
     fn refuses_a_missing_receipt() {
         let fx = Fixture::new("noreceipt", "1.100.1");
@@ -344,6 +348,7 @@ mod tests {
         assert!(err.contains("no installation receipt"), "{err}");
     }
 
+    // obligation: I-tc-2
     #[test]
     fn refuses_a_receipt_without_a_required_std() {
         let fx = Fixture::new("nostd", "1.100.1");
@@ -360,6 +365,7 @@ mod tests {
         );
     }
 
+    // obligation: I-tc-2
     #[test]
     fn refuses_an_installation_missing_its_manifest() {
         let fx = Fixture::new("nomanifest", "1.100.1");
@@ -376,6 +382,7 @@ mod tests {
         );
     }
 
+    // obligation: I-tc-2
     #[test]
     fn refuses_an_archive_the_document_does_not_record() {
         let fx = Fixture::new("unrecorded", "1.100.1");
@@ -402,6 +409,7 @@ mod pin_tests {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("..")
     }
 
+    // obligation: I-tc-3
     #[test]
     fn parses_channel_and_targets() {
         let toml = "[toolchain]\nchannel = \"1.2.3\"\ntargets = [\"a-b\", \"c-d\"]\n";
@@ -416,6 +424,7 @@ mod pin_tests {
         );
     }
 
+    // obligation: I-tc-3
     #[test]
     fn archive_lines_need_a_full_sha256() {
         let sha = "a".repeat(64);
@@ -432,6 +441,7 @@ mod pin_tests {
         );
     }
 
+    // obligation: I-tc-3
     #[test]
     fn the_document_records_every_archive_the_pin_needs() {
         let toml = read(&root().join("rust-toolchain.toml")).expect("rust-toolchain.toml");

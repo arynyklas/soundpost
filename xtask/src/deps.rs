@@ -710,6 +710,7 @@ mod tests {
             .collect()
     }
 
+    // obligation: I-dep-1
     #[test]
     fn a_lockfile_package_without_a_ledger_row_fails() {
         let errors = check(TWO_PACKAGE_LOCK, ONE_ROW_LEDGER, &[]).expect_err("beta has no row");
@@ -718,12 +719,14 @@ mod tests {
         assert!(!errors[0].contains("alpha"), "{errors:?}");
     }
 
+    // obligation: I-dep-1
     #[test]
     fn a_complete_ledger_passes_and_first_party_packages_need_no_row() {
         // `one-package.lock` also lists the workspace member `app`, which has no row.
         check(ONE_PACKAGE_LOCK, ONE_ROW_LEDGER, &graph(&[CLEAN])).expect("complete");
     }
 
+    // obligation: I-dep-1
     #[test]
     fn a_stale_or_mismatched_row_fails() {
         let moved = ONE_PACKAGE_LOCK.replace("1.0.0", "1.0.1");
@@ -733,6 +736,7 @@ mod tests {
         assert!(errors[1].contains("alpha 1.0.0") && errors[1].contains("not in Cargo.lock"));
     }
 
+    // obligation: I-dep-1
     #[test]
     fn a_candidate_row_must_not_be_in_the_lockfile() {
         let ledger = format!(
@@ -746,6 +750,7 @@ mod tests {
         assert!(errors[0].contains("gamma 3.0.0") && errors[0].contains("candidate"));
     }
 
+    // obligation: I-dep-3
     #[test]
     fn a_license_that_differs_from_the_manifest_fails() {
         let mut declared = BTreeMap::new();
@@ -765,6 +770,7 @@ mod tests {
         assert!(check_licenses(ONE_ROW_LEDGER, &BTreeMap::new()).is_err());
     }
 
+    // obligation: I-dep-3
     #[test]
     fn the_legacy_slash_separator_is_the_same_license_as_or() {
         assert_eq!(
@@ -777,6 +783,7 @@ mod tests {
         );
     }
 
+    // obligation: I-dep-4
     #[test]
     fn a_testing_feature_reached_through_a_forwarded_or_default_feature_fails() {
         let forwarded = check(ONE_PACKAGE_LOCK, ONE_ROW_LEDGER, &graph(&[FORWARDED]))
@@ -796,6 +803,7 @@ mod tests {
         );
     }
 
+    // obligation: I-dep-4
     #[test]
     fn a_testing_feature_a_root_feature_forwards_to_a_dependency_is_found_and_its_enabler_named() {
         // `cargo tree -p sp-x -i sp-model`: the forward tree of sp-x does not list `sp-model feature "testing"`
@@ -812,6 +820,7 @@ mod tests {
         );
     }
 
+    // obligation: I-dep-5
     #[test]
     fn a_testing_feature_on_a_dev_edge_passes() {
         let app = "app v0.1.0 (/w/app)";
@@ -833,6 +842,7 @@ mod tests {
         assert!(check(ONE_PACKAGE_LOCK, ONE_ROW_LEDGER, &both).is_err());
     }
 
+    // obligation: I-dep-5
     #[test]
     fn a_clean_graph_passes() {
         assert!(
@@ -843,6 +853,7 @@ mod tests {
         check(ONE_PACKAGE_LOCK, ONE_ROW_LEDGER, &graph(&[CLEAN])).expect("no testing feature");
     }
 
+    // obligation: I-dep-6
     #[test]
     fn tree_output_becomes_edges_without_suffixes() {
         let edges = tree_edges(
@@ -862,6 +873,7 @@ mod tests {
         assert!(tree_edges("not a tree\n", false).is_err());
     }
 
+    // obligation: I-dep-6
     #[test]
     fn the_product_tree_commands_exclude_dev_edges_and_list_every_packages_features() {
         let specs = package_specs(FORWARDED);
@@ -890,6 +902,7 @@ mod tests {
         );
     }
 
+    // obligation: I-dep-7
     #[test]
     fn release_refuses_all_features_and_testing_features() {
         let args =
@@ -913,6 +926,7 @@ mod tests {
         assert!(args(&["--release", "--locked"]).is_ok());
     }
 
+    // obligation: I-dep-6
     #[test]
     fn product_packages_are_the_workspace_members_but_the_tool() {
         let lock = "version = 4\n[[package]]\nname = \"sp-model\"\nversion = \"0.0.0\"\n\
@@ -921,12 +935,14 @@ mod tests {
         assert_eq!(product_packages(lock).expect("parses"), ["sp-model"]);
     }
 
+    // obligation: I-dep-6
     #[test]
     fn a_workspace_without_product_packages_fails_instead_of_passing_vacuously() {
         assert!(require_products(&[]).is_err());
         assert!(require_products(&["sp-model".to_owned()]).is_ok());
     }
 
+    // obligation: I-dep-3
     #[test]
     fn license_expressions_compare_as_normalised_expressions() {
         let declared = |license: &str| {
@@ -968,6 +984,7 @@ mod tests {
         }
     }
 
+    // obligation: I-dep-1
     #[test]
     fn a_duplicate_ledger_row_fails() {
         let twice = format!(
@@ -988,6 +1005,7 @@ mod tests {
 
     const APPROVER: &str = "controller under owner delegation, 2026-11-29, Task 0.4";
 
+    // obligation: I-dep-2
     #[test]
     fn a_locked_row_needs_a_purpose_and_an_approver() {
         let row = |purpose: &str, approver: &str| {
@@ -1014,6 +1032,7 @@ mod tests {
         check(ONE_PACKAGE_LOCK, &cand, &[]).expect("candidate row");
     }
 
+    // obligation: I-dep-7
     #[test]
     fn an_empty_release_target_set_or_package_set_is_an_error() {
         let lock = "version = 4\n[[package]]\nname = \"sp-model\"\nversion = \"0.0.0\"\n";
@@ -1025,6 +1044,7 @@ mod tests {
         assert!(ReleasePlan::new(lock, two).is_ok());
     }
 
+    // obligation: I-dep-7
     #[test]
     fn the_release_plan_is_the_invocation_deps_check_resolves() {
         let lock = "version = 4\n[[package]]\nname = \"sp-model\"\nversion = \"0.0.0\"\n\
@@ -1056,6 +1076,7 @@ mod tests {
         assert_eq!(two.graph_count(), 2);
     }
 
+    // obligation: I-dep-6
     #[test]
     fn graph_output_must_contain_its_expected_roots() {
         let s = |v: &[&str]| v.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
@@ -1073,6 +1094,7 @@ mod tests {
         assert!(require_roots("0lib v1.0.1\n", &s(&["lib@1.0.0"])).is_err());
     }
 
+    // obligation: I-dep-4
     #[test]
     fn a_testing_feature_enabled_only_by_the_joint_release_selection_is_found() {
         // Real `cargo tree -p a -p b -i probe@0.1.0`: a's default weak-forwards `probe?/testing`; b depends on a
@@ -1089,6 +1111,7 @@ mod tests {
         );
     }
 
+    // obligation: I-dep-6
     #[test]
     fn the_tree_commands_select_every_release_package_at_once() {
         let packages = ["a".to_owned(), "b".to_owned()];
@@ -1102,6 +1125,7 @@ mod tests {
         assert!(inverted.join(" ").ends_with("-p a -p b -i probe@0.1.0"));
     }
 
+    // obligation: I-dep-2
     #[test]
     fn a_locked_row_cannot_keep_the_candidate_approver_marker() {
         let promoted = ONE_ROW_LEDGER.replace("controller, test", "candidate, not approved");

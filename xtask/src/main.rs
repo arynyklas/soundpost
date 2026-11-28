@@ -1,10 +1,11 @@
 mod deps;
 mod notices;
+mod obligations;
 mod toolchain;
 
 use std::path::PathBuf;
 
-const USAGE: &str = "usage: cargo xtask <command>\n  toolchain verify\n  deps check\n  notices [--check]\n  release (refuses --all-features)";
+const USAGE: &str = "usage: cargo xtask <command>\n  toolchain verify\n  deps check\n  notices [--check]\n  obligations check | run --phase N\n  release (refuses --all-features)";
 
 /// The repository root: the parent of this crate's directory.
 fn root() -> PathBuf {
@@ -23,6 +24,7 @@ fn execute(args: &[String]) -> Result<String, String> {
         "deps" => deps::run(&root(), rest),
         "notices" => notices::run(&root(), rest),
         "release" => deps::release(&root(), rest),
+        "obligations" => obligations::run(&root(), rest),
         _ => Err(USAGE.to_owned()),
     }
 }
@@ -46,6 +48,7 @@ mod tests {
         execute(&args.iter().map(|a| (*a).to_owned()).collect::<Vec<_>>())
     }
 
+    // obligation: I-ws-2
     #[test]
     fn an_unknown_or_missing_command_is_an_error_that_shows_the_usage() {
         for args in [&["dpes", "check"][..], &[]] {
@@ -54,6 +57,7 @@ mod tests {
         }
     }
 
+    // obligation: I-dep-7
     #[test]
     fn release_still_refuses_all_features() {
         assert!(

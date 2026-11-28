@@ -1,6 +1,7 @@
 use std::fs;
 use std::path::PathBuf;
 
+// obligation: I-ws-1
 #[test]
 fn workspace_lints_forbid_unsafe() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.toml");
