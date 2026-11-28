@@ -26,8 +26,10 @@ Rows of Phase 0 and Phase 1 owners are itemized now, from the spec text only. Ro
 - **ID**: stable, unique across the ledger. `R<nn>-<n>` requirements, `D<section>-<n>` design (`D7.1-4`), `C<nn>-<n>` contracts, `P-<doc>-<n>` protocol documents (`P-ingest-7`), `I-<area>-<n>` infrastructure (`I-sim-3`), `O<decision>-<n>` owner decisions (`O110-1`). An ID lives in the file of its prefix. One obligation has one row; a statement that appears in several sources lists them all in its source cell.
 - **source**: references separated by `;`.
   - `alias#§token`: a heading (`§7.1`, `§C05`, `§Upload arm`) or table row (`§R11`) of the aliased document.
-  - `alias#L<n>"snippet"`: line `n` of the aliased document must still contain the snippet (no `"`, `|` or `;` in it). A moved or edited line fails the check.
+  - `alias#task-<n.m>`: the heading `Task <n.m>` of the aliased document (for the plan: `plan#task-1.3`). Prefer it, or `§`, for the plan: both survive edits of the plan's lines.
+  - `alias#L<n>"snippet"`: the snippet (no `"`, `|` or `;` in it) must still appear in the aliased document; the line number is only a hint, so a line that moved still resolves and a line whose text was edited or removed fails the check.
   - `decision:D<n>`: an owner decision (not resolvable here; the form is checked).
+  - `ruling:R-<n>`: a controller ruling listed below (the README must list it).
 - **testable statement**: an observable behaviour, in the words of the source.
 - **evidence kind**: how it is proven, joined by `+` when a row needs several (each listed kind must be cited):
   - `model`: a TLA+ invariant checked by TLC.
@@ -64,6 +66,22 @@ A test cites rows with a comment line directly above its `#[test]` function (oth
 ```
 
 The ID is `X-<area>-<n>`; the spec text is a source reference (the passage that decides it); the ruling is `Rust matches spec`, `Go matches spec` or `spec silent: owner D<n>` (the owner decision that amends the spec); the regression test is `path::name` of an existing test. A record without all four fails the check.
+
+## Controller rulings
+
+Rulings of 2026-11-29 on spec ambiguities and conflicts found while itemizing the ledger. They are controller rulings; the owner may veto. Rows cite them as `ruling:R-<n>` and say "controller ruling R-<n>".
+
+- R-1: (D16) the plan's certified-frontier rule supersedes D16 for the uncertified region (nothing released depended on it); inside the certified prefix D16's "a complete record failing its checksum is corruption" holds.
+- R-2: (D15) D15 carries over: open verifies the generation root, the mutable files by their own protocols and the sealed files written since the last fully verified point (a durable, checksummed verified-set record per write domain); full re-verification runs in the background; a missing or corrupt verified-set record forces full verification before readiness.
+- R-3: (D10) D10, which postdates the design, binds: the release is linux/amd64 only; Windows, arm64 and macOS rows are `out_of_release_scope` citing D10.
+- R-4: canonical JSON bytes are defined in Task 1.1: if an SDK or documented consumer computes or exposes the batch hash, that consumer's rule is the rule and is documented in `docs/protocol`; if the hash is server-internal, RFC 8785 (JCS). Task 1.1 owns rows `P-ingest-1` and `D6-6`.
+- R-5: `cursor.index` is a decimal string (the ingestion-v1 uint64 rule); Phase 3 verifies it against SDK parsing.
+- R-6: a `read_at_least` that cannot reach its cursor in time answers `stale`, retryable (D64); the HTTP mapping is Phase 3.
+- R-7: a receipt lives exactly until its `dedup_until` (7 days) and is returned until then even if its data expired or was deleted.
+- R-8: pending owner veto (already reported to the owner): restating C05's reader mutex and the ingestion protocol's shared ordering lock as observable guarantees; `C05-2` stays as written.
+- R-9: the scan slot pool is MaxConcurrent (16, D106) times the per-query project bound documented in `docs/queries`; Task 1.7 derives it; the plan's earlier fixed 2,048 is replaced by this formula.
+- R-10: the replay-v1 retryable 503 for `corrupt` and `cancelled` versus the fault classification stays a Phase 3 ruling, unchanged (`P-replay-3`).
+- R-11: whether D4's retry-table bound and D32's cut cadence bind the Rust control WAL is decided by the Phase 2 plan; `O4-1` and `O32-1` stay inventory rows of P2.
 
 ## Source aliases
 

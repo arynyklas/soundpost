@@ -538,6 +538,23 @@ impl<'a> Docs<'a> {
                 Err(format!("`{reference}` is not decision:D<number>"))
             };
         }
+        if let Some(r) = reference.strip_prefix("ruling:") {
+            let ok = r
+                .strip_prefix("R-")
+                .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()));
+            if !ok {
+                return Err(format!("`{reference}` is not ruling:R-<number>"));
+            }
+            let marker = format!("- {r}:");
+            let lines = self
+                .lines(&format!("{DIR}/README.md"))
+                .map_err(|e| format!("`{reference}`: {e}"))?;
+            return if lines.iter().any(|l| l.trim_start().starts_with(&marker)) {
+                Ok(())
+            } else {
+                Err(format!("`{reference}`: the README lists no ruling `{r}`"))
+            };
+        }
         let (alias, anchor) = reference
             .split_once('#')
             .ok_or_else(|| format!("`{reference}` has no #anchor"))?;
@@ -547,7 +564,14 @@ impl<'a> Docs<'a> {
         let lines = self
             .lines(path)
             .map_err(|e| format!("`{reference}`: {e}"))?;
-        if let Some(token) = anchor.strip_prefix('§') {
+        if let Some(task) = anchor.strip_prefix("task-") {
+            let token = format!("Task {task}");
+            if has_section(lines, &token) {
+                Ok(())
+            } else {
+                Err(format!("`{reference}`: no heading `{token}` in {path}"))
+            }
+        } else if let Some(token) = anchor.strip_prefix('§') {
             if has_section(lines, token) {
                 Ok(())
             } else {
@@ -559,7 +583,7 @@ impl<'a> Docs<'a> {
             line_ref(lines, rest).map_err(|e| format!("`{reference}`: {e} in {path}"))
         } else {
             Err(format!(
-                "`{reference}`: the anchor is §<section> or L<line>\"<snippet>\""
+                "`{reference}`: the anchor is task-<n.m>, §<section> or L<line>\"<snippet>\""
             ))
         }
     }
@@ -600,6 +624,8 @@ fn has_section(lines: &[String], token: &str) -> bool {
     })
 }
 
+/// `L<n>"snippet"`: the snippet must appear in the document. The line number is a hint: a line that moved still
+/// resolves, a line whose text was edited or removed does not.
 fn line_ref(lines: &[String], rest: &str) -> Result<(), String> {
     let (num, snippet) = rest
         .split_once('"')
@@ -613,14 +639,16 @@ fn line_ref(lines: &[String], rest: &str) -> Result<(), String> {
     if snippet.is_empty() {
         return Err("the snippet is empty".to_owned());
     }
-    let line = n
-        .checked_sub(1)
-        .and_then(|i| lines.get(i))
-        .ok_or_else(|| format!("there is no line {n}"))?;
-    if line.contains(snippet) {
-        Ok(())
-    } else {
-        Err(format!("line {n} no longer contains `{snippet}`"))
+    if lines.iter().any(|l| l.contains(snippet)) {
+        return Ok(());
+    }
+    match n.checked_sub(1).and_then(|i| lines.get(i)) {
+        Some(_) => Err(format!(
+            "line {n} no longer contains `{snippet}`, and the text is nowhere else"
+        )),
+        None => Err(format!(
+            "there is no line {n}, and `{snippet}` is nowhere in the document"
+        )),
     }
 }
 

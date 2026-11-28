@@ -256,8 +256,11 @@ fn a_stale_source_reference_fails() {
     tree.ledger(&[stale("spec#§6")]);
     assert_passes(tree.check());
 
-    // The line moved: its text is no longer there.
+    // The line moved: the text is still there, so the reference still resolves (the line number is a hint).
     tree.ledger(&[stale("spec#L2\"ACK waits for durable commit\"")]);
+    assert_passes(tree.check());
+    // The text was edited or removed: it is nowhere in the document.
+    tree.ledger(&[stale("spec#L3\"an edited sentence\"")]);
     assert_fails(tree.check(), "stale source reference");
     tree.ledger(&[stale("spec#L40\"anything\"")]);
     assert_fails(tree.check(), "there is no line 40");
@@ -287,6 +290,30 @@ fn an_owner_decision_reference_is_checked_for_its_form() {
     assert_passes(tree.check());
     tree.ledger(&[row("I-x-1", "production test", "0.8", "—").replace("spec#§6", "decision:110")]);
     assert_fails(tree.check(), "is not decision:D<number>");
+}
+
+// obligation: I-oblig-6
+#[test]
+fn a_task_anchor_and_a_ruling_reference_resolve_by_text() {
+    let tree = Tree::new("anchors", "0.2, 0.7", 0);
+    tree.write("docs/spec.md", "# Spec\n### Task 1.3: Roots\n");
+    let with =
+        |source: &str| format!("| I-x-1 | {source} | a statement | production test | 0.8 | — |");
+    tree.ledger(&[with("spec#task-1.3")]);
+    assert_passes(tree.check());
+    tree.ledger(&[with("spec#task-1.4")]);
+    assert_fails(tree.check(), "no heading `Task 1.4`");
+
+    tree.ledger(&[with("ruling:R-1")]);
+    assert_fails(tree.check(), "lists no ruling `R-1`");
+    let readme = fs::read_to_string(tree.dir.join("docs/obligations/README.md")).expect("readme");
+    tree.write(
+        "docs/obligations/README.md",
+        &format!("{readme}\n- R-1: a ruling\n"),
+    );
+    assert_passes(tree.check());
+    tree.ledger(&[with("ruling:1")]);
+    assert_fails(tree.check(), "is not ruling:R-<number>");
 }
 
 // obligation: I-oblig-7, O110-10
