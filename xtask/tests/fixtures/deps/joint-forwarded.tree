@@ -1,0 +1,9 @@
+0probe v0.1.0 (/w/probe)
+1probe feature "default"
+2a v0.1.0 (/w/a)
+3a feature "default" (command-line)
+3a feature "enable-probe"
+4b v0.1.0 (/w/b)
+5b feature "default" (command-line)
+1probe feature "testing"
+2a feature "default" (command-line)

@@ -23,6 +23,9 @@ use crate::toolchain;
 /// The dependency ledger, relative to the repository root.
 pub const LEDGER: &str = "docs/support/rust-dependencies.md";
 
+/// The approver cell of a candidate row; a `locked` row must name a real approver instead.
+const CANDIDATE_APPROVER: &str = "candidate, not approved";
+
 /// The workspace package that is a build tool and never ships.
 const TOOL_PACKAGE: &str = "xtask";
 
@@ -218,6 +221,12 @@ pub fn check(lock: &str, ledger: &str, edges: &[Edge]) -> Result<(), Vec<String>
                     row.name, row.version
                 ));
             }
+        }
+        if row.approver == CANDIDATE_APPROVER {
+            errors.push(format!(
+                "locked ledger row {} {} still has the candidate approver marker `{CANDIDATE_APPROVER}`; record who approved it",
+                row.name, row.version
+            ));
         }
     }
 
@@ -434,9 +443,9 @@ pub fn tree_edges(output: &str, dev: bool) -> Result<Vec<Edge>, String> {
 }
 
 /// The `cargo tree` arguments listing the packages (`name vX`, with the dependency side of every feature) of the
-/// non-dev graph of `package` for `target`.
-pub fn forward_args(package: &str, target: &str) -> Vec<String> {
-    [
+/// non-dev graph of all `packages` selected together for `target`.
+pub fn forward_args(packages: &[String], target: &str) -> Vec<String> {
+    let mut args: Vec<String> = [
         "tree",
         "--locked",
         "--offline",
@@ -448,11 +457,13 @@ pub fn forward_args(package: &str, target: &str) -> Vec<String> {
         "ascii",
         "--target",
         target,
-        "-p",
-        package,
     ]
     .map(str::to_owned)
-    .to_vec()
+    .to_vec();
+    for package in packages {
+        args.extend(["-p".to_owned(), package.clone()]);
+    }
+    args
 }
 
 /// The `package@version` specs of the packages in `forward` output (`forward_args`).
@@ -474,10 +485,10 @@ pub fn package_specs(forward: &str) -> Vec<String> {
 }
 
 /// The `cargo tree` arguments whose inverted trees list every enabled feature of each of `specs`. `cargo tree` never
-/// shows the features of the selected root package, nor the features of a dependency that a root feature enables,
+/// shows the features of the selected root packages, nor the features of a dependency that a root feature enables,
 /// in the forward tree; the inverted tree of a package shows them all, with the features that enable each.
-pub fn inverted_args(package: &str, target: &str, specs: &[String]) -> Vec<String> {
-    let mut args = forward_args(package, target);
+pub fn inverted_args(packages: &[String], target: &str, specs: &[String]) -> Vec<String> {
+    let mut args = forward_args(packages, target);
     for spec in specs {
         args.extend(["-i".to_owned(), spec.clone()]);
     }
@@ -572,9 +583,9 @@ impl ReleasePlan {
         args
     }
 
-    /// The number of (package, target) graphs `deps check` resolves.
+    /// The number of graphs `deps check` resolves: one per target, each with every package selected together.
     pub fn graph_count(&self) -> usize {
-        self.packages.len() * self.targets.len()
+        self.targets.len()
     }
 }
 
@@ -615,16 +626,15 @@ pub fn product_edges(root: &Path, lock: &str) -> Result<(Vec<Edge>, usize), Stri
     let plan = ReleasePlan::new(lock, &toolchain_toml)?;
     let mut edges = Vec::new();
     let mut graphs = 0;
-    for package in &plan.packages {
-        for target in &plan.targets {
-            let forward = cargo_tree(root, &forward_args(package, target))?;
-            require_roots(&forward, std::slice::from_ref(package))?;
-            let specs = package_specs(&forward);
-            let inverted = cargo_tree(root, &inverted_args(package, target, &specs))?;
-            require_roots(&inverted, &specs)?;
-            edges.extend(tree_edges(&inverted, false)?);
-            graphs += 1;
-        }
+    // all packages at once, as the release builds them: Cargo unifies features across the selected packages
+    for target in &plan.targets {
+        let forward = cargo_tree(root, &forward_args(&plan.packages, target))?;
+        require_roots(&forward, &plan.packages)?;
+        let specs = package_specs(&forward);
+        let inverted = cargo_tree(root, &inverted_args(&plan.packages, target, &specs))?;
+        require_roots(&inverted, &specs)?;
+        edges.extend(tree_edges(&inverted, false)?);
+        graphs += 1;
     }
     if graphs != plan.graph_count() {
         return Err(format!(
@@ -856,8 +866,9 @@ mod tests {
     fn the_product_tree_commands_exclude_dev_edges_and_list_every_packages_features() {
         let specs = package_specs(FORWARDED);
         assert_eq!(specs, ["app@0.1.0", "lib@0.1.0", "mid@0.1.0"]);
-        let forward = forward_args("sp-model", "x86_64-unknown-linux-musl");
-        let inverted = inverted_args("sp-model", "x86_64-unknown-linux-musl", &specs);
+        let one = ["sp-model".to_owned()];
+        let forward = forward_args(&one, "x86_64-unknown-linux-musl");
+        let inverted = inverted_args(&one, "x86_64-unknown-linux-musl", &specs);
         for args in [&forward, &inverted] {
             let joined = args.join(" ");
             assert!(joined.contains("-e features,no-dev"), "{joined}");
@@ -1035,7 +1046,14 @@ mod tests {
             assert!(!plan.build_args().iter().any(|a| a == flag), "{flag}");
         }
         // every (package, target) pair of the plan is one graph deps check resolves
+        // one joint graph per target: the plan builds all packages together, so Cargo unifies their features
         assert_eq!(plan.graph_count(), 2);
+        let two = ReleasePlan::new(
+            "version = 4\n[[package]]\nname = \"a\"\nversion = \"0.0.0\"\n[[package]]\nname = \"b\"\nversion = \"0.0.0\"\n",
+            toml,
+        )
+        .expect("two packages");
+        assert_eq!(two.graph_count(), 2);
     }
 
     #[test]
@@ -1053,5 +1071,46 @@ mod tests {
         .expect("two roots");
         assert!(require_roots("0lib v1.0.0\n", &s(&["app@0.1.0", "lib@1.0.0"])).is_err());
         assert!(require_roots("0lib v1.0.1\n", &s(&["lib@1.0.0"])).is_err());
+    }
+
+    #[test]
+    fn a_testing_feature_enabled_only_by_the_joint_release_selection_is_found() {
+        // Real `cargo tree -p a -p b -i probe@0.1.0`: a's default weak-forwards `probe?/testing`; b depends on a
+        // with default-features = false and enables a's `enable-probe = ["dep:probe"]`. `-p a` and `-p b` alone
+        // never show `probe feature "testing"`; the joint selection (what the release builds) does.
+        let tree = include_str!("../tests/fixtures/deps/joint-forwarded.tree");
+        let errors = check(ONE_PACKAGE_LOCK, ONE_ROW_LEDGER, &graph(&[tree])).expect_err("joint");
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("probe feature \"testing\"")
+                    && e.contains("enabled by a feature \"default\"")),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn the_tree_commands_select_every_release_package_at_once() {
+        let packages = ["a".to_owned(), "b".to_owned()];
+        let forward = forward_args(&packages, "x86_64-unknown-linux-musl").join(" ");
+        assert!(forward.ends_with("-p a -p b"), "{forward}");
+        let inverted = inverted_args(
+            &packages,
+            "x86_64-unknown-linux-musl",
+            &["probe@0.1.0".to_owned()],
+        );
+        assert!(inverted.join(" ").ends_with("-p a -p b -i probe@0.1.0"));
+    }
+
+    #[test]
+    fn a_locked_row_cannot_keep_the_candidate_approver_marker() {
+        let promoted = ONE_ROW_LEDGER.replace("controller, test", "candidate, not approved");
+        let errors = check(ONE_PACKAGE_LOCK, &promoted, &[]).expect_err("not approved");
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("approver") && e.contains("alpha")),
+            "{errors:?}"
+        );
     }
 }
