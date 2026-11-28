@@ -195,6 +195,15 @@ pub fn check(lock: &str, ledger: &str, edges: &[Edge]) -> Result<(), Vec<String>
     let packages = lock_packages(lock).map_err(|e| vec![e])?;
     let rows = ledger_rows(ledger).map_err(|e| vec![e])?;
     let mut errors = Vec::new();
+    let mut seen: BTreeSet<(&str, &str)> = BTreeSet::new();
+    for row in &rows {
+        if !seen.insert((row.name.as_str(), row.version.as_str())) {
+            errors.push(format!(
+                "duplicate ledger row for {} {} in {LEDGER}",
+                row.name, row.version
+            ));
+        }
+    }
 
     let third_party: BTreeSet<(&str, &str)> = packages
         .iter()
@@ -250,13 +259,69 @@ pub fn check(lock: &str, ledger: &str, edges: &[Edge]) -> Result<(), Vec<String>
     }
 }
 
-/// `MIT/Apache-2.0` (the legacy separator) → `MIT OR Apache-2.0`; whitespace collapsed.
+/// Canonical form of an SPDX license expression, so that equal expressions compare equal whatever the order of the
+/// operands of `OR` and `AND`, the case, the spacing and the legacy `/` separator (read as `OR`). An expression that
+/// does not parse is compared as its lower-cased tokens.
 fn normalize_license(license: &str) -> String {
-    license
+    let spaced = license
+        .trim()
+        .trim_matches('`')
         .replace('/', " OR ")
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
+        .replace('(', " ( ")
+        .replace(')', " ) ");
+    let tokens: Vec<String> = spaced.split_whitespace().map(str::to_lowercase).collect();
+    let mut at = 0;
+    match license_or(&tokens, &mut at) {
+        Some(expr) if at == tokens.len() => expr,
+        _ => tokens.join(" "),
+    }
+}
+
+fn license_group(operator: &str, operands: BTreeSet<String>) -> String {
+    let mut operands: Vec<String> = operands.into_iter().collect();
+    if operands.len() == 1 {
+        return operands.remove(0);
+    }
+    format!("({})", operands.join(&format!(" {operator} ")))
+}
+
+fn license_or(tokens: &[String], at: &mut usize) -> Option<String> {
+    let mut operands = BTreeSet::from([license_and(tokens, at)?]);
+    while tokens.get(*at).is_some_and(|t| t == "or") {
+        *at += 1;
+        operands.insert(license_and(tokens, at)?);
+    }
+    Some(license_group("or", operands))
+}
+
+fn license_and(tokens: &[String], at: &mut usize) -> Option<String> {
+    let mut operands = BTreeSet::from([license_atom(tokens, at)?]);
+    while tokens.get(*at).is_some_and(|t| t == "and") {
+        *at += 1;
+        operands.insert(license_atom(tokens, at)?);
+    }
+    Some(license_group("and", operands))
+}
+
+fn license_atom(tokens: &[String], at: &mut usize) -> Option<String> {
+    let token = tokens.get(*at)?;
+    *at += 1;
+    match token.as_str() {
+        "(" => {
+            let inner = license_or(tokens, at)?;
+            (tokens.get(*at)? == ")").then(|| *at += 1)?;
+            Some(inner)
+        }
+        ")" | "or" | "and" | "with" => None,
+        id => {
+            if tokens.get(*at).is_some_and(|t| t == "with") {
+                let exception = tokens.get(*at + 1)?;
+                *at += 2;
+                return Some(format!("{id} with {exception}"));
+            }
+            Some(id.to_owned())
+        }
+    }
 }
 
 /// Fails for every `locked` row whose license differs from the license the crate's manifest declares. `declared`
@@ -450,6 +515,17 @@ fn cargo_tree(root: &Path, args: &[String]) -> Result<String, String> {
     String::from_utf8(out.stdout).map_err(|_| "cargo tree printed non-UTF-8".to_owned())
 }
 
+/// Fails when there is no product package: the `testing` rule would then verify nothing.
+pub fn require_products(packages: &[String]) -> Result<(), String> {
+    if packages.is_empty() {
+        return Err(
+            "Cargo.lock has no product package (a workspace member other than xtask): the testing-feature rule would verify nothing"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
 /// The resolved non-dev feature graphs of every product package for every product target of
 /// `rust-toolchain.toml`.
 pub fn product_edges(root: &Path, lock: &str) -> Result<(Vec<Edge>, usize), String> {
@@ -458,6 +534,7 @@ pub fn product_edges(root: &Path, lock: &str) -> Result<(Vec<Edge>, usize), Stri
     };
     let targets = toolchain::pinned_targets(&read("rust-toolchain.toml")?)?;
     let packages = product_packages(lock)?;
+    require_products(&packages)?;
     let mut edges = Vec::new();
     let mut graphs = 0;
     for package in &packages {
@@ -580,10 +657,13 @@ mod tests {
 
     #[test]
     fn the_legacy_slash_separator_is_the_same_license_as_or() {
-        assert_eq!(normalize_license("MIT/Apache-2.0"), "MIT OR Apache-2.0");
+        assert_eq!(
+            normalize_license("MIT/Apache-2.0"),
+            normalize_license("MIT OR Apache-2.0")
+        );
         assert_eq!(
             normalize_license("MIT  OR   Apache-2.0"),
-            "MIT OR Apache-2.0"
+            normalize_license("MIT OR Apache-2.0")
         );
     }
 
@@ -718,5 +798,67 @@ mod tests {
                     [[package]]\nname = \"xtask\"\nversion = \"0.0.0\"\n\
                     [[package]]\nname = \"serde\"\nversion = \"1.0.0\"\nsource = \"registry+x\"\n";
         assert_eq!(product_packages(lock).expect("parses"), ["sp-model"]);
+    }
+
+    #[test]
+    fn a_workspace_without_product_packages_fails_instead_of_passing_vacuously() {
+        assert!(require_products(&[]).is_err());
+        assert!(require_products(&["sp-model".to_owned()]).is_ok());
+    }
+
+    #[test]
+    fn license_expressions_compare_as_normalised_expressions() {
+        let declared = |license: &str| {
+            BTreeMap::from([(
+                ("alpha".to_owned(), "1.0.0".to_owned()),
+                Some(license.to_owned()),
+            )])
+        };
+        let ledger = |license: &str| ONE_ROW_LEDGER.replace("| MIT |", &format!("| {license} |"));
+        let same = [
+            ("MIT OR Apache-2.0", "Apache-2.0 OR MIT"),
+            ("mit or apache-2.0", "MIT OR Apache-2.0"),
+            ("`MIT`", "MIT"),
+            (
+                "(MIT OR Apache-2.0) AND Unicode-3.0",
+                "Unicode-3.0 AND (Apache-2.0 OR MIT)",
+            ),
+            ("MIT/Apache-2.0", "Apache-2.0 OR MIT"),
+            (
+                "Apache-2.0 WITH LLVM-exception",
+                "apache-2.0 with llvm-exception",
+            ),
+        ];
+        for (row, manifest) in same {
+            check_licenses(&ledger(row), &declared(manifest))
+                .unwrap_or_else(|e| panic!("{row} vs {manifest}: {e:?}"));
+        }
+        let different = [
+            ("MIT", "MIT OR Apache-2.0"),
+            ("MIT AND Apache-2.0", "MIT OR Apache-2.0"),
+            ("MIT OR Apache-2.0", "MIT"),
+            ("Apache-2.0 WITH LLVM-exception", "Apache-2.0"),
+        ];
+        for (row, manifest) in different {
+            assert!(
+                check_licenses(&ledger(row), &declared(manifest)).is_err(),
+                "{row} vs {manifest}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_duplicate_ledger_row_fails() {
+        let twice = format!("{ONE_ROW_LEDGER}| `alpha` | 1.0.0 | MIT | locked | copy |\n");
+        let errors = check(ONE_PACKAGE_LOCK, &twice, &[]).expect_err("duplicate");
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("duplicate") && e.contains("alpha 1.0.0")),
+            "{errors:?}"
+        );
+        let cand = "| `gamma` | 3.0.0 | MIT | candidate, not locked | x |\n";
+        let twice = format!("{ONE_ROW_LEDGER}{cand}{cand}");
+        assert!(check(ONE_PACKAGE_LOCK, &twice, &[]).is_err());
     }
 }

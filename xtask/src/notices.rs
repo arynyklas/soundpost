@@ -17,10 +17,11 @@ struct Crate {
     texts: Vec<(String, String)>,
 }
 
-/// Whether a top-level file of a crate is a license or notice text.
+/// Whether a file name is a license or notice text: a license-like name that is not source code or data (a name
+/// with an alphabetic extension other than `txt` and `md`, such as `license_table.json`, is not).
 fn is_license_file(name: &str) -> bool {
     let upper = name.to_ascii_uppercase();
-    [
+    let named = [
         "LICENSE",
         "LICENCE",
         "COPYING",
@@ -29,26 +30,46 @@ fn is_license_file(name: &str) -> bool {
         "UNICODE_LICENSE",
     ]
     .iter()
-    .any(|p| upper.starts_with(p))
-        && !upper.ends_with(".RS")
+    .any(|p| upper.starts_with(p));
+    let data = name.rsplit_once('.').is_some_and(|(_, ext)| {
+        !ext.is_empty()
+            && ext.chars().all(|c| c.is_ascii_alphabetic())
+            && !ext.eq_ignore_ascii_case("txt")
+            && !ext.eq_ignore_ascii_case("md")
+    });
+    named && !data
 }
 
 fn lf(text: &str) -> String {
     format!("{}\n", text.replace("\r\n", "\n").trim_end_matches('\n'))
 }
 
-/// The license and notice files of a crate directory, as paths relative to it: those at its top level and those
-/// anywhere under `src/` (a crate may carry vendored code with its own license there). Sorted.
+/// Whether a manifest's `license-file` stays inside the crate: relative, with no `..` and no drive or root.
+fn safe_license_path(path: &str) -> bool {
+    !path.is_empty()
+        && !path.contains(':')
+        && !path.starts_with(['/', '\\'])
+        && path.split(['/', '\\']).all(|part| part != "..")
+}
+
+/// The license and notice files of a crate directory, as paths relative to it, sorted: license-named files at its
+/// top level, every file in a top-level `LICENSE`/`LICENSES` directory, and license-named files anywhere under
+/// `src/` (a crate may carry vendored code with its own license there).
 fn license_files(dir: &Path) -> Result<Vec<String>, String> {
-    fn walk(dir: &Path, prefix: &str, out: &mut Vec<String>) -> Result<(), String> {
+    fn walk(
+        dir: &Path,
+        prefix: &str,
+        every_file: bool,
+        out: &mut Vec<String>,
+    ) -> Result<(), String> {
         let entries =
             fs::read_dir(dir).map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
         for entry in entries {
             let entry = entry.map_err(|e| e.to_string())?;
             let name = entry.file_name().to_string_lossy().into_owned();
             if entry.path().is_dir() {
-                walk(&entry.path(), &format!("{prefix}{name}/"), out)?;
-            } else if is_license_file(&name) {
+                walk(&entry.path(), &format!("{prefix}{name}/"), every_file, out)?;
+            } else if every_file || is_license_file(&name) {
                 out.push(format!("{prefix}{name}"));
             }
         }
@@ -61,7 +82,9 @@ fn license_files(dir: &Path) -> Result<Vec<String>, String> {
         let name = entry.file_name().to_string_lossy().into_owned();
         if entry.path().is_dir() {
             if name == "src" {
-                walk(&entry.path(), "src/", &mut files)?;
+                walk(&entry.path(), "src/", false, &mut files)?;
+            } else if matches!(name.to_ascii_uppercase().as_str(), "LICENSE" | "LICENSES") {
+                walk(&entry.path(), &format!("{name}/"), true, &mut files)?;
             }
         } else if is_license_file(&name) {
             files.push(name);
@@ -116,11 +139,16 @@ fn vendored_crates(root: &Path, lock: &str) -> Result<Vec<Crate>, String> {
             continue;
         };
         let mut files = license_files(&dir)?;
-        if let Some(extra) = field("license-file")
-            && dir.join(extra).is_file()
-            && !files.iter().any(|f| f == extra)
-        {
-            files.push(extra.to_owned());
+        if let Some(extra) = field("license-file") {
+            if !safe_license_path(extra) {
+                return Err(format!(
+                    "{} names license-file `{extra}`, which is not a path inside the crate",
+                    manifest.display()
+                ));
+            }
+            if dir.join(extra).is_file() && !files.iter().any(|f| f == extra) {
+                files.push(extra.to_owned());
+            }
         }
         files.sort();
         let dir_name = dir
@@ -270,5 +298,47 @@ mod tests {
     #[test]
     fn crlf_license_text_becomes_lf() {
         assert_eq!(lf("a\r\nb\r\n\r\n"), "a\nb\n");
+    }
+
+    #[test]
+    fn only_license_files_are_scanned_and_top_level_license_directories_are_walked() {
+        let dir = std::env::temp_dir().join(format!("xtask-notices-scan-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        for file in [
+            "LICENSE-MIT",
+            "LICENSE-Apache-2.0_WITH_LLVM-exception",
+            "LICENSES/MIT.txt",
+            "src/polyfill/LICENSE-APACHE",
+            "src/license_table.json",
+            "src/licenses.hbs",
+            "src/notice.rs",
+            "tests/LICENSE",
+            "README.md",
+        ] {
+            let path = dir.join(file);
+            fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+            fs::write(path, "x").expect("write");
+        }
+        let files = license_files(&dir).expect("scan");
+        fs::remove_dir_all(&dir).expect("cleanup");
+        assert_eq!(
+            files,
+            [
+                "LICENSE-Apache-2.0_WITH_LLVM-exception",
+                "LICENSE-MIT",
+                "LICENSES/MIT.txt",
+                "src/polyfill/LICENSE-APACHE",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_license_file_path_must_stay_inside_the_crate() {
+        for ok in ["LICENSE", "docs/LICENSE.txt"] {
+            assert!(safe_license_path(ok), "{ok}");
+        }
+        for bad in ["../LICENSE", "a/../../LICENSE", "/etc/passwd", "C:/x", ""] {
+            assert!(!safe_license_path(bad), "{bad}");
+        }
     }
 }
