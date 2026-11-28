@@ -12,69 +12,70 @@ Every third-party crate in `Cargo.lock` has a row in the ledger below, and `carg
 - **Tools.** `cargo deny` is a lab tool (`docs/support/rust-toolchain.md`), not part of any build.
 - **Testing features.** No feature named `testing` may be enabled in the resolved non-dev feature graph of any product package, for any product target of `rust-toolchain.toml`: not directly, not by forwarding from another feature, not by default. `cargo xtask deps check` lists the packages of each product package's graph with `cargo tree -e features,no-dev --target <target> -p <package>`, then runs the same command with `-i <name>@<version>` for every one of them: the forward tree never shows the features of the root package, nor those of a dependency that a root feature enables, while an inverted tree shows every enabled feature of a package and the features that enable it. Any enabled `testing` feature fails the check, naming what enables it. Dev-dependency edges are excluded by `no-dev`. `cargo xtask release` refuses `--all-features` and any `testing` feature on its command line.
 - **Notices.** `cargo xtask notices` regenerates [`THIRD_PARTY_NOTICES-rust`](../../THIRD_PARTY_NOTICES-rust) from `Cargo.lock` and the license files inside each vendored crate: license-named files at the top level (not source or data files such as `license_table.json`), every file of a top-level `LICENSE`/`LICENSES` directory, license-named files under `src/`, and the manifest's `license-file` (which must stay inside the crate; a path with `..` or a root fails the command). `--check` fails when the committed file differs. The Go notices file `THIRD_PARTY_NOTICES` stays owned by `go run ./build notices` and is untouched; the two are merged at the Phase 8 cutover.
+- **Release plan.** The release is one canonical invocation: every product package, every target of `rust-toolchain.toml`, default features only (`ReleasePlan` in `xtask/src/deps.rs`; `cargo build --release --locked --offline -p <package>... --target <target>...`). `xtask release` refuses `--all-features`, `--no-default-features`, `--features` and `-F`, and `deps check` resolves the graph of exactly that plan. It fails when the plan has no package or no target, or when a `cargo tree` output lacks the roots it was asked for.
 
 ## Ledger
 
-One row per `Cargo.lock` package that has a registry source; workspace members (first-party, Apache-2.0) need none. The license is the SPDX expression of the crate's own `Cargo.toml` (checked against the vendored manifest by `deps check`; the legacy `/` separator counts as `OR`). Status `locked` means the exact version is in `Cargo.lock`.
+One row per `Cargo.lock` package that has a registry source; workspace members (first-party, Apache-2.0) need none. The license is the SPDX expression of the crate's own `Cargo.toml` (checked against the vendored manifest by `deps check`, compared as an expression). Status `locked` means the exact version is in `Cargo.lock`. A `locked` row must have a purpose and an approver (`deps check` fails on an empty cell): who approved the crate, under what authority, when and in which task. Candidate rows carry `candidate, not approved`.
 
 ### Locked
 
 Locked at Task 0.4 for `xtask`, which parses `Cargo.lock` and the vendored manifests with `toml` (features `parse`, `serde`, `std`; `serde` is the feature that provides `toml::Table`, and it needs `serde_core` only, not the derive crates). `cargo tree` shows six crates compiled into `xtask`: `toml`, `toml_parser`, `toml_datetime`, `serde_spanned`, `serde_core`, `winnow`. The other nine are optional dependencies that Cargo records in the lock for every feature of `toml` and `serde`; they are vendored and licensed but not compiled. Fourteen carry the standard MIT and Apache-2.0 texts (`unicode-ident` also the Unicode license, version 3); `winnow` carries only `LICENSE-MIT`, which is all its `MIT` license needs. Read in `vendor/`.
 
-| Crate | Version | License | Status | Purpose |
-|---|---|---|---|---|
-| `equivalent` | 1.0.3 | Apache-2.0 OR MIT | locked | lock only: `indexmap` (optional dependency of `toml`); not compiled |
-| `hashbrown` | 0.17.2 | MIT OR Apache-2.0 | locked | lock only: `indexmap`; not compiled |
-| `indexmap` | 2.14.2 | Apache-2.0 OR MIT | locked | lock only: optional `toml` dependency (`preserve_order`); not compiled |
-| `proc-macro2` | 1.0.107 | MIT OR Apache-2.0 | locked | lock only: `serde_derive`; not compiled |
-| `quote` | 1.0.47 | MIT OR Apache-2.0 | locked | lock only: `serde_derive`; not compiled |
-| `serde_core` | 1.0.229 | MIT OR Apache-2.0 | locked | `toml::Table` and `toml::Value` data model |
-| `serde_derive` | 1.0.229 | MIT OR Apache-2.0 | locked | lock only: optional `serde_core` companion; not compiled |
-| `serde_spanned` | 1.1.3 | MIT OR Apache-2.0 | locked | `toml` span wrapper |
-| `syn` | 3.0.10 | MIT OR Apache-2.0 | locked | lock only: `serde_derive`; not compiled |
-| `toml` | 1.2.3+spec-1.1.0 | MIT OR Apache-2.0 | locked | parses `Cargo.lock`, vendored `Cargo.toml` and `rust-toolchain.toml` in `xtask deps` and `xtask notices` |
-| `toml_datetime` | 1.1.3+spec-1.1.0 | MIT OR Apache-2.0 | locked | `toml` date and time values |
-| `toml_parser` | 1.1.7+spec-1.1.0 | MIT OR Apache-2.0 | locked | `toml` parser front end |
-| `toml_writer` | 1.2.0+spec-1.1.0 | MIT OR Apache-2.0 | locked | lock only: `toml` `display` feature; not compiled |
-| `unicode-ident` | 1.0.27 | (MIT OR Apache-2.0) AND Unicode-3.0 | locked | lock only: `proc-macro2`; not compiled |
-| `winnow` | 1.0.5 | MIT | locked | parser combinators under `toml_parser` |
+| Crate | Version | License | Status | Purpose | Approver |
+|---|---|---|---|---|---|
+| `equivalent` | 1.0.3 | Apache-2.0 OR MIT | locked | lock only: `indexmap` (optional dependency of `toml`); not compiled | controller under owner delegation, 2026-11-29, Task 0.4 |
+| `hashbrown` | 0.17.2 | MIT OR Apache-2.0 | locked | lock only: `indexmap`; not compiled | controller under owner delegation, 2026-11-29, Task 0.4 |
+| `indexmap` | 2.14.2 | Apache-2.0 OR MIT | locked | lock only: optional `toml` dependency (`preserve_order`); not compiled | controller under owner delegation, 2026-11-29, Task 0.4 |
+| `proc-macro2` | 1.0.107 | MIT OR Apache-2.0 | locked | lock only: `serde_derive`; not compiled | controller under owner delegation, 2026-11-29, Task 0.4 |
+| `quote` | 1.0.47 | MIT OR Apache-2.0 | locked | lock only: `serde_derive`; not compiled | controller under owner delegation, 2026-11-29, Task 0.4 |
+| `serde_core` | 1.0.229 | MIT OR Apache-2.0 | locked | `toml::Table` and `toml::Value` data model | controller under owner delegation, 2026-11-29, Task 0.4 |
+| `serde_derive` | 1.0.229 | MIT OR Apache-2.0 | locked | lock only: optional `serde_core` companion; not compiled | controller under owner delegation, 2026-11-29, Task 0.4 |
+| `serde_spanned` | 1.1.3 | MIT OR Apache-2.0 | locked | `toml` span wrapper | controller under owner delegation, 2026-11-29, Task 0.4 |
+| `syn` | 3.0.10 | MIT OR Apache-2.0 | locked | lock only: `serde_derive`; not compiled | controller under owner delegation, 2026-11-29, Task 0.4 |
+| `toml` | 1.2.3+spec-1.1.0 | MIT OR Apache-2.0 | locked | parses `Cargo.lock`, vendored `Cargo.toml` and `rust-toolchain.toml` in `xtask deps` and `xtask notices` | controller under owner delegation, 2026-11-29, Task 0.4 |
+| `toml_datetime` | 1.1.3+spec-1.1.0 | MIT OR Apache-2.0 | locked | `toml` date and time values | controller under owner delegation, 2026-11-29, Task 0.4 |
+| `toml_parser` | 1.1.7+spec-1.1.0 | MIT OR Apache-2.0 | locked | `toml` parser front end | controller under owner delegation, 2026-11-29, Task 0.4 |
+| `toml_writer` | 1.2.0+spec-1.1.0 | MIT OR Apache-2.0 | locked | lock only: `toml` `display` feature; not compiled | controller under owner delegation, 2026-11-29, Task 0.4 |
+| `unicode-ident` | 1.0.27 | (MIT OR Apache-2.0) AND Unicode-3.0 | locked | lock only: `proc-macro2`; not compiled | controller under owner delegation, 2026-11-29, Task 0.4 |
+| `winnow` | 1.0.5 | MIT | locked | parser combinators under `toml_parser` | controller under owner delegation, 2026-11-29, Task 0.4 |
 
 ### Candidates (proposed, not in `Cargo.lock`)
 
 The plan's candidate table, resolved on a lab VM with internet access at the versions below (latest stable; `rustls` 0.24-dev and `libc` 1.0-alpha excluded), license read from each crate's own manifest and license files. A candidate becomes `locked` only in the task that first uses it, with `cargo deny`, the license texts and the feature rule rerun then. Transitive packages get their own rows then; the notes record what the probe found.
 
-| Crate | Version | License | Status | Purpose |
-|---|---|---|---|---|
-| `raft` | 0.7.0 | Apache-2.0 | candidate, not locked | consensus core (Phase 2). Audit below: needs `protoc` with `prost-codec`; depends on `protobuf` 2.28.0 (RUSTSEC-2024-0437) either way |
-| `redb` | 5.0.0 | MIT OR Apache-2.0 | candidate, not locked | typed metadata store; `StorageBackend` is the simulation seam (audit below) |
-| `tokio` | 1.54.1 | MIT | candidate, not locked | async runtime, network shell only |
-| `hyper` | 1.13.0 | MIT | candidate, not locked | HTTP |
-| `hyper-util` | 0.1.21 | MIT | candidate, not locked | HTTP client for providers |
-| `axum` | 0.8.9 | MIT | candidate, not locked | HTTP routing |
-| `tower` | 0.5.3 | MIT | candidate, not locked | service layers |
-| `rustls` | 0.23.46 | Apache-2.0 OR ISC OR MIT | candidate, not locked | TLS; the provider is D111 (below) |
-| `rustls-pki-types` | 1.16.0 | MIT OR Apache-2.0 | candidate, not locked | certificate and key types, and PEM parsing (`pem` module): replaces `rustls-pemfile` |
-| `rustls-pemfile` | 2.2.0 | Apache-2.0 OR ISC OR MIT | candidate, not locked | do not adopt: RUSTSEC-2025-0134, unmaintained; `rustls-pki-types` parses PEM |
-| `ring` | 0.17.14 | Apache-2.0 AND ISC | candidate, not locked | rustls crypto provider option A (D111) |
-| `aws-lc-rs` | 1.19.0 | ISC AND (Apache-2.0 OR ISC) | candidate, not locked | rustls crypto provider option B (D111); `aws-lc-sys` 0.47.0 carries the C library |
-| `prost` | 0.14.6 | Apache-2.0 | candidate, not locked | protobuf messages for the Raft wire format (`raft` itself pulls `prost` 0.11.9) |
-| `serde` | 1.0.229 | MIT OR Apache-2.0 | candidate, not locked | serialisation traits |
-| `serde_json` | 1.0.154 | MIT OR Apache-2.0 | candidate, not locked | JSON; canonical JSON is owned code in `sp-model` |
-| `crc32c` | 0.6.9 | MIT OR Apache-2.0 | candidate, not locked | WAL and segment frame checksums |
-| `argon2` | 0.6.0 | MIT OR Apache-2.0 | candidate, not locked | password hashing |
-| `sha2` | 0.11.2 | MIT OR Apache-2.0 | candidate, not locked | SHA-2 |
-| `hmac` | 0.13.0 | MIT OR Apache-2.0 | candidate, not locked | HMAC |
-| `rand` | 0.10.4 | MIT OR Apache-2.0 | candidate, not locked | randomness (not in the Raft timeout seam) |
-| `openidconnect` | 4.1.0 | MIT | candidate, not locked | OIDC; with default features it pulls `rsa` 0.9.10 (RUSTSEC-2023-0071, no fix), `reqwest` and `webpki-roots` (CDLA-Permissive-2.0, not on the allow list): prefer owned code on `jsonwebtoken` |
-| `jsonwebtoken` | 12.0.0 | MIT | candidate, not locked | ID-token signature checks; backend features chosen at adoption |
-| `lettre` | 0.11.24 | MIT | candidate, not locked | SMTP provider; pulls `quoted_printable` 0.5.2 (0BSD, not on the allow list) |
-| `rustix` | 1.1.6 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | candidate, not locked | syscalls (`perf_event_open`, ring mmap) |
-| `libc` | 0.2.191 | MIT OR Apache-2.0 | candidate, not locked | syscall types |
-| `seccompiler` | 0.5.0 | Apache-2.0 OR BSD-3-Clause | candidate, not locked | seccomp filters |
-| `clap` | 4.6.10 | MIT OR Apache-2.0 | candidate, not locked | command line |
-| `proptest` | 1.12.0 | MIT OR Apache-2.0 | candidate, not locked | property tests, dev only |
-| `tempfile` | 3.27.0 | MIT OR Apache-2.0 | candidate, not locked | test directories, dev only |
-| `serde-saphyr` | 2.2.0 | MIT OR Apache-2.0 | candidate, not locked | YAML configuration: D111 proposal (below) |
+| Crate | Version | License | Status | Purpose | Approver |
+|---|---|---|---|---|---|
+| `raft` | 0.7.0 | Apache-2.0 | candidate, not locked | consensus core (Phase 2). Audit below: needs `protoc` with `prost-codec`; depends on `protobuf` 2.28.0 (RUSTSEC-2024-0437) either way | candidate, not approved |
+| `redb` | 5.0.0 | MIT OR Apache-2.0 | candidate, not locked | typed metadata store; `StorageBackend` is the simulation seam (audit below) | candidate, not approved |
+| `tokio` | 1.54.1 | MIT | candidate, not locked | async runtime, network shell only | candidate, not approved |
+| `hyper` | 1.13.0 | MIT | candidate, not locked | HTTP | candidate, not approved |
+| `hyper-util` | 0.1.21 | MIT | candidate, not locked | HTTP client for providers | candidate, not approved |
+| `axum` | 0.8.9 | MIT | candidate, not locked | HTTP routing | candidate, not approved |
+| `tower` | 0.5.3 | MIT | candidate, not locked | service layers | candidate, not approved |
+| `rustls` | 0.23.46 | Apache-2.0 OR ISC OR MIT | candidate, not locked | TLS; the provider is D111 (below) | candidate, not approved |
+| `rustls-pki-types` | 1.16.0 | MIT OR Apache-2.0 | candidate, not locked | certificate and key types, and PEM parsing (`pem` module): replaces `rustls-pemfile` | candidate, not approved |
+| `rustls-pemfile` | 2.2.0 | Apache-2.0 OR ISC OR MIT | candidate, not locked | do not adopt: RUSTSEC-2025-0134, unmaintained; `rustls-pki-types` parses PEM | candidate, not approved |
+| `ring` | 0.17.14 | Apache-2.0 AND ISC | candidate, not locked | rustls crypto provider option A (D111) | candidate, not approved |
+| `aws-lc-rs` | 1.19.0 | ISC AND (Apache-2.0 OR ISC) | candidate, not locked | rustls crypto provider option B (D111); `aws-lc-sys` 0.47.0 carries the C library | candidate, not approved |
+| `prost` | 0.14.6 | Apache-2.0 | candidate, not locked | protobuf messages for the Raft wire format (`raft` itself pulls `prost` 0.11.9) | candidate, not approved |
+| `serde` | 1.0.229 | MIT OR Apache-2.0 | candidate, not locked | serialisation traits | candidate, not approved |
+| `serde_json` | 1.0.154 | MIT OR Apache-2.0 | candidate, not locked | JSON; canonical JSON is owned code in `sp-model` | candidate, not approved |
+| `crc32c` | 0.6.9 | MIT OR Apache-2.0 | candidate, not locked | WAL and segment frame checksums | candidate, not approved |
+| `argon2` | 0.6.0 | MIT OR Apache-2.0 | candidate, not locked | password hashing | candidate, not approved |
+| `sha2` | 0.11.2 | MIT OR Apache-2.0 | candidate, not locked | SHA-2 | candidate, not approved |
+| `hmac` | 0.13.0 | MIT OR Apache-2.0 | candidate, not locked | HMAC | candidate, not approved |
+| `rand` | 0.10.4 | MIT OR Apache-2.0 | candidate, not locked | randomness (not in the Raft timeout seam) | candidate, not approved |
+| `openidconnect` | 4.1.0 | MIT | candidate, not locked | OIDC; with default features it pulls `rsa` 0.9.10 (RUSTSEC-2023-0071, no fix), `reqwest` and `webpki-roots` (CDLA-Permissive-2.0, not on the allow list): prefer owned code on `jsonwebtoken` | candidate, not approved |
+| `jsonwebtoken` | 12.0.0 | MIT | candidate, not locked | ID-token signature checks; backend features chosen at adoption | candidate, not approved |
+| `lettre` | 0.11.24 | MIT | candidate, not locked | SMTP provider; pulls `quoted_printable` 0.5.2 (0BSD, not on the allow list) | candidate, not approved |
+| `rustix` | 1.1.6 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | candidate, not locked | syscalls (`perf_event_open`, ring mmap) | candidate, not approved |
+| `libc` | 0.2.191 | MIT OR Apache-2.0 | candidate, not locked | syscall types | candidate, not approved |
+| `seccompiler` | 0.5.0 | Apache-2.0 OR BSD-3-Clause | candidate, not locked | seccomp filters | candidate, not approved |
+| `clap` | 4.6.10 | MIT OR Apache-2.0 | candidate, not locked | command line | candidate, not approved |
+| `proptest` | 1.12.0 | MIT OR Apache-2.0 | candidate, not locked | property tests, dev only | candidate, not approved |
+| `tempfile` | 3.27.0 | MIT OR Apache-2.0 | candidate, not locked | test directories, dev only | candidate, not approved |
+| `serde-saphyr` | 2.2.0 | MIT OR Apache-2.0 | candidate, not locked | YAML configuration: D111 proposal (below) | candidate, not approved |
 
 License texts read in each crate's source (Task 0.4):
 

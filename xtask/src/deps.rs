@@ -97,9 +97,13 @@ struct Row {
     version: String,
     license: String,
     status: Status,
+    purpose: String,
+    approver: String,
 }
 
-const HEADER: [&str; 5] = ["Crate", "Version", "License", "Status", "Purpose"];
+const HEADER: [&str; 6] = [
+    "Crate", "Version", "License", "Status", "Purpose", "Approver",
+];
 
 fn cells(line: &str) -> Vec<String> {
     let inner = line.trim().trim_start_matches('|').trim_end_matches('|');
@@ -126,8 +130,8 @@ fn ledger_rows(ledger: &str) -> Result<Vec<Row>, String> {
         {
             continue;
         }
-        let [name, version, license, status, _purpose] = <[String; 5]>::try_from(c)
-            .map_err(|c| format!("{LEDGER}:{n}: ledger row has {} cells, expected 5", c.len()))?;
+        let [name, version, license, status, purpose, approver] = <[String; 6]>::try_from(c)
+            .map_err(|c| format!("{LEDGER}:{n}: ledger row has {} cells, expected 6", c.len()))?;
         let status = match status.as_str() {
             "locked" => Status::Locked,
             "candidate, not locked" => Status::Candidate,
@@ -142,6 +146,8 @@ fn ledger_rows(ledger: &str) -> Result<Vec<Row>, String> {
             version: version.trim_matches('`').to_owned(),
             license,
             status,
+            purpose,
+            approver,
         });
     }
     Ok(rows)
@@ -202,6 +208,16 @@ pub fn check(lock: &str, ledger: &str, edges: &[Edge]) -> Result<(), Vec<String>
                 "duplicate ledger row for {} {} in {LEDGER}",
                 row.name, row.version
             ));
+        }
+    }
+    for row in rows.iter().filter(|r| r.status == Status::Locked) {
+        for (field, value) in [("purpose", &row.purpose), ("approver", &row.approver)] {
+            if value.is_empty() {
+                errors.push(format!(
+                    "locked ledger row {} {} has no {field} in {LEDGER}",
+                    row.name, row.version
+                ));
+            }
         }
     }
 
@@ -468,31 +484,23 @@ pub fn inverted_args(package: &str, target: &str, specs: &[String]) -> Vec<Strin
     args
 }
 
-/// The arguments of an `xtask release` build for the product packages, or the reason it is refused. A release
-/// builds default features only: `--all-features` and any `testing` feature on the command line are refused.
+/// The arguments of an `xtask release` build, or the reason it is refused. A release builds the default features
+/// of the product packages (see `ReleasePlan`): `--all-features`, `--no-default-features` and any `--features` or
+/// `-F` are refused, so the graph `deps check` resolves is the graph that is built.
 pub fn release_args(args: &[String]) -> Result<Vec<String>, String> {
-    let mut features = false;
     for arg in args {
-        let list = if features {
-            features = false;
-            Some(arg.as_str())
-        } else if matches!(arg.as_str(), "--features" | "-F") {
-            features = true;
-            None
-        } else {
-            arg.strip_prefix("--features=").or(arg.strip_prefix("-F"))
-        };
         if arg == "--all-features" {
             return Err(
                 "xtask release refuses --all-features: it would enable `testing` features".into(),
             );
         }
-        let testing = list
-            .into_iter()
-            .flat_map(|l| l.split([',', ' ']))
-            .any(|f| f.rsplit('/').next() == Some("testing"));
-        if testing {
-            return Err(format!("xtask release refuses a `testing` feature: {arg}"));
+        let override_flag = matches!(arg.as_str(), "--no-default-features" | "--features" | "-F")
+            || arg.starts_with("--features=")
+            || (arg.starts_with("-F") && !arg.starts_with("--"));
+        if override_flag {
+            return Err(format!(
+                "xtask release refuses the feature override {arg}: a release builds default features only"
+            ));
         }
     }
     Ok(args.to_vec())
@@ -526,26 +534,118 @@ pub fn require_products(packages: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// The resolved non-dev feature graphs of every product package for every product target of
-/// `rust-toolchain.toml`.
+/// The canonical release invocation: every product package, every release target, default features only. `xtask
+/// release` builds it (`build_args`) and `deps check` resolves exactly it (`product_edges`).
+#[derive(Debug)]
+pub struct ReleasePlan {
+    pub packages: Vec<String>,
+    pub targets: Vec<String>,
+}
+
+impl ReleasePlan {
+    /// The plan of the workspace of `lock` and the targets of `toolchain_toml`; an empty package set or an empty
+    /// target set is an error, because the gate would then verify nothing.
+    pub fn new(lock: &str, toolchain_toml: &str) -> Result<ReleasePlan, String> {
+        let packages = product_packages(lock)?;
+        require_products(&packages)?;
+        let targets = toolchain::pinned_targets(toolchain_toml)?;
+        if targets.is_empty() {
+            return Err(
+                "rust-toolchain.toml lists no target: the testing-feature rule would verify nothing"
+                    .into(),
+            );
+        }
+        Ok(ReleasePlan { packages, targets })
+    }
+
+    /// The `cargo build` arguments of the release: no feature flag, so default features only.
+    pub fn build_args(&self) -> Vec<String> {
+        let mut args: Vec<String> = ["build", "--release", "--locked", "--offline"]
+            .map(str::to_owned)
+            .to_vec();
+        for package in &self.packages {
+            args.extend(["-p".to_owned(), package.clone()]);
+        }
+        for target in &self.targets {
+            args.extend(["--target".to_owned(), target.clone()]);
+        }
+        args
+    }
+
+    /// The number of (package, target) graphs `deps check` resolves.
+    pub fn graph_count(&self) -> usize {
+        self.packages.len() * self.targets.len()
+    }
+}
+
+/// Fails unless `output` (`cargo tree --prefix depth`) has a depth-0 line for each expected root: `name` (any
+/// version) or `name@version`. A graph with nothing but its roots is fine; an empty output is not.
+pub fn require_roots(output: &str, expected: &[String]) -> Result<(), String> {
+    let roots: Vec<&str> = output
+        .lines()
+        .filter_map(|line| line.strip_prefix('0'))
+        .collect();
+    for want in expected {
+        let (name, version) = match want.split_once('@') {
+            Some((name, version)) => (name, Some(version)),
+            None => (want.as_str(), None),
+        };
+        let found = roots.iter().any(|root| {
+            let Some(rest) = root.strip_prefix(name).and_then(|r| r.strip_prefix(" v")) else {
+                return false;
+            };
+            version.is_none_or(|v| {
+                rest.strip_prefix(v)
+                    .is_some_and(|tail| tail.is_empty() || tail.starts_with(' '))
+            })
+        });
+        if !found {
+            return Err(format!(
+                "cargo tree output has no root for {want}: the graph was not resolved"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The resolved non-dev feature graphs of the release plan: every product package for every release target.
 pub fn product_edges(root: &Path, lock: &str) -> Result<(Vec<Edge>, usize), String> {
-    let read = |name: &str| {
-        fs::read_to_string(root.join(name)).map_err(|e| format!("cannot read {name}: {e}"))
-    };
-    let targets = toolchain::pinned_targets(&read("rust-toolchain.toml")?)?;
-    let packages = product_packages(lock)?;
-    require_products(&packages)?;
+    let toolchain_toml = fs::read_to_string(root.join("rust-toolchain.toml"))
+        .map_err(|e| format!("cannot read rust-toolchain.toml: {e}"))?;
+    let plan = ReleasePlan::new(lock, &toolchain_toml)?;
     let mut edges = Vec::new();
     let mut graphs = 0;
-    for package in &packages {
-        for target in &targets {
+    for package in &plan.packages {
+        for target in &plan.targets {
             let forward = cargo_tree(root, &forward_args(package, target))?;
-            let inverted = inverted_args(package, target, &package_specs(&forward));
-            edges.extend(tree_edges(&cargo_tree(root, &inverted)?, false)?);
+            require_roots(&forward, std::slice::from_ref(package))?;
+            let specs = package_specs(&forward);
+            let inverted = cargo_tree(root, &inverted_args(package, target, &specs))?;
+            require_roots(&inverted, &specs)?;
+            edges.extend(tree_edges(&inverted, false)?);
             graphs += 1;
         }
     }
+    if graphs != plan.graph_count() {
+        return Err(format!(
+            "resolved {graphs} graphs, the release plan has {}",
+            plan.graph_count()
+        ));
+    }
     Ok((edges, graphs))
+}
+
+/// `cargo xtask release`: refuses feature overrides, then names the canonical invocation. The build itself is Phase 7.
+pub fn release(root: &Path, args: &[String]) -> Result<String, String> {
+    release_args(args)?;
+    let read = |name: &str| {
+        fs::read_to_string(root.join(name)).map_err(|e| format!("cannot read {name}: {e}"))
+    };
+    let plan = ReleasePlan::new(&read("Cargo.lock")?, &read("rust-toolchain.toml")?)?;
+    Err(format!(
+        "xtask release is not implemented before Phase 7; the canonical invocation is `cargo {}`",
+        plan.build_args().join(" ")
+    ))
 }
 
 /// `cargo xtask deps check`.
@@ -626,7 +726,7 @@ mod tests {
     #[test]
     fn a_candidate_row_must_not_be_in_the_lockfile() {
         let ledger = format!(
-            "{ONE_ROW_LEDGER}| `gamma` | 3.0.0 | MIT | candidate, not locked | proposed |\n"
+            "{ONE_ROW_LEDGER}| `gamma` | 3.0.0 | MIT | candidate, not locked | proposed | candidate, not approved |\n"
         );
         check(ONE_PACKAGE_LOCK, &ledger, &[]).expect("a candidate beside the lock is fine");
         let locked = format!(
@@ -788,7 +888,17 @@ mod tests {
         assert!(args(&["--features", "sp-storage/testing"]).is_err());
         assert!(args(&["-F", "a,testing"]).is_err());
         assert!(args(&["--features=testing"]).is_err());
-        assert!(args(&["--features", "tls,metrics"]).is_ok());
+        // a release builds the default features: no override of any kind
+        for flags in [
+            &["--features", "tls,metrics"][..],
+            &["--features=tls"],
+            &["-F", "tls"],
+            &["-Ftls"],
+            &["--no-default-features"],
+            &["--release", "--no-default-features", "--locked"],
+        ] {
+            assert!(args(flags).is_err(), "{flags:?}");
+        }
         assert!(args(&["--release", "--locked"]).is_ok());
     }
 
@@ -849,7 +959,9 @@ mod tests {
 
     #[test]
     fn a_duplicate_ledger_row_fails() {
-        let twice = format!("{ONE_ROW_LEDGER}| `alpha` | 1.0.0 | MIT | locked | copy |\n");
+        let twice = format!(
+            "{ONE_ROW_LEDGER}| `alpha` | 1.0.0 | MIT | locked | copy | controller, test |\n"
+        );
         let errors = check(ONE_PACKAGE_LOCK, &twice, &[]).expect_err("duplicate");
         assert!(
             errors
@@ -857,8 +969,89 @@ mod tests {
                 .any(|e| e.contains("duplicate") && e.contains("alpha 1.0.0")),
             "{errors:?}"
         );
-        let cand = "| `gamma` | 3.0.0 | MIT | candidate, not locked | x |\n";
+        let cand =
+            "| `gamma` | 3.0.0 | MIT | candidate, not locked | x | candidate, not approved |\n";
         let twice = format!("{ONE_ROW_LEDGER}{cand}{cand}");
         assert!(check(ONE_PACKAGE_LOCK, &twice, &[]).is_err());
+    }
+
+    const APPROVER: &str = "controller under owner delegation, 2026-11-29, Task 0.4";
+
+    #[test]
+    fn a_locked_row_needs_a_purpose_and_an_approver() {
+        let row = |purpose: &str, approver: &str| {
+            ONE_ROW_LEDGER.replace(
+                "| fixture crate | controller, test |",
+                &format!("| {purpose} | {approver} |"),
+            )
+        };
+        check(ONE_PACKAGE_LOCK, &row("p", APPROVER), &[]).expect("complete row");
+        for (purpose, approver, missing) in [("p", "", "approver"), ("", APPROVER, "purpose")] {
+            let errors = check(ONE_PACKAGE_LOCK, &row(purpose, approver), &[])
+                .expect_err("incomplete locked row");
+            assert!(
+                errors
+                    .iter()
+                    .any(|e| e.contains(missing) && e.contains("alpha")),
+                "{errors:?}"
+            );
+        }
+        // a candidate row names no approver yet
+        let cand = format!(
+            "{ONE_ROW_LEDGER}| `gamma` | 3.0.0 | MIT | candidate, not locked | x | candidate, not approved |\n"
+        );
+        check(ONE_PACKAGE_LOCK, &cand, &[]).expect("candidate row");
+    }
+
+    #[test]
+    fn an_empty_release_target_set_or_package_set_is_an_error() {
+        let lock = "version = 4\n[[package]]\nname = \"sp-model\"\nversion = \"0.0.0\"\n";
+        let two =
+            "[toolchain]\ntargets = [\"x86_64-unknown-linux-musl\", \"x86_64-pc-windows-msvc\"]\n";
+        assert!(ReleasePlan::new(lock, "[toolchain]\ntargets = []\n").is_err());
+        assert!(ReleasePlan::new(lock, "[toolchain]\nchannel = \"1.100.1\"\n").is_err());
+        assert!(ReleasePlan::new("version = 4\n", two).is_err());
+        assert!(ReleasePlan::new(lock, two).is_ok());
+    }
+
+    #[test]
+    fn the_release_plan_is_the_invocation_deps_check_resolves() {
+        let lock = "version = 4\n[[package]]\nname = \"sp-model\"\nversion = \"0.0.0\"\n\
+                    [[package]]\nname = \"xtask\"\nversion = \"0.0.0\"\n";
+        let toml =
+            "[toolchain]\ntargets = [\"x86_64-unknown-linux-musl\", \"x86_64-pc-windows-msvc\"]\n";
+        let plan = ReleasePlan::new(lock, toml).expect("plan");
+        assert_eq!(plan.packages, ["sp-model"]);
+        assert_eq!(
+            plan.build_args().join(" "),
+            "build --release --locked --offline -p sp-model --target x86_64-unknown-linux-musl --target x86_64-pc-windows-msvc"
+        );
+        for flag in [
+            "--features",
+            "--all-features",
+            "--no-default-features",
+            "-F",
+        ] {
+            assert!(!plan.build_args().iter().any(|a| a == flag), "{flag}");
+        }
+        // every (package, target) pair of the plan is one graph deps check resolves
+        assert_eq!(plan.graph_count(), 2);
+    }
+
+    #[test]
+    fn graph_output_must_contain_its_expected_roots() {
+        let s = |v: &[&str]| v.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
+        assert!(require_roots("", &s(&["sp-model"])).is_err());
+        assert!(require_roots("\n\n", &s(&["sp-model"])).is_err());
+        assert!(require_roots("0other v0.0.0 (/w/other)\n", &s(&["sp-model"])).is_err());
+        // a root-only graph without edges is legitimate
+        require_roots("0sp-model v0.0.0 (/w/sp-model)\n", &s(&["sp-model"])).expect("root only");
+        require_roots(
+            "0lib v1.0.0\n\n0app v0.1.0 (/w/app)\n",
+            &s(&["app@0.1.0", "lib@1.0.0"]),
+        )
+        .expect("two roots");
+        assert!(require_roots("0lib v1.0.0\n", &s(&["app@0.1.0", "lib@1.0.0"])).is_err());
+        assert!(require_roots("0lib v1.0.1\n", &s(&["lib@1.0.0"])).is_err());
     }
 }

@@ -22,9 +22,7 @@ fn execute(args: &[String]) -> Result<String, String> {
         "toolchain" => toolchain::run(rest),
         "deps" => deps::run(&root(), rest),
         "notices" => notices::run(&root(), rest),
-        "release" => deps::release_args(rest).and_then(|_| {
-            Err("xtask release is not implemented before Phase 7; it will build default features only".to_owned())
-        }),
+        "release" => deps::release(&root(), rest),
         _ => Err(USAGE.to_owned()),
     }
 }
