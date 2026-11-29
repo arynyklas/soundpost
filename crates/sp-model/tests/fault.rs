@@ -28,7 +28,6 @@ fn every_cause() -> Vec<Cause> {
         Cause::Invalid(InvalidReason::Surrogate),
         Cause::Invalid(InvalidReason::Depth),
         Cause::Invalid(InvalidReason::Id),
-        Cause::Invalid(InvalidReason::IntegerOverflow),
         Cause::Invalid(InvalidReason::SpanId),
         Cause::Invalid(InvalidReason::Labels),
         Cause::Unauthenticated,

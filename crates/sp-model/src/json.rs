@@ -4,10 +4,10 @@
 //! minimal, and strings with the escapes the protocol lists (U+2028 and U+2029 escaped, everything else raw).
 //!
 //! The whole document is checked before any output exists: [`validate`] reads it to the end, refusing a duplicate key at
-//! the key (before its value is read), invalid UTF-8, a lone surrogate escape, nesting beyond `MAX_DEPTH`, malformed
-//! numbers and an integer outside `[-2^63, 2^64-1]`; a number with a fraction or an exponent is accepted here and
-//! rendered as received, because whether it is allowed is the typed layer's decision. Only then does [`canonicalize`]
-//! write bytes.
+//! the key (before its value is read), invalid UTF-8, a lone surrogate escape, nesting beyond `MAX_DEPTH` and malformed
+//! numbers. A well-formed number is never refused here, whatever its size or form: whether a declared field may hold
+//! it is the typed layer's decision, and in a part the protocol does not type (an unknown extension) it is rendered
+//! exactly as received. Only then does [`canonicalize`] write bytes.
 
 use std::collections::BTreeMap;
 
@@ -337,8 +337,8 @@ impl Parser<'_> {
         Ok(n)
     }
 
-    /// An integer of `[-2^63, 2^64-1]` is written as its minimal decimal text; a number with a fraction or an exponent
-    /// is written as it was received (no SDK sends one, and it is not rewritten: the typed layer rules on it).
+    /// An integer token is written as its decimal text (`-0` is `0`), whatever its size; a number with a fraction or
+    /// an exponent is written as it was received. No magnitude is checked: typed fields are ranged by the typed layer.
     fn number(&mut self, out: Option<&mut Vec<u8>>) -> Result<(), Fault> {
         let start = self.at;
         let negative = self.peek() == Some(b'-');
@@ -376,23 +376,12 @@ impl Parser<'_> {
             }
             return Ok(());
         }
-        // no leading zeros: a digit after a lone `0` ends the number and is refused by the caller as unexpected input
+        // no leading zeros: a digit after a lone `0` ends the number and is refused by the caller as unexpected input.
+        // There is no magnitude bound: whether a declared field fits its integer type is the typed layer's rule, and a
+        // token in a part the protocol does not type is preserved whatever its size, like `1.0`.
         let digits = &self.text[digits_at..digits_end];
-        let magnitude = digits.bytes().try_fold(0u128, |acc, d| {
-            acc.checked_mul(10)
-                .and_then(|n| n.checked_add(u128::from(d - b'0')))
-        });
-        let limit = if negative {
-            1u128 << 63
-        } else {
-            u128::from(u64::MAX)
-        };
-        match magnitude {
-            Some(m) if m <= limit => {}
-            _ => return Err(invalid(InvalidReason::IntegerOverflow)),
-        }
         if let Some(o) = out {
-            if negative && magnitude != Some(0) {
+            if negative && digits != "0" {
                 o.push(b'-');
             }
             o.extend_from_slice(digits.as_bytes());

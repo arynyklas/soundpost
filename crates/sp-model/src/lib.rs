@@ -29,5 +29,5 @@ pub use fault::{Cause, Code, Fault, FaultEnvelope, InvalidReason, Refusal, Stage
 pub use id::{Id, SpanId};
 pub use json::{BatchHash, canonicalize, hash_canonical, validate};
 pub use labels::{Label, LabelSet, Labels};
-pub use outcome::{Failure, Outcome};
+pub use outcome::{Outcome, Rejected, Uncommitted, Unresolved};
 pub use sha256::sha256;

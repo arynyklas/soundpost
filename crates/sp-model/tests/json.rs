@@ -110,6 +110,13 @@ fn canonical_vectors_from_the_protocol_rules() {
             br#"[0,0,12,-12,18446744073709551615,-9223372036854775808]"#.to_vec(),
         ),
         (
+            "oversized-integers",
+            br#"[18446744073709551616,-9223372036854775809,123456789012345678901234567890]"#
+                .to_vec(),
+            br#"[18446744073709551616,-9223372036854775809,123456789012345678901234567890]"#
+                .to_vec(),
+        ),
+        (
             "numbers-and-digit-strings-stay-what-they-were",
             br#"{"s":"01","n":5,"d":"5"}"#.to_vec(),
             br#"{"d":"5","n":5,"s":"01"}"#.to_vec(),
@@ -243,14 +250,24 @@ fn strict_parsing_refuses_the_whole_document() {
     ] {
         refused(form.as_bytes(), "depth");
     }
-    // integers: the exact range is [-2^63, 2^64-1]
+    // integers have no magnitude bound here: a token outside every exact integer type is preserved like any other
+    // number the protocol does not type (an unknown extension, say); declared fields are ranged by the typed layer
     assert_eq!(
         canon(b"[18446744073709551615,-9223372036854775808]"),
         b"[18446744073709551615,-9223372036854775808]"
     );
-    refused(b"18446744073709551616", "integer_overflow");
-    refused(b"-9223372036854775809", "integer_overflow");
-    refused(b"123456789012345678901234567890", "integer_overflow");
+    assert_eq!(
+        canon(b"[18446744073709551616,-9223372036854775809,123456789012345678901234567890]"),
+        b"[18446744073709551616,-9223372036854775809,123456789012345678901234567890]"
+    );
+    assert_eq!(
+        canon(br#"{"extension":18446744073709551616,"a":1}"#),
+        br#"{"a":1,"extension":18446744073709551616}"#
+    );
+    assert_eq!(
+        canon(br#"{"extension":18446744073709551616.0}"#),
+        br#"{"extension":18446744073709551616.0}"#
+    );
     // a number that is not an integer is written as it was received (no SDK sends one; it is not rewritten)
     assert_eq!(
         canon(b"[1.0,1e2,1E+2,-0.5,0.0,-0.0,1.5e-3]"),
@@ -483,8 +500,44 @@ fn bodies_frozen_by_the_unchanged_sdk_queues_are_canonical_and_hash_to_the_sdk_d
         );
         let hash = hash_canonical(body.as_bytes()).expect("valid");
         assert_eq!(hash.to_string(), digest, "{name}");
-        seen.push(name.to_owned());
+        seen.push((name.to_owned(), digest.to_owned(), body.to_owned()));
     }
-    assert_eq!(seen.len(), 10);
-    assert!(seen.iter().any(|n| n.starts_with("py-")) && seen.iter().any(|n| n.starts_with("ts-")));
+    assert_eq!(seen.len(), 14);
+    assert!(
+        seen.iter().any(|(n, ..)| n.starts_with("py-"))
+            && seen.iter().any(|(n, ..)| n.starts_with("ts-"))
+    );
+    // Real native profile batches (a `profile_chunk` with native domain, from the shared SDK delivery vectors, given
+    // `complete: false`): the TypeScript queue freezes the body WITH `"complete":false` (its normalizer deletes the
+    // member from the parsed copy but the frozen text keeps it), the Python queue freezes it WITHOUT. The server hash
+    // of the received body equals each SDK's own digest, so the two documents differ and so do their hashes.
+    let get = |name: &str| {
+        seen.iter()
+            .find(|(n, ..)| n == name)
+            .unwrap_or_else(|| panic!("{name} in the matrix"))
+    };
+    let (_, ts_hash, ts_body) = get("ts-profile-complete-false-0");
+    let (_, py_hash, py_body) = get("py-profile-complete-false-0");
+    let (_, ts_plain_hash, ts_plain_body) = get("ts-profile-plain-0");
+    assert!(ts_body.contains("\"kind\":\"profile_chunk\""));
+    assert!(ts_body.contains("\"complete\":false"));
+    assert!(!py_body.contains("\"complete\""));
+    assert!(!ts_plain_body.contains("\"complete\""));
+    assert_ne!(ts_hash, py_hash);
+    assert_ne!(ts_hash, ts_plain_hash);
+    assert_eq!(
+        hash_canonical(ts_body.as_bytes())
+            .expect("valid")
+            .to_string(),
+        *ts_hash
+    );
+    // normalization (dropping `complete: false`) after hashing cannot give the TypeScript queue's digest back
+    let normalized = ts_body.replace(",\"complete\":false", "");
+    assert_ne!(normalized, *ts_body);
+    assert_ne!(
+        hash_canonical(normalized.as_bytes())
+            .expect("valid")
+            .to_string(),
+        *ts_hash
+    );
 }
