@@ -36,7 +36,7 @@ fn refused(raw: &[u8], detail: &str) {
         Err(fault) => assert_eq!(fault.detail(), detail, "validate {shown:?}"),
     }
     match hash_canonical(raw) {
-        Ok(hash) => panic!("{shown:?} hashed to {}", hex(&hash)),
+        Ok(hash) => panic!("{shown:?} hashed to {hash}"),
         Err(fault) => assert_eq!(fault.code(), Code::Invalid, "hash {shown:?}"),
     }
 }
@@ -219,16 +219,30 @@ fn strict_parsing_refuses_the_whole_document() {
     refused(br#"["\ud83d"]"#, "surrogate");
     refused(br#""\ud83d\u0041""#, "surrogate");
     refused(br#"{"\ude00":1}"#, "surrogate");
-    // nesting: 64 open containers are accepted, 65 are not
-    let deep = |n: usize| format!("{}{}", "[".repeat(n), "]".repeat(n));
-    assert_eq!(canon(deep(64).as_bytes()), deep(64).as_bytes());
-    refused(deep(65).as_bytes(), "depth");
-    let nested_objects = |n: usize| format!("{}1{}", "{\"a\":".repeat(n), "}".repeat(n));
-    assert_eq!(
-        canon(nested_objects(64).as_bytes()),
-        nested_objects(64).as_bytes()
-    );
-    refused(nested_objects(65).as_bytes(), "depth");
+    // nesting: 64 open containers are accepted, 65 are not, whatever the innermost holds (an empty array, an empty
+    // object or a scalar), for arrays and for objects
+    let arrays = |n: usize, tail: &str| format!("{}{tail}{}", "[".repeat(n), "]".repeat(n));
+    let objects = |n: usize, tail: &str| format!("{}{tail}{}", "{\"a\":".repeat(n), "}".repeat(n));
+    for n in [1, 2, 63, 64] {
+        let forms = [
+            arrays(n - 1, "[]"),
+            arrays(n, "1"),
+            objects(n - 1, "{}"),
+            objects(n, "1"),
+        ];
+        for form in forms {
+            assert_eq!(canon(form.as_bytes()), form.as_bytes(), "{n} deep: {form}");
+        }
+    }
+    for form in [
+        arrays(64, "[]"),
+        arrays(65, "1"),
+        objects(64, "{}"),
+        objects(65, "1"),
+        arrays(100, "1"),
+    ] {
+        refused(form.as_bytes(), "depth");
+    }
     // integers: the exact range is [-2^63, 2^64-1]
     assert_eq!(
         canon(b"[18446744073709551615,-9223372036854775808]"),
@@ -237,11 +251,17 @@ fn strict_parsing_refuses_the_whole_document() {
     refused(b"18446744073709551616", "integer_overflow");
     refused(b"-9223372036854775809", "integer_overflow");
     refused(b"123456789012345678901234567890", "integer_overflow");
-    // numbers that are not integers
-    refused(b"1.0", "number");
-    refused(b"1e2", "number");
-    refused(b"1E+2", "number");
-    refused(b"-0.5", "number");
+    // a number that is not an integer is written as it was received (no SDK sends one; it is not rewritten)
+    assert_eq!(
+        canon(b"[1.0,1e2,1E+2,-0.5,0.0,-0.0,1.5e-3]"),
+        b"[1.0,1e2,1E+2,-0.5,0.0,-0.0,1.5e-3]"
+    );
+    assert_eq!(canon(br#"{"ext":1.5,"a":1}"#), br#"{"a":1,"ext":1.5}"#);
+    refused(b"1.", "json");
+    refused(b"1e", "json");
+    refused(b"1e+", "json");
+    refused(b"1.e2", "json");
+    refused(b"1.5.2", "json");
     // malformed numbers
     refused(b"01", "json");
     refused(b"+1", "json");
@@ -369,13 +389,13 @@ fn the_batch_hash_covers_the_canonical_bytes_only() {
     assert_eq!(canonical.len(), 677);
     assert_eq!(hex(&sha256(&canonical)), expected);
     let from_input = hash_canonical(&fixture("canonical/batch.input.json")).expect("valid batch");
-    assert_eq!(hex(&from_input), expected);
+    assert_eq!(from_input.to_string(), expected);
     let from_canonical = hash_canonical(&canonical).expect("valid batch");
-    assert_eq!(hex(&from_canonical), expected);
+    assert_eq!(from_canonical.to_string(), expected);
     // spacing and member order do not matter
     let reordered = br#"{"version":1,"source":"22222222222222222222222222222222","route_slot":0,"project":"11111111111111111111111111111111","producer":"55555555555555555555555555555555","policy_revision":"1","id":"66666666666666666666666666666666","records":[{"id":"44444444444444444444444444444444","observed_at_ns":"9007199254740993","kind":"metric","resource":{"service_id":"11111111111111111111111111111111","labels":[],"instance_pseudonym":"registered-opaque-instance","environment_id":"22222222222222222222222222222222","build_id":"33333333333333333333333333333333"},"payload":{"value":"3ff0000000000000","unit":"1","type":"counter","sample_kind":"float","name":"requests_total","labels":[]}}]}"#;
     assert_eq!(
-        hex(&hash_canonical(reordered).expect("valid batch")),
+        hash_canonical(reordered).expect("valid batch").to_string(),
         expected
     );
     // any change of a covered byte changes the hash
@@ -385,12 +405,86 @@ fn the_batch_hash_covers_the_canonical_bytes_only() {
         .position(|w| w == b"\"route_slot\":0")
         .expect("route_slot");
     changed[at + b"\"route_slot\":".len()] = b'1';
-    assert_ne!(hex(&hash_canonical(&changed).expect("valid")), expected);
+    assert_ne!(
+        hash_canonical(&changed).expect("valid").to_string(),
+        expected
+    );
     // a small document, by hand: SHA-256 of {"a":2,"b":1}
     assert_eq!(
-        hex(&hash_canonical(br#"{ "b": 1, "a": 2 }"#).expect("valid")),
+        hash_canonical(br#"{ "b": 1, "a": 2 }"#)
+            .expect("valid")
+            .to_string(),
         "d3626ac30a87e6f7a6428233b3c68299976865fa5508e4267c5415c76af7a772"
     );
     // a refused document has no hash
     refused(br#"{"a":1,"a":1}"#, "duplicate_key");
+}
+
+// obligation: D6-6
+#[test]
+fn the_hash_is_over_the_received_document_before_normalization() {
+    // Controller ruling R-12: the SDKs hash the exact bytes they send, so the server hashes the canonical rendering of
+    // the received document as parsed, before any semantic normalization. A TypeScript runtime profile may carry
+    // `complete: false`, a default that normalization deletes; the hash still covers it. Expected bytes by hand.
+    let received = br#"{ "version": 1, "source": "22222222222222222222222222222222", "route_slot": 0,
+        "records": [ { "resource": { "service_id": "11111111111111111111111111111111", "labels": [],
+        "instance_pseudonym": "registered-opaque-instance", "environment_id": "22222222222222222222222222222222",
+        "build_id": "33333333333333333333333333333333" }, "payload": { "units": "ns", "truncated": false,
+        "stacks": [], "start_ns": "1000", "samples": [], "method": "cpu", "loss": "0", "intervals": [],
+        "frames": [], "end_ns": "2000", "complete": false, "clock": { "wall_ns": "1000", "uncertainty_ns": "1",
+        "mono_ns": "5", "domain": "d" }, "capability_id": "77777777777777777777777777777777" },
+        "observed_at_ns": "1500", "kind": "profile_chunk", "id": "44444444444444444444444444444444" } ],
+        "project": "11111111111111111111111111111111", "producer": "55555555555555555555555555555555",
+        "policy_revision": "1", "id": "66666666666666666666666666666666" }"#;
+    let with_complete = br#"{"id":"66666666666666666666666666666666","policy_revision":"1","producer":"55555555555555555555555555555555","project":"11111111111111111111111111111111","records":[{"id":"44444444444444444444444444444444","kind":"profile_chunk","observed_at_ns":"1500","payload":{"capability_id":"77777777777777777777777777777777","clock":{"domain":"d","mono_ns":"5","uncertainty_ns":"1","wall_ns":"1000"},"complete":false,"end_ns":"2000","frames":[],"intervals":[],"loss":"0","method":"cpu","samples":[],"stacks":[],"start_ns":"1000","truncated":false,"units":"ns"},"resource":{"build_id":"33333333333333333333333333333333","environment_id":"22222222222222222222222222222222","instance_pseudonym":"registered-opaque-instance","labels":[],"service_id":"11111111111111111111111111111111"}}],"route_slot":0,"source":"22222222222222222222222222222222","version":1}"#;
+    let without = br#"{"id":"66666666666666666666666666666666","policy_revision":"1","producer":"55555555555555555555555555555555","project":"11111111111111111111111111111111","records":[{"id":"44444444444444444444444444444444","kind":"profile_chunk","observed_at_ns":"1500","payload":{"capability_id":"77777777777777777777777777777777","clock":{"domain":"d","mono_ns":"5","uncertainty_ns":"1","wall_ns":"1000"},"end_ns":"2000","frames":[],"intervals":[],"loss":"0","method":"cpu","samples":[],"stacks":[],"start_ns":"1000","truncated":false,"units":"ns"},"resource":{"build_id":"33333333333333333333333333333333","environment_id":"22222222222222222222222222222222","instance_pseudonym":"registered-opaque-instance","labels":[],"service_id":"11111111111111111111111111111111"}}],"route_slot":0,"source":"22222222222222222222222222222222","version":1}"#;
+    assert_eq!(with_complete.len(), 845);
+    assert_eq!(canon(received), with_complete);
+    assert_eq!(
+        hash_canonical(received).expect("valid").to_string(),
+        "4efba945a5a18ce0be470ffed2620a10daa04aa7c23598a5d687e56ece6bd527"
+    );
+    // normalization deletes `complete: false`; that document is another one, with another hash: the hash taken before
+    // normalization is the one the SDK computed over what it sent
+    assert_eq!(
+        hash_canonical(without).expect("valid").to_string(),
+        "dd2cbc86e97261f9e269ed18da6f941e3d8156c031cea5e5f8347ea16c500e48"
+    );
+    // an unknown optional extension is hashed as received too (the typed step drops it after hashing)
+    let extended = br#"{"b":1,"extension":{"x":1.5}}"#;
+    assert_eq!(canon(extended), br#"{"b":1,"extension":{"x":1.5}}"#);
+    assert_ne!(
+        hash_canonical(extended).expect("valid"),
+        hash_canonical(br#"{"b":1}"#).expect("valid")
+    );
+}
+
+// obligation: D6-6, P-ingest-1
+#[test]
+fn bodies_frozen_by_the_unchanged_sdk_queues_are_canonical_and_hash_to_the_sdk_digest() {
+    // tests/fixtures/sdk-queue/matrix.tsv: `name TAB sha256 TAB body` per line, made by running the unchanged Python
+    // `DeliveryQueue` and TypeScript `DeliveryQueue` over error records (plain, Unicode metadata with U+2028, U+2029,
+    // controls, `<>&/` and supplementary characters, the largest UnixNano, two records in two route slots) and
+    // freezing them: `body` is the exact frozen batch, `sha256` the hash the queue computed.
+    let text = String::from_utf8(fixture("sdk-queue/matrix.tsv")).expect("UTF-8");
+    let mut seen = Vec::new();
+    for line in text.lines() {
+        let mut cells = line.split('\t');
+        let (name, digest, body) = (
+            cells.next().expect("name"),
+            cells.next().expect("hash"),
+            cells.next().expect("body"),
+        );
+        assert_eq!(cells.next(), None, "{name}: three cells");
+        assert_eq!(
+            canon(body.as_bytes()),
+            body.as_bytes(),
+            "{name}: fixed point"
+        );
+        let hash = hash_canonical(body.as_bytes()).expect("valid");
+        assert_eq!(hash.to_string(), digest, "{name}");
+        seen.push(name.to_owned());
+    }
+    assert_eq!(seen.len(), 10);
+    assert!(seen.iter().any(|n| n.starts_with("py-")) && seen.iter().any(|n| n.starts_with("ts-")));
 }

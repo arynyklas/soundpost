@@ -107,8 +107,6 @@ pub enum InvalidReason {
     Surrogate,
     /// Nested deeper than the limit.
     Depth,
-    /// A number that is not an integer.
-    Number,
     /// An integer outside `[-2^63, 2^64-1]`.
     IntegerOverflow,
     /// Not a canonical nonzero 128-bit ID.
@@ -127,7 +125,6 @@ impl InvalidReason {
             InvalidReason::DuplicateKey => "duplicate_key",
             InvalidReason::Surrogate => "surrogate",
             InvalidReason::Depth => "depth",
-            InvalidReason::Number => "number",
             InvalidReason::IntegerOverflow => "integer_overflow",
             InvalidReason::Id => "id",
             InvalidReason::SpanId => "span_id",

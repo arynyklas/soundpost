@@ -1,11 +1,13 @@
 //! Strict JSON and the canonical bytes of the batch hash, as `docs/protocol/ingestion-v1.md` ("Canonical bytes and the
 //! batch hash") defines them. The rule is the SDKs' own canonical form, because the SDKs hash the bytes they send
-//! (controller ruling R-4): members sorted by the bytes of their unescaped keys, no whitespace, integers only, and
-//! strings with the escapes the protocol lists (U+2028 and U+2029 escaped, everything else raw).
+//! (controller rulings R-4 and R-12): members sorted by the bytes of their unescaped keys, no whitespace, integers
+//! minimal, and strings with the escapes the protocol lists (U+2028 and U+2029 escaped, everything else raw).
 //!
 //! The whole document is checked before any output exists: [`validate`] reads it to the end, refusing a duplicate key at
-//! the key (before its value is read), invalid UTF-8, a lone surrogate escape, nesting beyond [`MAX_DEPTH`] and any
-//! number that is not an integer of `[-2^63, 2^64-1]`; only then does [`canonicalize`] write bytes.
+//! the key (before its value is read), invalid UTF-8, a lone surrogate escape, nesting beyond `MAX_DEPTH`, malformed
+//! numbers and an integer outside `[-2^63, 2^64-1]`; a number with a fraction or an exponent is accepted here and
+//! rendered as received, because whether it is allowed is the typed layer's decision. Only then does [`canonicalize`]
+//! write bytes.
 
 use std::collections::BTreeMap;
 
@@ -33,9 +35,39 @@ pub fn canonicalize(raw: &[u8]) -> Result<Vec<u8>, Fault> {
     Ok(out)
 }
 
-/// SHA-256 of the canonical bytes of `raw`: the batch hash (the receipt `hash`).
-pub fn hash_canonical(raw: &[u8]) -> Result<[u8; 32], Fault> {
-    Ok(sha256(&canonicalize(raw)?))
+/// SHA-256 of a hash input document, as the clients compute it: see [`hash_canonical`].
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct BatchHash([u8; 32]);
+
+impl BatchHash {
+    pub const fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+
+impl core::fmt::Display for BatchHash {
+    /// The 64 lowercase hex digits of the receipt `hash` and of `original_hash`.
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        for byte in &self.0 {
+            write!(f, "{byte:02x}")?;
+        }
+        Ok(())
+    }
+}
+
+impl core::fmt::Debug for BatchHash {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "BatchHash({self})")
+    }
+}
+
+/// The batch hash (controller ruling R-12): SHA-256 of the canonical rendering of `received`, the JSON document exactly
+/// as the server received it, as parsed and before any semantic normalization (defaults such as `complete: false`,
+/// field reordering by type, unit conversion, dropping unknown extensions). The SDKs hash the bytes they send, so
+/// normalization runs after this function and never changes its result; there is no function that hashes a normalized
+/// batch. A document that is not strict JSON has no hash.
+pub fn hash_canonical(received: &[u8]) -> Result<BatchHash, Fault> {
+    Ok(BatchHash(sha256(&canonicalize(received)?)))
 }
 
 fn parse(raw: &[u8], out: Option<&mut Vec<u8>>) -> Result<(), Fault> {
@@ -305,8 +337,10 @@ impl Parser<'_> {
         Ok(n)
     }
 
-    /// An integer of `[-2^63, 2^64-1]`, written as its minimal decimal text. A fraction or an exponent is refused.
+    /// An integer of `[-2^63, 2^64-1]` is written as its minimal decimal text; a number with a fraction or an exponent
+    /// is written as it was received (no SDK sends one, and it is not rewritten: the typed layer rules on it).
     fn number(&mut self, out: Option<&mut Vec<u8>>) -> Result<(), Fault> {
+        let start = self.at;
         let negative = self.peek() == Some(b'-');
         if negative {
             self.at += 1;
@@ -321,11 +355,29 @@ impl Parser<'_> {
             }
             _ => return Err(invalid(InvalidReason::Json)),
         }
-        if matches!(self.peek(), Some(b'.' | b'e' | b'E')) {
-            return Err(invalid(InvalidReason::Number));
+        let digits_end = self.at;
+        let mut integral = true;
+        if self.peek() == Some(b'.') {
+            integral = false;
+            self.at += 1;
+            self.digits()?;
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            integral = false;
+            self.at += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.at += 1;
+            }
+            self.digits()?;
+        }
+        if !integral {
+            if let Some(o) = out {
+                o.extend_from_slice(&self.text.as_bytes()[start..self.at]);
+            }
+            return Ok(());
         }
         // no leading zeros: a digit after a lone `0` ends the number and is refused by the caller as unexpected input
-        let digits = &self.text[digits_at..self.at];
+        let digits = &self.text[digits_at..digits_end];
         let magnitude = digits.bytes().try_fold(0u128, |acc, d| {
             acc.checked_mul(10)
                 .and_then(|n| n.checked_add(u128::from(d - b'0')))
@@ -346,6 +398,19 @@ impl Parser<'_> {
             o.extend_from_slice(digits.as_bytes());
         }
         Ok(())
+    }
+
+    /// One or more digits.
+    fn digits(&mut self) -> Result<(), Fault> {
+        let from = self.at;
+        while matches!(self.peek(), Some(b'0'..=b'9')) {
+            self.at += 1;
+        }
+        if self.at == from {
+            Err(invalid(InvalidReason::Json))
+        } else {
+            Ok(())
+        }
     }
 }
 

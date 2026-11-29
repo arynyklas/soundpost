@@ -27,9 +27,8 @@ fn every_cause() -> Vec<Cause> {
         Cause::Invalid(InvalidReason::DuplicateKey),
         Cause::Invalid(InvalidReason::Surrogate),
         Cause::Invalid(InvalidReason::Depth),
-        Cause::Invalid(InvalidReason::Number),
-        Cause::Invalid(InvalidReason::IntegerOverflow),
         Cause::Invalid(InvalidReason::Id),
+        Cause::Invalid(InvalidReason::IntegerOverflow),
         Cause::Invalid(InvalidReason::SpanId),
         Cause::Invalid(InvalidReason::Labels),
         Cause::Unauthenticated,
@@ -324,4 +323,47 @@ fn an_untyped_failure_is_not_retryable_and_the_outcome_stage_follows_the_constru
         Outcome::<u8>::applied_rejected(Cause::Conflict).stage(),
         Some(Stage::AppliedRejected)
     );
+}
+
+// obligation: C01-1
+#[test]
+fn the_envelope_carries_the_request_id_of_the_boundary_whatever_it_is() {
+    // the request ID is the boundary's: serialization must echo whichever ID it is handed, in lowercase hex
+    for text in [
+        "00000000000000000000000000000001",
+        "ffffffffffffffffffffffffffffffff",
+        "a1b2c3d4e5f60718293a4b5c6d7e8f90",
+        "0123456789abcdef0123456789abcdef",
+    ] {
+        let id: Id = text.parse().expect("an ID");
+        let want = format!(
+            "{{\"code\":\"stale\",\"retryable\":true,\"detail\":\"read_behind\",\"request_id\":\"{text}\"}}"
+        );
+        assert_eq!(
+            FaultEnvelope::new(Fault::from(Cause::ReadBehind), id).to_json(),
+            want
+        );
+    }
+}
+
+// obligation: O109-3
+#[test]
+fn a_durably_rejected_operation_is_never_retryable_whatever_its_cause() {
+    // Outcome::AppliedRejected can only be made by `applied_rejected`, which classifies at that stage: for every cause
+    // (transient ones included) the fault is final and its envelope says `"retryable":false`.
+    for cause in every_cause() {
+        match Outcome::<u8>::applied_rejected(cause) {
+            Outcome::AppliedRejected(rejection) => {
+                assert!(!rejection.retryable(), "{cause:?}");
+                assert_eq!(rejection.fault().code(), Fault::from(cause).code());
+                assert!(
+                    FaultEnvelope::new(*rejection.fault(), request_id())
+                        .to_json()
+                        .contains("\"retryable\":false"),
+                    "{cause:?}"
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+    }
 }

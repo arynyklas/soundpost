@@ -83,6 +83,7 @@ Rulings of 2026-11-29 on spec ambiguities and conflicts found while itemizing th
 - R-9: the scan slot pool is MaxConcurrent (16, D106) times the per-query project bound documented in `docs/queries`; Task 1.7 derives it; the plan's earlier fixed 2,048 is replaced by this formula.
 - R-10: the replay-v1 retryable 503 for `corrupt` and `cancelled` versus the fault classification stays a Phase 3 ruling, unchanged (`P-replay-8`).
 - R-11: whether D4's retry-table bound and D32's cut cadence apply to the Rust control WAL is undecided until the Phase 2 plan decides it; this ruling retires neither, and `O4-1` and `O32-1` stay inventory rows of P2.
+- R-12: the SDKs are unchanged consumers that hash the exact bytes they send, so the server's batch hash is computed over the canonical rendering of the received JSON document as parsed, BEFORE any semantic normalization (defaults such as `complete: false`, field reordering by type, unit conversion, dropping unknown extensions); normalization runs after hashing and never changes the hash. `sp_model::hash_canonical` takes the received document, and no function hashes a normalized batch. Refines R-4 (which fixes the byte rule); `D6-6` and the Phase 3 row `P-ingest-10` state it.
 
 ## Source aliases
 
