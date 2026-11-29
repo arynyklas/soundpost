@@ -326,3 +326,47 @@ fn segment_dir_exists(rig: &Rig, slot_dir: &str, generation: u64) -> bool {
     rig.disk
         .with(|d| !d.list(&dir).unwrap_or_default().is_empty())
 }
+
+/// The report of the cut of 10 new commands after `prior` earlier cuts, each of which sealed segments of a day of its
+/// own (so every one adds distinct segment files to the sealed history).
+fn cut_after_generations(prior: u64) -> sp_storage::cut::CutReport {
+    let rig = Rig::new(300 + prior);
+    let t = Tenant::new();
+    let s = slot(24);
+    let engine = rig.open(&[24], limits(), 1);
+    let day = 86_400_000_000_000i64;
+    let mut no = 0u64;
+    for g in 0..=prior {
+        for _ in 0..10 {
+            let b = one(&t, s, no, (no % 8) as usize, day * (g as i64 + 1) + no as i64, no);
+            applied(engine.append(&ctx(), &t.scope(), &b));
+            no += 1;
+        }
+        if g < prior {
+            engine.cut_now(&ctx(), s).expect("a cut").expect("sealed");
+        }
+    }
+    let report = engine.cut_now(&ctx(), s).expect("a cut").expect("sealed");
+    engine.close().expect("close");
+    report
+}
+
+// obligation: O110-7
+#[test]
+fn the_bytes_of_a_cut_of_ten_new_commands_do_not_grow_with_the_sealed_history_behind_it() {
+    let few = cut_after_generations(8);
+    let many = cut_after_generations(160);
+    eprintln!(
+        "bytes of a cut of 10 commands: after 8 sealed generations {}, after 160 {}",
+        few.bytes_written, many.bytes_written
+    );
+    assert_eq!(few.frames_read, 10);
+    assert_eq!(many.frames_read, 10);
+    let (lo, hi) = (few.bytes_written as f64, many.bytes_written as f64);
+    assert!(
+        hi / lo < 1.25,
+        "the bytes of a cut grew with the sealed history: {} versus {}",
+        few.bytes_written,
+        many.bytes_written
+    );
+}
