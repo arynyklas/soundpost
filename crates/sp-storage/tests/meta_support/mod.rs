@@ -30,7 +30,16 @@ enum Op {
     Remove,
 }
 
+/// The calls that change nothing on the medium and can still fail.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReadSide {
+    Open = 1,
+    Len = 2,
+    Read = 3,
+}
+
 struct CtlState {
+    read_fail: AtomicUsize,
     counter: AtomicUsize,
     limit: AtomicUsize,
     fail: AtomicUsize,
@@ -49,6 +58,7 @@ pub struct Ctl(Arc<CtlState>);
 impl Default for Ctl {
     fn default() -> Ctl {
         Ctl(Arc::new(CtlState {
+            read_fail: AtomicUsize::new(0),
             counter: AtomicUsize::new(0),
             limit: AtomicUsize::new(usize::MAX),
             fail: AtomicUsize::new(usize::MAX),
@@ -84,6 +94,23 @@ impl Ctl {
     pub fn die(&self) {
         self.0.limit.store(0, Ordering::SeqCst);
         self.0.counter.store(0, Ordering::SeqCst);
+    }
+
+    /// The next call of `side` (an open, a length query or a read) fails with `ReadFailed`, without effect.
+    pub fn fail_next(&self, side: ReadSide) {
+        self.0.read_fail.store(side as usize, Ordering::SeqCst);
+    }
+
+    fn read_side(&self, side: ReadSide) -> DiskResult<()> {
+        if self
+            .0
+            .read_fail
+            .compare_exchange(side as usize, 0, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            return Err(DiskError::ReadFailed);
+        }
+        Ok(())
     }
 
     pub fn count(&self) -> usize {
@@ -165,10 +192,12 @@ impl<D: Disk> Disk for Gate<D> {
         Ok(self.register(file, path))
     }
     fn open(&mut self, path: &Path) -> DiskResult<Self::File> {
+        self.ctl.read_side(ReadSide::Open)?;
         let file = self.inner.open(path)?;
         Ok(self.register(file, path))
     }
     fn len(&self, file: Self::File) -> DiskResult<u64> {
+        self.ctl.read_side(ReadSide::Len)?;
         self.inner.len(file.inner)
     }
     fn set_len(&mut self, file: Self::File, len: u64) -> DiskResult<()> {
@@ -177,6 +206,7 @@ impl<D: Disk> Disk for Gate<D> {
         self.inner.set_len(file.inner, len)
     }
     fn read_exact_at(&mut self, file: Self::File, offset: u64, buf: &mut [u8]) -> DiskResult<()> {
+        self.ctl.read_side(ReadSide::Read)?;
         self.inner.read_exact_at(file.inner, offset, buf)
     }
     fn write_all_at(&mut self, file: Self::File, offset: u64, data: &[u8]) -> DiskResult<()> {
@@ -778,4 +808,73 @@ pub fn words(text: &str) -> Vec<&str> {
     text.split(|c: char| !(c.is_alphanumeric() || c == '_'))
         .filter(|w| !w.is_empty())
         .collect()
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Damage to the image of a database file (redb 5.0.0, file format 3: its `docs/design.md`)
+
+const DB_PAGE: usize = 4096;
+/// The commit slots of the super-header: the offset of each, then (within a slot) the last committed transaction ID
+/// and the slot checksum.
+const SLOT_BASES: [usize; 2] = [64, 192];
+const SLOT_TXID: usize = 104;
+const SLOT_CHECKSUM: usize = 112;
+
+/// The whole file at `path`.
+pub fn read_file<D: Disk>(disk: &mut D, path: &Path) -> Vec<u8> {
+    let file = disk.open(path).expect("open the file");
+    let len = disk.len(file).expect("len");
+    let mut data = vec![0u8; usize::try_from(len).expect("a file that fits")];
+    disk.read_exact_at(file, 0, &mut data).expect("read");
+    data
+}
+
+/// Replaces the content of the file at `path` and syncs it: the damage is on the medium.
+pub fn write_file<D: Disk>(disk: &mut D, path: &Path, data: &[u8]) {
+    let file = disk.open(path).expect("open the file");
+    disk.write_all_at(file, 0, data).expect("write");
+    disk.sync_data(file).expect("sync");
+}
+
+/// Flips one bit of the checksum of the primary commit slot (the one with the newest transaction ID): the latest
+/// commit's selected slot no longer verifies, the other slot is untouched.
+pub fn flip_primary_slot_checksum(image: &mut [u8]) {
+    let txid = |base: usize| {
+        let mut raw = [0u8; 8];
+        raw.copy_from_slice(&image[base + SLOT_TXID..base + SLOT_TXID + 8]);
+        u64::from_le_bytes(raw)
+    };
+    let primary = if txid(SLOT_BASES[1]) > txid(SLOT_BASES[0]) {
+        SLOT_BASES[1]
+    } else {
+        SLOT_BASES[0]
+    };
+    image[primary + SLOT_CHECKSUM] ^= 0x01;
+}
+
+/// Damages every page that the latest image has and the previous image did not (the pages of the latest commit: its
+/// root path among them), one bit inside the page's content each. Returns how many pages.
+pub fn damage_pages_only_in_the_latest(latest: &mut [u8], previous: &[u8]) -> usize {
+    let mut damaged = 0;
+    for page in 1..latest.len() / DB_PAGE {
+        let range = page * DB_PAGE..(page + 1) * DB_PAGE;
+        let new = &latest[range.clone()];
+        let old = previous.get(range.clone());
+        let fresh = new.iter().any(|b| *b != 0) && old != Some(new);
+        if !fresh {
+            continue;
+        }
+        // The first non-zero byte after the page header.
+        if let Some(at) = new
+            .iter()
+            .enumerate()
+            .skip(16)
+            .find(|(_, b)| **b != 0)
+            .map(|(i, _)| i)
+        {
+            latest[page * DB_PAGE + at] ^= 0x10;
+            damaged += 1;
+        }
+    }
+    damaged
 }

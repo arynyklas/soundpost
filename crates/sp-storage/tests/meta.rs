@@ -8,13 +8,14 @@ use std::fs;
 use std::path::Path;
 
 use meta_support::{
-    CHILD, Ctl, Gate, Hook, Store, commit_writes, crash_at, domain_on, domain_with, drive,
-    find_in_file, matches, parameters, plan, public_signatures, receipt, receipt_key, sim_disk,
-    sim_disk_torn, states, universe, who, words,
+    CHILD, Ctl, Gate, Hook, ReadSide, Store, commit_writes, crash_at,
+    damage_pages_only_in_the_latest, domain_on, domain_with, drive, find_in_file,
+    flip_primary_slot_checksum, matches, parameters, plan, public_signatures, read_file, receipt,
+    receipt_key, sim_disk, sim_disk_torn, states, universe, who, words, write_file,
 };
-use sp_durablefs::{DomainDisk, Member};
+use sp_durablefs::{DomainDisk, LatchPolicy, Member};
 use sp_model::{Cause, Cursor, Fault, Id};
-use sp_sim::{CrashPolicy, Disk, Rng, Seed, SimDisk, Suite, World, sim};
+use sp_sim::{CrashPolicy, Disk, DiskError, Rng, Seed, SimDisk, Suite, World, sim};
 use sp_storage::meta::{
     Applied, Deny, DenyKey, META_POINTS, MetaError, MetaStore, Receipt, ReceiptKey, SIGNALS,
     Signal, Tombstone, TombstoneKey,
@@ -451,8 +452,6 @@ fn a_barrier_failure_latches_and_exposes_nothing() {
 fn a_damaged_or_empty_database_file_is_a_typed_error_never_a_panic() {
     let seed = 21u64;
     let plan = plan(seed, 3, 60);
-    let states = states(&plan);
-    let universe = universe(&plan);
     let ids = who(&mut Seed(seed).fork("plan").rng());
     let path = Path::new("w/meta/meta.redb");
 
@@ -495,8 +494,8 @@ fn a_damaged_or_empty_database_file_is_a_typed_error_never_a_panic() {
         opened.map(|_| ())
     );
 
-    // Damage inside the live tree: `redb` either refuses (typed) or falls back to the previous commit slot, as it does
-    // for a torn commit; the store never panics and never shows a state that no commit made.
+    // Damage inside the live tree: every commit is two-phase, so `redb` refuses (typed) and never falls back to the
+    // previous commit slot.
     let mut sim = built();
     let at = find_in_file(&mut sim, path, ids.project.as_bytes());
     assert!(!at.is_empty(), "the project ID is not in the file");
@@ -504,16 +503,12 @@ fn a_damaged_or_empty_database_file_is_a_typed_error_never_a_panic() {
         sim.flip_bit(path, *offset, 5).expect("flip");
     }
     let (dom, _ctl) = domain_on(sim);
-    match Store::open(dom.disk(), CHILD) {
-        Err(MetaError::Corrupt(_)) | Err(MetaError::Engine(_)) => {}
-        Err(e) => panic!("damage in the live tree: {e}"),
-        Ok(store) => {
-            let snap = store.snapshot().expect("snapshot");
-            let candidates: Vec<usize> = (0..states.len()).collect();
-            meta_support::matches_one_of(&snap, &states, &candidates, &universe)
-                .expect("a store that opens after damage holds a state some commit made");
-        }
-    }
+    let opened = Store::open(dom.disk(), CHILD);
+    assert!(
+        matches!(opened, Err(MetaError::Corrupt(_))),
+        "damage in the live tree: {:?}",
+        opened.map(|_| ())
+    );
 }
 
 // obligation: I-meta-8
@@ -665,4 +660,154 @@ fn every_entry_round_trips_through_its_encoding_at_the_extremes() {
             .expect("get"),
         None
     );
+}
+
+// obligation: I-meta-9
+#[test]
+fn damage_to_the_latest_synced_commit_is_refused_never_served_as_the_previous_one() {
+    let path = Path::new("w/meta/meta.redb");
+    for mode in ["none", "slot", "tree"] {
+        for sector in [512usize, 4096] {
+            let plan = plan(31, 3, 40);
+            let states = states(&plan);
+            let universe = universe(&plan);
+            let (dom, ctl) = domain_on(sim_disk(sector, 31));
+            let mut probe = dom.disk();
+            let mut store = Store::open(dom.disk(), CHILD).expect("open");
+            commit_writes(&mut store, &plan[0]).expect("commit A");
+            let previous = read_file(&mut probe, path);
+            commit_writes(&mut store, &plan[1]).expect("commit B returned");
+            // The process dies without a graceful close: there is a previous valid slot and no shutdown rewrite.
+            ctl.die();
+            drop(store);
+            drop(probe);
+            let gate = dom
+                .into_disk()
+                .unwrap_or_else(|_| panic!("a handle outlived the store"));
+            let mut sim = gate.into_inner();
+            sim.crash(CrashPolicy::Lose);
+            let mut image = read_file(&mut sim, path);
+            match mode {
+                "slot" => flip_primary_slot_checksum(&mut image),
+                "tree" => assert!(
+                    damage_pages_only_in_the_latest(&mut image, &previous) > 0,
+                    "commit B wrote no page of its own"
+                ),
+                _ => {}
+            }
+            write_file(&mut sim, path, &image);
+            let (dom, _ctl) = domain_on(sim);
+            let opened = Store::open(dom.disk(), CHILD);
+            if mode == "none" {
+                let store = opened.unwrap_or_else(|e| panic!("sector {sector}: undamaged: {e}"));
+                matches(&store.snapshot().expect("snapshot"), &states[2], &universe)
+                    .expect("the undamaged store holds commit B");
+            } else {
+                assert!(
+                    matches!(opened, Err(MetaError::Corrupt(_))),
+                    "sector {sector}, damage to the {mode} of the latest commit: {:?}",
+                    opened.map(|_| ())
+                );
+            }
+        }
+    }
+}
+
+// obligation: I-meta-10
+#[test]
+fn a_commit_is_published_in_two_phases_with_a_sync_between_the_writes() {
+    let plan = plan(32, 2, 20);
+    let (dom, ctl) = domain_on(sim_disk(4096, 32));
+    let mut store = Store::open(dom.disk(), CHILD).expect("open");
+    commit_writes(&mut store, &plan[0]).expect("first commit");
+    ctl.begin(usize::MAX);
+    commit_writes(&mut store, &plan[1]).expect("second commit");
+    let log = ctl.log();
+    let syncs: Vec<usize> = log
+        .iter()
+        .enumerate()
+        .filter(|(_, line)| *line == "sync_data w/meta/meta.redb")
+        .map(|(i, _)| i)
+        .collect();
+    // Two syncs publish the commit (a commit that grows the file has one more, measured in `meta_bounds.rs`).
+    assert!((2..=3).contains(&syncs.len()), "syncs per commit: {log:#?}");
+    let (first, last) = (syncs[syncs.len() - 2], syncs[syncs.len() - 1]);
+    // The pages and the inactive slot are synced first; only then is the selector written, and synced.
+    assert!(
+        log[first + 1..last]
+            .iter()
+            .any(|line| line.starts_with("write w/meta/meta.redb @0+")),
+        "no header write between the two publishing syncs: {log:#?}"
+    );
+    assert!(
+        log[..first]
+            .iter()
+            .any(|line| line.starts_with("write w/meta/meta.redb @0+")),
+        "the inactive slot was not written before the first publishing sync: {log:#?}"
+    );
+    assert!(
+        log[last + 1..]
+            .iter()
+            .all(|line| !line.starts_with("write w/meta/meta.redb")),
+        "something was written after the selector was synced: {log:#?}"
+    );
+}
+
+// obligation: I-meta-11
+#[test]
+fn a_failed_non_sync_call_through_a_latching_handle_latches_the_domain_before_it_returns() {
+    let probe = Path::new("w/probe");
+    // By default only a failed sync latches (the WAL and the generation root decide for the rest themselves).
+    let (dom, ctl) = domain_on(sim_disk(4096, 33));
+    let mut handle = dom.disk();
+    let file = handle.create(probe).expect("create");
+    ctl.begin_failing(0);
+    assert!(handle.write_all_at(file, 0, b"x").is_err());
+    assert!(!dom.is_latched(), "a failed write latched by default");
+
+    // A handle that asks for it: the latch is set under the same acquisition of the domain's mutex as the failing call,
+    // so it is there the moment the error is returned (nothing of another member can run in between).
+    let (dom, ctl) = domain_on(sim_disk(4096, 33));
+    let mut handle = dom.disk();
+    handle.set_latch_policy(LatchPolicy::AnyError);
+    let file = handle.create(probe).expect("create");
+    ctl.begin_failing(0);
+    assert!(handle.write_all_at(file, 0, b"x").is_err());
+    assert!(dom.is_latched(), "a failed write did not latch the domain");
+    assert!(
+        ctl.log().iter().any(|line| line.contains("UNCERTAIN")),
+        "the marker was not written in the same step: {:#?}",
+        ctl.log()
+    );
+
+    // `AnyErrorExceptNotFound`: a missing file is an answer, not a failure.
+    let (dom, _ctl) = domain_on(sim_disk(4096, 33));
+    let mut handle = dom.disk();
+    handle.set_latch_policy(LatchPolicy::AnyErrorExceptNotFound);
+    assert_eq!(
+        handle.open(Path::new("w/missing")).err(),
+        Some(DiskError::NotFound)
+    );
+    assert!(!dom.is_latched(), "a missing file latched the domain");
+}
+
+// obligation: I-meta-11
+#[test]
+fn a_failed_open_length_or_read_of_the_database_latches_the_domain() {
+    for side in [ReadSide::Open, ReadSide::Len, ReadSide::Read] {
+        let (dom, ctl) = domain_on(sim_disk(4096, 34));
+        drop(Store::open(dom.disk(), CHILD).expect("create"));
+        assert!(!dom.is_latched());
+        ctl.fail_next(side);
+        let opened = Store::open(dom.disk(), CHILD);
+        assert!(
+            matches!(opened, Err(MetaError::Disk(DiskError::ReadFailed))),
+            "{side:?}: {:?}",
+            opened.map(|_| ())
+        );
+        assert!(
+            dom.is_latched(),
+            "a failed {side:?} did not latch the domain"
+        );
+    }
 }

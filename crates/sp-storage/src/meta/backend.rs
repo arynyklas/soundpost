@@ -5,11 +5,13 @@
 //! [`sp_durablefs::Member`] handle, whose gate checks the shared latch and the owner epoch and performs the operation
 //! under the domain's single mutex (rulings R-14 and R-16). The adapter adds two rules of its own:
 //!
-//! * **A failure latches the domain before it is returned.** An error of any call (a failed write or sync, a short
-//!   write, a failed read) is an unknown persistence outcome for the metadata file: the adapter latches itself, latches
-//!   the whole domain through [`Member::latch_domain`] (which writes the `UNCERTAIN` marker, best effort) and only
-//!   then returns the error to `redb`, which marks the database failed (`PreviousIo`). A failure that the gate itself
-//!   reported (the domain was latched by another member, or acknowledged since) latches the adapter only.
+//! * **A failure latches the domain before it is returned, in the same step.** An error of any call (a failed write,
+//!   resize, sync or read, a short write) is an unknown persistence outcome for the metadata file. The handle is
+//!   opened with [`sp_durablefs::LatchPolicy::AnyError`], so the domain's gate latches the whole domain (and writes the
+//!   `UNCERTAIN` marker, best effort) **under the same acquisition of the domain's mutex as the failing call**: no
+//!   other member can run between the failure and its latch. The adapter latches itself too and only then returns the
+//!   error to `redb`, which marks the database failed (`PreviousIo`). A failure that the gate itself reported (the
+//!   domain was latched by another member, or acknowledged since) latches the adapter only.
 //! * **After a latch nothing reaches the disk.** Every later call, including the writes and syncs `redb` makes while
 //!   it is dropped (it records a clean shutdown and its allocator state when it closes), is refused here, without
 //!   touching the disk. `close` itself only releases the file handle; it changes nothing on the medium.
@@ -25,7 +27,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use redb::{BackendError, StorageBackend};
-use sp_durablefs::{Member, MemberGate};
+use sp_durablefs::{LatchPolicy, Member, MemberGate};
 use sp_sim::{Disk, DiskError, DiskResult};
 
 struct State<M: Member> {
@@ -44,7 +46,8 @@ pub(crate) struct Shared<M: Member> {
 }
 
 impl<M: Member> Shared<M> {
-    pub(crate) fn new(disk: M, file: M::File) -> Arc<Shared<M>> {
+    pub(crate) fn new(mut disk: M, file: M::File) -> Arc<Shared<M>> {
+        disk.set_latch_policy(LatchPolicy::AnyError);
         Arc::new(Shared {
             state: Mutex::new(State {
                 disk: Some(disk),
@@ -121,7 +124,10 @@ impl<M: Member> Shared<M> {
                 if cause.is_none() {
                     *cause = Some(e.clone());
                 }
-                if !matches!(e, DiskError::Latched) {
+                // The handle's `AnyError` policy latched the domain inside the failing call's own critical
+                // section. This is only for an error the gate never saw (a refused path): not a gap a member can use,
+                // because nothing of this store ran between.
+                if !matches!(e, DiskError::Latched) && disk.gate() == MemberGate::Ready {
                     disk.latch_domain(&format!(
                         "a metadata store {op} failed ({e}); acknowledge after a reboot\n"
                     ));

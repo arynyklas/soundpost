@@ -232,13 +232,25 @@ the directory, its parent and every ancestor up to the root of the disk are sync
 before the store is used. A crash anywhere leaves no `meta.redb` (the next open creates it again) or a complete one. An
 existing but empty `meta.redb` is refused as corrupt, not initialised in place.
 
-**A commit is durable when it returns.** A commit runs in one `redb` write transaction with immediate durability
-("1-phase commit with checksums", `redb`'s `docs/design.md`): the dirty pages and the commit slot are written and one
-`sync_data` is issued before the call returns; there is no deferred sync. The commit slot is switched by one byte (the
-primary bit of the "god byte") of the 512-byte super-header at the start of the file, and every page carries the
-checksum of its children. After a crash the primary slot is accepted only if its transaction ID is the newer and every
-checksum under it verifies; otherwise `redb` falls back to the other slot. A fresh open therefore sees all of the old
-state or all of the new state of the last commit, and the commits that returned.
+**A commit is durable when it returns, and published in two phases.** A commit runs in one `redb` write transaction with
+immediate durability and `redb`'s two-phase publication (`WriteTransaction::set_two_phase_commit(true)`, set on every
+write transaction of the store, the schema bootstrap included; the commit `redb` makes when it shuts down is two-phase
+too): the dirty pages and the inactive commit slot are written and the file is synced, and only then the
+selector (the primary bit of the "god byte" of the 512-byte super-header at the start of the file, together with the
+two-phase flag) is written and the file synced again; there is no deferred sync, so a commit costs two `sync_data` calls.
+Every page carries the checksum of its children.
+
+**Fail closed.** The one-phase protocol (`redb`'s default for this mode) writes the slot and flips the selector with one
+flush, so after a crash it cannot tell an incomplete attempt from damage: when the selected slot or tree fails its
+checksum it falls back to the other slot, silently serving the previous commit. With the two-phase flag intact in the
+selected slot, `redb` instead refuses (`Corrupted`: "Primary is corrupted despite 2-phase commit") when the selected
+commit slot's checksum or any page of the selected tree fails; the store reports it as `MetaError::Corrupt` and serves
+nothing. A crash before the selector is written leaves the previous commit selected and valid, and a crash after it
+leaves the new one valid (the first sync made its pages durable), so a fresh open sees all of the old state or all of the
+new state of the last commit, and the commits that returned. This is not authentication of the selector: damage that
+flips the selector and the two-phase flag consistently to point at a valid older slot is outside the fault model (a
+torn 512-byte sector is covered by the assumption below); it would need independent durable evidence, such as the
+applied cursor against the WAL, which Task 1.6 holds.
 
 **Assumption (the same kind as the frontier's).** The slot switch is a write inside the first 512-byte sector of the
 file, and it relies on such a write being atomic (a device with 4 KiB sectors writes it as a whole block). The
@@ -247,11 +259,11 @@ sync-error and creation sweeps enable the tear in a third of their seeds, and ev
 and the slot fallback of `redb` absorb a torn sector in those runs): evidence about `redb`'s protocol on the simulator's
 model, not a proof about a device. The assumption, and the checksums' limit (XXH3 is not collision resistant: it guards
 against media faults and torn writes, not against an attacker who can write the file), are qualified by the Phase 8
-power-cut drill, not proven here. If the file is damaged inside the live tree, `redb` either refuses with an error
-(reported as `MetaError::Corrupt`) or falls back to the previous commit slot exactly as it does for a torn commit; a
-rollback of the metadata by whole commits is repaired by replaying the committed unapplied WAL entries (design §7.1:
-apply may reconstruct from the committed WAL), which is why the applied cursor, not the metadata file, decides where
-replay starts (Task 1.6 makes that a test).
+power-cut drill, not proven here. A damaged file never silently becomes an older one: see "Fail closed" above. A
+rollback of the metadata by whole commits could still follow a damaged file that is replaced by an older copy of itself
+(which nothing here can tell); it is repaired by replaying the committed unapplied WAL entries (design §7.1: apply may
+reconstruct from the committed WAL), which is why the applied cursor, not the metadata file, decides where replay
+starts (Task 1.6 makes that a test).
 
 **Open.** `redb` verifies the checksum tree on every open (`set_check_integrity_on_open`): a damaged file is a typed
 error, not a panic, and the allocator state is rebuilt after an unclean shutdown (a full walk of the tree: the cost of a
@@ -261,20 +273,27 @@ directory and every ancestor up to the root of the disk, before anything is serv
 can leave its newest commit only in the page cache. One extra sync per start, none per commit.
 
 **A failure latches.** Every call that `redb` makes on its storage backend goes through the domain's disk mutex
-(`DomainDisk`: the latch and the owner epoch are checked and the operation performed in one step). An error of any
-call (a failed write, resize or sync, a failed read) latches the whole domain before it is returned: the adapter latches
-itself, `Member::latch_domain` latches the domain and writes the `UNCERTAIN` marker (best effort), and `redb` marks its
-database failed. The commit that was running reports an ambiguous, latched fault (never retryable); it is not retried to
-certify the old write. From then on every call of the store and of every other member refuses, and the adapter refuses
-every disk operation `redb` still attempts, including the writes and syncs of its shutdown, so a dropped or closed
-store writes nothing. The way on is `Domain::acknowledge_uncertain` after a host reboot and a new open (the epoch
-changes, so the old store refuses for good). A commit or a read reports its result only after it has read the shared
-latch and the owner epoch once more under the domain's mutex.
+(`DomainDisk`: the latch and the owner epoch are checked and the operation performed in one step). The store's handle
+has the latch policy `LatchPolicy::AnyError` (`AnyErrorExceptNotFound` for the one probe for a missing database and the
+removal of a stale temporary file): an error of any call (a failed write, resize, sync, read, length query, open or
+creation step) latches the whole domain **inside the critical section of the failing call, under the same acquisition
+of the domain's mutex**, and writes the `UNCERTAIN` marker (best effort) before the error is returned, so no other
+member can run between a failure and its latch; the adapter latches itself and `redb` marks its database failed. The
+commit that was running reports an ambiguous, latched fault (never retryable); it is not retried to certify the old
+write. From then on every call of the store and of every other member refuses, and the adapter refuses every disk
+operation `redb` still attempts, including the writes and syncs of its shutdown, so a dropped or closed store writes
+nothing. The way on is `Domain::acknowledge_uncertain` after a host reboot and a new open (the epoch changes, so the old
+store refuses for good). A commit or a read reports its result only after it has read the shared latch and the owner
+epoch once more under the domain's mutex. (A confinement refusal of `lock_owner`, a bad path, is an answer and does not
+latch.)
 
 **One thread.** `redb`'s `StorageBackend` is `Send + Sync`, and the disk sits behind the adapter's mutex (taken before
 the domain's, never the other way round). In production each write domain has one ordered logical metadata worker on a
-bounded shared metadata pool that owns the database and executes the commits; in simulation the executor runs them
-inline on the simulated disk, so no cross-thread wait exists. Only the inline form is implemented in this task.
+bounded shared metadata pool that owns the database and executes the commits, and the domain owner allows one metadata
+database per write domain; in simulation the executor runs them inline on the simulated disk, so no cross-thread wait
+exists. Only the inline form is implemented in this task: the worker, the pool and the per-domain singleton are built
+with the Task 1.6 driver (controller ruling; row `I-meta-12`). Until then `&mut self` serialises the calls of one store
+and nothing stops two children of a domain from each creating a database.
 
 ### The four tables
 
@@ -313,9 +332,10 @@ A commit writes one root-to-leaf path of each table it writes (copy-on-write: `t
 (the system tree's path, the freed-page record, the allocator bookkeeping and the commit slot, 4 to 5 pages): decision
 D83. Nothing else grows with the history. Measured through the simulator with 1,000 and with 100,000 prior receipts
 (random slots and 128-bit batch IDs, one pinned reader that keeps every superseded page alive), a commit of one receipt
-and the applied cursor hands the backend about 33,300 and 37,800 bytes on average (8.1 and 9.2 pages; the receipts tree is
-3 and 4 pages high), a ratio of 1.14; `crates/sp-storage/tests/meta_bounds.rs` asserts a ratio below 1.25 and the bound
-above for each size. The whole append to ACK path is measured in Task 1.6.
+and the applied cursor hands the backend about 33,600 and 38,200 bytes on average (8.2 and 9.3 pages; the receipts tree is
+3 and 4 pages high) and syncs the database file twice (a commit that grows the file sometimes a third time), a ratio of
+1.14; `crates/sp-storage/tests/meta_bounds.rs` asserts a ratio below 1.25 and the bound above for each size. The whole
+append to ACK path is measured in Task 1.6.
 
 ## Not yet specified
 

@@ -12,7 +12,10 @@
 //!   reused), synced, renamed over `meta.redb` and the directory chain synced, all before first use; a crash anywhere
 //!   leaves no database or a complete one.
 //! * **Durable on return.** [`MetaStore::commit`] runs the closure in one `redb` write transaction with immediate
-//!   durability: the pages, then the commit slot, are synced before it returns. There is no deferred sync.
+//!   durability and `redb`'s **two-phase** publication, for every write transaction including the schema bootstrap:
+//!   the pages and the inactive commit slot are synced, then the selector is written and synced, before it returns.
+//!   There is no deferred sync. Because every commit is two-phase, a selected slot or tree that fails its checksum is
+//!   `Corrupted` on the next open: it is never replaced by the older slot (a one-phase commit would fall back to it).
 //! * **A failure latches.** Every call of the `redb` backend goes through the domain's mutex
 //!   ([`super::backend`]); an I/O or sync error latches the whole domain (ruling R-14) before it is returned, the
 //!   transaction reports an ambiguous, latched [`Fault`] and nothing is retried to certify the old write; after the
@@ -35,7 +38,9 @@ use redb::{
     Builder, Database, Durability, ReadTransaction, ReadableDatabase, ReadableTable,
     ReadableTableMetadata, Table, TableHandle, WriteTransaction,
 };
-use sp_durablefs::{ChildNameError, CrashPoints, Member, MemberGate, NoCrash, Owner, child_dir};
+use sp_durablefs::{
+    ChildNameError, CrashPoints, LatchPolicy, Member, MemberGate, NoCrash, Owner, child_dir,
+};
 use sp_model::{Cause, Fault, Id, Stage};
 use sp_sim::DiskError;
 
@@ -117,7 +122,6 @@ fn classify(latched: bool, e: &redb::Error) -> Cause {
 fn fault(latch: &AtomicBool, stage: Stage, e: impl Into<redb::Error>) -> Fault {
     Fault::at(stage, classify(latch.load(Ordering::SeqCst), &e.into()))
 }
-
 /// A refusal at the gate of the domain, at `stage`.
 fn gate_fault(gate: MemberGate, stage: Stage) -> Result<(), Fault> {
     match gate {
@@ -141,10 +145,11 @@ where
     }
 }
 
-/// A failed disk operation outside the backend (the creation of the file): the domain is latched, as the backend
-/// latches it, unless the gate itself refused.
+/// A failed disk operation outside the backend (the creation of the file, the probes of an open): the handle's
+/// `AnyError` policy latched the domain inside the failing call; this latches only when the gate never saw the error
+/// (a refused path).
 fn failed<M: Member>(disk: &mut M, op: &str, e: DiskError) -> MetaError {
-    if !matches!(e, DiskError::Latched) {
+    if !matches!(e, DiskError::Latched) && disk.gate() == MemberGate::Ready {
         disk.latch_domain(&format!(
             "a metadata store {op} failed ({e}); acknowledge after a reboot\n"
         ));
@@ -216,13 +221,17 @@ where
             MemberGate::Stale => return Err(MetaError::Revoked),
         }
         let path = dir.join(DB_FILE);
-        let file = match disk.open(&path) {
+        // A missing database is the answer of this one probe; every other failure of a call latches the domain.
+        disk.set_latch_policy(LatchPolicy::AnyErrorExceptNotFound);
+        let probe = disk.open(&path);
+        disk.set_latch_policy(LatchPolicy::AnyError);
+        let file = match probe {
             Ok(file) => file,
             Err(DiskError::NotFound) => {
                 disk = create_database(disk, &dir, &crash)?;
                 disk.open(&path).map_err(|e| failed(&mut disk, "open", e))?
             }
-            Err(e) => return Err(MetaError::Disk(e)),
+            Err(e) => return Err(failed(&mut disk, "open", e)),
         };
         match disk.len(file) {
             Ok(0) => {
@@ -232,7 +241,7 @@ where
             Ok(_) => {}
             Err(e) => {
                 disk.close(file);
-                return Err(MetaError::Disk(e));
+                return Err(failed(&mut disk, "length query", e));
             }
         }
         let shared = Shared::new(disk, file);
@@ -269,8 +278,9 @@ where
             .ok_or_else(|| Fault::at(stage, Cause::Closing))
     }
 
-    /// Runs `f` in one write transaction and commits it, durable on return (immediate durability: the pages and then
-    /// the commit slot are synced before this returns).
+    /// Runs `f` in one write transaction and commits it, durable on return (immediate durability with `redb`'s
+    /// two-phase publication: the pages and the inactive commit slot are synced, then the selector is written and
+    /// synced, before this returns).
     ///
     /// * `f` fails: the transaction is aborted, nothing was written that a reader can see, and `f`'s fault is
     ///   returned.
@@ -292,6 +302,10 @@ where
             .map_err(|e| fault(&latch, Stage::NotCommitted, e))?;
         txn.set_durability(Durability::Immediate)
             .map_err(|_| Fault::at(Stage::NotCommitted, Cause::Untyped))?;
+        // Two-phase publication (`redb`'s `set_two_phase_commit`): the pages and the inactive commit slot are synced
+        // first, then the selector is written and synced. A selector that points at a slot whose checksum or tree
+        // does not verify is `Corrupted` on the next open, never a fall back to the older slot.
+        txn.set_two_phase_commit(true);
         let staged = {
             let mut tx = Tx::new(&txn, &latch);
             f(&mut tx)
@@ -363,7 +377,11 @@ where
     let temp = dir.join(TEMP_FILE);
     // A temporary file that an earlier crash left behind is removed, never reused: its content and its sync state
     // are unknown.
-    match disk.remove(&temp) {
+    // A missing file is the answer here; every other failure of a call latches.
+    disk.set_latch_policy(LatchPolicy::AnyErrorExceptNotFound);
+    let removed = disk.remove(&temp);
+    disk.set_latch_policy(LatchPolicy::AnyError);
+    match removed {
         Ok(()) | Err(DiskError::NotFound) => {}
         Err(e) => return Err(failed(&mut disk, "creation", e)),
     }
@@ -377,7 +395,9 @@ where
         .map_err(|e| open_error(&shared, e))?;
     {
         // Every table exists from the first commit on, so a reader never meets a missing one.
-        let txn = db.begin_write().map_err(|e| open_error(&shared, e))?;
+        let mut txn = db.begin_write().map_err(|e| open_error(&shared, e))?;
+        // Two-phase publication for every write transaction of the store, the schema bootstrap included.
+        txn.set_two_phase_commit(true);
         let mut tx = Tx::new(&txn, &latch);
         tx.create_all()
             .map_err(|e| MetaError::Engine(e.to_string()))?;

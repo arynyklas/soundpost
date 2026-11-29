@@ -44,6 +44,8 @@ struct Measured {
     /// The height of the `receipts` tree at the end.
     height: u32,
     receipts: u64,
+    /// The fewest and the most `sync_data` calls on the database file in one measured commit.
+    syncs: (u64, u64),
 }
 
 /// `prior` receipts are loaded (500 to a commit, random slots and random 128-bit batch IDs, as an ingest path draws
@@ -51,7 +53,7 @@ struct Measured {
 /// while the reader stays pinned (nothing it can reach is reused, the worst case for the file). The bytes each
 /// commit handed to the backend are the disk's `bytes_submitted` difference.
 fn measure(prior: usize, samples: usize) -> Measured {
-    let (dom, _ctl) = domain_on(sim_disk(4096, 5));
+    let (dom, ctl) = domain_on(sim_disk(4096, 5));
     let probe = dom.disk();
     let mut store = Store::open(dom.disk(), CHILD).expect("open");
     let mut rng = Seed(77).fork("bytes").rng();
@@ -75,7 +77,9 @@ fn measure(prior: usize, samples: usize) -> Measured {
     }
     let pinned = store.snapshot().expect("pin a reader");
     let mut bytes = Vec::new();
+    let mut syncs = Vec::new();
     for _ in 0..samples {
+        ctl.begin(usize::MAX);
         let before = probe.bytes_submitted();
         store
             .commit(|tx| {
@@ -87,6 +91,12 @@ fn measure(prior: usize, samples: usize) -> Measured {
             })
             .expect("measured commit");
         bytes.push(probe.bytes_submitted() - before);
+        syncs.push(
+            ctl.log()
+                .iter()
+                .filter(|line| line.starts_with("sync_data w/meta/meta.redb"))
+                .count() as u64,
+        );
     }
     let shapes = store
         .snapshot()
@@ -100,13 +110,18 @@ fn measure(prior: usize, samples: usize) -> Measured {
         min: bytes.iter().copied().min().unwrap_or(0),
         height: shapes[1].tree_height,
         receipts: shapes[1].entries,
+        syncs: (
+            syncs.iter().copied().min().unwrap_or(0),
+            syncs.iter().copied().max().unwrap_or(0),
+        ),
     }
 }
 
 /// The pages besides the two user paths that a commit writes: the system table tree's path to the `receipts` and
-/// `applied` roots, the record of the freed pages, the allocator bookkeeping and the commit slot. A constant: measured
-/// as the bytes of a commit less its two user paths, it is 4.1 to 5.1 pages whether the table holds 1,000 or
-/// 100,000 receipts (largest commit seen: 9.1 pages at height 3, 10.1 at height 4); the bound allows 6.
+/// `applied` roots, the record of the freed pages, the allocator bookkeeping and the two header writes of the
+/// two-phase publication. A constant: measured as the bytes of a commit less its two user paths, it is 4.2 to 5.2 pages
+/// whether the table holds 1,000 or 100,000 receipts (largest commit seen: 9.2 pages at height 3, 10.2 at height 4);
+/// the bound allows 6.
 const SYSTEM_PAGES: u64 = 6;
 
 /// The user paths of the commit: one root-to-leaf path of `receipts` (its tree height), one of `applied` (one page: the
@@ -120,17 +135,22 @@ fn metadata_bytes_per_commit_are_bounded_and_independent_of_history() {
     let large = measure(100_000, 100);
     println!(
         "metadata bytes submitted per receipt commit (one pinned reader): {} prior receipts -> avg {:.0} B (min {}, max {}, \
-         receipts tree height {}); {} prior receipts -> avg {:.0} B (min {}, max {}, receipts tree height {}); ratio {:.3}",
+         receipts tree height {}, syncs of the database file per commit {}..={}); {} prior receipts -> avg {:.0} B (min {}, max {}, \
+         receipts tree height {}, syncs {}..={}); ratio {:.3}",
         small.receipts - 100,
         small.average,
         small.min,
         small.max,
         small.height,
+        small.syncs.0,
+        small.syncs.1,
         large.receipts - 100,
         large.average,
         large.min,
         large.max,
         large.height,
+        large.syncs.0,
+        large.syncs.1,
         large.average / small.average
     );
     assert!(
@@ -539,6 +559,45 @@ mod kill {
         Ok(format!("ok state={expected}"))
     }
 
+    /// Commit A and B of `two_plan`, with a copy of the file after A, and the process blocked at the return of B.
+    pub fn two_plan() -> Vec<Vec<Write>> {
+        plan(900, 2, 40)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn two_commits_run(root: &str) -> Result<(), String> {
+        let disk = LinuxDisk::new(root).map_err(|e| e.to_string())?;
+        let domain = Domain::open(disk, "w").map_err(|e| e.to_string())?;
+        let hook = HookCrash::at_occurrence("meta_committed", 2, std::io::stdout());
+        let mut store =
+            MetaStore::open_with_crash(domain.disk(), CHILD, hook).map_err(|e| e.to_string())?;
+        let plan = two_plan();
+        commit_writes(&mut store, &plan[0]).map_err(|e| e.to_string())?;
+        let base = Path::new(root);
+        std::fs::copy(base.join("w/meta/meta.redb"), base.join("previous.redb"))
+            .map_err(|e| e.to_string())?;
+        commit_writes(&mut store, &plan[1]).map_err(|e| e.to_string())?;
+        Err("the plan ended before the second commit returned".to_owned())
+    }
+
+    /// Opens the store in this process: `ok` when it holds exactly commit B, `corrupt` when it refuses as damaged.
+    #[cfg(target_os = "linux")]
+    pub fn open_after_damage(root: &str) -> Result<&'static str, String> {
+        let plan = two_plan();
+        let disk = LinuxDisk::new(root).map_err(|e| e.to_string())?;
+        let domain = Domain::open(disk, "w").map_err(|e| e.to_string())?;
+        match MetaStore::open(domain.disk(), CHILD) {
+            Err(sp_storage::meta::MetaError::Corrupt(_)) => Ok("corrupt"),
+            Err(e) => Err(format!("refused with something else: {e}")),
+            Ok(store) => {
+                let snap = store.snapshot().map_err(|e| e.to_string())?;
+                let state = states(&plan).pop().ok_or("no state")?;
+                matches(&snap, &state, &universe(&plan))?;
+                Ok("ok")
+            }
+        }
+    }
+
     #[cfg(target_os = "linux")]
     pub fn run_from_env() {
         let Some(scenario) = child_scenario() else {
@@ -553,6 +612,9 @@ mod kill {
                     "{}",
                     blocked_run(root, point, occurrence, variant).expect_err("never returns Ok")
                 );
+            }
+            ["meta-two", root] => {
+                panic!("{}", two_commits_run(root).expect_err("never returns Ok"));
             }
             ["meta-check", root, variant, expected] => {
                 let variant = variant.parse().expect("variant");
@@ -758,4 +820,47 @@ fn the_metadata_tables_hold_only_fixed_width_ids_hashes_and_integers() {
     // And no key or value outgrew its width: the receipts of the plan are all there.
     let universe = universe(&plan);
     matches(&snap, &states(&plan)[plan.len()], &universe).expect("the store holds the model");
+}
+
+// obligation: I-meta-9
+#[test]
+fn on_a_real_file_system_damage_to_the_latest_synced_commit_is_refused() {
+    if !cfg!(target_os = "linux") {
+        eprintln!("skipped: process-kill tests run on Linux (ext4) only");
+        return;
+    }
+    let _serial = serial();
+    let harness = KillHarness::reexec("meta_crash_child_entry").expect("the test binary path");
+    for mode in ["none", "slot", "tree"] {
+        let root = scratch_for(&format!("damage-{mode}"), 0);
+        let root_str = root.to_str().expect("a UTF-8 scratch path");
+        // The child commits A, copies the file, commits B and is killed as B returns: B is synced, the shutdown
+        // never ran, so the file holds a previous valid slot and no rewrite.
+        harness
+            .kill_at(&["meta-two", root_str].join("|"), "meta_committed")
+            .unwrap_or_else(|e| panic!("{mode}: {e}"));
+        let db = root.join("w/meta/meta.redb");
+        let previous = fs::read(root.join("previous.redb")).expect("the copy after A");
+        let mut image = fs::read(&db).expect("the database");
+        match mode {
+            "slot" => meta_support::flip_primary_slot_checksum(&mut image),
+            "tree" => assert!(
+                meta_support::damage_pages_only_in_the_latest(&mut image, &previous) > 0,
+                "commit B wrote no page of its own"
+            ),
+            _ => {}
+        }
+        fs::write(&db, &image).expect("damage the file");
+        #[cfg(target_os = "linux")]
+        {
+            let answer =
+                kill::open_after_damage(root_str).unwrap_or_else(|e| panic!("{mode}: {e}"));
+            assert_eq!(
+                answer,
+                if mode == "none" { "ok" } else { "corrupt" },
+                "{mode}: damage to the latest synced commit"
+            );
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
 }
