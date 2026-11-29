@@ -550,16 +550,21 @@ gap's range, the lag and its age counted from the publication of the oldest comm
 the commits the scope may read that no deny hides, inside the delivery step, so unrelated traffic moves none of it and
 cannot make a row skipped. Past the lag limit (4,096 commits or 30 s) it announces the exact range it skips and resumes
 at the tail; the internal cursor moves only after the announcement was delivered. The rows of a commit already given are
-not given again when the staging expired (the feed remembers the last row it passed). A scan's watermarks are handed
-over through the delivery step at every call. The handles of segment files, of the sealed segments and of the WAL, are
+not given again when the staging expired (the feed remembers the last row it passed). A scan's watermarks are recomputed
+at every call, through the delivery step, from the views the scan pinned (a deny of the same policy epoch that hides the
+row one stood on moves it); a scan that let go of its pin answers from its last result until a deny touching its
+projects is published, then with the retryable `stale`. The handles of segment files, of the sealed segments and of the WAL, are
 held by leases of one read each; at most 16 of each are open per group, counted as open handles (not as entries of a
 cache), a read that finds all of them leased is refused (retryable), and reclamation drains them. The wait for a raw
 group cursor (`read_at_least`) and the per-series `ViewHandle` exist only in test builds (feature `testing`): a
 production read is a scan or a feed. A scan's `ReadFence` (read-your-ACK) is answered in the terms of the scope: a cursor
 is reached when the last commit the scope may read of the requested projects, no deny hiding it, is at or past it, never
 from the commit count of the group, so a fence at another project's commit or beyond the group is not told apart from any
-cursor the scope has not reached (both wait, then `stale`, or serve partially when allowed). A commit that made no row
-(an admission whose samples all collapsed) is not a cursor a fence can wait for. A feed is pull-only: the periodic call
+cursor the scope has not reached (both wait, then `stale`, or serve partially when allowed). Readiness is judged again on
+the snapshot of the delivery step that admits the pins, so a deny or a publication in between cannot admit a scan below
+its fence. A commit that made no row (an admission whose samples all collapsed, a replay) is not a cursor a fence can wait
+for in Phase 1 (controller ruling R-26: `stale` until a later readable commit; Phase 3 satisfies it from the authenticated
+own receipt, row `C05-11`). A feed is pull-only: the periodic call
 that revalidates an unpolled feed within 5 s is the stream owner's duty (controller ruling R-25, row `C05-10`).
 
 ## Not yet specified
