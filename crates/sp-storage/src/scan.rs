@@ -410,6 +410,8 @@ pub struct Scan {
     projects: Vec<Id>,
     signal: Signal,
     watermarks: Vec<Cursor>,
+    /// The deny sets the watermarks were made under.
+    watermark_sets: Vec<Arc<DenySet>>,
     cell: Arc<PinCell>,
     buf: PageBuf,
     state: State,
@@ -460,6 +462,7 @@ pub(crate) fn start(
         projects,
         signal: request.signal,
         watermarks: Vec::new(),
+        watermark_sets: Vec::new(),
         cell: Arc::new(PinCell {
             slot: Mutex::new(None),
             expired: AtomicBool::new(false),
@@ -478,75 +481,102 @@ pub(crate) fn start(
     // read-your-ACK: wait for the cursors the request names. A cursor is reached in the terms of the scope: when the last
     // commit the scope may read (of the projects it asked for, no deny hiding it) is at or past it. The group's own commit
     // count is never the answer, so that a fence at some other project's commit, or beyond the group, is not told apart
-    // from any cursor the scope has not reached, and a scope cannot probe how far a group has got.
+    // from any cursor the scope has not reached, and a scope cannot probe how far a group has got. Readiness is only a
+    // reason to go on: it is judged again, with the watermarks, on the snapshot of the delivery step that admits the pins
+    // themselves, so a deny or a publication in between cannot admit a scan below its fence.
     let granted: BTreeSet<Id> = scan.projects.iter().copied().collect();
-    for min in &request.fence.min {
-        let Some(read) = env.groups.iter().find(|g| g.group == min.group) else {
-            return Err(Fault::from(Cause::Invalid(InvalidReason::Id)));
-        };
-        loop {
-            let view = read.cell.current();
-            let reached = visible_last(&view, scan.binding.org, &granted, &env.deny_sets())
-                .is_some_and(|last| last >= min.index);
-            if reached {
-                break;
-            }
-            read.source.gate()?;
-            if let Err(fault) = ctx.check(&*env.clock) {
-                if request.fence.allow_partial {
-                    break;
-                }
-                return Err(match fault.code() {
-                    sp_model::Code::Cancelled => fault,
-                    _ => Fault::from(Cause::ReadBehind),
-                });
-            }
-            let _ = read.cell.wait_for(view.cut.saturating_add(1), POLL);
-        }
-    }
-    env.hooks.fire(ReadSite::ScanFenceReady { scan: id });
-
-    // the pin: every open group's view, as of now
-    let started = env.clock.now_mono();
-    let count = PinCount::new(&env.pins);
-    let mut groups = Vec::with_capacity(env.groups.len());
-    for (read_ix, read) in env.groups.iter().enumerate() {
-        read.source.gate()?;
-        groups.push(PinnedGroup {
-            read_ix,
-            view: read.cell.current(),
-        });
-    }
     let query = Query {
         org: scan.binding.org,
-        projects: scan.projects.iter().copied().collect(),
+        projects: granted.clone(),
         signal: request.signal,
         time: Some((request.start_ns, request.end_ns)),
         selectors: request.selectors,
     };
-    let mut candidates = Vec::new();
-    select(&groups, 0..groups.len(), &query, None, &mut candidates)?;
-    order(&mut candidates);
-    // the watermarks are the progress of what the scope may read: the last entry of each group that holds a row of a
-    // project the scope may read that no deny hides, never the cursor of a group's other traffic; they are made inside
-    // the delivery step, against the snapshot that validates them, and an accessor judges them again at every call
-    let (org, granted) = (scan.binding.org, &query.projects);
-    scan.watermarks = env.deliver(
-        &scan.binding,
-        &scan.projects,
-        ReadSite::ScanAfterCheck { scan: id },
-        &mut |sets| {
-            Ok(groups
-                .iter()
-                .filter_map(|g| {
-                    visible_last(&g.view, org, granted, sets).map(|last| Cursor {
-                        group: g.view.group,
-                        index: last,
+    let mut late = false;
+    let (groups, candidates, started, count, marks, sets) = loop {
+        for min in &request.fence.min {
+            if late {
+                break;
+            }
+            let Some(read) = env.groups.iter().find(|g| g.group == min.group) else {
+                return Err(Fault::from(Cause::Invalid(InvalidReason::Id)));
+            };
+            loop {
+                let view = read.cell.current();
+                let reached = visible_last(&view, scan.binding.org, &granted, &env.deny_sets())
+                    .is_some_and(|last| last >= min.index);
+                if reached {
+                    break;
+                }
+                read.source.gate()?;
+                if let Err(fault) = ctx.check(&*env.clock) {
+                    if request.fence.allow_partial {
+                        late = true;
+                        break;
+                    }
+                    return Err(match fault.code() {
+                        sp_model::Code::Cancelled => fault,
+                        _ => Fault::from(Cause::ReadBehind),
+                    });
+                }
+                let _ = read.cell.wait_for(view.cut.saturating_add(1), POLL);
+            }
+        }
+        env.hooks.fire(ReadSite::ScanFenceReady { scan: id });
+
+        // the pin: every open group's view, as of now
+        let started = env.clock.now_mono();
+        let count = PinCount::new(&env.pins);
+        let mut groups = Vec::with_capacity(env.groups.len());
+        for (read_ix, read) in env.groups.iter().enumerate() {
+            read.source.gate()?;
+            groups.push(PinnedGroup {
+                read_ix,
+                view: read.cell.current(),
+            });
+        }
+        let mut candidates = Vec::new();
+        select(&groups, 0..groups.len(), &query, None, &mut candidates)?;
+        order(&mut candidates);
+        // the watermarks are the progress of what the scope may read: the last entry of each group that holds a row of a
+        // project the scope may read that no deny hides, never the cursor of a group's other traffic; they and the
+        // fence's readiness are made inside the delivery step, against the snapshot that validates them
+        let org = scan.binding.org;
+        let (marks, sets, ready) = env.deliver(
+            &scan.binding,
+            &scan.projects,
+            ReadSite::ScanAfterCheck { scan: id },
+            &mut |sets| {
+                let last_of = |group: Id| {
+                    groups
+                        .iter()
+                        .find(|g| g.view.group == group)
+                        .and_then(|g| visible_last(&g.view, org, &granted, sets))
+                };
+                let marks: Vec<Cursor> = groups
+                    .iter()
+                    .filter_map(|g| {
+                        last_of(g.view.group).map(|last| Cursor {
+                            group: g.view.group,
+                            index: last,
+                        })
                     })
-                })
-                .collect())
-        },
-    )?;
+                    .collect();
+                let ready = request
+                    .fence
+                    .min
+                    .iter()
+                    .all(|min| last_of(min.group).is_some_and(|last| last >= min.index));
+                Ok((marks, sets.to_vec(), ready))
+            },
+        )?;
+        if ready || late {
+            break (groups, candidates, started, count, marks, sets);
+        }
+        // not ready on the snapshot that admits the pins: the wait above judges it again (and ends with the context)
+    };
+    scan.watermarks = marks;
+    scan.watermark_sets = sets;
     *scan
         .cell
         .slot
@@ -579,10 +609,14 @@ impl Scan {
         &self.binding
     }
 
-    /// The progress of what the scope may read at the moment the scan was admitted: for each group that holds a row of
-    /// a selected project the scope may read that no deny hides, the last entry that holds one. Empty for a scope that
-    /// holds no grant on any selected project. It is handed over through the delivery path at every call: a project
-    /// retired, or a policy epoch overtaken, since the scan began is the fault `forbidden`, and so is a scan that failed.
+    /// The progress of what the scope may read, recomputed at every call against the current published deny sets and the
+    /// scope's policy epoch, through the delivery path: for each group that holds a row of a selected project the scope
+    /// may read that no deny hides, the last entry that holds one. A scan that still holds its pin recomputes it from the
+    /// views it pinned, so a deny of the same policy epoch that hides the row it stood on moves it. A scan that let go of
+    /// its pin keeps no evidence to recompute from: its last answer stands while no deny that touches the projects it
+    /// read was published since, and is the retryable fault `stale` after one. Empty for a scope that holds no grant on
+    /// any selected project; a project retired, or a policy epoch overtaken, since the scan began is the fault
+    /// `forbidden`, and so is a scan that failed.
     pub fn watermarks(&self) -> Result<Vec<Cursor>, Fault> {
         if let State::Failed(fault) = self.state {
             return Err(fault);
@@ -590,11 +624,38 @@ impl Scan {
         if self.projects.is_empty() {
             return Ok(Vec::new());
         }
+        let org = self.binding.org;
+        let granted: BTreeSet<Id> = self.projects.iter().copied().collect();
+        let held = self
+            .cell
+            .slot
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         self.env.deliver(
             &self.binding,
             &self.projects,
             ReadSite::WatermarkAfterCheck { scan: self.id },
-            &mut |_| Ok(self.watermarks.clone()),
+            &mut |sets| match held.as_ref() {
+                Some(pin) => Ok(pin
+                    .groups
+                    .iter()
+                    .filter_map(|g| {
+                        visible_last(&g.view, org, &granted, sets).map(|last| Cursor {
+                            group: g.view.group,
+                            index: last,
+                        })
+                    })
+                    .collect()),
+                None if self
+                    .watermark_sets
+                    .iter()
+                    .zip(sets)
+                    .all(|(then, now)| now.same_for(then, org, &granted)) =>
+                {
+                    Ok(self.watermarks.clone())
+                }
+                None => Err(Fault::from(Cause::ReadBehind)),
+            },
         )
     }
 

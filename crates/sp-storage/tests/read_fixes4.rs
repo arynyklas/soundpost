@@ -85,8 +85,7 @@ fn a_watermark_is_recomputed_against_the_current_deny_snapshot_at_every_call() {
     committed(engine.deny(&ctx(), &admin(&t, 1), &[middle(&t)]));
     let fault = scan
         .watermarks()
-        .err()
-        .expect("a watermark a deny of the scope's rows overtook was handed out");
+        .expect_err("a watermark a deny of the scope's rows overtook was handed out");
     assert_eq!(fault.code(), Code::Stale);
     assert!(fault.retryable());
     engine.close().ok();
@@ -120,7 +119,10 @@ fn a_fence_is_judged_on_the_snapshot_that_admits_the_final_pin() {
         .err()
         .expect("a fence was reported ready for a row the scan will not deliver");
     assert_eq!(fault.code(), Code::Stale);
-    assert!(fired.load(Ordering::SeqCst), "the interleaving did not happen");
+    assert!(
+        fired.load(Ordering::SeqCst),
+        "the interleaving did not happen"
+    );
     engine.set_read_hook(None);
     // allowed to be partial, the scan serves what the scope may read and its watermark is that
     request.fence.allow_partial = true;

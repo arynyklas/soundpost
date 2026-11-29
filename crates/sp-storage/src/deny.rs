@@ -25,7 +25,7 @@
 //! that holds a record the fence denies is rejected, durably, with nothing stored; a batch ordered before the fence is
 //! admitted under the old policy. A fence also advances the newest policy epoch the organization has (row `D4-6`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use sp_auth::{EraseCapability, PolicyEpoch};
@@ -197,6 +197,24 @@ impl DenySet {
     /// The newest policy epoch a fence of `org` carried (`None`: no fence).
     pub fn org_epoch(&self, org: Id) -> Option<u64> {
         self.orgs.get(&org).copied()
+    }
+
+    /// Whether this set and `other` agree on everything that can hide a row of one of `projects` of `org`: the retirement
+    /// of each project and its denied ranges of every signal. The policy epoch of the organization is judged separately.
+    pub(crate) fn same_for(&self, other: &DenySet, org: Id, projects: &BTreeSet<Id>) -> bool {
+        projects.iter().all(|project| {
+            let key = (org, *project);
+            self.projects.get(&key) == other.projects.get(&key)
+                && self.ranges_of(org, *project) == other.ranges_of(org, *project)
+        })
+    }
+
+    /// The denied ranges of `project` of `org`, by signal.
+    fn ranges_of(&self, org: Id, project: Id) -> Vec<(u8, &Vec<RangeDeny>)> {
+        self.ranges
+            .range((org, project, 0)..=(org, project, u8::MAX))
+            .map(|((_, _, signal), ranges)| (*signal, ranges))
+            .collect()
     }
 
     /// Whether a batch holds a record the set denies: an ordered write after the fence is rejected.
