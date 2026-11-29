@@ -632,12 +632,13 @@ fn current_replace_position() -> usize {
     recorder.ops_at("current_replaced")
 }
 
-// obligation: I-fs-5
+// obligation: I-fs-5, I-fs-13
 #[test]
 fn a_publication_whose_outcome_is_uncertain_fails_closed_until_reopen_decides() {
     let at = current_replace_position();
-    // `Lose`: the unsynced rename of CURRENT is undone, generation 1 is live. `Keep`: generation 2.
-    for (policy, live) in [(CrashPolicy::Lose, 1), (CrashPolicy::Keep, 2)] {
+    // The rename of CURRENT is either on the medium or not: the marker's own directory sync can even make it durable,
+    // so after any crash the live generation is 1 or 2. What is not optional is the acknowledgement.
+    for policy in [CrashPolicy::Lose, CrashPolicy::Keep] {
         let counter = Rc::new(Cell::new(0));
         let mut disk = Gate::new(sim_disk(), counter.clone());
         generation_one(&mut disk);
@@ -675,15 +676,26 @@ fn a_publication_whose_outcome_is_uncertain_fails_closed_until_reopen_decides() 
         assert_eq!(root.discard(&mut disk, 3).unwrap_err(), Error::Uncertain);
         assert_eq!(root.background_pass().unwrap_err(), Error::Uncertain);
 
-        // A restart decides what CURRENT says.
+        // A restart decides nothing by itself: the failure left a marker, and the domain is not served until the
+        // operator acknowledges that the host was rebooted (R-15). Acknowledging forces full verification.
         let mut sim = disk.into_inner();
         sim.crash(policy);
         let mut reopened = GenerationRoot::new(DOM, DOM);
+        assert_eq!(
+            reopened.current(&mut sim),
+            Err(Error::NeedsAcknowledgement),
+            "{policy:?}"
+        );
+        reopened
+            .acknowledge_uncertain(&mut sim)
+            .expect("acknowledge");
         let opened = reopened
             .current(&mut sim)
             .expect("reopen")
             .expect("a generation");
-        assert_eq!(opened.generation.generation, live, "{policy:?}");
+        let live = opened.generation.generation;
+        assert!(live == 1 || live == 2, "{policy:?}: generation {live}");
+        assert_eq!(opened.verification, Verification::Full(FullReason::Absent));
         // ... and the domain is usable again.
         let next = live + 1;
         if live == 1 {
@@ -702,31 +714,116 @@ fn a_publication_whose_outcome_is_uncertain_fails_closed_until_reopen_decides() 
     }
 }
 
-// obligation: I-fs-5
+// obligation: I-fs-12, I-fs-13
 #[test]
-fn a_failure_before_the_switch_is_not_uncertain_and_leaves_the_object_usable() {
+fn a_sync_failure_on_any_file_latches_the_whole_domain() {
+    let t = files(&[("t", 3000, 4)]);
     let counter = Rc::new(Cell::new(0));
+    // Where the operations of one commit of generation 2 fall (staging included), from a dry run.
+    let (staged, dirs, root_written, switched) = {
+        let mut disk = Gate::new(sim_disk(), counter.clone());
+        generation_one(&mut disk);
+        open_ok(&mut disk);
+        let recorder = Recorder::new(counter.clone());
+        let mut root = GenerationRoot::with_crash(DOM, DOM, &recorder);
+        root.current(&mut disk).expect("open");
+        disk.begin(usize::MAX);
+        publish(&mut disk, &mut root, 2, Some(1), &t, &plain()).expect("commit");
+        (
+            recorder.ops_at("staged_files_synced"),
+            recorder.ops_at("staged_dirs_synced"),
+            recorder.ops_at("root_written"),
+            recorder.ops_at("current_dir_synced"),
+        )
+    };
+    // (what fails, the operation, whether it is the record update after the switch). Each file written after
+    // staging is a temporary file: remove, create, write, sync.
+    let variants = [
+        ("a staged file sync", staged - 1, false),
+        ("the root file sync", dirs + 3, false),
+        ("the CURRENT temporary file sync", root_written + 3, false),
+        ("the record sync after the switch", switched + 3, true),
+    ];
+    for (what, at, after_switch) in variants {
+        let mut disk = Gate::new(sim_disk(), counter.clone());
+        generation_one(&mut disk);
+        open_ok(&mut disk);
+        let mut root = GenerationRoot::new(DOM, DOM);
+        root.current(&mut disk).expect("open");
+        disk.begin_failing(at);
+        let result = publish(&mut disk, &mut root, 2, Some(1), &t, &plain());
+        let live = if after_switch {
+            let committed = result.expect("the generation is published");
+            assert_eq!(
+                committed.record_error,
+                Some(DiskError::SyncFailed),
+                "{what}"
+            );
+            2
+        } else {
+            assert_eq!(result, Err(Error::Disk(DiskError::SyncFailed)), "{what}");
+            1
+        };
+        // The whole domain is latched, not only the file whose sync failed: no later call of the object works,
+        // although the disk behaves again.
+        let next = files(&[("u", 10, 5)]);
+        stage_files(&mut disk, &root, 5, &next).expect("stage");
+        assert_eq!(
+            root.commit(&mut disk, 5, Some(live), &plain()),
+            Err(Error::Latched),
+            "{what}"
+        );
+        assert_eq!(root.current(&mut disk), Err(Error::Latched), "{what}");
+        assert_eq!(root.discard(&mut disk, 9), Err(Error::Latched), "{what}");
+        assert_eq!(
+            root.background_pass().unwrap_err(),
+            Error::Latched,
+            "{what}"
+        );
+        // The failure left its marker; another object is refused until the operator acknowledges, which forces a
+        // full verification and clears the marker.
+        assert!(
+            read_file(&mut disk, &dom().join("UNCERTAIN")).is_ok(),
+            "{what}"
+        );
+        let mut sim = disk.into_inner();
+        let mut other = GenerationRoot::new(DOM, DOM);
+        assert_eq!(
+            other.current(&mut sim),
+            Err(Error::NeedsAcknowledgement),
+            "{what}"
+        );
+        other.acknowledge_uncertain(&mut sim).expect("acknowledge");
+        let opened = other
+            .current(&mut sim)
+            .expect("open")
+            .expect("a generation");
+        assert_eq!(opened.generation.generation, live, "{what}");
+        assert_eq!(
+            opened.verification,
+            Verification::Full(FullReason::Absent),
+            "{what}"
+        );
+        assert!(
+            read_file(&mut sim, &dom().join("UNCERTAIN")).is_err(),
+            "{what}"
+        );
+    }
+
+    // The record sync of `current` itself (a domain with no record yet) latches too.
     let mut disk = Gate::new(sim_disk(), counter.clone());
     generation_one(&mut disk);
     let mut root = GenerationRoot::new(DOM, DOM);
-    root.current(&mut disk).expect("open");
-    let t = files(&[("t", 3000, 4)]);
-    stage_files(&mut disk, &root, 2, &t).expect("stage");
-    // The first operation of the commit syncs a staged file.
-    disk.begin_failing(0);
-    let err = root
-        .commit(&mut disk, 2, Some(1), &plain())
-        .expect_err("the sync fails");
-    assert_eq!(err, Error::Disk(DiskError::SyncFailed));
+    disk.begin_failing(3);
     assert_eq!(
-        open_ok(&mut disk).generation.generation,
-        1,
-        "nothing was published"
+        root.current(&mut disk),
+        Err(Error::Disk(DiskError::SyncFailed))
     );
-
-    root.discard(&mut disk, 2).expect("discard");
-    publish(&mut disk, &mut root, 2, Some(1), &t, &plain()).expect("commit again");
-    assert_eq!(open_ok(&mut disk).generation.generation, 2);
+    assert_eq!(root.current(&mut disk), Err(Error::Latched));
+    assert_eq!(
+        root.commit(&mut disk, 2, Some(1), &plain()),
+        Err(Error::Latched)
+    );
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1303,30 +1400,12 @@ fn the_verified_set_record_round_trips_and_refuses_what_it_did_not_write() {
     assert_eq!(VerifiedSet::decode(&flipped), Err(FullReason::Corrupt));
 }
 
-// obligation: I-fs-5
+// obligation: I-fs-12
 #[test]
 fn a_staged_generation_whose_sync_failed_can_never_be_committed() {
-    // A failure the disk does not latch (the wrapper fails one call): the generation layer remembers it.
-    let counter = Rc::new(Cell::new(0));
-    let mut disk = Gate::new(sim_disk(), counter.clone());
-    generation_one(&mut disk);
-    let mut root = GenerationRoot::new(DOM, DOM);
-    root.current(&mut disk).expect("open");
+    // A failure the disk itself latches (the simulator latches the inode): the staged files are never certified,
+    // not by this object, and not by another one after the operator's acknowledgement.
     let t = files(&[("t", 3000, 4)]);
-    stage_files(&mut disk, &root, 2, &t).expect("stage");
-    disk.begin_failing(0);
-    let first = root.commit(&mut disk, 2, Some(1), &plain());
-    assert_eq!(first, Err(Error::Disk(DiskError::SyncFailed)));
-    // The injected failure is over: a retry's sync would succeed, and certify nothing.
-    let again = root.commit(&mut disk, 2, Some(1), &plain());
-    assert_eq!(again, Err(Error::StagedSyncFailed { generation: 2 }));
-    assert_eq!(open_ok(&mut disk).generation.generation, 1);
-    // Only discarding and staging new files makes the generation committable again.
-    root.discard(&mut disk, 2).expect("discard");
-    publish(&mut disk, &mut root, 2, Some(1), &t, &plain()).expect("commit new files");
-    assert_eq!(open_ok(&mut disk).generation.generation, 2);
-
-    // A failure the disk latches (the simulator latches the inode): another object cannot commit either.
     let mut sim = sim_disk();
     generation_one(&mut sim);
     let mut root = GenerationRoot::new(DOM, DOM);
@@ -1338,11 +1417,17 @@ fn a_staged_generation_whose_sync_failed_can_never_be_committed() {
         root.commit(&mut sim, 2, Some(1), &plain()),
         Err(Error::Disk(DiskError::SyncFailed))
     );
+    assert_eq!(
+        root.commit(&mut sim, 2, Some(1), &plain()),
+        Err(Error::Latched)
+    );
     let mut other = GenerationRoot::new(DOM, DOM);
+    assert_eq!(other.current(&mut sim), Err(Error::NeedsAcknowledgement));
+    other.acknowledge_uncertain(&mut sim).expect("acknowledge");
     other.current(&mut sim).expect("open");
     let refused = other.commit(&mut sim, 2, Some(1), &plain());
-    assert!(refused.is_err(), "{refused:?}");
-    assert_eq!(open_ok(&mut sim).generation.generation, 1);
+    assert_eq!(refused, Err(Error::Disk(DiskError::Latched)));
+    assert!(!read_rel(&mut sim, "CURRENT").is_empty());
 }
 
 // obligation: I-fs-8

@@ -17,7 +17,7 @@ use std::path::{Component, Path, PathBuf};
 
 use sp_sim::{Disk, DiskError, DiskResult};
 
-use crate::DurableDisk;
+use crate::{DurableDisk, Owner};
 
 /// A handle on an open file of a [`LinuxDisk`]. A handle is valid until it is closed; its slot may then be reused,
 /// and the old handle is stale.
@@ -68,14 +68,13 @@ impl LinuxDisk {
     /// A disk rooted at `root` (created if missing). Every path of the [`Disk`] calls is relative to it.
     pub fn new(root: impl Into<PathBuf>) -> std::io::Result<LinuxDisk> {
         let root = root.into();
-        let existed = root.is_dir();
         fs::create_dir_all(&root)?;
-        if !existed {
-            // The disk's own root entry (and any directory made above it) must be durable before anything below it
-            // is acknowledged: an in-disk sync cannot certify its entry in the parent.
-            for ancestor in root.canonicalize()?.ancestors() {
-                File::open(ancestor)?.sync_all()?;
-            }
+        // The disk's own root entry, and the entry of every directory above it, must be durable before anything below
+        // is acknowledged: an in-disk sync cannot certify them. They are synced on every open, not only when this call
+        // made the directory: that it exists proves nothing about whether another process's `create_dir_all` of it
+        // has reached the medium (or failed to), and the sync is cheap. An entry that cannot be synced is an error.
+        for ancestor in root.canonicalize()?.ancestors() {
+            File::open(ancestor)?.sync_all()?;
         }
         Ok(LinuxDisk {
             root,
@@ -187,12 +186,12 @@ impl DurableDisk for LinuxDisk {
         self.free.push(file.slot);
     }
 
-    fn lock_exclusive(&mut self, path: &Path) -> DiskResult<LinuxFile> {
+    fn lock_owner(&mut self, path: &Path) -> DiskResult<Option<Owner>> {
         let full = self.resolve_file(path)?;
         if let Some(parent) = full.parent() {
             fs::create_dir_all(parent).map_err(|e| map_io(&e))?;
         }
-        // `create(true)` without `create_new`: two processes that race to make the lock file both get it.
+        // `create(true)` without `create_new`: processes that race to make the lock file all get it.
         let file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -201,10 +200,13 @@ impl DurableDisk for LinuxDisk {
             .open(&full)
             .map_err(|e| map_io(&e))?;
         // `flock(2)` locks the open file description, so every `File` opened separately, in this process or another,
-        // excludes the others. The call waits; it is released when the descriptor closes (`unlock`, or the process
-        // dying), so a crashed holder never leaves the domain locked.
-        file.lock().map_err(|_| DiskError::DiskLost)?;
-        self.insert(file)
+        // excludes the others. It is released when this descriptor closes (the `Owner` is dropped, or the process
+        // dies), so a crashed owner never leaves the domain locked.
+        match file.try_lock() {
+            Ok(()) => Ok(Some(Owner::new(file))),
+            Err(fs::TryLockError::WouldBlock) => Ok(None),
+            Err(fs::TryLockError::Error(e)) => Err(map_io(&e)),
+        }
     }
 
     fn list_other(&self, dir: &Path) -> DiskResult<Vec<String>> {

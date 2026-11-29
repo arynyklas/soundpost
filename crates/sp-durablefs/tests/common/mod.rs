@@ -133,12 +133,8 @@ impl<D: DurableDisk> DurableDisk for Gate<D> {
         self.inner.close(file);
     }
 
-    fn lock_exclusive(&mut self, path: &Path) -> DiskResult<D::File> {
-        self.inner.lock_exclusive(path)
-    }
-
-    fn unlock(&mut self, lock: D::File) {
-        self.inner.unlock(lock);
+    fn lock_owner(&mut self, path: &Path) -> DiskResult<Option<sp_durablefs::Owner>> {
+        self.inner.lock_owner(path)
     }
 
     fn list_other(&self, dir: &Path) -> DiskResult<Vec<String>> {
@@ -281,12 +277,8 @@ where
         self.inner.close(file);
     }
 
-    fn lock_exclusive(&mut self, path: &Path) -> DiskResult<D::File> {
-        self.inner.lock_exclusive(path)
-    }
-
-    fn unlock(&mut self, lock: D::File) {
-        self.inner.unlock(lock);
+    fn lock_owner(&mut self, path: &Path) -> DiskResult<Option<sp_durablefs::Owner>> {
+        self.inner.lock_owner(path)
     }
 
     fn list_other(&self, dir: &Path) -> DiskResult<Vec<String>> {
@@ -433,42 +425,18 @@ impl<D: DurableDisk> DurableDisk for SyncLog<D> {
         self.inner.close(file);
     }
 
-    fn lock_exclusive(&mut self, path: &Path) -> DiskResult<D::File> {
-        self.inner.lock_exclusive(path)
+    fn lock_owner(&mut self, path: &Path) -> DiskResult<Option<sp_durablefs::Owner>> {
+        self.inner.lock_owner(path)
     }
 }
 
-/// A crash-point hook that makes two publishers of one process overlap: at `point` it counts the arrival and waits up
-/// to `wait` until two have arrived. Publishers that are not serialized meet there; serialized ones do not (the second
-/// is still waiting for the lock), so the first gives up after `wait` and goes on.
-#[derive(Clone)]
-pub struct Rendezvous {
-    point: &'static str,
-    wait: std::time::Duration,
-    arrived: std::sync::Arc<(std::sync::Mutex<usize>, std::sync::Condvar)>,
-}
+static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-impl Rendezvous {
-    pub fn new(point: &'static str, wait: std::time::Duration) -> Rendezvous {
-        Rendezvous {
-            point,
-            wait,
-            arrived: std::sync::Arc::new((std::sync::Mutex::new(0), std::sync::Condvar::new())),
-        }
-    }
-}
-
-impl CrashPoints for Rendezvous {
-    fn hit(&self, point: &'static str) {
-        if point != self.point {
-            return;
-        }
-        let (count, signal) = &*self.arrived;
-        let mut arrived = count.lock().expect("the rendezvous lock");
-        *arrived += 1;
-        signal.notify_all();
-        let _ = signal
-            .wait_timeout_while(arrived, self.wait, |arrived| *arrived < 2)
-            .expect("the rendezvous wait");
-    }
+/// Held by every test that owns a domain or spawns a child. A process that forks keeps a copy of every open file
+/// descriptor until it execs, so a spawn racing with another test's owner lock would make that lock look held after
+/// its owner was dropped; the tests that do either take turns.
+pub fn serial() -> std::sync::MutexGuard<'static, ()> {
+    SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }

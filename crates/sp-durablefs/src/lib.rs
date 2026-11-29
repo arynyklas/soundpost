@@ -32,13 +32,27 @@ pub use crashpoints::{
 pub use generation::{
     BackgroundPass, CURRENT_FILE, Committed, CorruptKind, Corruption, Error, FULL_PASS_INTERVAL_MS,
     FullReason, Generation, GenerationRoot, MutableFile, Opened, PassProgress, Publication,
-    SealedFile, VERIFIED_FILE, Verification, VerifiedSet, sealed_path,
+    SealedFile, UNCERTAIN_FILE, VERIFIED_FILE, Verification, VerifiedSet, sealed_path,
 };
 #[cfg(target_os = "linux")]
 pub use linux::{LinuxDisk, LinuxFile};
 
-/// A [`Disk`] with what this crate needs beyond the simulator's primitives: releasing handles, an exclusive lock
-/// that serializes publishers across threads and processes, and two questions about a directory.
+/// A held lock: dropping it releases the lock (and, for a process that dies, the system does).
+pub struct Owner {
+    _guard: Box<dyn std::any::Any + Send>,
+}
+
+impl Owner {
+    /// An owner whose lock is released when `guard` is dropped.
+    pub fn new(guard: impl std::any::Any + Send) -> Owner {
+        Owner {
+            _guard: Box::new(guard),
+        }
+    }
+}
+
+/// A [`Disk`] with what this crate needs beyond the simulator's primitives: releasing handles, the lifetime lock of a
+/// write domain, and two questions about a directory.
 ///
 /// `sp_sim::Disk` has no close: a simulated handle is a plain number. A real file handle holds a file descriptor, so
 /// the code of this crate, which opens many short-lived handles, releases each one through this trait. [`SimDisk`]
@@ -47,17 +61,13 @@ pub trait DurableDisk: Disk {
     /// Releases `file`. A stale or already released handle is ignored.
     fn close(&mut self, file: Self::File);
 
-    /// Takes an exclusive lock on the file at `path` (created if missing), waiting until no other holder is left.
-    /// The holders are other handles of this disk, other disks of this process on the same directory and other
-    /// processes: `LinuxDisk` uses `flock(2)` on its own open file description, so threads and processes exclude
-    /// each other. The lock is held until [`DurableDisk::unlock`]. A [`SimDisk`] is owned by one `&mut` borrow, which
-    /// is already exclusive, so its lock is only a handle.
-    fn lock_exclusive(&mut self, path: &Path) -> DiskResult<Self::File>;
-
-    /// Releases the lock taken by [`DurableDisk::lock_exclusive`].
-    fn unlock(&mut self, lock: Self::File) {
-        self.close(lock);
-    }
+    /// Takes the lifetime owner lock of a write domain on the file at `path` (created if missing) without waiting:
+    /// `Some` is the lock, held until the [`Owner`] is dropped, `None` means another holder has it (ruling R-13: a
+    /// write domain is owned by exactly one process for its whole lifetime). The holders it excludes are other
+    /// disks of this process, other processes and other objects: `LinuxDisk` uses `flock(2)` on a file description
+    /// of its own, which the system releases when the process dies. A [`SimDisk`] is owned by one `&mut` borrow,
+    /// which is already exclusive, so its lock always succeeds and holds nothing.
+    fn lock_owner(&mut self, path: &Path) -> DiskResult<Option<Owner>>;
 
     /// The names of the entries of `dir` that are not regular files (directories, symbolic links, devices): what
     /// [`Disk::list`] leaves out. The simulator has implicit directories and cannot tell; it answers none.
@@ -78,11 +88,9 @@ pub trait DurableDisk: Disk {
 impl DurableDisk for SimDisk {
     fn close(&mut self, _file: SimFile) {}
 
-    fn lock_exclusive(&mut self, path: &Path) -> DiskResult<SimFile> {
-        match self.open(path) {
-            Err(DiskError::NotFound) => self.create(path),
-            other => other,
-        }
+    fn lock_owner(&mut self, path: &Path) -> DiskResult<Option<Owner>> {
+        let _ = path;
+        Ok(Some(Owner::new(())))
     }
 }
 

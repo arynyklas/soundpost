@@ -8,9 +8,8 @@ use std::path::Path;
 
 use std::cell::Cell;
 use std::rc::Rc;
-use std::time::Duration;
 
-use common::{Gate, Recorder, Rendezvous, child, put, scratch};
+use common::{Gate, Recorder, child, put, scratch};
 use sp_durablefs::{
     DurableDisk, Error, GenerationRoot, KillHarness, LinuxDisk, Publication, read_file,
     replace_atomically, sealed_path,
@@ -140,6 +139,7 @@ fn a_preallocated_file_is_zero_filled_real_storage() {
 // obligation: I-fs-6
 #[test]
 fn replace_and_generation_commit_run_over_the_real_file_system() {
+    let _serial = common::serial();
     let root = scratch("machinery");
     let mut disk = LinuxDisk::new(&root).expect("a disk");
     replace_atomically(&mut disk, p("d"), "f", b"one").expect("replace");
@@ -153,6 +153,7 @@ fn replace_and_generation_commit_run_over_the_real_file_system() {
         .commit(&mut disk, 1, None, &Publication::default())
         .expect("commit");
     assert_eq!(committed.generation, 1);
+    drop(generations); // one owner at a time
     let mut reopened = GenerationRoot::new("dom", "dom");
     let opened = reopened
         .current(&mut disk)
@@ -182,87 +183,87 @@ fn domain_with_generation_one<D: DurableDisk>(disk: &mut D) {
         .expect("commit generation 1");
 }
 
-// obligation: I-fs-4
+// obligation: I-fs-10
 #[test]
-fn publishers_in_two_threads_cannot_both_succeed() {
-    // (generation of A, generation of B): different generations, and the same one.
-    for (case, (n_a, n_b)) in [(3u64, 2u64), (2, 2)].into_iter().enumerate() {
-        let root = scratch(&format!("race-threads-{case}"));
-        domain_with_generation_one(&mut LinuxDisk::new(&root).expect("a disk"));
-        // Both publishers pass their check of the current generation, then meet before they publish; a lock that
-        // serializes them keeps the second out, and the first goes on after the wait.
-        let hook = Rendezvous::new("staged_dirs_synced", Duration::from_millis(700));
-        // Each publisher has a disk and a domain object of its own, opened (generation 1) and staged before either
-        // one publishes.
-        let ready: Vec<_> = [("a", n_a), ("b", n_b)]
-            .into_iter()
-            .map(|(name, n)| {
-                let mut disk = LinuxDisk::new(&root).expect("a disk of its own");
-                let mut domain = GenerationRoot::with_crash("dom", "dom", hook.clone());
-                domain.current(&mut disk).expect("open");
-                domain
-                    .stage_file(&mut disk, n, name, &[9u8; 3000])
-                    .expect("stage");
-                (n, disk, domain)
-            })
-            .collect();
-        let publishers: Vec<_> = ready
-            .into_iter()
-            .map(|(n, mut disk, mut domain)| {
-                std::thread::spawn(move || {
-                    domain.commit(&mut disk, n, Some(1), &Publication::default())
-                })
-            })
-            .collect();
-        let results: Vec<_> = publishers
-            .into_iter()
-            .map(|p| p.join().expect("a publisher"))
-            .collect();
-        let winners: Vec<u64> = results
-            .iter()
-            .zip([n_a, n_b])
-            .filter(|(r, _)| r.is_ok())
-            .map(|(_, n)| n)
-            .collect();
-        assert_eq!(winners.len(), 1, "case {case}: {results:?}");
-        let loser = results.iter().find(|r| r.is_err()).expect("a loser");
-        assert_eq!(
-            loser.as_ref().unwrap_err(),
-            &Error::Stale {
-                current: Some(winners[0])
-            },
-            "case {case}"
-        );
-        let opened = GenerationRoot::new("dom", "dom")
-            .current(&mut LinuxDisk::new(&root).expect("a disk"))
-            .expect("reopen")
-            .expect("a generation");
-        assert_eq!(opened.generation.generation, winners[0], "case {case}");
-    }
+fn a_second_object_cannot_open_a_domain_that_is_owned() {
+    let _serial = common::serial();
+    let root = scratch("owner-in-process");
+    let mut disk_a = LinuxDisk::new(&root).expect("a disk");
+    let mut a = GenerationRoot::new("dom", "dom");
+    assert_eq!(a.current(&mut disk_a), Ok(None));
+    // The owner holds the domain for its whole lifetime, whatever disk another object brings.
+    let mut disk_b = LinuxDisk::new(&root).expect("a disk");
+    assert_eq!(
+        GenerationRoot::new("dom", "dom").current(&mut disk_b),
+        Err(Error::Owned)
+    );
+    // Dropping the owner releases it.
+    drop(a);
+    assert_eq!(
+        GenerationRoot::new("dom", "dom").current(&mut disk_b),
+        Ok(None)
+    );
 }
 
-// obligation: I-fs-4
+// obligation: I-fs-10
 #[test]
-fn publishers_in_two_processes_cannot_both_succeed() {
+fn a_second_process_cannot_open_a_domain_that_is_owned() {
+    let _serial = common::serial();
     let harness = KillHarness::reexec("crash_child_entry").expect("the test binary path");
-    let root = scratch("race-processes");
-    let root = root.to_str().expect("a UTF-8 scratch path");
+    let root = scratch("owner-processes");
+    let owner = harness
+        .start(&child::scenario(&["own", root.to_str().expect("UTF-8")]))
+        .expect("start the owner");
+    let signal = root.join("owner-open");
+    for _ in 0..500 {
+        if signal.exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(signal.exists(), "the owner never opened the domain");
+    // This process and a fresh child are both second owners.
+    let mut disk = LinuxDisk::new(&root).expect("a disk");
+    assert_eq!(
+        GenerationRoot::new("dom", "dom").current(&mut disk),
+        Err(Error::Owned)
+    );
     assert_eq!(
         harness
-            .run(&child::scenario(&["race-setup", root]))
-            .expect("setup"),
-        "ok"
+            .run(&child::scenario(&["open", root.to_str().expect("UTF-8")]))
+            .expect("the second child"),
+        "owned"
     );
-    // Two processes publish different generations from generation 1, overlapping at the rendezvous.
-    let a = harness
-        .start(&child::scenario(&["race", root, "3", "a"]))
-        .expect("start a");
-    let b = harness
-        .start(&child::scenario(&["race", root, "2", "b"]))
-        .expect("start b");
-    let mut answers = [a.finish().expect("a"), b.finish().expect("b")];
-    answers.sort();
-    assert_eq!(answers, ["ok", "stale"], "exactly one publisher wins");
+    std::fs::write(root.join("release"), b"").expect("release the owner");
+    assert_eq!(owner.finish().expect("the owner"), "done");
+    // A dead owner holds nothing.
+    assert_eq!(
+        GenerationRoot::new("dom", "dom").current(&mut disk),
+        Ok(None)
+    );
+}
+
+// obligation: I-fs-11
+#[test]
+fn a_disk_root_is_provisioned_durably_even_when_it_already_exists() {
+    use std::os::unix::fs::PermissionsExt;
+    let base = scratch("provision");
+    let root = base.join("disk");
+    std::fs::create_dir_all(&root).expect("create the root");
+    // The parent can be searched but not read: the entry of `disk` in it cannot be synced, so the root cannot be
+    // certified, existing or not.
+    std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o311)).expect("chmod");
+    let privileged = std::fs::File::open(&base).is_ok();
+    let result = LinuxDisk::new(&root).map(|_| ());
+    std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o755)).expect("chmod back");
+    if privileged {
+        eprintln!("skipped: permissions are not enforced for this user");
+        return;
+    }
+    assert!(
+        result.is_err(),
+        "an existing root was not certified: {result:?}"
+    );
 }
 
 // obligation: I-fs-6
@@ -288,9 +289,10 @@ fn a_failed_sync_latches_the_file_not_only_its_handle() {
     disk.sync_data(regular).expect("a healthy file syncs");
 }
 
-// obligation: I-fs-5
+// obligation: I-fs-5, I-fs-13
 #[test]
-fn after_an_uncertain_publication_no_object_of_the_process_opens_the_domain() {
+fn after_an_uncertain_publication_the_domain_needs_an_acknowledgement() {
+    let _serial = common::serial();
     // Where the directory sync that follows the rename of CURRENT falls.
     let at = {
         let counter = Rc::new(Cell::new(0));
@@ -318,11 +320,6 @@ fn after_an_uncertain_publication_no_object_of_the_process_opens_the_domain() {
     domain_with_generation_one(&mut disk);
     let mut publisher = GenerationRoot::new("dom", "dom");
     publisher.current(&mut disk).expect("open");
-    // Another object of the same process, with a disk of its own, opened before the failure.
-    let mut bystander_disk = LinuxDisk::new(&root).expect("a disk");
-    let mut bystander = GenerationRoot::new("dom", "dom");
-    bystander.current(&mut bystander_disk).expect("open");
-
     // Counted from here, as in the dry run: the staging operations, then the commit's.
     disk.begin_failing(at);
     publisher
@@ -332,26 +329,43 @@ fn after_an_uncertain_publication_no_object_of_the_process_opens_the_domain() {
         publisher.commit(&mut disk, 2, Some(1), &Publication::default()),
         Err(Error::PublicationUncertain(DiskError::SyncFailed))
     );
-    // The renamed CURRENT is visible through the page cache, but nothing proves it is on the medium: no object of
-    // this process serves or changes the domain again, whatever disk it holds; a restart decides.
-    let mut fresh_disk = LinuxDisk::new(&root).expect("a disk");
+    // The renamed CURRENT is visible through the page cache, but nothing proves it is on the medium. While the
+    // failed owner lives nobody else can open the domain; once it is gone the next open meets the marker, which
+    // only an operator's acknowledgement (after a reboot or a cache drop) clears.
+    let mut other_disk = LinuxDisk::new(&root).expect("a disk");
     assert_eq!(
-        GenerationRoot::new("dom", "dom").current(&mut fresh_disk),
-        Err(Error::Uncertain)
+        GenerationRoot::new("dom", "dom").current(&mut other_disk),
+        Err(Error::Owned)
+    );
+    drop(publisher);
+    assert!(root.join("dom").join("UNCERTAIN").exists(), "the marker");
+    let mut successor = GenerationRoot::new("dom", "dom");
+    assert_eq!(
+        successor.current(&mut other_disk),
+        Err(Error::NeedsAcknowledgement)
     );
     assert_eq!(
-        bystander.commit(&mut bystander_disk, 3, Some(1), &Publication::default()),
-        Err(Error::Uncertain)
+        successor.current(&mut other_disk),
+        Err(Error::NeedsAcknowledgement)
     );
+    successor
+        .acknowledge_uncertain(&mut other_disk)
+        .expect("acknowledge");
+    let opened = successor
+        .current(&mut other_disk)
+        .expect("open")
+        .expect("a generation");
     assert_eq!(
-        bystander.discard(&mut bystander_disk, 3),
-        Err(Error::Uncertain)
+        opened.verification,
+        sp_durablefs::Verification::Full(sp_durablefs::FullReason::Absent)
     );
+    assert!(!root.join("dom").join("UNCERTAIN").exists());
 }
 
 // obligation: I-fs-8
 #[test]
 fn nested_entries_in_a_staged_generation_are_refused_not_dropped() {
+    let _serial = common::serial();
     for (what, nested) in [("a subdirectory", "sub/deep"), ("a symbolic link", "")] {
         let root = scratch(&format!("nested-{}", what.replace(' ', "-")));
         let mut disk = LinuxDisk::new(&root).expect("a disk");
@@ -371,6 +385,7 @@ fn nested_entries_in_a_staged_generation_are_refused_not_dropped() {
             matches!(refused, Err(Error::Invalid(_))),
             "{what}: {refused:?}"
         );
+        drop(domain); // one owner at a time
         // Nothing was published.
         assert_eq!(
             GenerationRoot::new("dom", "dom").current(&mut disk),
