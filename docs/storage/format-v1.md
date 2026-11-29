@@ -4,13 +4,16 @@
 Fresh on-disk format, version 1, of the Rust build (decision D109: no data compatibility with the Go build, no import
 tool, no mixed cluster). The Go build's document of its own format stays on the `go-reference` branch.
 
-This document grows with the storage tasks of Phase 1. It specifies, today, the per-group write-ahead log: its frames,
+This document grows with the storage tasks of Phase 1. It specifies, today, the per-group write-ahead log (its frames,
 its frontier file, the rule by which a log is proven on open, and the assumption about the device on which that rule
-rests. Task 1.5 extends it with the metadata store, the sealed segments, the generation root and the applied cut.
+rests), the write-domain directory, and the metadata store (four fixed-width tables on `redb`, with the protocol that
+makes a commit durable and a creation atomic). The sealed segments and pages, the generation root files and the applied
+cut are specified by the tasks that land them.
 
-All integers are little-endian. Authority: the plan's Global Constraints "Durability" and "Format baseline", design
-§7.1, controller rulings R-1 and R-13 to R-15, and the TLA+ model `models/wal/WalApplyAck.tla` (schedules
-`models/schedules/tail_as_torn.json` and `reach_live_certify_then_damage.json`, replayed against the code).
+All integers are little-endian unless a section says otherwise. Authority: the plan's Global Constraints "Durability"
+and "Format baseline", design §7.1, decisions D83 and D89, controller rulings R-1 and R-13 to R-19, and the TLA+ model
+`models/wal/WalApplyAck.tla` (schedules `models/schedules/tail_as_torn.json` and
+`reach_live_certify_then_damage.json`, replayed against the code).
 
 ## The WAL
 
@@ -201,7 +204,120 @@ Domains cannot nest or overlap (controller ruling R-19): opening a root is refus
 holds a `DOMAIN` file or any directory under the root (other than `gen-*`) does, whether or not the other domain's
 owner is alive. Member paths are used without following symbolic links, so no second name can alias a member directory.
 
+## The metadata store
+
+The small typed metadata of a write domain: the applied position of each group, the idempotency receipts, the
+tombstone fences and the deny fences of the deletion saga (C12). It is **not** where payloads or index bodies live
+(a batch's bytes are in the group's WAL, decision D110; per-record index bodies are in segments and pages, decision D89)
+and it holds no string a caller can ask to delete: every key and every value below is a fixed-width array of
+identifiers, hashes and integers, and no constructor of `sp_storage::meta` takes anything else. Generation roots stay
+in `sp_durablefs::GenerationRoot`.
+
+### The database file
+
+One `redb` database (`redb` 5.0.0, file format 3, 4 KiB pages, page checksums XXH3-128) in the child directory of the
+domain that `MetaStore::open(handle, child)` names (one validated level, like a WAL's):
+
+```text
+<domain root>/<child>/meta.redb        the database
+<domain root>/<child>/meta.redb.new    the database while it is being created; a stale one is removed, never reused
+```
+
+The child directory has no `LOCK` file either: the owner takes the in-process lock of the directory, as every member
+does (controller ruling R-16), so a store and a WAL cannot share a child name. The file lock is the domain's.
+
+**Creation is atomic.** A missing database is built in `meta.redb.new` (`redb` initialises it and a first commit creates
+the four tables, so a reader never meets a missing table), the file is synced as a whole, renamed over `meta.redb`, and
+the directory, its parent and every ancestor up to the root of the disk are synced (crash point `meta_created`), all
+before the store is used. A crash anywhere leaves no `meta.redb` (the next open creates it again) or a complete one. An
+existing but empty `meta.redb` is refused as corrupt, not initialised in place.
+
+**A commit is durable when it returns.** A commit runs in one `redb` write transaction with immediate durability
+("1-phase commit with checksums", `redb`'s `docs/design.md`): the dirty pages and the commit slot are written and one
+`sync_data` is issued before the call returns; there is no deferred sync. The commit slot is switched by one byte (the
+primary bit of the "god byte") of the 512-byte super-header at the start of the file, and every page carries the
+checksum of its children. After a crash the primary slot is accepted only if its transaction ID is the newer and every
+checksum under it verifies; otherwise `redb` falls back to the other slot. A fresh open therefore sees all of the old
+state or all of the new state of the last commit, and the commits that returned.
+
+**Assumption (the same kind as the frontier's).** The slot switch is a write inside the first 512-byte sector of the
+file, and it relies on such a write being atomic (a device with 4 KiB sectors writes it as a whole block). The
+simulator's sector is atomic by default and tears on demand (`DiskConfig::tear_within_sector`); the metadata crash,
+sync-error and creation sweeps enable the tear in a third of their seeds, and every one of them passes (the checksums
+and the slot fallback of `redb` absorb a torn sector in those runs): evidence about `redb`'s protocol on the simulator's
+model, not a proof about a device. The assumption, and the checksums' limit (XXH3 is not collision resistant: it guards
+against media faults and torn writes, not against an attacker who can write the file), are qualified by the Phase 8
+power-cut drill, not proven here. If the file is damaged inside the live tree, `redb` either refuses with an error
+(reported as `MetaError::Corrupt`) or falls back to the previous commit slot exactly as it does for a torn commit; a
+rollback of the metadata by whole commits is repaired by replaying the committed unapplied WAL entries (design §7.1:
+apply may reconstruct from the committed WAL), which is why the applied cursor, not the metadata file, decides where
+replay starts (Task 1.6 makes that a test).
+
+**Open.** `redb` verifies the checksum tree on every open (`set_check_integrity_on_open`): a damaged file is a typed
+error, not a panic, and the allocator state is rebuilt after an unclean shutdown (a full walk of the tree: the cost of a
+restart is proportional to the size of the metadata, which is small by construction). After `redb` opened the file the
+store runs the **restart barrier** (controller ruling R-18): `sync_data` of the file, then `sync_dir` of the child
+directory and every ancestor up to the root of the disk, before anything is served, because a process that was killed
+can leave its newest commit only in the page cache. One extra sync per start, none per commit.
+
+**A failure latches.** Every call that `redb` makes on its storage backend goes through the domain's disk mutex
+(`DomainDisk`: the latch and the owner epoch are checked and the operation performed in one step). An error of any
+call (a failed write, resize or sync, a failed read) latches the whole domain before it is returned: the adapter latches
+itself, `Member::latch_domain` latches the domain and writes the `UNCERTAIN` marker (best effort), and `redb` marks its
+database failed. The commit that was running reports an ambiguous, latched fault (never retryable); it is not retried to
+certify the old write. From then on every call of the store and of every other member refuses, and the adapter refuses
+every disk operation `redb` still attempts, including the writes and syncs of its shutdown, so a dropped or closed
+store writes nothing. The way on is `Domain::acknowledge_uncertain` after a host reboot and a new open (the epoch
+changes, so the old store refuses for good). A commit or a read reports its result only after it has read the shared
+latch and the owner epoch once more under the domain's mutex.
+
+**One thread.** `redb`'s `StorageBackend` is `Send + Sync`, and the disk sits behind the adapter's mutex (taken before
+the domain's, never the other way round). In production each write domain has one ordered logical metadata worker on a
+bounded shared metadata pool that owns the database and executes the commits; in simulation the executor runs them
+inline on the simulated disk, so no cross-thread wait exists. Only the inline form is implemented in this task.
+
+### The four tables
+
+Keys and values are `[u8; N]` arrays (`redb` keeps no length arrays for fixed-width types, so `stored_bytes` of a table
+is exactly entries x (key + value)). An ID is 16 bytes and never all zero; a stored entry that does not decode (a zero
+ID, an unknown version or signal, a slot above 63) is `corrupt`.
+
+```text
+applied      key 16:  0 16 group ID
+             value 24: 0 8 applied index | 8 8 term | 16 8 file generation
+
+receipts     key 81:  0 16 org | 16 16 project | 32 16 source | 48 16 producer | 64 1 route slot (0 to 63) | 65 16 batch ID
+             value 153: 0 1 version (1) | 1 32 batch hash (SHA-256 of the canonical received batch)
+                        | 33 16 cursor group | 49 8 cursor index | 57 8 minimum retain_until_ns
+                        | 65 80 signal deadlines: ten u64, one per kind, 0 = no record of that kind
+                        | 145 8 dedup_until_ns
+
+tombstones   key 57:  0 16 org | 16 16 project | 32 1 signal | 33 8 start_ns (BIG endian: keys sort by time)
+                      | 41 16 operation ID
+             value 24: 0 8 end_ns | 8 8 epoch | 16 8 fence index
+
+deny         key 32:  0 16 org | 16 16 project
+             value 16: 0 8 deny generation | 8 8 fence index
+```
+
+The signals, in the order of their one-byte code and of the receipt's deadline array: `metric`, `log`, `span`, `error`,
+`job_attempt`, `replay_chunk`, `profile_chunk`, `capability`, `loss`, `condition` (the kinds of the ingestion protocol).
+A receipt is keyed by the dedup identity `(org, project, source, producer, slot, batch)` and holds every field the
+ingestion protocol says a receipt persists (version, hash, cursor, minimum `retain_until_ns`, per-kind
+`signal_deadlines`, `dedup_until_ns`); it lives until its `dedup_until` (controller ruling R-7), which the lifecycle work
+of a later task enforces; this task stores and removes receipts, it does not sweep them.
+
+### The write-set bound
+
+A commit writes one root-to-leaf path of each table it writes (copy-on-write: `tree_height` pages) plus a constant
+(the system tree's path, the freed-page record, the allocator bookkeeping and the commit slot, 4 to 5 pages): decision
+D83. Nothing else grows with the history. Measured through the simulator with 1,000 and with 100,000 prior receipts
+(random slots and 128-bit batch IDs, one pinned reader that keeps every superseded page alive), a commit of one receipt
+and the applied cursor hands the backend about 33,300 and 37,800 bytes on average (8.1 and 9.2 pages; the receipts tree is
+3 and 4 pages high), a ratio of 1.14; `crates/sp-storage/tests/meta_bounds.rs` asserts a ratio below 1.25 and the bound
+above for each size. The whole append to ACK path is measured in Task 1.6.
+
 ## Not yet specified
 
-The metadata store, the sealed segments and pages, the generation root, the applied cut and the receipts are specified
-by the tasks that land them (Task 1.5 and later).
+The sealed segments and pages, the generation root files, the applied cut and the replay of the unapplied WAL tail are
+specified by the tasks that land them (Task 1.6 and later).

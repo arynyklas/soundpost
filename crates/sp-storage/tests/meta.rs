@@ -1,0 +1,668 @@
+//! The metadata store as a member of a write domain (controller rulings R-13 to R-19, built like `GroupWal`): one owner,
+//! no path or disk after the open, one latch through the domain's mutex, a refusing adapter after a latch, an atomic
+//! creation, the restart barrier, damaged files, and the semantics of a transaction.
+
+mod meta_support;
+
+use std::fs;
+use std::path::Path;
+
+use meta_support::{
+    CHILD, Ctl, Gate, Hook, Store, commit_writes, crash_at, domain_on, domain_with, drive,
+    find_in_file, matches, parameters, plan, public_signatures, receipt, receipt_key, sim_disk,
+    sim_disk_torn, states, universe, who, words,
+};
+use sp_durablefs::{DomainDisk, Member};
+use sp_model::{Cause, Cursor, Fault, Id};
+use sp_sim::{CrashPolicy, Disk, Rng, Seed, SimDisk, Suite, World, sim};
+use sp_storage::meta::{
+    Applied, Deny, DenyKey, META_POINTS, MetaError, MetaStore, Receipt, ReceiptKey, SIGNALS,
+    Signal, Tombstone, TombstoneKey,
+};
+use sp_storage::wal::{GroupConfig, GroupError, GroupWal};
+
+/// `T: Clone` makes `T::some_item` ambiguous, which is a compile error: the owner lock cannot be duplicated.
+trait AmbiguousIfClone<A> {
+    fn some_item() {}
+}
+impl<T> AmbiguousIfClone<()> for T {}
+impl<T: Clone> AmbiguousIfClone<u8> for T {}
+
+// obligation: I-meta-1
+#[test]
+fn no_public_function_of_the_meta_store_takes_a_disk_or_a_path_after_open() {
+    let source =
+        fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/meta/store.rs"))
+            .expect("read store.rs");
+    let signatures = public_signatures(&source);
+
+    // Every public function is known: adding one means reviewing it against the rule below. The store, its
+    // transaction and its snapshot are in one file; there is no acknowledgement here, the domain has the only one.
+    let mut names: Vec<&str> = signatures.iter().map(|(n, _)| n.as_str()).collect();
+    names.sort_unstable();
+    let mut expected = vec![
+        // MetaStore
+        "open",
+        "open_with_crash",
+        "dir",
+        "is_latched",
+        "commit",
+        "snapshot",
+        "close",
+        "into_disk",
+        // Tx
+        "applied",
+        "set_applied",
+        "receipt",
+        "put_receipt",
+        "remove_receipt",
+        "tombstone",
+        "put_tombstone",
+        "remove_tombstone",
+        "deny",
+        "put_deny",
+        // Snapshot
+        "applied",
+        "receipt",
+        "tombstone",
+        "deny",
+        "table_names",
+        "shapes",
+    ];
+    expected.sort_unstable();
+    assert_eq!(names, expected, "a public function was added or removed");
+
+    for (name, signature) in &signatures {
+        let params = parameters(signature);
+        let takes_self = params.contains("self");
+        let w = words(params);
+        let mentions_path = w.iter().any(|w| matches!(*w, "Path" | "PathBuf" | "dir"));
+        if name == "open" || name == "open_with_crash" {
+            // The opener takes the domain's handle and ONE child name: no path comes in.
+            assert!(!takes_self, "{name} is an associated function");
+            assert!(w.contains(&"disk"), "{name} must take the domain handle");
+            assert!(w.contains(&"child"), "{name} must take a child name");
+            assert!(!mentions_path, "{name} takes a path: {signature}");
+        } else {
+            assert!(takes_self, "{name} must be a method of the owner");
+            assert!(
+                !w.contains(&"disk") && !mentions_path,
+                "{name} takes a disk or a path next to the owner: {signature}"
+            );
+        }
+    }
+}
+
+// obligation: I-meta-1
+#[test]
+fn a_meta_store_cannot_be_cloned_so_the_owner_lock_cannot_be_duplicated() {
+    // Does not compile if `MetaStore` is `Clone`.
+    let _ = <MetaStore<DomainDisk<Gate<SimDisk>>> as AmbiguousIfClone<_>>::some_item;
+}
+
+// obligation: I-meta-1
+#[test]
+fn a_second_opener_of_a_store_fails_at_once_and_a_child_name_is_one_validated_level() {
+    let (dom, _ctl) = domain_on(sim_disk(4096, 1));
+    let first = Store::open(dom.disk(), CHILD).expect("the first owner opens");
+    assert_eq!(
+        Store::open(dom.disk(), CHILD).map(|_| ()),
+        Err(MetaError::Owned),
+        "a second owner of one child"
+    );
+    // A WAL of the same name is a second owner of the same directory.
+    let wal = GroupConfig {
+        group: 7,
+        generation: 3,
+        incarnation: 1,
+        segment_bytes: 16 * 4096,
+    };
+    assert!(
+        matches!(
+            GroupWal::open(dom.disk(), CHILD, wal),
+            Err(GroupError::Owned)
+        ),
+        "a WAL opened in the directory of a store"
+    );
+    // Another child is another owner.
+    let other = Store::open(dom.disk(), "other").expect("another child opens");
+    drop(other);
+    for bad in [
+        "",
+        "a/b",
+        "..",
+        ".",
+        "/abs",
+        "a\\b",
+        "x y",
+        "CURRENT",
+        "VERIFIED",
+        "UNCERTAIN",
+        "LOCK",
+        "staging",
+        "root-1",
+        "gen-2",
+        "BURNED-3",
+    ] {
+        assert!(
+            matches!(Store::open(dom.disk(), bad), Err(MetaError::ChildName(_))),
+            "{bad:?} was accepted as a child name"
+        );
+    }
+    // The lock is released with the owner.
+    drop(first);
+    drop(Store::open(dom.disk(), CHILD).expect("the child is free again"));
+    assert!(
+        GroupWal::open(dom.disk(), CHILD, wal).is_ok(),
+        "the WAL of that name opens once the store is gone"
+    );
+}
+
+/// The operations of one commit on a store that already holds one commit (the ones a test fails or kills one by one).
+fn commit_operations() -> usize {
+    let plan = plan(1, 2, 20);
+    let (dom, ctl) = domain_on(sim_disk(4096, 9));
+    let mut store = Store::open(dom.disk(), CHILD).expect("open");
+    commit_writes(&mut store, &plan[0]).expect("first commit");
+    ctl.begin(usize::MAX);
+    commit_writes(&mut store, &plan[1]).expect("second commit");
+    ctl.count()
+}
+
+// obligation: I-meta-2
+#[test]
+fn a_failed_backend_call_latches_the_whole_domain_before_it_is_returned_and_the_other_way_round() {
+    let plan = plan(1, 2, 20);
+    let total = commit_operations();
+    assert!(total >= 4, "a commit made {total} operations");
+    for k in 0..total {
+        let (dom, ctl) = domain_on(sim_disk(4096, 9));
+        let mut store = Store::open(dom.disk(), CHILD).expect("open");
+        // A sibling member of the same domain.
+        let sibling = Store::open(dom.disk(), "sibling").expect("the sibling opens");
+        commit_writes(&mut store, &plan[0]).expect("first commit");
+        ctl.begin_failing(k);
+        let fault = commit_writes(&mut store, &plan[1]).expect_err(&format!(
+            "operation {k} of {total} failed and the commit succeeded"
+        ));
+        assert!(
+            fault.latched() && !fault.retryable(),
+            "operation {k}: {fault:?}"
+        );
+        // The moment the error is returned the domain is latched: another member refuses at once.
+        assert!(dom.is_latched(), "operation {k}: the domain is not latched");
+        assert!(
+            sibling.is_latched(),
+            "operation {k}: the sibling does not know"
+        );
+        let after = ctl.count();
+        let refused = sibling.snapshot().err();
+        assert!(
+            refused.is_some_and(|f| f.latched()),
+            "operation {k}: the sibling served after the failure"
+        );
+        let committed = commit_writes(&mut store, &plan[0]);
+        assert!(
+            committed.is_err(),
+            "operation {k}: a latched store committed"
+        );
+        drop(store);
+        drop(sibling);
+        assert_eq!(
+            ctl.count(),
+            after,
+            "operation {k}: something reached the disk after the latch"
+        );
+    }
+
+    // The other way round: a failure outside the store (another member latches) stops the store at once, and nothing
+    // of it reaches the disk, not even what `redb` writes when it is closed.
+    let (dom, ctl) = domain_on(sim_disk(4096, 9));
+    let mut store = Store::open(dom.disk(), CHILD).expect("open");
+    commit_writes(&mut store, &plan[0]).expect("first commit");
+    let mut sibling = dom.disk();
+    sibling.latch_domain("a failure of another member");
+    let before = ctl.count();
+    let fault = commit_writes(&mut store, &plan[1]).expect_err("a commit on a latched domain");
+    assert!(fault.latched() && !fault.retryable(), "{fault:?}");
+    assert!(store.snapshot().is_err(), "a snapshot on a latched domain");
+    assert!(store.is_latched());
+    let _ = store.close();
+    assert_eq!(ctl.count(), before, "a latched store wrote while it closed");
+}
+
+// obligation: I-meta-2
+#[test]
+fn a_store_refuses_after_the_domain_was_acknowledged_until_it_is_opened_again() {
+    let plan = plan(2, 2, 10);
+    let (dom, ctl) = domain_on(sim_disk(4096, 2));
+    let mut store = Store::open(dom.disk(), CHILD).expect("open");
+    commit_writes(&mut store, &plan[0]).expect("commit");
+    let mut sibling = dom.disk();
+    sibling.latch_domain("a failure");
+    dom.acknowledge_uncertain().expect("acknowledge");
+    assert!(!dom.is_latched(), "the acknowledgement lifts the latch");
+    // The handle of the store is from before the acknowledgement: it refuses, it never serves.
+    let before = ctl.count();
+    let fault = commit_writes(&mut store, &plan[1]).expect_err("a revoked store committed");
+    assert!(!fault.retryable(), "{fault:?}");
+    assert!(
+        store.snapshot().is_err(),
+        "a revoked store served a snapshot"
+    );
+    drop(store);
+    assert_eq!(ctl.count(), before, "a revoked store touched the disk");
+    // Opened again on a new handle, it serves and holds the commit.
+    let store = Store::open(dom.disk(), CHILD).expect("open again");
+    let universe = universe(&plan);
+    matches(
+        &store.snapshot().expect("snapshot"),
+        &states(&plan)[1],
+        &universe,
+    )
+    .expect("the first commit is there");
+}
+
+// obligation: I-meta-3
+#[test]
+fn a_latch_raised_while_a_commit_completes_reports_it_ambiguous_never_durable() {
+    let plan = plan(3, 2, 10);
+    let ctl = Ctl::new();
+    let dom = domain_with(sim_disk(4096, 3), &ctl);
+    let mut sibling = dom.disk();
+    // At `meta_committed` the commit is durable and about to be reported: a sibling latches the domain right then.
+    let hook = Hook::new(&ctl, move |point| {
+        if point == "meta_committed" {
+            sibling.latch_domain("a sibling failed while the commit completed");
+        }
+    });
+    let mut store = MetaStore::open_with_crash(dom.disk(), CHILD, hook).expect("open");
+    let fault = commit_writes(&mut store, &plan[0]).expect_err("the commit was reported durable");
+    assert!(fault.latched() && !fault.retryable(), "{fault:?}");
+    assert!(dom.is_latched());
+}
+
+fn ops_of_open(existing: bool) -> Vec<String> {
+    let (dom, ctl) = domain_on(sim_disk(4096, 4));
+    if existing {
+        drop(Store::open(dom.disk(), CHILD).expect("create"));
+    }
+    ctl.begin(usize::MAX);
+    let store = Store::open(dom.disk(), CHILD).expect("open");
+    let log = ctl.log();
+    drop(store);
+    log
+}
+
+// obligation: I-meta-5
+#[test]
+fn the_database_file_is_created_synced_and_its_entry_synced_before_first_use() {
+    let (dom, ctl) = domain_on(sim_disk(4096, 4));
+    ctl.begin(usize::MAX);
+    let hook = Hook::new(&ctl, |_| {});
+    let store = MetaStore::open_with_crash(dom.disk(), CHILD, &hook).expect("open");
+    let log = ctl.log();
+    let hits = hook.hits();
+    drop(store);
+    // `meta_created` is hit once, after the entry was synced: every operation of the creation is behind it.
+    let created: Vec<usize> = hits
+        .iter()
+        .filter(|(point, _)| *point == "meta_created")
+        .map(|(_, count)| *count)
+        .collect();
+    assert_eq!(created.len(), 1, "{hits:?}");
+    let created_log = &log[..created[0]];
+    let at = |needle: &str| {
+        created_log
+            .iter()
+            .position(|line| line == needle)
+            .unwrap_or_else(|| panic!("{needle:?} is not before `meta_created` in {log:#?}"))
+    };
+    let create = at("create w/meta/meta.redb.new");
+    let rename = at("rename w/meta/meta.redb.new w/meta/meta.redb");
+    let dir = at("sync_dir w/meta");
+    let parent = at("sync_dir w");
+    let root = at("sync_dir ");
+    assert!(
+        create < rename && rename < dir && dir < parent && parent < root,
+        "{log:#?}"
+    );
+    // The file is synced as a whole after redb wrote it and before it is named.
+    let synced = created_log
+        .iter()
+        .take(rename)
+        .rposition(|line| line == "sync_data w/meta/meta.redb.new")
+        .expect("the new file is synced before the rename");
+    assert!(create < synced && synced < rename, "{log:#?}");
+    // Nothing writes the final name before the rename.
+    assert!(
+        created_log
+            .iter()
+            .take(rename)
+            .all(|line| !line.contains("w/meta/meta.redb ") && !line.ends_with("w/meta/meta.redb")),
+        "the final name was used before it was renamed into place: {log:#?}"
+    );
+}
+
+fn creation_sweep(world: &mut World<()>) -> Result<(), String> {
+    let seed = world.seed();
+    let mut rng = seed.fork("scenario").rng();
+    let sector = if rng.below(2) == 0 { 512 } else { 4096 };
+    let tear = rng.below(3) == 0;
+    // A dry run: the operations of creating the database and closing it.
+    let (dom, ctl) = domain_on(sim_disk_torn(sector, tear, seed.fork("dry").0));
+    ctl.begin(usize::MAX);
+    let run = drive(&dom, &[]);
+    if !run.closed {
+        return Err(format!("the dry run ended at {run:?}"));
+    }
+    let total = ctl.count();
+    drop(dom);
+    let points: Vec<&str> = META_POINTS.to_vec();
+    if points != ["meta_created", "meta_staged", "meta_committed"] {
+        return Err(format!("the crash points are {points:?}"));
+    }
+    for k in 0..=total {
+        for (i, policy) in [
+            CrashPolicy::Lose,
+            CrashPolicy::Keep,
+            CrashPolicy::Subset,
+            CrashPolicy::Subset,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let at = format!(
+                "boundary {k} of {total}, policy {policy:?} #{i}, sector {sector}, tear {tear}"
+            );
+            let (sim, _run) = crash_at(sector, tear, seed, &format!("k{k}p{i}"), k, policy, &[])?;
+            let (dom, _ctl) = domain_on(sim);
+            let mut store = Store::open(dom.disk(), CHILD)
+                .map_err(|e| format!("{at}: the reopen refused: {e}"))?;
+            // Whatever the crash left: no database (so a new one), or a complete empty one.
+            let snap = store
+                .snapshot()
+                .map_err(|e| format!("{at}: snapshot: {e}"))?;
+            let names = snap.table_names().map_err(|e| format!("{at}: {e}"))?;
+            if names != ["applied", "deny", "receipts", "tombstones"] {
+                return Err(format!("{at}: the tables are {names:?}"));
+            }
+            let shapes = snap.shapes().map_err(|e| format!("{at}: {e}"))?;
+            if shapes.iter().any(|s| s.entries != 0) {
+                return Err(format!("{at}: the new store is not empty: {shapes:?}"));
+            }
+            drop(snap);
+            let plan = plan(seed.0, 1, 5);
+            commit_writes(&mut store, &plan[0]).map_err(|e| format!("{at}: commit: {e}"))?;
+            store.close().map_err(|e| format!("{at}: close: {e}"))?;
+        }
+    }
+    Ok(())
+}
+
+// obligation: I-meta-4 kind=sim suite=meta-create-sim
+#[test]
+fn a_crash_while_the_database_is_created_leaves_no_store_or_a_complete_one() {
+    let suite = Suite::new("meta-create-sim", creation_sweep);
+    sim::evidence(&suite, 0..16);
+}
+
+// obligation: I-meta-6
+#[test]
+fn opening_an_existing_store_syncs_it_before_exposing_it() {
+    let log = ops_of_open(true);
+    // The restart barrier is the last thing an open does: the file, then every directory up to the root.
+    let tail: Vec<&str> = log.iter().rev().take(4).rev().map(String::as_str).collect();
+    assert_eq!(
+        tail,
+        [
+            "sync_data w/meta/meta.redb",
+            "sync_dir w/meta",
+            "sync_dir w",
+            "sync_dir "
+        ],
+        "{log:#?}"
+    );
+}
+
+// obligation: I-meta-6
+#[test]
+fn a_barrier_failure_latches_and_exposes_nothing() {
+    let total = ops_of_open(true).len();
+    for k in total - 4..total {
+        let (dom, ctl) = domain_on(sim_disk(4096, 4));
+        drop(Store::open(dom.disk(), CHILD).expect("create"));
+        ctl.begin_failing(k);
+        let opened = Store::open(dom.disk(), CHILD);
+        assert!(
+            matches!(opened, Err(MetaError::Disk(_))),
+            "barrier operation {k}: {:?}",
+            opened.map(|_| ())
+        );
+        assert!(
+            dom.is_latched(),
+            "barrier operation {k}: the domain is not latched"
+        );
+    }
+}
+
+// obligation: I-meta-7
+#[test]
+fn a_damaged_or_empty_database_file_is_a_typed_error_never_a_panic() {
+    let seed = 21u64;
+    let plan = plan(seed, 3, 60);
+    let states = states(&plan);
+    let universe = universe(&plan);
+    let ids = who(&mut Seed(seed).fork("plan").rng());
+    let path = Path::new("w/meta/meta.redb");
+
+    let built = || {
+        let (dom, _ctl) = domain_on(sim_disk(4096, 21));
+        let mut store = Store::open(dom.disk(), CHILD).expect("open");
+        for writes in &plan {
+            commit_writes(&mut store, writes).expect("commit");
+        }
+        store.close().expect("close");
+        let gate = dom
+            .into_disk()
+            .unwrap_or_else(|_| panic!("a handle outlived the store"));
+        gate.into_inner()
+    };
+
+    // The magic of the file damaged: it is not a database of this format.
+    let mut sim = built();
+    sim.flip_bit(path, 0, 3).expect("flip");
+    let (dom, _ctl) = domain_on(sim);
+    let opened = Store::open(dom.disk(), CHILD);
+    assert!(
+        matches!(
+            opened,
+            Err(MetaError::Corrupt(_)) | Err(MetaError::Engine(_))
+        ),
+        "a damaged header: {:?}",
+        opened.map(|_| ())
+    );
+
+    // An empty file is refused, not initialised in place (a crash can leave one only outside this protocol).
+    let mut sim = built();
+    let file = sim.open(path).expect("open");
+    sim.set_len(file, 0).expect("truncate");
+    let (dom, _ctl) = domain_on(sim);
+    let opened = Store::open(dom.disk(), CHILD);
+    assert!(
+        matches!(opened, Err(MetaError::Corrupt(_))),
+        "an empty database file: {:?}",
+        opened.map(|_| ())
+    );
+
+    // Damage inside the live tree: `redb` either refuses (typed) or falls back to the previous commit slot, as it does
+    // for a torn commit; the store never panics and never shows a state that no commit made.
+    let mut sim = built();
+    let at = find_in_file(&mut sim, path, ids.project.as_bytes());
+    assert!(!at.is_empty(), "the project ID is not in the file");
+    for offset in &at {
+        sim.flip_bit(path, *offset, 5).expect("flip");
+    }
+    let (dom, _ctl) = domain_on(sim);
+    match Store::open(dom.disk(), CHILD) {
+        Err(MetaError::Corrupt(_)) | Err(MetaError::Engine(_)) => {}
+        Err(e) => panic!("damage in the live tree: {e}"),
+        Ok(store) => {
+            let snap = store.snapshot().expect("snapshot");
+            let candidates: Vec<usize> = (0..states.len()).collect();
+            meta_support::matches_one_of(&snap, &states, &candidates, &universe)
+                .expect("a store that opens after damage holds a state some commit made");
+        }
+    }
+}
+
+// obligation: I-meta-8
+#[test]
+fn a_failed_closure_commits_nothing_and_the_store_serves_on() {
+    let plan = plan(5, 2, 12);
+    let states = states(&plan);
+    let universe = universe(&plan);
+    let (dom, _ctl) = domain_on(sim_disk(4096, 5));
+    let mut store = Store::open(dom.disk(), CHILD).expect("open");
+    commit_writes(&mut store, &plan[0]).expect("first commit");
+
+    // Writes, then a refusal of the closure: nothing is committed.
+    let refused = store.commit(|tx| {
+        for write in &plan[1] {
+            write.apply_to_tx(tx)?;
+        }
+        Err::<(), Fault>(Fault::from(Cause::Conflict))
+    });
+    assert_eq!(refused, Err(Fault::from(Cause::Conflict)));
+    matches(&store.snapshot().expect("snapshot"), &states[1], &universe)
+        .expect("the aborted writes are visible");
+
+    // A closure sees its own writes, and a read-only commit is a commit.
+    let key = {
+        let mut rng = Seed(1).fork("k").rng();
+        let who = who(&mut rng);
+        receipt_key(&mut rng, &who)
+    };
+    let seen = store
+        .commit(|tx| {
+            let mut rng = Seed(2).fork("v").rng();
+            let who = who(&mut rng);
+            let value = receipt(&mut rng, &who, 9);
+            assert_eq!(tx.receipt(&key)?, None);
+            assert_eq!(tx.put_receipt(&key, &value)?, None);
+            assert_eq!(tx.receipt(&key)?, Some(value));
+            assert_eq!(tx.remove_receipt(&key)?, Some(value));
+            tx.receipt(&key)
+        })
+        .expect("a transaction");
+    assert_eq!(seen, None);
+    store.commit(|_| Ok(())).expect("an empty commit");
+    for writes in &plan[1..] {
+        commit_writes(&mut store, writes).expect("commit");
+    }
+    matches(&store.snapshot().expect("snapshot"), &states[2], &universe).expect("the final state");
+}
+
+// obligation: I-meta-8
+#[test]
+fn a_snapshot_keeps_its_commit_while_later_commits_land() {
+    let plan = plan(6, 3, 15);
+    let states = states(&plan);
+    let universe = universe(&plan);
+    let (dom, _ctl) = domain_on(sim_disk(4096, 6));
+    let mut store = Store::open(dom.disk(), CHILD).expect("open");
+    commit_writes(&mut store, &plan[0]).expect("commit");
+    let pinned = store.snapshot().expect("pin");
+    commit_writes(&mut store, &plan[1]).expect("commit");
+    commit_writes(&mut store, &plan[2]).expect("commit");
+    matches(&pinned, &states[1], &universe).expect("the pinned reader still sees its commit");
+    matches(&store.snapshot().expect("snapshot"), &states[3], &universe).expect("the new reader");
+}
+
+// obligation: I-meta-8
+#[test]
+fn every_entry_round_trips_through_its_encoding_at_the_extremes() {
+    let (dom, _ctl) = domain_on(sim_disk(4096, 7));
+    let mut store = Store::open(dom.disk(), CHILD).expect("open");
+    let mut rng = Seed(7).fork("ids").rng();
+    let id = |rng: &mut dyn Rng| Id::random(rng);
+    let (a, b, c, d, e, f) = (
+        id(&mut rng),
+        id(&mut rng),
+        id(&mut rng),
+        id(&mut rng),
+        id(&mut rng),
+        id(&mut rng),
+    );
+    let group = id(&mut rng);
+    let key63 = ReceiptKey::new(a, b, c, d, 63, e).expect("slot 63");
+    let key0 = ReceiptKey::new(a, b, c, d, 0, f).expect("slot 0");
+    assert!(
+        ReceiptKey::new(a, b, c, d, 64, e).is_err(),
+        "slot 64 does not exist"
+    );
+    let full = Receipt {
+        hash: [0xFF; 32],
+        cursor: Cursor {
+            group,
+            index: u64::MAX,
+        },
+        retain_until_ns: u64::MAX,
+        signal_deadlines: [u64::MAX; SIGNALS],
+        dedup_until_ns: u64::MAX,
+    };
+    let empty = Receipt {
+        hash: [0; 32],
+        cursor: Cursor { group, index: 0 },
+        retain_until_ns: 0,
+        signal_deadlines: [0; SIGNALS],
+        dedup_until_ns: 0,
+    };
+    let applied_max = Applied {
+        index: u64::MAX,
+        term: u64::MAX,
+        generation: u64::MAX,
+    };
+    let tomb_keys: Vec<TombstoneKey> = Signal::ALL
+        .into_iter()
+        .map(|signal| TombstoneKey::new(a, b, signal, u64::MAX - u64::from(signal.code()), c))
+        .collect();
+    let tomb = Tombstone {
+        end_ns: u64::MAX,
+        epoch: u64::MAX,
+        fence_index: u64::MAX,
+    };
+    let deny_key = DenyKey { org: a, project: b };
+    let deny = Deny {
+        generation: u64::MAX,
+        fence_index: 0,
+    };
+    store
+        .commit(|tx| {
+            tx.put_receipt(&key63, &full)?;
+            tx.put_receipt(&key0, &empty)?;
+            tx.set_applied(&group, applied_max)?;
+            for key in &tomb_keys {
+                tx.put_tombstone(key, &tomb)?;
+            }
+            tx.put_deny(&deny_key, &deny)?;
+            Ok(())
+        })
+        .expect("commit");
+    store.close().expect("close");
+    let store = Store::open(dom.disk(), CHILD).expect("reopen");
+    let snap = store.snapshot().expect("snapshot");
+    assert_eq!(snap.receipt(&key63).expect("get"), Some(full));
+    assert_eq!(snap.receipt(&key0).expect("get"), Some(empty));
+    assert_eq!(snap.applied(&group).expect("get"), Some(applied_max));
+    for key in &tomb_keys {
+        assert_eq!(snap.tombstone(key).expect("get"), Some(tomb), "{key:?}");
+        assert!(key.signal().is_some());
+    }
+    assert_eq!(snap.deny(&deny_key).expect("get"), Some(deny));
+    assert_eq!(
+        snap.receipt(&ReceiptKey::new(a, b, c, d, 1, e).expect("key"))
+            .expect("get"),
+        None
+    );
+}

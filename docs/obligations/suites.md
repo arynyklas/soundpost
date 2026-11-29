@@ -23,6 +23,10 @@ Registration is bound to execution: a `sim` test runs its suite through `sp_sim:
 | wal-order-sim | sim | sp-storage | 8 |
 | wal-kill | process-kill | sp-storage | — |
 | wal-barrier-kill | process-kill | sp-storage | — |
+| meta-crash-sim | sim | sp-storage | 16 |
+| meta-sync-sim | sim | sp-storage | 16 |
+| meta-create-sim | sim | sp-storage | 16 |
+| meta-kill | process-kill | sp-storage | — |
 
 | suite | test |
 |---|---|
@@ -36,3 +40,7 @@ Registration is bound to execution: a `sim` test runs its suite through `sp_sim:
 | wal-order-sim | crates/sp-storage/tests/wal.rs::a_batch_is_certified_only_after_its_frames_frontier_and_new_segments_are_durable |
 | wal-kill | crates/sp-storage/tests/wal.rs::every_frame_certified_before_the_kill_reads_back |
 | wal-barrier-kill | crates/sp-storage/tests/wal.rs::a_restart_after_a_kill_at_frontier_written_syncs_the_proven_prefix_before_certifying |
+| meta-crash-sim | crates/sp-storage/tests/meta_bounds.rs::a_crash_between_any_two_backend_calls_reopens_all_old_or_all_new |
+| meta-sync-sim | crates/sp-storage/tests/meta_bounds.rs::a_backend_sync_error_latches_the_store_and_a_fresh_reopen_sees_all_old_or_all_new |
+| meta-create-sim | crates/sp-storage/tests/meta.rs::a_crash_while_the_database_is_created_leaves_no_store_or_a_complete_one |
+| meta-kill | crates/sp-storage/tests/meta_bounds.rs::a_process_killed_at_the_metadata_commit_point_reopens_all_new_or_all_old |

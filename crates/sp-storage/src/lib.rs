@@ -5,5 +5,8 @@
 //! (the simulator in tests, `sp_durablefs::LinuxDisk` in production).
 //!
 //! * [`wal`]: the per-group write-ahead log, its two-slot frontier file and the proven-boundary recovery rule.
+//! * [`meta`]: the small typed metadata database of a write domain (applied cursors, receipts, tombstone and deny
+//!   fences) on `redb`, behind a storage backend over the same disk seam.
 
+pub mod meta;
 pub mod wal;
