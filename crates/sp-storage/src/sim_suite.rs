@@ -616,6 +616,7 @@ impl SimGroup {
             applied,
             report,
             replayed,
+            serving,
         } = GroupStore::open(domain.disk(), &store_config, SharedCrash::none(), None)?;
         let cell = Arc::new(ViewCell::new(view.clone()));
         let core = GroupCore::new(
@@ -634,6 +635,7 @@ impl SimGroup {
             view.window.clone(),
             view.segments.clone(),
             deny,
+            serving,
             schedule,
         );
         Ok(SimGroup {
@@ -733,7 +735,9 @@ impl SimGroup {
                 }
                 if std::mem::take(&mut self.latch_after_apply) {
                     // a newer failure of the domain (another member) lands before the owner handles this success
-                    self._domain.disk().latch_domain("a failure after the metadata commit");
+                    self._domain
+                        .disk()
+                        .latch_domain("a failure after the metadata commit");
                 }
                 self.step(world, |rt, fx| rt.on_applied(fx, id, result));
             }

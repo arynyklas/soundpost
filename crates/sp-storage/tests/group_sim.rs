@@ -1140,9 +1140,14 @@ fn reuse_suite(world: &mut World<SimEvent>) -> Result<(), String> {
         r.retain_until_ns = late + group_support::DEDUP;
     }
     for (token, b) in [(1u64, &first), (2, &reuse)] {
-        group.propose(world, token, env.meta(&group), sp_storage::entry::encode_batch(b));
+        group.propose(
+            world,
+            token,
+            env.meta(&group),
+            sp_storage::entry::encode_batch(b),
+        );
     }
-    if world.seed().0 % 2 == 0 {
+    if world.seed().0.is_multiple_of(2) {
         // both applied before the crash: the open re-derives them against the store (the verify path)
         group.run(world);
         if group.published() != 2 {
@@ -1167,21 +1172,27 @@ fn reuse_suite(world: &mut World<SimEvent>) -> Result<(), String> {
         .map_err(|e| e.to_string())?
         .ok_or("the receipt of the reused identity is gone")?;
     if receipt.cursor.index != 2 || receipt.hash != *reuse.hash.as_bytes() {
-        return Err(format!("the reuse is not the receipt of the identity: {receipt:?}"));
+        return Err(format!(
+            "the reuse is not the receipt of the identity: {receipt:?}"
+        ));
     }
     let rows = group
         .handle(env.t.scope())
         .records(env.t.project, Signal::Metric, &series_key(&env.t, env.s, 1))
         .map_err(|e| e.to_string())?;
     if rows.len() != 2 {
-        return Err(format!("both admissions must be readable, found {}", rows.len()));
+        return Err(format!(
+            "both admissions must be readable, found {}",
+            rows.len()
+        ));
     }
     Ok(())
 }
 
 // obligation: D7.1-10 kind=sim suite=group-replay-sim
 #[test]
-fn a_reused_batch_identity_after_its_dedup_window_is_replayed_by_the_open_against_each_entrys_own_window() {
+fn a_reused_batch_identity_after_its_dedup_window_is_replayed_by_the_open_against_each_entrys_own_window()
+ {
     let suite = Suite::new("group-replay-sim", reuse_suite);
     sim::evidence(&suite, 0..8);
 }
@@ -1295,7 +1306,11 @@ mod kill {
         let b = reuse_batch();
         match engine.lookup_receipt(&ctx(), &t.scope(), &request(&t, &b)) {
             Ok(found) if found.cursor.index.to_string() == cursor && found.hash == b.hash => {}
-            other => return format!("error: the reuse reads back as {other:?}, acknowledged at {cursor}"),
+            other => {
+                return format!(
+                    "error: the reuse reads back as {other:?}, acknowledged at {cursor}"
+                );
+            }
         }
         let _ = engine.close();
         "ok".to_owned()
@@ -1529,14 +1544,18 @@ fn a_batch_identity_reused_after_its_dedup_window_survives_a_process_kill_and_th
         use sp_durablefs::KillHarness;
         let _serial = common::serial();
         for point in ["wal_synced", "meta_committed", "view_published"] {
-            let harness = KillHarness::reexec("group_kill_child_entry").expect("the test binary path");
+            let harness =
+                KillHarness::reexec("group_kill_child_entry").expect("the test binary path");
             let root = common::scratch(&format!("kill-reuse-{point}"));
             let root_str = root.to_str().expect("a UTF-8 scratch path").to_owned();
             // killed while the third append is in flight: the two replies (the batch, then its reuse) were observed
             let seen = harness
                 .kill_at_seen(&["killreuse", &root_str, point, "3"].join("|"), point)
                 .unwrap_or_else(|e| panic!("{point}: {e}"));
-            let acks: Vec<&str> = seen.iter().filter_map(|l| l.trim().strip_prefix("ACK ")).collect();
+            let acks: Vec<&str> = seen
+                .iter()
+                .filter_map(|l| l.trim().strip_prefix("ACK "))
+                .collect();
             assert_eq!(acks, ["1 1", "1 2"], "{point}: the replies seen");
             let answer = harness
                 .run(&["checkreuse", &root_str, "2"].join("|"))

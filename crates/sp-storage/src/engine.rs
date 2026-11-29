@@ -20,7 +20,7 @@
 use core::time::Duration;
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
@@ -88,8 +88,29 @@ impl Default for Limits {
 #[cfg(feature = "testing")]
 pub type ReplyWitness = Arc<dyn Fn(&Receipt) + Send + Sync>;
 
-/// Where the answer of a cut goes.
-type CutReply = mpsc::Sender<Result<Option<CutReport>, Fault>>;
+/// Where the answer of a cut goes. It holds one of the bounded places for manual cut requests until the loop drops it
+/// (answered, or the group is gone), so a stalled cut and repeated callers cannot grow the owner's table.
+struct CutReply {
+    tx: mpsc::Sender<Result<Option<CutReport>, Fault>>,
+    _place: PendingCut,
+}
+
+impl CutReply {
+    fn send(
+        &self,
+        answer: Result<Option<CutReport>, Fault>,
+    ) -> Result<(), mpsc::SendError<Result<Option<CutReport>, Fault>>> {
+        self.tx.send(answer)
+    }
+}
+
+struct PendingCut(Arc<AtomicUsize>);
+
+impl Drop for PendingCut {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
 
 /// What an engine is opened with.
 pub struct EngineConfig<X: DurableDisk + Send + 'static>
@@ -215,6 +236,7 @@ where
     idle: Condvar,
     next_token: AtomicU64,
     closing: AtomicBool,
+    cuts_pending: Arc<AtomicUsize>,
     cuts: Mutex<Vec<(RouteSlot, CutReport)>>,
     #[cfg(feature = "testing")]
     on_reply: Option<ReplyWitness>,
@@ -531,6 +553,7 @@ where
                 view,
                 applied,
                 report,
+                serving,
                 ..
             } = GroupStore::open(
                 domain.disk(),
@@ -555,6 +578,7 @@ where
                 view.window.clone(),
                 view.segments.clone(),
                 deny.clone(),
+                serving,
                 schedule,
             );
             let loop_ix = ix % loops;
@@ -602,6 +626,7 @@ where
             idle: Condvar::new(),
             next_token: AtomicU64::new(1),
             closing: AtomicBool::new(false),
+            cuts_pending: Arc::new(AtomicUsize::new(0)),
             cuts: Mutex::new(Vec::new()),
             #[cfg(feature = "testing")]
             on_reply,
@@ -787,6 +812,8 @@ where
         loop {
             RecordSource::gate(&*slot.source)?;
             if let Some(view) = slot.cell.wait_for(min.index, POLL) {
+                // the second check, at the handoff of the handle: a latch that came in while the view was awaited
+                RecordSource::gate(&*slot.source)?;
                 return Ok(ViewHandle::new(
                     view,
                     scope.clone(),
@@ -810,11 +837,18 @@ where
         let Some(group) = shared.slot(slot) else {
             return Err(refusal(Cause::Invalid(InvalidReason::Route)));
         };
-        let (reply, rx) = mpsc::channel();
+        ctx.check(&*shared.clock)?;
+        // bounded admission: a request takes one of `max_reads` places until the owner has answered or dropped it
+        if shared.cuts_pending.fetch_add(1, Ordering::SeqCst) >= shared.limits.max_reads {
+            shared.cuts_pending.fetch_sub(1, Ordering::SeqCst);
+            return Err(overloaded());
+        }
+        let place = PendingCut(shared.cuts_pending.clone());
+        let (tx, rx) = mpsc::channel();
         shared.loops[group.loop_ix]
             .send(LoopMsg::CutNow {
                 slot: usize::from(slot.get()),
-                reply,
+                reply: CutReply { tx, _place: place },
             })
             .map_err(|_| refusal(Cause::Closing))?;
         loop {

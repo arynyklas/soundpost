@@ -185,13 +185,21 @@ impl ApplyState {
                 };
                 // the receipt of this very entry, when the store already holds it (a replay of what was applied)
                 let mut own: Option<meta::Receipt> = None;
+                // the store holds the receipt of a LATER admission of this identity (the identity was reused once its
+                // window had expired): this entry is judged against the window as of its own admission time
+                let mut superseded = false;
                 if let Some(stored) = stored
                     && receipt::is_live(stored.dedup_until_ns, batch.admitted_ns)
                 {
                     if stored.cursor.index == entry.index {
                         own = Some(stored);
                     } else if stored.cursor.index > entry.index {
-                        return Err(Fault::from(Cause::Corrupt));
+                        // The store holds a later admission of the identity. That is legal only when it was admitted
+                        // after this entry's window closed, so its deadline lies beyond this entry's own.
+                        if stored.dedup_until_ns <= batch.dedup_until_ns {
+                            return Err(Fault::from(Cause::Corrupt));
+                        }
+                        superseded = true;
                     } else if stored.hash == *batch.hash.as_bytes() {
                         // a replay of an applied batch: the original receipt, unchanged
                         break 'entry EntryOutcome::Admitted(receipt::from_stored(
@@ -202,6 +210,15 @@ impl ApplyState {
                         // the same identity with changed content: an ordered durable rejection
                         break 'entry EntryOutcome::Rejected(Cause::Conflict);
                     }
+                }
+                // Verifying an entry the store applied: its own receipt is what the store holds under the identity, even
+                // when an earlier entry of this run staged another admission of it (a reuse after the window closed)
+                if mode == Mode::Verify
+                    && own.is_none()
+                    && let Some(held) = source.receipt(&key)?
+                    && held.cursor.index == entry.index
+                {
+                    own = Some(held);
                 }
                 // the equal-time rule, against the state at this position of the order
                 let mut entry_series: BTreeMap<Vec<u8>, (u8, u64)> = BTreeMap::new();
@@ -252,7 +269,7 @@ impl ApplyState {
                 match (mode, own) {
                     (_, Some(own)) if own != stored => return Err(Fault::from(Cause::Corrupt)),
                     // an entry the store applied has its receipt: a store that lost it is not the store that applied
-                    (Mode::Verify, None) => return Err(Fault::from(Cause::Corrupt)),
+                    (Mode::Verify, None) if !superseded => return Err(Fault::from(Cause::Corrupt)),
                     _ => {}
                 }
                 staged_series.extend(entry_series);

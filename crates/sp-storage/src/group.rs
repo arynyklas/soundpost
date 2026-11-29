@@ -485,14 +485,23 @@ impl CutSchedule {
     }
 }
 
-/// The release check of the owner step: the scope of the operation and the published deny epoch.
+/// Whether the write domain still serves: not latched, not acknowledged since the owner was opened. Read in the owner
+/// step that releases a reply, as the WAL's final certification gate is read before it reports certified state.
+pub type DomainGate = Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// The release check of the owner step: the domain, the scope of the operation and the published deny epoch.
 struct RtGate<'a> {
     ops: &'a BTreeMap<u64, OpMeta>,
     deny: &'a DenyEpoch,
+    serving: &'a DomainGate,
 }
 
 impl ReleaseGate for RtGate<'_> {
     fn check(&mut self, token: u64) -> Result<(), Cause> {
+        // a latch that came in after the metadata commit (a newer WAL failure) means nothing is released as applied
+        if !(self.serving)() {
+            return Err(Cause::Latched);
+        }
         let Some(op) = self.ops.get(&token) else {
             return Err(Cause::Untyped);
         };
@@ -521,6 +530,7 @@ pub struct GroupRt {
     /// The rows of applied cohorts whose view is not published yet, by the cut of the cohort.
     stash: BTreeMap<u64, Vec<Row>>,
     deny: Arc<DenyEpoch>,
+    serving: DomainGate,
     schedule: CutSchedule,
     cut_inflight: bool,
     cut_limit: u64,
@@ -535,6 +545,7 @@ impl GroupRt {
         window: Window,
         segments: Arc<SegmentSet>,
         deny: Arc<DenyEpoch>,
+        serving: DomainGate,
         schedule: CutSchedule,
     ) -> GroupRt {
         GroupRt {
@@ -546,6 +557,7 @@ impl GroupRt {
             ops: BTreeMap::new(),
             stash: BTreeMap::new(),
             deny,
+            serving,
             schedule,
             cut_inflight: false,
             cut_limit: 0,
@@ -558,6 +570,7 @@ impl GroupRt {
         let mut gate = RtGate {
             ops: &self.ops,
             deny: &self.deny,
+            serving: &self.serving,
         };
         let actions = self
             .core
@@ -571,6 +584,7 @@ impl GroupRt {
         let mut gate = RtGate {
             ops: &self.ops,
             deny: &self.deny,
+            serving: &self.serving,
         };
         let actions = self.core.handle(Event::Wal(completion), &mut gate);
         if self.core.persisted() > before {
@@ -601,6 +615,7 @@ impl GroupRt {
         let mut gate = RtGate {
             ops: &self.ops,
             deny: &self.deny,
+            serving: &self.serving,
         };
         let actions = self.core.handle(event, &mut gate);
         self.run(d, actions);
@@ -680,6 +695,7 @@ impl GroupRt {
                     let mut gate = RtGate {
                         ops: &self.ops,
                         deny: &self.deny,
+                        serving: &self.serving,
                     };
                     queue.extend(self.core.handle(Event::ViewPublished { cut }, &mut gate));
                     self.maybe_cut(d);

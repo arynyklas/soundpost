@@ -372,6 +372,9 @@ where
     /// The terminal outcomes of the entries this open applied (committed in the log, not applied before the crash), in
     /// log order: the durable apply transactions an observer of the open witnessed.
     pub replayed: Vec<(u64, EntryOutcome)>,
+    /// Whether the write domain still serves (not latched, not acknowledged since this open): what the owner reads in
+    /// the step that releases a reply.
+    pub serving: crate::group::DomainGate,
 }
 
 /// Opening a group.
@@ -625,6 +628,10 @@ impl GroupStore {
             applied: certified,
             report,
             replayed,
+            serving: {
+                let gate = disk.clone();
+                Arc::new(move || gate.gate_unlocked() == sp_durablefs::MemberGate::Ready)
+            },
         })
     }
 }
