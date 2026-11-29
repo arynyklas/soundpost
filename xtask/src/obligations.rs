@@ -904,11 +904,14 @@ fn parse_citation(rest: &str, tla: bool, at: &str) -> Result<ParsedCitation, Str
 
 fn scan_rust(file: &str, text: &str, scan: &mut Scan) {
     let lines: Vec<&str> = text.lines().collect();
-    let chains = rustmods::lex(text).chains;
+    let lexed = rustmods::lex(text);
+    let chains = lexed.chains;
     for (i, raw) in lines.iter().enumerate() {
         let t = raw.trim();
         let at = format!("{file}:{}", i + 1);
-        if let Some(rest) = t.strip_prefix(RUST_CITE) {
+        if lexed.literal_start.get(i).copied() != Some(true)
+            && let Some(rest) = t.strip_prefix(RUST_CITE)
+        {
             match parse_citation(rest, false, &at) {
                 Err(e) => scan.errors.push(e),
                 Ok((ids, kind, suite)) => match next_function(&lines, i + 1) {
@@ -1482,6 +1485,34 @@ fn judge(full: &str, results: &[(&str, &str)], cargo_succeeded: bool, stderr: &s
     }
 }
 
+/// The tests a target compiles: `cargo test -- --list` prints `path: test` for each.
+fn list_tests(
+    cargo: &std::ffi::OsStr,
+    root: &Path,
+    package: &str,
+    selector: &[String],
+) -> Result<BTreeSet<String>, String> {
+    let output = Command::new(cargo)
+        .current_dir(root)
+        .args(["test", "--locked", "--offline", "-p", package])
+        .args(selector)
+        .args(["--", "--list"])
+        .output()
+        .map_err(|e| format!("cannot run cargo: {e}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "cargo test -- --list failed for {package} {}: {}",
+            selector.join(" "),
+            tail(&String::from_utf8_lossy(&output.stderr))
+        ));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|l| l.strip_suffix(": test"))
+        .map(|n| n.trim().to_owned())
+        .collect())
+}
+
 impl Runner for CargoRunner {
     fn name(&self) -> &'static str {
         "cargo"
@@ -1515,6 +1546,32 @@ impl Runner for CargoRunner {
             }
         }
         for ((package, selector), members) in groups {
+            // Only a test that the target really compiled is credited: `-- --list` names every compiled test, so a
+            // cfg-disabled item or a test of another source file with the same path never matches.
+            let listed = match list_tests(&cargo, root, &package, &selector) {
+                Ok(l) => l,
+                Err(e) => {
+                    for (i, _) in &members {
+                        outcomes[*i] = Some(Outcome::fail("fail", e.clone()));
+                    }
+                    continue;
+                }
+            };
+            let (members, unlisted): (Vec<_>, Vec<_>) = members
+                .into_iter()
+                .partition(|(_, full)| listed.contains(full));
+            for (i, full) in unlisted {
+                outcomes[i] = Some(Outcome::fail(
+                    "not run",
+                    format!(
+                        "`{full}` is not in the compiled test list of {package} {} (`-- --list`): it is compiled out or does not exist",
+                        selector.join(" ")
+                    ),
+                ));
+            }
+            if members.is_empty() {
+                continue;
+            }
             let paths: BTreeSet<&str> = members.iter().map(|(_, p)| p.as_str()).collect();
             let mut command = Command::new(&cargo);
             command

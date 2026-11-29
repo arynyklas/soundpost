@@ -590,6 +590,132 @@ fn a_citation_must_sit_immediately_above_a_test_function() {
 
 // obligation: I-oblig-10
 #[test]
+fn a_citation_inside_a_block_comment_or_a_string_is_not_a_citation() {
+    let tree = Tree::new("literal", "0.2, 0.7", 0);
+    tree.ledger(&[row(
+        "I-x-1",
+        "production test",
+        "0.2",
+        &format!("{T}::real"),
+    )]);
+    // A block-commented citation and test cannot stand in for the same-named real test below it.
+    tree.write(
+        "crates/x/tests/t.rs",
+        "/*\n// obligation: I-x-1\n#[test]\nfn real() {}\n*/\n#[test]\nfn real() {}\n",
+    );
+    assert_fails(
+        tree.check(),
+        "I-x-1 is owned by a landed task but no test cites it",
+    );
+    // Nor can one inside a raw string or a string literal.
+    tree.write(
+        "crates/x/tests/t.rs",
+        "const A: &str = r#\"\n// obligation: I-x-1\n#[test]\nfn real() {}\n\"#;\n#[test]\nfn real() {}\n",
+    );
+    assert_fails(
+        tree.check(),
+        "I-x-1 is owned by a landed task but no test cites it",
+    );
+    // A real citation after the comment counts.
+    tree.write(
+        "crates/x/tests/t.rs",
+        "/* a note */\n// obligation: I-x-1\n#[test]\nfn real() {}\n",
+    );
+    assert_passes(tree.check());
+}
+
+// obligation: I-oblig-13
+#[test]
+fn a_module_declared_both_inline_and_as_a_file_is_ambiguous() {
+    let tree = Tree::new("collision", "0.2, 0.7", 0);
+    tree.ledger(&[row(
+        "I-x-1",
+        "production test",
+        "0.2",
+        "crates/x/src/ghost.rs::probe",
+    )]);
+    // `#[cfg(any())] mod ghost;` is not compiled and the inline `mod ghost` is, so the file would be credited for a
+    // test it does not contain; the walk refuses to guess which declaration is compiled.
+    tree.write(
+        "crates/x/src/lib.rs",
+        "#[cfg(any())]\nmod ghost;\nmod ghost {\n    #[test]\n    fn probe() {}\n}\n",
+    );
+    tree.write(
+        "crates/x/src/ghost.rs",
+        "// obligation: I-x-1\n#[test]\nfn probe() {}\n",
+    );
+    assert_fails(
+        tree.check(),
+        "`mod ghost` is declared more than once in crates/x/src/lib.rs",
+    );
+}
+
+// obligation: I-oblig-13
+#[test]
+fn a_cfg_disabled_module_is_not_credited_by_the_real_test_listing() {
+    let tree = Tree::new("real-list", "0.2, 0.7", 0);
+    tree.ledger(&[
+        row(
+            "I-x-1",
+            "production test",
+            "0.2",
+            &format!("{T}::on::probe"),
+        ),
+        row(
+            "I-x-2",
+            "production test",
+            "0.2",
+            &format!("{T}::off::probe"),
+        ),
+    ]);
+    tree.write(
+        "crates/x/tests/t.rs",
+        "mod on {\n    // obligation: I-x-1\n    #[test]\n    fn probe() {}\n}\n#[cfg(any())]\nmod off {\n    // obligation: I-x-2\n    #[test]\n    fn probe() {}\n}\n",
+    );
+    // The same check passes statically (both are cited): only the real compile tells them apart.
+    let real = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let locked = Command::new(&real)
+        .current_dir(&tree.dir)
+        .args(["generate-lockfile", "--offline"])
+        .status()
+        .expect("run cargo generate-lockfile");
+    assert!(locked.success());
+    assert_passes(tree.check());
+    let out = Command::new(env!("CARGO_BIN_EXE_xtask"))
+        .args([
+            "obligations",
+            "run",
+            "--phase",
+            "0",
+            "--build-digest",
+            DIGEST,
+            "--root",
+        ])
+        .arg(&tree.dir)
+        .env("CARGO_TARGET_DIR", tree.dir.join("target"))
+        .env_remove("SP_BUILD_DIGEST")
+        .output()
+        .expect("run xtask");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!out.status.success(), "{text}");
+    assert!(
+        text.contains("I-x-2: crates/x/tests/t.rs::off::probe (production test): not run"),
+        "{text}"
+    );
+    assert!(text.contains("compiled out or does not exist"), "{text}");
+    assert!(!text.contains("I-x-1:"), "{text}");
+    let json =
+        fs::read_to_string(tree.dir.join("target/obligations-phase-0.json")).expect("result");
+    assert!(json.contains("crates/x/tests/t.rs::on::probe"), "{json}");
+    assert!(json.contains("\"result\": \"pass\""), "{json}");
+}
+
+// obligation: I-oblig-10
+#[test]
 fn an_inventory_row_of_a_started_phase_fails() {
     let tree = Tree::new("inventory", "0.2, 0.7", 1);
     tree.ledger(&[row("I-x-1", "inventory", "P2", "—")]);
@@ -831,7 +957,7 @@ mod gate {
     // A freshly written script must not be exec'd while another test thread is forking with its write fd open.
     static SERIAL: Mutex<()> = Mutex::new(());
 
-    const FAKE_CARGO: &str = "#!/bin/sh\nif [ \"$1\" = metadata ]; then exec \"$SP_REAL_CARGO\" \"$@\"; fi\necho \"$@\" >> \"$0.log\"\nseen=0\nfor a in \"$@\"; do\n  if [ \"$seen\" = 1 ] && [ \"$a\" != \"--exact\" ]; then\n    if grep -qx \"$a\" \"$0.tests\"; then\n      case \"$a\" in\n        *failing_*) echo \"test $a ... FAILED\" ;;\n        *ignored_*) echo \"test $a ... ignored, not run\" ;;\n        *) echo \"test $a ... ok\" ;;\n      esac\n    fi\n  fi\n  if [ \"$a\" = \"--\" ]; then seen=1; fi\ndone\nif [ -f \"$0.exit\" ]; then exit \"$(cat \"$0.exit\")\"; fi\nexit 0\n";
+    const FAKE_CARGO: &str = "#!/bin/sh\nif [ \"$1\" = metadata ]; then exec \"$SP_REAL_CARGO\" \"$@\"; fi\necho \"$@\" >> \"$0.log\"\nfor a in \"$@\"; do\n  if [ \"$a\" = \"--list\" ]; then\n    while read -r t || [ -n \"$t\" ]; do echo \"$t: test\"; done < \"$0.tests\"\n    exit 0\n  fi\ndone\nseen=0\nfor a in \"$@\"; do\n  if [ \"$seen\" = 1 ] && [ \"$a\" != \"--exact\" ]; then\n    if grep -qx \"$a\" \"$0.tests\"; then\n      case \"$a\" in\n        *failing_*) echo \"test $a ... FAILED\" ;;\n        *ignored_*) echo \"test $a ... ignored, not run\" ;;\n        *) echo \"test $a ... ok\" ;;\n      esac\n    fi\n  fi\n  if [ \"$a\" = \"--\" ]; then seen=1; fi\ndone\nif [ -f \"$0.exit\" ]; then exit \"$(cat \"$0.exit\")\"; fi\nexit 0\n";
 
     struct Gate {
         tree: Tree,
@@ -899,8 +1025,24 @@ mod gate {
             .expect("result file")
         }
 
+        /// The test runs the fake cargo was asked for (without the `--list` calls before them).
         fn cargo_log(&self) -> String {
-            fs::read_to_string(self.tree.dir.join("cargo.log")).unwrap_or_default()
+            fs::read_to_string(self.tree.dir.join("cargo.log"))
+                .unwrap_or_default()
+                .lines()
+                .filter(|l| !l.contains("--list"))
+                .map(|l| format!("{l}\n"))
+                .collect()
+        }
+
+        /// The `--list` calls.
+        fn list_log(&self) -> String {
+            fs::read_to_string(self.tree.dir.join("cargo.log"))
+                .unwrap_or_default()
+                .lines()
+                .filter(|l| l.contains("--list"))
+                .map(|l| format!("{l}\n"))
+                .collect()
         }
     }
 
@@ -993,7 +1135,7 @@ mod gate {
         let (ok, text) = gate.run(&["--phase", "0"]);
         assert!(!ok, "{text}");
         assert!(
-            text.contains("no libtest line for the exact path `zero_matches`"),
+            text.contains("`zero_matches` is not in the compiled test list"),
             "{text}"
         );
         assert!(gate.result_file(0).contains("\"result\": \"not run\""));
@@ -1059,13 +1201,16 @@ mod gate {
         let (ok, text) = gate.run(&["--phase", "0"]);
         assert!(!ok, "{text}");
         assert!(
-            text.contains("no libtest line for the exact path `a::same`"),
+            text.contains("`a::same` is not in the compiled test list"),
             "{text}"
         );
+        // It was listed for, and never run.
+        assert_eq!(gate.cargo_log(), "", "nothing was run");
         assert!(
-            gate.cargo_log().contains("-- --exact a::same"),
+            gate.list_log()
+                .contains("test --locked --offline -p x --test t -- --list"),
             "{}",
-            gate.cargo_log()
+            gate.list_log()
         );
 
         // Citing the module that really runs the test passes, by its exact path.

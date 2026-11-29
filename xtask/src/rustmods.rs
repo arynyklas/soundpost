@@ -9,13 +9,19 @@ pub struct Lexed {
     pub chains: Vec<Vec<String>>,
     /// Every `mod name;` declaration with the inline modules around it.
     pub declarations: Vec<(Vec<String>, String)>,
+    /// Every inline `mod name { .. }` with the inline modules around it.
+    pub inline_modules: Vec<(Vec<String>, String)>,
     /// A `#[path = ".."]` attribute was seen: module files cannot be derived from the layout.
     pub path_attribute: bool,
+    /// Whether each line starts inside a block comment, a string or a raw string, where `//` is not a comment.
+    pub literal_start: Vec<bool>,
 }
 
 pub fn lex(text: &str) -> Lexed {
     let mut chains = Vec::new();
     let mut declarations = Vec::new();
+    let mut inline_modules = Vec::new();
+    let mut literal_start = Vec::new();
     let mut path_attribute = false;
     let mut stack: Vec<(String, usize)> = Vec::new();
     let mut depth = 0usize;
@@ -24,6 +30,7 @@ pub fn lex(text: &str) -> Lexed {
     let mut raw_hashes: Option<usize> = None;
     for line in text.lines() {
         chains.push(stack.iter().map(|(n, _)| n.clone()).collect());
+        literal_start.push(block_comment > 0 || in_string || raw_hashes.is_some());
         if !in_string
             && block_comment == 0
             && raw_hashes.is_none()
@@ -104,6 +111,10 @@ pub fn lex(text: &str) -> Lexed {
                 '{' => {
                     let words: Vec<&str> = code.split_whitespace().collect();
                     if let [.., "mod", name] = words.as_slice() {
+                        inline_modules.push((
+                            stack.iter().map(|(n, _)| n.clone()).collect(),
+                            (*name).to_owned(),
+                        ));
                         stack.push(((*name).to_owned(), depth));
                     }
                     depth += 1;
@@ -134,6 +145,8 @@ pub fn lex(text: &str) -> Lexed {
     Lexed {
         chains,
         declarations,
+        inline_modules,
         path_attribute,
+        literal_start,
     }
 }

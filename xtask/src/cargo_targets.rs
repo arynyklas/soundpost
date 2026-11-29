@@ -297,6 +297,17 @@ impl Walk<'_> {
         } else {
             parent.join(path.file_stem().unwrap_or_default())
         };
+        // `#[cfg(..)] mod x;` beside an inline `mod x { .. }` (or two declarations of one name) is legal Rust when the
+        // cfgs are exclusive, but the lexer does not evaluate cfg: refuse rather than guess which one is compiled.
+        let mut declared: BTreeSet<(Vec<String>, String)> = BTreeSet::new();
+        for item in lexed.declarations.iter().chain(lexed.inline_modules.iter()) {
+            if !declared.insert(item.clone()) {
+                self.errors.push(format!(
+                    "`mod {}` is declared more than once in {rel} (inline and as a file, or twice); the ledger cannot tell which one is compiled",
+                    item.1
+                ));
+            }
+        }
         for (chain, name) in lexed.declarations {
             let mut dir = base.clone();
             for c in &chain {
