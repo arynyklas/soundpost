@@ -51,7 +51,7 @@ Clients partition normalized records by slot before assigning independent batch 
 
 Within the single ordered apply path, equal-time canonical metric samples with identical type/value collapse across producers; conflicting samples reject the entire batch. Out-of-order nonconflicting samples remain. Terminal job attempts cannot be rewritten through later ingestion. The state-machine checks run under the same ordering lock as proposal and again at apply, not only in a router preflight.
 
-The hash covers canonical **normalized input**: never server admission time, quota reservation ID, policy epoch/hash metadata, or newly calculated retention/dedup deadlines. The dedup identity is org/project/source/producer/slot/batch. Same identity with changed canonical content is conflict. Receipts and data persist atomically with the applied cursor after the owned WAL is fsynced. Data-group consumption proofs and original receipts are durable, not in-memory acknowledgements.
+The hash covers canonical **normalized input**: never server admission time, quota reservation ID, policy epoch/hash metadata, or newly calculated retention/dedup deadlines. The dedup identity is org/project/source/producer/slot/batch. Same identity with changed canonical content is conflict. Receipts and data persist atomically with the applied cursor after the owned WAL is fsynced. Data-group consumption proofs and original receipts are durable, not in-memory acknowledgements. The byte rule of the canonical form and of the hash is under "Canonical bytes and the batch hash" at the end of this document.
 
 ## Quotas, barriers and retries
 
@@ -70,3 +70,29 @@ Network errors, timeouts and retryable errors can be ambiguous. Before a new-adm
 A 503 can occur after the data receipt committed but before control finalized its charge. Absence of a receipt response/header therefore does not prove absence of a committed batch. Freeze the original identity and canonical bytes, retain the charged/pending outcome, and perform authenticated historical lookup before any new-admission attempt. Do not cancel/refund on the basis of 503, timeout or router death.
 
 Terminal schema/route failures are 422, size failures 413, unsupported encoding 415, source credential denials 403, conflicts 409, quotas 429, and unavailable/stale/ambiguous service failures 503. Browser-session/server-token authentication remains a separate authority and retains its existing 401/403 behavior. Retryable responses include Retry-After. Errors contain only bounded reason codes and request correlation, never rejected content or credentials.
+
+## Canonical bytes and the batch hash
+
+The batch hash is computed by the clients, not only by the server. `packages/core` (`hashBytes(body)` of the frozen batch) and `sdk/python` (`hashlib.sha256(raw)` of the frozen batch) hash the exact bytes they send, require the receipt's `hash` to equal it, and send it as `original_hash` in `POST /ingest/v1/receipts`. The server must therefore derive from a received batch the same digest those bytes have, so the byte rule below is the SDKs' own canonical form (`nativeCanonical` in `packages/core/src/routing.ts`, `native_canonical` in `sdk/python/src/soundpost/routing.py`, which agree), not RFC 8785.
+
+- **Hash.** SHA-256 over the canonical bytes of the normalized batch object (its members are `id`, `policy_revision`, `producer`, `project`, `records`, `route_slot`, `source`, `version`), written as 64 lowercase hex digits in the receipt `hash` and in `original_hash`. A client freezes its body in canonical form, so for a client batch this is SHA-256 of the exact body bytes sent. Normalization (unknown optional extensions disappear, typed decimal-string and ID fields are validated) is a typed step that precedes the byte rule; the byte rule is generic and has no schema.
+- **Parsing is strict.** The input is one JSON value in valid UTF-8, optionally surrounded by space, tab, CR or LF (a byte order mark is not whitespace). Duplicate object keys (compared after unescaping, so `"a"` and `"\u0061"` collide), unescaped control characters, unknown escapes, a lone UTF-16 surrogate escape (a high surrogate without a following low one, or a low one on its own), nesting of more than 64 open arrays and objects, and any number that is not an integer or does not fit `[-2^63, 2^64-1]` are `invalid`, and the whole document is refused before any output is produced. A JSON number is never converted to a string and a string is never converted to a number; the replay and policy integer rules belong to their own typed fields.
+- **Output.** No whitespace. Object members ordered by the UTF-8 bytes of their unescaped keys (the order of Unicode code points; not UTF-16 code unit order, which RFC 8785 uses and which differs only when a key holds a character above U+FFFF next to one in U+E000 to U+FFFF). Arrays keep their order. `true`, `false` and `null` as written. An integer is its minimal decimal text (`-0` is `0`; there is no `+`, leading zero, fraction or exponent). A string is written between quotes with these and only these escapes: `\"`, `\\`, `\b`, `\f`, `\n`, `\r`, `\t`, the other characters below U+0020 as `\u00xx` with lowercase hex, and U+2028 and U+2029 as `\u2028` and `\u2029` (RFC 8785 writes them raw). Every other character is written as raw UTF-8, including `/`, `<`, `>`, `&`, U+007F and characters above U+FFFF (never as a surrogate pair escape).
+- **Browser replay chunks** keep their own chunk-hash rule (`replay-v1.md`): its canonicalizer in `packages/browser` orders keys by UTF-16 code unit, which equals the order above on the closed ASCII replay vocabulary.
+
+Named vectors (the Rust tests `canonical_vectors_from_the_protocol_rules` and `duplicate_keys_are_rejected_before_any_value_is_built` hold the same bytes; the expected bytes are written from the rule, and both SDK canonicalizers were run on them as a consumer cross-check):
+
+| name | input | canonical output |
+|---|---|---|
+| `key-order` | `{"b":1,"a":2}` | `{"a":2,"b":1}` |
+| `nested-order` | `{"z":{"y":[3,{"d":null,"c":true}],"x":false},"a":"s"}` | `{"a":"s","z":{"x":false,"y":[3,{"c":true,"d":null}]}}` |
+| `whitespace` | `" \t\r\n{ \"a\" : [ 1 , 2 ] ,\n \"b\" : { } , \"c\": [ ] } \n"` | `{"a":[1,2],"b":{},"c":[]}` |
+| `utf8-raw` | `{"k":"é€😀"}` | unchanged |
+| `unicode-escapes` | `{"k":"\u00e9\u20ac\ud83d\ude00"}` | `{"k":"é€😀"}` |
+| `string-escapes` | `"\/\u0041\u000a\u001f\u007f<>&\b\f\t\r\"\\"` | `"/A\n\u001f` + U+007F raw + `<>&\b\f\t\r\"\\"` |
+| `line-separators` | `"\u2028\u2029"` and the same with the raw characters | `"\u2028\u2029"` |
+| `key-order-code-point` | `{"\ud800\udc00":1,"\ue000":2}` | the key U+E000 (bytes EE 80 80) first, then U+10000 (F0 90 80 80): `{"` + U+E000 + `":2,"` + U+10000 + `":1}` |
+| `integers` | `[0,-0,12,-12,18446744073709551615,-9223372036854775808]` | `[0,0,12,-12,18446744073709551615,-9223372036854775808]` |
+| `batch` | a batch with shuffled members, indentation and one metric record (`tests/fixtures/canonical/batch.input.json`) | `tests/fixtures/canonical/batch.expected.json`, SHA-256 `06a9a612bda024b95d0e8c6886486bbd9bdd02872167b49b2ef24742ec1e16c9` |
+
+Refused whole, with no output (`invalid`): `{"a":1,"a":2}`, `{"a":1,"\u0061":2}`, `{"a":{"b":1,"b":2}}`, `"\ud800"`, `"\udc00x"`, `["\ud83d"]`, `1.0`, `1e2`, `01`, `+1`, `18446744073709551616`, `-9223372036854775809`, a string holding a raw control character or the byte 0xFF, and 65 nested arrays (64 are accepted).
