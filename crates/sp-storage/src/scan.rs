@@ -81,6 +81,13 @@ pub enum ReadSite {
     FeedBeforeHandoff { feed: u64 },
     /// A receipt lookup read the receipt and has not answered yet.
     ReceiptRead { slot: u16 },
+    /// A scan filtered its page against a snapshot of the published deny epochs and has not verified that the snapshot
+    /// is still current, nor handed the page over.
+    ScanAfterCheck { scan: u64 },
+    /// The same for a feed.
+    FeedAfterCheck { feed: u64 },
+    /// The same for a receipt lookup.
+    ReceiptAfterCheck { slot: u16 },
 }
 
 /// A hook called at a [`ReadSite`] on the thread of the read.

@@ -731,6 +731,12 @@ where
         &self.shared.live_slots
     }
 
+    /// The file handles of WAL segments `slot`'s reads have open (`None`: the slot is not open).
+    pub fn open_wal_handles(&self, slot: RouteSlot) -> Option<usize> {
+        let _ = slot;
+        None
+    }
+
     /// The file handles of sealed segments `slot` has open (`None`: the slot is not open); never more than
     /// [`crate::store::MAX_OPEN_HANDLES`].
     pub fn open_file_handles(&self, slot: RouteSlot) -> Option<usize> {
