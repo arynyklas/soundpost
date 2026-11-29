@@ -1,9 +1,12 @@
 //! The metadata store (design §7.1): the small typed database of a write domain, on `redb`.
 //!
-//! It holds exactly four tables of fixed-width keys and values (`docs/storage/format-v1.md`, "The metadata store"):
+//! It holds exactly five tables of fixed-width keys and values (`docs/storage/format-v1.md`, "The metadata store"):
 //!
 //! * `applied`: the applied position of each group;
 //! * `receipts`: the idempotency receipts, by the dedup identity of the batch;
+//! * `outcomes`: the terminal outcome of each entry applied since the last cut, by group and entry index (how it was
+//!   decided, the WAL frame, the records that became rows, the receipt it was answered with): committed in the
+//!   transaction that applies the entry and removed once a cut sealed it;
 //! * `tombstones`: the tombstone fences of the deletion saga (C12);
 //! * `deny`: the read-deny fences of the same saga.
 //!
@@ -28,6 +31,7 @@ mod tables;
 pub use store::{META_POINTS, MetaError, MetaStore, Snapshot, TableShape, Tx};
 pub use tables::{
     APPLIED_KEY_LEN, APPLIED_LEN, Applied, Corrupt, DENY_KEY_LEN, DENY_LEN, Deny, DenyKey,
-    RECEIPT_KEY_LEN, RECEIPT_LEN, Receipt, ReceiptKey, SIGNALS, SLOTS, Signal, TOMBSTONE_KEY_LEN,
-    TOMBSTONE_LEN, Tombstone, TombstoneKey,
+    OUTCOME_KEY_LEN, OUTCOME_LEN, OUTCOME_ROW_BYTES, Outcome, OutcomeKind, RECEIPT_KEY_LEN,
+    RECEIPT_LEN, Receipt, ReceiptKey, SIGNALS, SLOTS, Signal, TOMBSTONE_KEY_LEN, TOMBSTONE_LEN,
+    Tombstone, TombstoneKey,
 };

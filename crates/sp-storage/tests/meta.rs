@@ -17,8 +17,8 @@ use sp_durablefs::{DomainDisk, LatchPolicy, Member};
 use sp_model::{Cause, Cursor, Fault, Id};
 use sp_sim::{CrashPolicy, Disk, DiskError, Rng, Seed, SimDisk, Suite, World, sim};
 use sp_storage::meta::{
-    Applied, Deny, DenyKey, META_POINTS, MetaError, MetaStore, Receipt, ReceiptKey, SIGNALS,
-    Signal, Tombstone, TombstoneKey,
+    Applied, Deny, DenyKey, META_POINTS, MetaError, MetaStore, Outcome, OutcomeKind, Receipt,
+    ReceiptKey, SIGNALS, Signal, Tombstone, TombstoneKey,
 };
 use sp_storage::wal::{GroupConfig, GroupError, GroupWal};
 
@@ -62,11 +62,14 @@ fn no_public_function_of_the_meta_store_takes_a_disk_or_a_path_after_open() {
         "remove_tombstone",
         "deny",
         "put_deny",
+        "put_outcome",
+        "remove_outcomes_through",
         // Snapshot
         "applied",
         "receipt",
         "tombstone",
         "deny",
+        "outcome",
         "table_names",
         "shapes",
     ];
@@ -400,7 +403,7 @@ fn creation_sweep(world: &mut World<()>) -> Result<(), String> {
                 .snapshot()
                 .map_err(|e| format!("{at}: snapshot: {e}"))?;
             let names = snap.table_names().map_err(|e| format!("{at}: {e}"))?;
-            if names != ["applied", "deny", "receipts", "tombstones"] {
+            if names != ["applied", "deny", "outcomes", "receipts", "tombstones"] {
                 return Err(format!("{at}: the tables are {names:?}"));
             }
             let shapes = snap.shapes().map_err(|e| format!("{at}: {e}"))?;
@@ -917,4 +920,93 @@ fn a_failed_confinement_check_latches_the_domain_in_the_same_step() {
         Some(DiskError::InvalidPath)
     );
     assert!(!dom.is_latched(), "a refused path latched the domain");
+}
+
+// obligation: I-meta-8
+#[test]
+fn outcomes_round_trip_at_their_extremes_and_are_removed_through_an_index_without_touching_another_group()
+ {
+    let (dom, _ctl) = domain_on(sim_disk(4096, 5));
+    let mut store = Store::open(dom.disk(), CHILD).expect("open");
+    let mut rng = Seed(5).rng();
+    let (w, other) = (who(&mut rng), who(&mut rng));
+    let kinds = [
+        OutcomeKind::Admitted,
+        OutcomeKind::Replayed,
+        OutcomeKind::Conflict,
+        OutcomeKind::InvalidRoute,
+        OutcomeKind::InvalidBatch,
+    ];
+    let mut stored = Vec::new();
+    for (at, index) in [1u64, 2, 3, 4, 5, u64::MAX].into_iter().enumerate() {
+        let kind = kinds[at % kinds.len()];
+        let held = kind
+            .answers_with_receipt()
+            .then(|| receipt(&mut rng, &w, index));
+        let mut outcome = Outcome::new(kind, u64::MAX - at as u64, at as u64, u64::MAX, held)
+            .expect("an outcome");
+        if kind == OutcomeKind::Admitted {
+            // the first, the last of a byte, the first of the next byte and the last record a batch may hold
+            for ordinal in [0, 7, 8, 511] {
+                outcome.mark_row(ordinal);
+            }
+        }
+        stored.push((index, outcome));
+    }
+    // a kind that answers with a receipt needs one, and a rejection holds none
+    assert!(Outcome::new(OutcomeKind::Admitted, 1, 2, 3, None).is_err());
+    assert!(
+        Outcome::new(
+            OutcomeKind::Conflict,
+            1,
+            2,
+            3,
+            Some(receipt(&mut rng, &w, 1))
+        )
+        .is_err()
+    );
+    let foreign = Outcome::new(OutcomeKind::Conflict, 1, 2, 3, None).expect("an outcome");
+    store
+        .commit(|tx| {
+            for (index, outcome) in &stored {
+                tx.put_outcome(&w.group, *index, outcome)?;
+            }
+            tx.put_outcome(&other.group, 2, &foreign)
+        })
+        .expect("commit the outcomes");
+    let snapshot = store.snapshot().expect("snapshot");
+    for (index, outcome) in &stored {
+        assert_eq!(
+            snapshot.outcome(&w.group, *index).expect("read"),
+            Some(*outcome),
+            "the outcome of entry {index}"
+        );
+    }
+    assert_eq!(snapshot.outcome(&w.group, 6).expect("read"), None);
+    assert_eq!(
+        snapshot.outcome(&other.group, 2).expect("read"),
+        Some(foreign)
+    );
+    assert_eq!(snapshot.outcome(&other.group, 1).expect("read"), None);
+    drop(snapshot);
+
+    // a cut seals the entries through 3: their outcomes go in the transaction of the next apply, the rest and the other
+    // group's stay
+    store
+        .commit(|tx| tx.remove_outcomes_through(&w.group, 3))
+        .expect("remove");
+    let snapshot = store.snapshot().expect("snapshot");
+    for (index, outcome) in &stored {
+        let found = snapshot.outcome(&w.group, *index).expect("read");
+        assert_eq!(
+            found,
+            (*index > 3).then_some(*outcome),
+            "entry {index} after the removal through 3"
+        );
+    }
+    assert_eq!(
+        snapshot.outcome(&other.group, 2).expect("read"),
+        Some(foreign),
+        "another group's outcome was removed"
+    );
 }

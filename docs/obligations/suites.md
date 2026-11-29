@@ -66,3 +66,5 @@ Registration is bound to execution: a `sim` test runs its suite through `sp_sim:
 | group-replay-sim | crates/sp-storage/tests/group_sim.rs::a_reused_batch_identity_after_its_dedup_window_is_replayed_by_the_open_against_each_entrys_own_window |
 | group-latch-sim | crates/sp-storage/tests/group_sim.rs::a_reply_is_never_released_as_applied_after_the_domain_latched |
 | group-kill | crates/sp-storage/tests/group_sim.rs::a_batch_identity_reused_after_its_dedup_window_survives_a_process_kill_and_the_group_reopens |
+| group-replay-sim | crates/sp-storage/tests/group_sim.rs::an_entry_decided_before_a_crash_is_served_with_its_own_outcome_after_a_cut_and_a_reuse_of_its_identity |
+| group-kill | crates/sp-storage/tests/group_sim.rs::rejected_and_acknowledged_entries_are_served_as_decided_after_a_process_kill_past_a_cut_and_a_reuse |

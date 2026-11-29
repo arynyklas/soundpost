@@ -11,18 +11,29 @@
 //!   ordered durable rejection, nothing stored but the applied cut;
 //! * rejected as invalid (a batch that breaks the shape or the routing the store requires): likewise.
 //!
-//! Apply is a pure function of the log: replaying the same entries from the same cut yields the same receipts, the same
-//! rows and the same series state, which is what lets an open rebuild everything from the certified WAL (ruling R-20).
+//! **An entry is decided once.** [`ApplyState::run`] decides the entries of a cohort and returns, with the receipts, the
+//! terminal outcome of every entry ([`meta::Outcome`]: how it was decided, the WAL frame, the records that became rows,
+//! the receipt it was answered with); the metadata transaction that commits the applied cut stores them all, so
+//! "apply committed" means exactly that. What an open does with entries the store applied before ([`ApplyState::restore`])
+//! is to read those outcomes back and rebuild the window and the series state from them: it decides nothing again, which
+//! is what a later change of the state (an identity reused after its window, a cut that sealed the original) could
+//! otherwise turn into another outcome. Entries the store never applied are decided by `run`, in log order, from the same
+//! start state, which is what lets an open rebuild a damaged or rolled-back metadata file from the certified WAL
+//! (ruling R-20).
+//!
 //! Time never enters it: the expiry of an old receipt is judged against the admission time the entry itself carries.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use sp_durablefs::Member;
-use sp_model::{Cause, Cursor, Fault, Id, InvalidReason, Payload, Receipt, Signal, Value};
+use sp_model::{
+    Cause, Cursor, Fault, Id, InvalidReason, NormalizedBatch, Payload, Receipt, Record, Signal,
+    Value,
+};
 
 use crate::entry::decode_batch;
-use crate::meta::{self, ReceiptKey, Snapshot, Tx};
+use crate::meta::{self, OutcomeKind, ReceiptKey, Snapshot, Tx};
 use crate::receipt;
 use crate::segment::index_key;
 use crate::wal::Locator;
@@ -46,43 +57,6 @@ pub enum EntryOutcome {
     Rejected(Cause),
 }
 
-/// Whether an apply writes the metadata store or only checks that what it derives is what the store holds.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Mode {
-    /// The entries are applied for the first time: their receipts are written with the applied cut.
-    Commit,
-    /// The entries were applied before (an open replays them to rebuild the window): a receipt the store holds must be
-    /// the one derived, else the store is corrupt, and an entry that admits a batch must have its receipt.
-    Verify,
-}
-
-/// Where a receipt is read from: a write transaction, or a pinned snapshot.
-pub trait ReceiptSource {
-    fn receipt(&mut self, key: &ReceiptKey) -> Result<Option<meta::Receipt>, Fault>;
-}
-
-impl ReceiptSource for Tx<'_> {
-    fn receipt(&mut self, key: &ReceiptKey) -> Result<Option<meta::Receipt>, Fault> {
-        Tx::receipt(self, key)
-    }
-}
-
-/// A pinned snapshot of the metadata store as a receipt source.
-pub struct SnapshotSource<'a, M>(pub &'a Snapshot<M>)
-where
-    M: Member + Send + 'static,
-    M::File: Send + 'static;
-
-impl<M> ReceiptSource for SnapshotSource<'_, M>
-where
-    M: Member + Send + 'static,
-    M::File: Send + 'static,
-{
-    fn receipt(&mut self, key: &ReceiptKey) -> Result<Option<meta::Receipt>, Fault> {
-        self.0.receipt(key)
-    }
-}
-
 /// What applying a cohort produced, to be installed only after its metadata transaction committed.
 #[derive(Debug)]
 pub struct Staged {
@@ -94,6 +68,9 @@ pub struct Staged {
     pub rows: Vec<Row>,
     /// The receipts to store.
     pub receipts: Vec<(ReceiptKey, meta::Receipt)>,
+    /// The terminal outcome of every entry of the cohort, to store in the same transaction (empty when the entries were
+    /// restored from outcomes the store already holds).
+    pub outcomes: Vec<(u64, meta::Outcome)>,
     series: Vec<(Vec<u8>, (u8, u64))>,
 }
 
@@ -103,6 +80,41 @@ fn sample_of(value: Value) -> (u8, u64) {
         Value::Float { bits } => (1, bits),
         Value::Count(n) => (2, n),
     }
+}
+
+/// The corrupt fault: the store and the log do not describe one history.
+fn corrupt() -> Fault {
+    Fault::from(Cause::Corrupt)
+}
+
+/// The row of record `ordinal` of the batch of `entry`.
+fn row_of(entry: &EntryRef, batch: &NormalizedBatch, record: &Record, ordinal: usize) -> Row {
+    Row {
+        org: batch.org,
+        project: batch.project,
+        kind: record.kind,
+        owner_key: Arc::from(&record.owner_key[..]),
+        time_ns: record.time_ns,
+        index: entry.index,
+        batch: batch.batch,
+        locator: entry.locator,
+        record: u16::try_from(ordinal).unwrap_or(u16::MAX),
+    }
+}
+
+/// What a stored outcome stands for, for the batch `batch`.
+fn entry_outcome(stored: &meta::Outcome, batch: Id) -> Result<EntryOutcome, Fault> {
+    Ok(match stored.kind {
+        OutcomeKind::Admitted | OutcomeKind::Replayed => {
+            let Some(held) = stored.receipt else {
+                return Err(corrupt());
+            };
+            EntryOutcome::Admitted(receipt::from_stored(batch, &held))
+        }
+        OutcomeKind::Conflict => EntryOutcome::Rejected(Cause::Conflict),
+        OutcomeKind::InvalidRoute => EntryOutcome::Rejected(Cause::Invalid(InvalidReason::Route)),
+        OutcomeKind::InvalidBatch => EntryOutcome::Rejected(Cause::Invalid(InvalidReason::Batch)),
+    })
 }
 
 /// The state apply decides against: the series of metric samples (the equal-time rule) of the window and of the sealed
@@ -154,72 +166,73 @@ impl ApplyState {
         self.sealed_cut = cut;
     }
 
-    /// Applies `entries` (contiguous, in log order) against the current state and `source`; nothing is changed until
-    /// [`ApplyState::install`]. An entry whose payload does not decode is `corrupt` (the log is certified, so it is
-    /// damage, not input): the whole apply fails.
-    pub fn run(
-        &self,
-        source: &mut dyn ReceiptSource,
-        entries: &[EntryRef],
-        mode: Mode,
-    ) -> Result<Staged, Fault> {
+    /// Decides `entries` (contiguous, in log order, never applied before) against the current state and the receipts
+    /// `tx` holds; nothing is changed until [`ApplyState::install`] and the metadata transaction commit. An entry whose
+    /// payload does not decode is `corrupt` (the log is certified, so it is damage, not input), and so is a receipt in
+    /// the store that an entry of the log not yet applied would have written: the whole apply fails.
+    pub fn run(&self, tx: &mut Tx<'_>, entries: &[EntryRef]) -> Result<Staged, Fault> {
         let mut staged_series: BTreeMap<Vec<u8>, (u8, u64)> = BTreeMap::new();
         let mut staged_receipts: BTreeMap<ReceiptKey, meta::Receipt> = BTreeMap::new();
         let mut results = Vec::with_capacity(entries.len());
+        let mut outcomes = Vec::with_capacity(entries.len());
         let mut rows = Vec::new();
         let mut receipts = Vec::new();
         for entry in entries {
             let batch = decode_batch(&entry.payload)?;
-            let outcome = 'entry: {
+            let frame = (
+                entry.locator.segment,
+                entry.locator.offset,
+                entry.locator.term,
+            );
+            let rejected =
+                |kind: OutcomeKind| meta::Outcome::new(kind, frame.0, frame.1, frame.2, None);
+            let decided = 'entry: {
                 if let Err(fault) = batch.validate() {
-                    break 'entry EntryOutcome::Rejected(if fault.detail() == "route" {
-                        Cause::Invalid(InvalidReason::Route)
+                    break 'entry rejected(if fault.detail() == "route" {
+                        OutcomeKind::InvalidRoute
                     } else {
-                        Cause::Invalid(InvalidReason::Batch)
-                    });
+                        OutcomeKind::InvalidBatch
+                    })?;
                 }
                 let key = receipt::identity(&batch)?;
                 let stored = match staged_receipts.get(&key) {
                     Some(stored) => Some(*stored),
-                    None => source.receipt(&key)?,
+                    None => tx.receipt(&key)?,
                 };
-                // the receipt of this very entry, when the store already holds it (a replay of what was applied)
-                let mut own: Option<meta::Receipt> = None;
-                // the store holds the receipt of a LATER admission of this identity (the identity was reused once its
-                // window had expired): this entry is judged against the window as of its own admission time
-                let mut superseded = false;
-                if let Some(stored) = stored
-                    && receipt::is_live(stored.dedup_until_ns, batch.admitted_ns)
-                {
-                    if stored.cursor.index == entry.index {
-                        own = Some(stored);
-                    } else if stored.cursor.index > entry.index {
-                        // The store holds a later admission of the identity. That is legal only when it was admitted
-                        // after this entry's window closed, so its deadline lies beyond this entry's own.
-                        if stored.dedup_until_ns <= batch.dedup_until_ns {
-                            return Err(Fault::from(Cause::Corrupt));
+                if let Some(stored) = stored {
+                    // only an entry of the log before this one can have admitted the identity
+                    if stored.cursor.index >= entry.index {
+                        return Err(corrupt());
+                    }
+                    if receipt::is_live(stored.dedup_until_ns, batch.admitted_ns) {
+                        if stored.hash == *batch.hash.as_bytes() {
+                            // a replay of an applied batch: the original receipt, unchanged
+                            break 'entry meta::Outcome::new(
+                                OutcomeKind::Replayed,
+                                frame.0,
+                                frame.1,
+                                frame.2,
+                                Some(stored),
+                            )?;
                         }
-                        superseded = true;
-                    } else if stored.hash == *batch.hash.as_bytes() {
-                        // a replay of an applied batch: the original receipt, unchanged
-                        break 'entry EntryOutcome::Admitted(receipt::from_stored(
-                            batch.batch,
-                            &stored,
-                        ));
-                    } else {
                         // the same identity with changed content: an ordered durable rejection
-                        break 'entry EntryOutcome::Rejected(Cause::Conflict);
+                        break 'entry rejected(OutcomeKind::Conflict)?;
                     }
                 }
-                // Verifying an entry the store applied: its own receipt is what the store holds under the identity, even
-                // when an earlier entry of this run staged another admission of it (a reuse after the window closed)
-                if mode == Mode::Verify
-                    && own.is_none()
-                    && let Some(held) = source.receipt(&key)?
-                    && held.cursor.index == entry.index
-                {
-                    own = Some(held);
-                }
+                let admitted_receipt = receipt::to_stored(&receipt::build(
+                    &batch,
+                    Cursor {
+                        group: self.group,
+                        index: entry.index,
+                    },
+                ));
+                let mut admitted = meta::Outcome::new(
+                    OutcomeKind::Admitted,
+                    frame.0,
+                    frame.1,
+                    frame.2,
+                    Some(admitted_receipt),
+                )?;
                 // the equal-time rule, against the state at this position of the order
                 let mut entry_series: BTreeMap<Vec<u8>, (u8, u64)> = BTreeMap::new();
                 let mut entry_rows = Vec::new();
@@ -240,47 +253,25 @@ impl ApplyState {
                         match known {
                             // identical type and value: the duplicate collapses, no second row
                             Some(known) if *known == sample => continue,
-                            Some(_) => break 'entry EntryOutcome::Rejected(Cause::Conflict),
+                            Some(_) => break 'entry rejected(OutcomeKind::Conflict)?,
                             None => {
                                 entry_series.insert(k, sample);
                             }
                         }
                     }
-                    entry_rows.push(Row {
-                        org: batch.org,
-                        project: batch.project,
-                        kind: record.kind,
-                        owner_key: Arc::from(&record.owner_key[..]),
-                        time_ns: record.time_ns,
-                        index: entry.index,
-                        batch: batch.batch,
-                        locator: entry.locator,
-                        record: u16::try_from(ordinal).unwrap_or(u16::MAX),
-                    });
-                }
-                let receipt = receipt::build(
-                    &batch,
-                    Cursor {
-                        group: self.group,
-                        index: entry.index,
-                    },
-                );
-                let stored = receipt::to_stored(&receipt);
-                match (mode, own) {
-                    (_, Some(own)) if own != stored => return Err(Fault::from(Cause::Corrupt)),
-                    // an entry the store applied has its receipt: a store that lost it is not the store that applied
-                    (Mode::Verify, None) if !superseded => return Err(Fault::from(Cause::Corrupt)),
-                    _ => {}
+                    admitted.mark_row(ordinal);
+                    entry_rows.push(row_of(entry, &batch, record, ordinal));
                 }
                 staged_series.extend(entry_series);
                 if entry.index > self.sealed_cut {
                     rows.extend(entry_rows);
                 }
-                staged_receipts.insert(key, stored);
-                receipts.push((key, stored));
-                EntryOutcome::Admitted(receipt)
+                staged_receipts.insert(key, admitted_receipt);
+                receipts.push((key, admitted_receipt));
+                admitted
             };
-            results.push((entry.index, outcome));
+            results.push((entry.index, entry_outcome(&decided, batch.batch)?));
+            outcomes.push((entry.index, decided));
         }
         let last = entries.last();
         Ok(Staged {
@@ -289,11 +280,110 @@ impl ApplyState {
             results,
             rows,
             receipts,
+            outcomes,
             series: staged_series.into_iter().collect(),
         })
     }
 
-    /// Makes what [`ApplyState::run`] staged part of the state (after the metadata transaction committed).
+    /// Serves `entries` (contiguous, in log order, above the cut of the live generation) that the store applied before:
+    /// each is given the outcome the store holds for it, and the window rows and the series samples of the admitted ones
+    /// are rebuilt from the records that outcome says became rows. Nothing is decided again. The store must hold what
+    /// its outcomes say (the WAL frame the entry is in, the receipt an admission derives, the receipt of the identity or
+    /// of a later admission of it): anything else is `corrupt`, and the open refuses.
+    pub fn restore<M>(&self, store: &Snapshot<M>, entries: &[EntryRef]) -> Result<Staged, Fault>
+    where
+        M: Member + Send + 'static,
+        M::File: Send + 'static,
+    {
+        let mut staged_series: BTreeMap<Vec<u8>, (u8, u64)> = BTreeMap::new();
+        let mut results = Vec::with_capacity(entries.len());
+        let mut rows = Vec::new();
+        for entry in entries {
+            let batch = decode_batch(&entry.payload)?;
+            let Some(stored) = store.outcome(&self.group, entry.index)? else {
+                return Err(corrupt());
+            };
+            let frame = (
+                entry.locator.segment,
+                entry.locator.offset,
+                entry.locator.term,
+            );
+            if (stored.segment, stored.offset, stored.term) != frame {
+                return Err(corrupt());
+            }
+            let outcome = entry_outcome(&stored, batch.batch)?;
+            match stored.kind {
+                OutcomeKind::Admitted => {
+                    let Some(held) = stored.receipt else {
+                        return Err(corrupt());
+                    };
+                    // an admission's receipt is derived from its batch and its place in the log
+                    let derived = receipt::to_stored(&receipt::build(
+                        &batch,
+                        Cursor {
+                            group: self.group,
+                            index: entry.index,
+                        },
+                    ));
+                    if derived != held || stored.has_row_from(batch.records.len()) {
+                        return Err(corrupt());
+                    }
+                    // the receipt table holds this admission, or a later one of the identity
+                    let key = receipt::identity(&batch)?;
+                    match store.receipt(&key)? {
+                        Some(now) if now.cursor.index > entry.index || now == held => {}
+                        _ => return Err(corrupt()),
+                    }
+                    for (ordinal, record) in batch.records.iter().enumerate() {
+                        if !stored.has_row(ordinal) {
+                            // only a sample equal to a stored one leaves no row
+                            if !matches!(record.payload, Payload::Sample(_)) {
+                                return Err(corrupt());
+                            }
+                            continue;
+                        }
+                        if let Payload::Sample(value) = record.payload {
+                            let (k, sample) = ApplyState::sample_key(
+                                &batch.org,
+                                &batch.project,
+                                &record.owner_key,
+                                record.time_ns,
+                                value,
+                            );
+                            staged_series.insert(k, sample);
+                        }
+                        if entry.index > self.sealed_cut {
+                            rows.push(row_of(entry, &batch, record, ordinal));
+                        }
+                    }
+                }
+                OutcomeKind::Replayed => {
+                    let Some(held) = stored.receipt else {
+                        return Err(corrupt());
+                    };
+                    // the original receipt of an earlier admission of the same content
+                    if held.cursor.index >= entry.index || held.hash != *batch.hash.as_bytes() {
+                        return Err(corrupt());
+                    }
+                }
+                OutcomeKind::Conflict | OutcomeKind::InvalidRoute | OutcomeKind::InvalidBatch => {}
+            }
+            results.push((entry.index, outcome));
+        }
+        let last = entries.last();
+        Ok(Staged {
+            cut: last.map_or(0, |e| e.index),
+            term: last.map_or(0, |e| e.term),
+            results,
+            rows,
+            receipts: Vec::new(),
+            outcomes: Vec::new(),
+            series: staged_series.into_iter().collect(),
+        })
+    }
+
+    /// Makes what [`ApplyState::run`] or [`ApplyState::restore`] staged part of the state (after the metadata
+    /// transaction of the former committed).
     pub fn install(&mut self, staged: &Staged) {
         for (key, sample) in &staged.series {
             self.series.insert(key.clone(), *sample);

@@ -6,7 +6,7 @@ tool, no mixed cluster). The Go build's document of its own format stays on the 
 
 This document grows with the storage tasks of Phase 1. It specifies, today, the per-group write-ahead log (its frames,
 its frontier file, the rule by which a log is proven on open, and the assumption about the device on which that rule
-rests), the write-domain directory, and the metadata store (four fixed-width tables on `redb`, with the protocol that
+rests), the write-domain directory, and the metadata store (five fixed-width tables on `redb`, with the protocol that
 makes a commit durable and a creation atomic). The sealed segments and pages, the generation root files and the applied
 cut are specified by the tasks that land them.
 
@@ -206,8 +206,9 @@ owner is alive. Member paths are used without following symbolic links, so no se
 
 ## The metadata store
 
-The small typed metadata of a write domain: the applied position of each group, the idempotency receipts, the
-tombstone fences and the deny fences of the deletion saga (C12). It is **not** where payloads or index bodies live
+The small typed metadata of a write domain: the applied position of each group, the idempotency receipts, the terminal
+outcome of each entry applied since the last cut, the tombstone fences and the deny fences of the deletion saga (C12).
+It is **not** where payloads or index bodies live
 (a batch's bytes are in the group's WAL, decision D110; per-record index bodies are in segments and pages, decision D89)
 and it holds no string a caller can ask to delete: every key and every value below is a fixed-width array of
 identifiers, hashes and integers, and no constructor of `sp_storage::meta` takes anything else. Generation roots stay
@@ -227,7 +228,7 @@ The child directory has no `LOCK` file either: the owner takes the in-process lo
 does (controller ruling R-16), so a store and a WAL cannot share a child name. The file lock is the domain's.
 
 **Creation is atomic.** A missing database is built in `meta.redb.new` (`redb` initialises it and a first commit creates
-the four tables, so a reader never meets a missing table), the file is synced as a whole, renamed over `meta.redb`, and
+the five tables, so a reader never meets a missing table), the file is synced as a whole, renamed over `meta.redb`, and
 the directory, its parent and every ancestor up to the root of the disk are synced (crash point `meta_created`), all
 before the store is used. A crash anywhere leaves no `meta.redb` (the next open creates it again) or a complete one. An
 existing but empty `meta.redb` is refused as corrupt, not initialised in place.
@@ -301,7 +302,7 @@ exists. Only the inline form is implemented in this task: the worker, the pool a
 with the Task 1.6 driver (controller ruling; row `I-meta-12`). Until then `&mut self` serialises the calls of one store
 and nothing stops two children of a domain from each creating a database.
 
-### The four tables
+### The five tables
 
 Keys and values are `[u8; N]` arrays (`redb` keeps no length arrays for fixed-width types, so `stored_bytes` of a table
 is exactly entries x (key + value)). An ID is 16 bytes and never all zero; a stored entry that does not decode (a zero
@@ -317,6 +318,12 @@ receipts     key 81:  0 16 org | 16 16 project | 32 16 source | 48 16 producer |
                         | 65 80 signal deadlines: ten u64, one per kind, 0 = no record of that kind
                         | 145 8 dedup_until_ns
 
+outcomes     key 24:  0 16 group ID | 16 8 entry index (BIG endian: a group's outcomes sort by entry)
+             value 243: 0 1 version (1) | 1 1 kind (1 admitted, 2 replayed, 3 conflict, 4 invalid route, 5 invalid batch)
+                        | 2 8 WAL segment | 10 8 frame offset | 18 8 term
+                        | 26 64 row bitmap: bit i (little-endian bit order within a byte) is record i of the batch
+                        | 90 153 receipt (the receipt layout above; all zero for a rejection)
+
 tombstones   key 57:  0 16 org | 16 16 project | 32 1 signal | 33 8 start_ns (BIG endian: keys sort by time)
                       | 41 16 operation ID
              value 24: 0 8 end_ns | 8 8 epoch | 16 8 fence index
@@ -330,7 +337,11 @@ The signals, in the order of their one-byte code and of the receipt's deadline a
 A receipt is keyed by the dedup identity `(org, project, source, producer, slot, batch)` and holds every field the
 ingestion protocol says a receipt persists (version, hash, cursor, minimum `retain_until_ns`, per-kind
 `signal_deadlines`, `dedup_until_ns`); it lives until its `dedup_until` (controller ruling R-7), which the lifecycle work
-of a later task enforces; this task stores and removes receipts, it does not sweep them.
+of a later task enforces; this task stores and removes receipts, it does not sweep them. An `outcomes` row is the
+terminal outcome of one entry of the log, written in the transaction that applies the entry (and the applied cut) and
+removed by the first transaction after a cut has sealed the entry; the table therefore holds the entries of the window
+and nothing older, and a row never outlives the history it describes by more than one cut. The 64-byte bitmap is wide
+enough for the 512 records a batch may hold.
 
 ### The write-set bound
 
@@ -365,10 +376,13 @@ structure only; routing and payload-against-kind are checked again at apply. The
 Apply is a pure function of the log: entries are applied in log order against the state at their position (dedup
 identity: org, project, source, producer, slot, batch ID; equal-time metric samples of one series with the same type and
 value collapse; a conflicting sample or changed content under one identity is an ordered rejection). One metadata
-transaction commits per apply cohort: the applied cut `{index, term, generation}`, and for each admitted batch its
+transaction commits per apply cohort: the applied cut `{index, term, generation}`; for each admitted batch its
 receipt keyed by the dedup identity, holding the original hash, cursor, minimum retain deadline, the per-kind deadlines
-and the dedup deadline. A replay returns the stored receipt unchanged. Expiry is judged lazily against the receipt's own
-dedup deadline at lookup and, at apply, against the entry's admission time.
+and the dedup deadline; and, for every entry of the cohort whatever its outcome, the **terminal outcome** (`outcomes`
+table: admitted, replay of an applied batch with the original receipt, or the cause of an ordered rejection; the WAL
+frame; which records became rows; the receipt answered with). `ApplyCommitted` means exactly that transaction: an entry
+is decided once, and what was decided is durable with the cut. A replay returns the stored receipt unchanged. Expiry is
+judged lazily against the receipt's own dedup deadline at lookup and, at apply, against the entry's admission time.
 
 ### The window and the segments
 
@@ -397,11 +411,17 @@ so a flipped, truncated or extended file never decodes. Every key and name begin
 Reads by locator use a handle of their own and check the domain's latch and owner epoch before and after the positional
 read, outside the disk mutex (ruling R-21); a latch or an acknowledgement in between discards the read. An open creates
 or recovers the domain and does not return until the applied cut reaches the certified commit point: entries the log
-commits and the metadata has not applied are applied again in cohorts, and entries the metadata applied are re-derived
-and checked to rebuild the window. The metadata database is derived state (rulings R-20 and R-22). `redb` serves the
+commits and the metadata has not applied are decided in cohorts and committed (their outcomes with them), and entries
+the metadata applied above the cut of the live generation are **served from their stored outcomes**: the window rows
+and the metric samples are rebuilt from the records each outcome says became rows, the WAL frame, the derived receipt
+and the receipt table are checked against it (anything else is `corrupt`), and nothing is decided again, which a later
+change of the state (an identity reused after its dedup window, a cut that sealed the original) could turn into
+another outcome. The metadata database is derived state (rulings R-20 and R-22). `redb` serves the
 previous commit for a flipped selector only while the file did not shrink in between; otherwise it reports the file as
 damaged (a page past the end of its region). An open that finds the database damaged deletes and rebuilds it only when
-the WAL starts at index 0 (the whole log is the source); otherwise it refuses with `corrupt` and deletes nothing.
+the WAL starts at index 0 (the whole log is the source); otherwise it refuses with `corrupt` and deletes nothing. A
+database written before the `outcomes` table existed has no such table and is not migrated: format v1 is not frozen and
+no such file was ever deployed.
 
 ## Not yet specified
 

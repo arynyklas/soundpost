@@ -1,5 +1,6 @@
-//! The metadata store: the small typed database of a write domain (applied cursors, receipts, tombstone fences and
-//! deny fences), on `redb`, opened as a **member of a write domain** like [`crate::wal::GroupWal`].
+//! The metadata store: the small typed database of a write domain (applied cursors, receipts, the terminal outcomes of
+//! the entries applied since the last cut, tombstone fences and deny fences), on `redb`, opened as a **member of a write
+//! domain** like [`crate::wal::GroupWal`].
 //!
 //! [`MetaStore::open`] takes a handle of the [`sp_durablefs::Domain`] that owns the write domain and **one child
 //! name** (validated by [`sp_durablefs::validate_child`]): the database is `<domain root>/<child>/meta.redb`, resolved
@@ -47,8 +48,9 @@ use sp_sim::DiskError;
 use super::backend::{Backend, Shared, sync_dir_chain};
 use super::tables::{
     APPLIED, APPLIED_KEY_LEN, APPLIED_LEN, Applied, Corrupt, DENY, DENY_KEY_LEN, DENY_LEN, Deny,
-    DenyKey, RECEIPT_KEY_LEN, RECEIPT_LEN, RECEIPTS, Receipt, ReceiptKey, TOMBSTONE_KEY_LEN,
-    TOMBSTONE_LEN, TOMBSTONES, Tombstone, TombstoneKey, applied_key,
+    DenyKey, OUTCOME_KEY_LEN, OUTCOME_LEN, OUTCOMES, Outcome, RECEIPT_KEY_LEN, RECEIPT_LEN,
+    RECEIPTS, Receipt, ReceiptKey, TOMBSTONE_KEY_LEN, TOMBSTONE_LEN, TOMBSTONES, Tombstone,
+    TombstoneKey, applied_key, outcome_key,
 };
 
 /// The database file of a store, in its child directory.
@@ -435,6 +437,7 @@ type AppliedT<'a> = Table<'a, &'static [u8; APPLIED_KEY_LEN], &'static [u8; APPL
 type ReceiptsT<'a> = Table<'a, &'static [u8; RECEIPT_KEY_LEN], &'static [u8; RECEIPT_LEN]>;
 type TombstonesT<'a> = Table<'a, &'static [u8; TOMBSTONE_KEY_LEN], &'static [u8; TOMBSTONE_LEN]>;
 type DenyT<'a> = Table<'a, &'static [u8; DENY_KEY_LEN], &'static [u8; DENY_LEN]>;
+type OutcomesT<'a> = Table<'a, &'static [u8; OUTCOME_KEY_LEN], &'static [u8; OUTCOME_LEN]>;
 
 /// The tables of one write transaction, opened when first used. All writes of a commit are made through it and
 /// become visible together, or not at all.
@@ -445,6 +448,7 @@ pub struct Tx<'a> {
     receipts: Option<ReceiptsT<'a>>,
     tombstones: Option<TombstonesT<'a>>,
     deny: Option<DenyT<'a>>,
+    outcomes: Option<OutcomesT<'a>>,
 }
 
 /// The table `$field` of `$tx`, opened on first use.
@@ -473,15 +477,17 @@ impl<'a> Tx<'a> {
             receipts: None,
             tombstones: None,
             deny: None,
+            outcomes: None,
         }
     }
 
-    /// Opens (creating them) the four tables.
+    /// Opens (creating them) the five tables.
     fn create_all(&mut self) -> Result<(), Fault> {
         table!(self, applied, APPLIED);
         table!(self, receipts, RECEIPTS);
         table!(self, tombstones, TOMBSTONES);
         table!(self, deny, DENY);
+        table!(self, outcomes, OUTCOMES);
         Ok(())
     }
 
@@ -615,6 +621,30 @@ impl<'a> Tx<'a> {
             .map_err(|e| fault(latch, Stage::NotCommitted, e))?;
         Ok(previous.map(|guard| Deny::decode(guard.value())))
     }
+
+    /// Stores the terminal outcome of entry `index` of `group` (an entry has one: it is decided once, in the
+    /// transaction that applies it).
+    pub fn put_outcome(&mut self, group: &Id, index: u64, outcome: &Outcome) -> Result<(), Fault> {
+        let key = outcome_key(group, index);
+        let value = outcome.encode();
+        let latch = self.latch;
+        let table = table!(self, outcomes, OUTCOMES);
+        table
+            .insert(&key, &value)
+            .map_err(|e| fault(latch, Stage::NotCommitted, e))?;
+        Ok(())
+    }
+
+    /// Removes the outcomes of the entries of `group` up to and including `index`: the entries a cut sealed, which no
+    /// open applies again.
+    pub fn remove_outcomes_through(&mut self, group: &Id, index: u64) -> Result<(), Fault> {
+        let (low, high) = (outcome_key(group, 0), outcome_key(group, index));
+        let latch = self.latch;
+        let table = table!(self, outcomes, OUTCOMES);
+        table
+            .retain_in(&low..=&high, |_, _| false)
+            .map_err(|e| fault(latch, Stage::NotCommitted, e))
+    }
 }
 
 /// What one table holds, as `redb` accounts for it: how many entries, the bytes of their keys and values (no indexing
@@ -698,7 +728,19 @@ where
         })
     }
 
-    /// The names of the tables of the database: exactly the four typed tables, nothing else.
+    /// The terminal outcome of entry `index` of `group`.
+    pub fn outcome(&self, group: &Id, index: u64) -> Result<Option<Outcome>, Fault> {
+        let key = outcome_key(group, index);
+        self.read(|txn| {
+            let table = txn.open_table(OUTCOMES)?;
+            match table.get(&key)? {
+                Some(guard) => Outcome::decode(guard.value()).map(Some).map_err(corrupted),
+                None => Ok(None),
+            }
+        })
+    }
+
+    /// The names of the tables of the database: exactly the five typed tables, nothing else.
     pub fn table_names(&self) -> Result<Vec<String>, Fault> {
         self.read(|txn| {
             let mut names: Vec<String> = txn
@@ -710,18 +752,20 @@ where
         })
     }
 
-    /// The shape of each table, in the order `applied`, `receipts`, `tombstones`, `deny`.
-    pub fn shapes(&self) -> Result<[TableShape; 4], Fault> {
+    /// The shape of each table, in the order `applied`, `receipts`, `tombstones`, `deny`, `outcomes`.
+    pub fn shapes(&self) -> Result<[TableShape; 5], Fault> {
         self.read(|txn| {
             let applied = txn.open_table(APPLIED)?;
             let receipts = txn.open_table(RECEIPTS)?;
             let tombstones = txn.open_table(TOMBSTONES)?;
             let deny = txn.open_table(DENY)?;
+            let outcomes = txn.open_table(OUTCOMES)?;
             Ok([
                 shape("applied", &applied)?,
                 shape("receipts", &receipts)?,
                 shape("tombstones", &tombstones)?,
                 shape("deny", &deny)?,
+                shape("outcomes", &outcomes)?,
             ])
         })
     }

@@ -1,4 +1,4 @@
-//! The four typed tables of the metadata store and their key and value encodings (`docs/storage/format-v1.md`).
+//! The five typed tables of the metadata store and their key and value encodings (`docs/storage/format-v1.md`).
 //!
 //! Every key and every value is a **fixed-width byte array** built from identifiers, hashes and integers: there is no
 //! variable-length field, no string and no byte string in any of them. A record payload, an index body or a
@@ -6,11 +6,11 @@
 //! `&[u8; N]` keys and values, so it keeps no length arrays either). That is the D89 lesson: the B-tree holds small
 //! bounded metadata only, and its commit cost is one root-to-leaf path per written table (D83).
 //!
-//! Values are little-endian. The one integer inside a key that must sort (a tombstone's start time) is big-endian, so
-//! the keys of a project's tombstones sort by time.
+//! Values are little-endian. The integers inside a key that must sort (a tombstone's start time, the entry index of an
+//! outcome) are big-endian, so the keys of a project's tombstones sort by time and a group's outcomes by entry.
 
 use redb::TableDefinition;
-use sp_model::{Cause, Cursor, Fault, Id, InvalidReason};
+use sp_model::{Cause, Cursor, Fault, Id, InvalidReason, MAX_RECORDS};
 
 /// The route slots of a project (ingestion protocol: 64 fixed slots).
 pub const SLOTS: u8 = 64;
@@ -54,9 +54,22 @@ pub const TOMBSTONE_LEN: usize = 24;
 pub const DENY_KEY_LEN: usize = 2 * ID_LEN;
 /// Value of `deny`: generation, fence index.
 pub const DENY_LEN: usize = 16;
+/// The width of the bitmap of the records of one batch that became rows: one bit for each of the most records a batch
+/// may hold.
+pub const OUTCOME_ROW_BYTES: usize = MAX_RECORDS.div_ceil(8);
+/// Key of `outcomes`: group, entry index.
+pub const OUTCOME_KEY_LEN: usize = ID_LEN + 8;
+/// Value of `outcomes`: version, kind, the WAL frame (segment, offset, term), the bitmap of the records that became
+/// rows, the receipt the entry was answered with.
+pub const OUTCOME_LEN: usize = 2 + 3 * 8 + OUTCOME_ROW_BYTES + RECEIPT_LEN;
 
 /// The version byte of a receipt value.
 const RECEIPT_VERSION: u8 = 1;
+/// The version byte of an outcome value.
+const OUTCOME_VERSION: u8 = 1;
+/// Where the row bitmap and the receipt start in an outcome value.
+const OUTCOME_ROWS_AT: usize = 2 + 3 * 8;
+const OUTCOME_RECEIPT_AT: usize = OUTCOME_ROWS_AT + OUTCOME_ROW_BYTES;
 
 pub(crate) type AppliedTable =
     TableDefinition<'static, &'static [u8; APPLIED_KEY_LEN], &'static [u8; APPLIED_LEN]>;
@@ -66,11 +79,14 @@ pub(crate) type TombstoneTable =
     TableDefinition<'static, &'static [u8; TOMBSTONE_KEY_LEN], &'static [u8; TOMBSTONE_LEN]>;
 pub(crate) type DenyTable =
     TableDefinition<'static, &'static [u8; DENY_KEY_LEN], &'static [u8; DENY_LEN]>;
+pub(crate) type OutcomeTable =
+    TableDefinition<'static, &'static [u8; OUTCOME_KEY_LEN], &'static [u8; OUTCOME_LEN]>;
 
 pub(crate) const APPLIED: AppliedTable = TableDefinition::new("applied");
 pub(crate) const RECEIPTS: ReceiptTable = TableDefinition::new("receipts");
 pub(crate) const TOMBSTONES: TombstoneTable = TableDefinition::new("tombstones");
 pub(crate) const DENY: DenyTable = TableDefinition::new("deny");
+pub(crate) const OUTCOMES: OutcomeTable = TableDefinition::new("outcomes");
 
 fn id_at(bytes: &[u8], at: usize, what: &'static str) -> Result<Id, Corrupt> {
     let mut raw = [0u8; ID_LEN];
@@ -325,6 +341,166 @@ impl Deny {
             fence_index: u64_le(bytes, 8),
         }
     }
+}
+
+/// How an entry of the log was decided (what [`Outcome`] records).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutcomeKind {
+    /// A new admission: its rows are those of the bitmap and its receipt is stored under the identity.
+    Admitted,
+    /// A replay of an applied batch: answered with the original receipt, nothing stored.
+    Replayed,
+    /// An ordered rejection: the same identity with changed content, or a metric sample that conflicts with a stored
+    /// one.
+    Conflict,
+    /// A rejection: the batch breaks the routing the store requires.
+    InvalidRoute,
+    /// A rejection: the batch breaks its shape.
+    InvalidBatch,
+}
+
+impl OutcomeKind {
+    fn code(self) -> u8 {
+        match self {
+            OutcomeKind::Admitted => 1,
+            OutcomeKind::Replayed => 2,
+            OutcomeKind::Conflict => 3,
+            OutcomeKind::InvalidRoute => 4,
+            OutcomeKind::InvalidBatch => 5,
+        }
+    }
+
+    fn from_code(code: u8) -> Option<OutcomeKind> {
+        Some(match code {
+            1 => OutcomeKind::Admitted,
+            2 => OutcomeKind::Replayed,
+            3 => OutcomeKind::Conflict,
+            4 => OutcomeKind::InvalidRoute,
+            5 => OutcomeKind::InvalidBatch,
+            _ => return None,
+        })
+    }
+
+    /// Whether an entry decided this way was answered with a receipt.
+    pub fn answers_with_receipt(self) -> bool {
+        matches!(self, OutcomeKind::Admitted | OutcomeKind::Replayed)
+    }
+}
+
+/// The terminal outcome of one entry of the log, committed in the transaction that applies it (design section 7.1, the
+/// `ApplyCommitted` milestone): how the entry was decided, the WAL frame that holds it, which of its records are rows of
+/// the window (a sample equal to a stored one collapses into it and is not), and the receipt it was answered with, which
+/// is its own for an admission and the original for a replay. An open serves the entries above the cut of the live
+/// generation from these records and decides none of them again. Key: the group and the entry index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Outcome {
+    pub kind: OutcomeKind,
+    /// The WAL frame of the entry (its group, generation and index are the key's and the log's).
+    pub segment: u64,
+    pub offset: u64,
+    pub term: u64,
+    rows: [u8; OUTCOME_ROW_BYTES],
+    pub receipt: Option<Receipt>,
+}
+
+impl Outcome {
+    /// An outcome with no row; `receipt` is required exactly for the kinds that answer with one.
+    pub fn new(
+        kind: OutcomeKind,
+        segment: u64,
+        offset: u64,
+        term: u64,
+        receipt: Option<Receipt>,
+    ) -> Result<Outcome, Fault> {
+        if kind.answers_with_receipt() != receipt.is_some() {
+            return Err(Fault::from(Cause::Untyped));
+        }
+        Ok(Outcome {
+            kind,
+            segment,
+            offset,
+            term,
+            rows: [0u8; OUTCOME_ROW_BYTES],
+            receipt,
+        })
+    }
+
+    /// Records that record `ordinal` of the batch is a row of the window (an ordinal beyond the batch limit is
+    /// ignored: no batch has one).
+    pub fn mark_row(&mut self, ordinal: usize) {
+        if let Some(byte) = self.rows.get_mut(ordinal / 8) {
+            *byte |= 1 << (ordinal % 8);
+        }
+    }
+
+    /// Whether record `ordinal` of the batch is a row of the window.
+    pub fn has_row(&self, ordinal: usize) -> bool {
+        self.rows
+            .get(ordinal / 8)
+            .is_some_and(|byte| byte & (1 << (ordinal % 8)) != 0)
+    }
+
+    /// Whether any record at or beyond `ordinal` is a row.
+    pub fn has_row_from(&self, ordinal: usize) -> bool {
+        (ordinal..OUTCOME_ROW_BYTES * 8).any(|at| self.has_row(at))
+    }
+
+    pub(crate) fn encode(&self) -> [u8; OUTCOME_LEN] {
+        let mut out = [0u8; OUTCOME_LEN];
+        out[0] = OUTCOME_VERSION;
+        out[1] = self.kind.code();
+        put_u64(&mut out, 2, self.segment);
+        put_u64(&mut out, 10, self.offset);
+        put_u64(&mut out, 18, self.term);
+        out[OUTCOME_ROWS_AT..OUTCOME_RECEIPT_AT].copy_from_slice(&self.rows);
+        if let Some(receipt) = &self.receipt {
+            out[OUTCOME_RECEIPT_AT..].copy_from_slice(&receipt.encode());
+        }
+        out
+    }
+
+    pub(crate) fn decode(bytes: &[u8; OUTCOME_LEN]) -> Result<Outcome, Corrupt> {
+        if bytes[0] != OUTCOME_VERSION {
+            return Err(Corrupt(
+                "an outcome has a version this build does not write",
+            ));
+        }
+        let Some(kind) = OutcomeKind::from_code(bytes[1]) else {
+            return Err(Corrupt("an outcome has a kind this build does not write"));
+        };
+        let mut rows = [0u8; OUTCOME_ROW_BYTES];
+        rows.copy_from_slice(&bytes[OUTCOME_ROWS_AT..OUTCOME_RECEIPT_AT]);
+        let Ok(tail) = <&[u8; RECEIPT_LEN]>::try_from(&bytes[OUTCOME_RECEIPT_AT..]) else {
+            return Err(Corrupt("an outcome has no room for its receipt"));
+        };
+        let receipt = if kind.answers_with_receipt() {
+            Some(Receipt::decode(tail)?)
+        } else {
+            if tail.iter().any(|byte| *byte != 0) {
+                return Err(Corrupt("a rejection holds a receipt"));
+            }
+            None
+        };
+        if kind != OutcomeKind::Admitted && rows.iter().any(|byte| *byte != 0) {
+            return Err(Corrupt("an outcome that admitted nothing holds rows"));
+        }
+        Ok(Outcome {
+            kind,
+            segment: u64_le(bytes, 2),
+            offset: u64_le(bytes, 10),
+            term: u64_le(bytes, 18),
+            rows,
+            receipt,
+        })
+    }
+}
+
+/// The key of the outcome of entry `index` of `group`.
+pub(crate) fn outcome_key(group: &Id, index: u64) -> [u8; OUTCOME_KEY_LEN] {
+    let mut out = [0u8; OUTCOME_KEY_LEN];
+    put_id(&mut out, 0, group);
+    out[ID_LEN..].copy_from_slice(&index.to_be_bytes());
+    out
 }
 
 /// The group of an `applied` key.

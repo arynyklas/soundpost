@@ -15,8 +15,8 @@ use meta_support::{
 use sp_durablefs::KillHarness;
 use sp_sim::{CrashPolicy, Disk, Rng, Seed, SimDisk, Suite, World, sim};
 use sp_storage::meta::{
-    APPLIED_KEY_LEN, APPLIED_LEN, DENY_KEY_LEN, DENY_LEN, MetaError, RECEIPT_KEY_LEN, RECEIPT_LEN,
-    TOMBSTONE_KEY_LEN, TOMBSTONE_LEN,
+    APPLIED_KEY_LEN, APPLIED_LEN, DENY_KEY_LEN, DENY_LEN, MetaError, OUTCOME_KEY_LEN, OUTCOME_LEN,
+    Outcome, OutcomeKind, RECEIPT_KEY_LEN, RECEIPT_LEN, TOMBSTONE_KEY_LEN, TOMBSTONE_LEN,
 };
 
 const PAGE: u64 = 4096;
@@ -828,28 +828,58 @@ fn the_metadata_tables_hold_only_fixed_width_ids_hashes_and_integers() {
     }
     assert!(checked > 40, "the scan looked at {checked} items only");
 
-    // By measurement: the database holds exactly the four tables, and every entry is its fixed width.
+    // By measurement: the database holds exactly the five tables, and every entry is its fixed width.
     let (dom, _ctl) = domain_on(sim_disk(4096, 3));
     let mut store = Store::open(dom.disk(), CHILD).expect("open");
     let plan = plan(9, 4, 300);
     for writes in &plan {
         commit_writes(&mut store, writes).expect("commit");
     }
+    // the outcomes of a window of entries, one of every kind, in one more commit
+    let mut rng = Seed(11).rng();
+    let w = who(&mut rng);
+    store
+        .commit(|tx| {
+            for (at, kind) in [
+                OutcomeKind::Admitted,
+                OutcomeKind::Replayed,
+                OutcomeKind::Conflict,
+                OutcomeKind::InvalidRoute,
+                OutcomeKind::InvalidBatch,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let index = 1 + at as u64;
+                let held = kind
+                    .answers_with_receipt()
+                    .then(|| receipt(&mut rng, &w, index));
+                let mut outcome = Outcome::new(kind, 1, 64 * index, 1, held)?;
+                if kind == OutcomeKind::Admitted {
+                    outcome.mark_row(0);
+                    outcome.mark_row(511);
+                }
+                tx.put_outcome(&w.group, index, &outcome)?;
+            }
+            Ok(())
+        })
+        .expect("commit the outcomes");
     let snap = store.snapshot().expect("snapshot");
     assert_eq!(
         snap.table_names().expect("names"),
-        ["applied", "deny", "receipts", "tombstones"],
-        "the database holds a table that is not one of the four"
+        ["applied", "deny", "outcomes", "receipts", "tombstones"],
+        "the database holds a table that is not one of the five"
     );
     let widths = [
         APPLIED_KEY_LEN + APPLIED_LEN,
         RECEIPT_KEY_LEN + RECEIPT_LEN,
         TOMBSTONE_KEY_LEN + TOMBSTONE_LEN,
         DENY_KEY_LEN + DENY_LEN,
+        OUTCOME_KEY_LEN + OUTCOME_LEN,
     ];
     assert_eq!(
         widths,
-        [40, 234, 81, 48],
+        [40, 234, 81, 48, 267],
         "an entry width changed: update docs/storage/format-v1.md"
     );
     for (shape, width) in snap.shapes().expect("shapes").iter().zip(widths) {

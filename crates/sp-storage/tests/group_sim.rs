@@ -686,7 +686,7 @@ fn crash_sweep(world: &mut World<SimEvent>) -> Result<(), String> {
     Ok(())
 }
 
-// obligation: R11-1, D6-2, D7.1-10, D7.2-2, D7.1-9 kind=sim suite=group-crash-sim
+// obligation: R11-1, D6-2, D7.1-10, D7.2-2, D7.1-9, I-meta-18 kind=sim suite=group-crash-sim
 #[test]
 fn a_group_survives_a_crash_at_every_operation_boundary_with_checked_histories() {
     let suite = Suite::new("group-crash-sim", crash_sweep);
@@ -1504,7 +1504,7 @@ fn outcome_suite(world: &mut World<SimEvent>) -> Result<(), String> {
     Ok(())
 }
 
-// obligation: D7.1-10, D6-16 kind=sim suite=group-replay-sim
+// obligation: I-meta-18, D7.1-10, D6-16 kind=sim suite=group-replay-sim
 #[test]
 fn an_entry_decided_before_a_crash_is_served_with_its_own_outcome_after_a_cut_and_a_reuse_of_its_identity()
  {
@@ -2074,7 +2074,7 @@ fn a_batch_identity_reused_after_its_dedup_window_survives_a_process_kill_and_th
 /// The parent witnesses every reply it received (receipts in full, and the rejection); a fresh process must be served
 /// each witnessed entry above the cut with the outcome that was decided, and the public engine must return the
 /// acknowledged receipts identically.
-// obligation: R11-1 kind=process-kill suite=group-kill
+// obligation: I-meta-18, R11-1 kind=process-kill suite=group-kill
 #[test]
 fn rejected_and_acknowledged_entries_are_served_as_decided_after_a_process_kill_past_a_cut_and_a_reuse()
  {

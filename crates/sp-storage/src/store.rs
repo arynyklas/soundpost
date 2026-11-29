@@ -5,7 +5,7 @@
 //!
 //! ```text
 //! <domain>/wal/        the group's WAL (frames and the two-slot frontier)
-//! <domain>/meta/       the metadata database (applied cut, receipts, tombstone and deny fences)
+//! <domain>/meta/       the metadata database (applied cut, receipts, entry outcomes, tombstone and deny fences)
 //! <domain>/CURRENT     the live generation (root-<n>, gen-<n>/ with the sealed segments)
 //! ```
 //!
@@ -29,7 +29,7 @@ use sp_durablefs::{
 use sp_model::{Cause, Code, Fault, Id, Refusal, Signal, Value};
 use sp_sim::{Disk, DiskError};
 
-use crate::apply::{ApplyState, EntryOutcome, EntryRef, Mode, SnapshotSource, Staged};
+use crate::apply::{ApplyState, EntryOutcome, EntryRef, Staged};
 use crate::cut::{self, CutDone, CutReport};
 use crate::entry::decode_batch;
 use crate::meta::{self, Applied, MetaError, MetaStore, ReceiptKey, Snapshot};
@@ -353,6 +353,8 @@ where
     generation: u64,
     sealed_paths: Vec<String>,
     applied: u64,
+    /// The outcomes of the entries up to this one were removed from the metadata store (the entries a cut sealed).
+    pruned: u64,
 }
 
 /// Everything an open hands to the driver.
@@ -567,6 +569,7 @@ impl GroupStore {
             generation,
             sealed_paths: sealed_files,
             applied: meta_applied,
+            pruned: 0,
         };
         let mut window = Window::empty();
         let mut replayed: Vec<(u64, EntryOutcome)> = Vec::new();
@@ -586,9 +589,8 @@ impl GroupStore {
         let split = entries.partition_point(|e| e.index <= meta_applied);
         let (verify, commit) = entries.split_at(split);
         if !verify.is_empty() {
-            let staged = side
-                .apply
-                .run(&mut SnapshotSource(&snapshot), verify, Mode::Verify)?;
+            // served from the outcomes the transaction that applied them stored: nothing is decided again
+            let staged = side.apply.restore(&snapshot, verify)?;
             side.apply.install(&staged);
             report.replayed_verified = verify.len() as u64;
             replayed.extend(staged.results.iter().cloned());
@@ -640,17 +642,27 @@ impl<X: DurableDisk + Send + 'static> MetaSide<X>
 where
     X::File: Send + Sync + 'static,
 {
-    /// Applies `entries` and commits the metadata transaction (the applied cut, the receipts): one commit per cohort.
+    /// Applies `entries` and commits the metadata transaction (the applied cut, the receipts and the terminal outcome of
+    /// every entry): one commit per cohort. The outcomes of the entries a cut has sealed are removed in the same
+    /// transaction, so the table holds the window's entries and nothing older.
     pub fn apply(&mut self, entries: &[EntryRef]) -> Result<Staged, Fault> {
         if entries.is_empty() {
             return Err(Fault::from(Cause::Untyped));
         }
         let apply = &self.apply;
         let group = self.group;
+        let sealed = apply.sealed_cut();
+        let prune = sealed > self.pruned;
         let staged = self.store.commit(|tx| {
-            let staged = apply.run(tx, entries, Mode::Commit)?;
+            let staged = apply.run(tx, entries)?;
             for (key, stored) in &staged.receipts {
                 tx.put_receipt(key, stored)?;
+            }
+            for (index, outcome) in &staged.outcomes {
+                tx.put_outcome(&group, *index, outcome)?;
+            }
+            if prune {
+                tx.remove_outcomes_through(&group, sealed)?;
             }
             tx.set_applied(
                 &group,
@@ -665,6 +677,9 @@ where
         self.apply.install(&staged);
         self.unsealed.extend(staged.rows.iter().cloned());
         self.applied = staged.cut;
+        if prune {
+            self.pruned = sealed;
+        }
         Ok(staged)
     }
 
