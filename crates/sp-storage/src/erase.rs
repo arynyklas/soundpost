@@ -522,8 +522,9 @@ where
             _ => false,
         };
         if !verified {
-            self.disk
-                .latch_domain("the sealed files of an erasure do not match the root that published them");
+            self.disk.latch_domain(
+                "the sealed files of an erasure do not match the root that published them",
+            );
             return Err(Fault::from(Cause::Latched));
         }
         let Staged {

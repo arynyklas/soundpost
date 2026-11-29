@@ -3,6 +3,7 @@
 //! A group is one **write domain** (a directory owned through one [`sp_durablefs::Domain`]) holding its members, each
 //! opened on a handle of the domain with a child name and no path:
 //!
+//! ```text
 //! <domain>/wal/        the group's WAL (frames and the two-slot frontier); `wal-<n>/` after an erasure
 //! <domain>/meta/       the metadata database (applied cut, receipts, entry outcomes, tombstone and deny fences);
 //!                      `meta-<n>/` after an erasure
@@ -341,7 +342,11 @@ where
 {
     /// Closes the idle handles of the replaced generation and waits, as long as `ctx` allows, for the reads that hold
     /// one. New opens on it are refused meanwhile: they are the new generation's.
-    pub(crate) fn drain(&self, ctx: &sp_model::Ctx, clock: &dyn sp_sim::Clock) -> Result<(), Fault> {
+    pub(crate) fn drain(
+        &self,
+        ctx: &sp_model::Ctx,
+        clock: &dyn sp_sim::Clock,
+    ) -> Result<(), Fault> {
         self.inner.files.drain(ctx, clock)?;
         self.inner.wal.drain_handles(ctx, clock)
     }
@@ -431,10 +436,7 @@ where
     /// Lets go of the retired paths in `gone` (the files are removed: nothing can open them any more).
     pub(crate) fn forget_retired(&self, gone: &[String]) {
         let inner = self.current();
-        let mut retired = inner
-            .retired
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut retired = inner.retired.lock().unwrap_or_else(PoisonError::into_inner);
         for path in gone {
             retired.remove(path);
         }
@@ -662,8 +664,8 @@ where
     };
     let mut loader = disk.clone();
     let base = loader.root();
-    let bytes = read_file(&mut loader, &base.join(&file.path))
-        .map_err(|_| Fault::from(Cause::Corrupt))?;
+    let bytes =
+        read_file(&mut loader, &base.join(&file.path)).map_err(|_| Fault::from(Cause::Corrupt))?;
     let snapshot = GenerationSnapshot::decode(&bytes)?;
     if snapshot.group != *group
         || snapshot.file_generation != file_generation
@@ -726,7 +728,10 @@ impl GroupStore {
             None => {
                 // A domain that never finished its creation holds nothing anyone was told about: start again.
                 let mut clearing = disk.clone();
-                for child in [wal_child(FIRST_FILE_GENERATION), meta_child(FIRST_FILE_GENERATION)] {
+                for child in [
+                    wal_child(FIRST_FILE_GENERATION),
+                    meta_child(FIRST_FILE_GENERATION),
+                ] {
                     clear_child(&mut clearing, &child)?;
                 }
                 let proven = wal
@@ -780,9 +785,8 @@ impl GroupStore {
             clear_child(&mut disk.clone(), &meta_dir)?;
             let from_snapshot = matches!(source, RebuildSource::Snapshot);
             if let (true, Some((_, snapshot))) = (from_snapshot, &snapshot) {
-                let mut fresh =
-                    MetaStore::open_with_crash(disk.clone(), &meta_dir, crash.clone())
-                        .map_err(meta_fault)?;
+                let mut fresh = MetaStore::open_with_crash(disk.clone(), &meta_dir, crash.clone())
+                    .map_err(meta_fault)?;
                 snapshot.restore(&mut fresh)?;
                 fresh.close()?;
             }

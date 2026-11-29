@@ -19,18 +19,18 @@ use sp_sim::{Clock, Completion, CompletionId, Disk, DiskError, DiskResult, Event
 
 use crate::apply::{EntryOutcome, EntryRef};
 use crate::cut::{CutDone, CutReport};
-use crate::erase::{EraseReport, ErasePredicate};
-use crate::erase_guard::EraseGuard;
-use crate::residual::ResidualFile;
 use crate::deny::DenyEpoch;
+use crate::erase::{ErasePredicate, EraseReport};
+use crate::erase_guard::EraseGuard;
 use crate::group::{CutSchedule, Dispatch, GroupCore, GroupCoreConfig, GroupRt, Milestone, OpMeta};
 use crate::meta::{self, ReceiptKey};
+use crate::residual::ResidualFile;
 use crate::store::{
     GroupStore, MetaSide, OpenReport, Opened, SharedCrash, StoreConfig, StoreSource,
 };
 use crate::view::{ViewCell, ViewHandle};
-use crate::wal::{HardState, WalIo};
 use crate::wal::core::{Action as WalAction, IoResult};
+use crate::wal::{HardState, WalIo};
 use sp_durablefs::DomainDisk;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {

@@ -40,8 +40,7 @@ pub use generation::{
     FullReason, Generation, GenerationRoot, LivePaths, MANIFEST_FANOUT, MANIFEST_FILE,
     MAX_MANIFEST_SEGMENTS, MERGE_BUDGET_ENTRIES, ManifestSegment, MutableFile, Opened,
     PassProgress, Publication, SealedFile, UNCERTAIN_FILE, VERIFIED_FILE, Verification,
-    VerifiedSet, pick_merge,
-    pick_merge_forced, sealed_path,
+    VerifiedSet, pick_merge, pick_merge_forced, sealed_path,
 };
 #[cfg(target_os = "linux")]
 pub use linux::{LinuxDisk, LinuxFile};

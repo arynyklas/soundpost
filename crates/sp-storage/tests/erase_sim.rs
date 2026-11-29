@@ -18,8 +18,8 @@ use std::sync::Arc;
 use erase_support::*;
 use group_support::*;
 use read_support::project_id;
-use sp_auth::testing::issue_erase;
 use sp_auth::PolicyEpoch;
+use sp_auth::testing::issue_erase;
 use sp_durablefs::{Domain, GenerationRoot, Publication};
 use sp_model::{Code, Fault, Id, NormalizedBatch, Outcome, Receipt, RouteSlot, Signal};
 use sp_sim::{CrashPolicy, Disk, Seed, SimDisk, Suite, World, WorldConfig, sim};
@@ -102,7 +102,13 @@ impl Env {
         marker: &[u8],
         time_ns: i64,
     ) -> Option<Outcome<Receipt>> {
-        self.propose(world, group, who, no, &self.batch_of(who, no, marker, time_ns));
+        self.propose(
+            world,
+            group,
+            who,
+            no,
+            &self.batch_of(who, no, marker, time_ns),
+        );
         group.run(world);
         group
             .take_replies()
@@ -190,13 +196,7 @@ impl Env {
         let keep = self.t;
         note(4, self.write(world, group, &keep, 4, KEEP, 40))?;
         // a payload that is only ever rejected: batch 2 again, with other content
-        let changed = batch(
-            &dead,
-            self.s,
-            2,
-            99,
-            vec![marked(&dead, self.s, REJ, 0, 5)],
-        );
+        let changed = batch(&dead, self.s, 2, 99, vec![marked(&dead, self.s, REJ, 0, 5)]);
         self.propose(world, group, &dead, 50, &changed);
         group.run(world);
         let rejected = group.take_replies();
@@ -217,11 +217,7 @@ impl Env {
 
     /// What a group serves after an open or an erasure: the staying project's row reads back, the dead project is
     /// denied, every acknowledged receipt is the one it was acknowledged as.
-    fn check_serving(
-        &self,
-        group: &mut SimGroup,
-        acked: &[(u64, Receipt)],
-    ) -> Result<(), String> {
+    fn check_serving(&self, group: &mut SimGroup, acked: &[(u64, Receipt)]) -> Result<(), String> {
         let rows = group
             .handle(self.t.scope())
             .records(
@@ -231,7 +227,10 @@ impl Env {
             )
             .map_err(|e| format!("the staying project's rows: {e}"))?;
         if rows.len() != 1 {
-            return Err(format!("the staying project reads back {} rows", rows.len()));
+            return Err(format!(
+                "the staying project reads back {} rows",
+                rows.len()
+            ));
         }
         match group.handle(self.dead.scope()).records(
             self.dead.project,
@@ -282,9 +281,7 @@ fn run_case(seed: u64, stop: Option<u64>, policy: CrashPolicy) -> Result<u64, St
     let env = Env::new(seed);
     let mut world: World<SimEvent> = World::new(Seed(seed), WorldConfig::default());
     let state = ProbeState::new();
-    let mut group = env
-        .open(&world, &state)
-        .map_err(|e| format!("open: {e}"))?;
+    let mut group = env.open(&world, &state).map_err(|e| format!("open: {e}"))?;
     let acked = env.seed(&mut world, &mut group)?;
     state.reset();
     if let Some(n) = stop {
@@ -322,7 +319,9 @@ fn run_case(seed: u64, stop: Option<u64>, policy: CrashPolicy) -> Result<u64, St
             ));
         }
         if report.base_index == 0 || report.certified != report.base_index {
-            return Err(format!("stop {stop:?}: the new WAL is not empty: {report:?}"));
+            return Err(format!(
+                "stop {stop:?}: the new WAL is not empty: {report:?}"
+            ));
         }
     }
 
@@ -331,21 +330,34 @@ fn run_case(seed: u64, stop: Option<u64>, policy: CrashPolicy) -> Result<u64, St
         .erase(&mut world, &env.predicate(), &NoGuard)
         .map_err(|e| format!("stop {stop:?}: the rerun: {e}"))?;
     if !again.complete {
-        return Err(format!("stop {stop:?}: the rerun left files held: {again:?}"));
+        return Err(format!(
+            "stop {stop:?}: the rerun left files held: {again:?}"
+        ));
     }
     let files = sim_files(&env.disk, DIR);
     for (name, needle) in [("erased", DEAD), ("rejected", REJ)] {
         let found = scan(&files, needle);
         if !found.nowhere() {
-            return Err(format!("stop {stop:?}: {name} bytes survived the rerun: {found:?}"));
+            return Err(format!(
+                "stop {stop:?}: {name} bytes survived the rerun: {found:?}"
+            ));
         }
     }
     let kept = scan(&files, KEEP);
     if kept.segment_rows == 0 || kept.wal_records != 0 {
-        return Err(format!("stop {stop:?}: the staying row is not in a segment: {kept:?}"));
+        return Err(format!(
+            "stop {stop:?}: the staying row is not in a segment: {kept:?}"
+        ));
     }
-    if !group.residual().map_err(|e| e.to_string())?.iter().all(|f| f.live) {
-        return Err(format!("stop {stop:?}: superseded files remain after the rerun"));
+    if !group
+        .residual()
+        .map_err(|e| e.to_string())?
+        .iter()
+        .all(|f| f.live)
+    {
+        return Err(format!(
+            "stop {stop:?}: superseded files remain after the rerun"
+        ));
     }
     env.check_serving(&mut group, &acked)
         .map_err(|e| format!("stop {stop:?}, after the rerun: {e}"))?;
@@ -359,7 +371,10 @@ fn run_case(seed: u64, stop: Option<u64>, policy: CrashPolicy) -> Result<u64, St
         .open(&world, &ProbeState::new())
         .map_err(|e| format!("second reopen after {stop:?}: {e}"))?;
     if group.view().era != era_after {
-        return Err(format!("stop {stop:?}: the second open serves era {}", group.view().era));
+        return Err(format!(
+            "stop {stop:?}: the second open serves era {}",
+            group.view().era
+        ));
     }
     env.check_serving(&mut group, &acked)
         .map_err(|e| format!("stop {stop:?}, second reopen: {e}"))?;
@@ -423,8 +438,15 @@ fn erase_after_a_terminal_hard_state_and_no_further_proposals_keeps_the_hard_sta
         .expect("erased");
     assert!(report.complete, "{report:?}");
     let cut = report.slots[0].cut;
-    assert_eq!(cut, 6, "five batches and the fence are the entries below the cut");
-    assert_eq!(group.hard_state(), hard, "the new WAL starts from the old hard state");
+    assert_eq!(
+        cut, 6,
+        "five batches and the fence are the entries below the cut"
+    );
+    assert_eq!(
+        group.hard_state(),
+        hard,
+        "the new WAL starts from the old hard state"
+    );
     drop(group);
 
     // no further proposals: the open finds the hard state the new frontier was seeded with, and nothing above the cut
@@ -436,7 +458,8 @@ fn erase_after_a_terminal_hard_state_and_no_further_proposals_keeps_the_hard_sta
     assert_eq!(opened.file_generation, 2);
     assert_eq!(opened.sealed_cut, cut);
     assert_eq!(opened.replayed_committed + opened.replayed_verified, 0);
-    env.check_serving(&mut group, &acked).expect("the data serves");
+    env.check_serving(&mut group, &acked)
+        .expect("the data serves");
     // and the next entry is the first of the new log
     let outcome = env.write(&mut world, &mut group, &env.t, 70, KEEP, 70);
     let Some(Outcome::Applied(receipt)) = outcome else {
@@ -489,10 +512,17 @@ fn a_damaged_metadata_file_is_rebuilt_from_the_snapshot_and_the_wal_suffix() {
         "the WAL no longer starts at index 0: the snapshot is the source: {report:?}"
     );
     assert_eq!(report.file_generation, 2);
-    assert_eq!(report.replayed_committed, 2, "the suffix above the cut is replayed: {report:?}");
+    assert_eq!(
+        report.replayed_committed, 2,
+        "the suffix above the cut is replayed: {report:?}"
+    );
     // receipts of both sides of the cut (the snapshot's and the suffix's), the deny fence and the rows
     for (no, receipt) in &acked {
-        let who = if *no == 1 || *no == 2 || *no == 3 { &env.dead } else { &env.t };
+        let who = if *no == 1 || *no == 2 || *no == 3 {
+            &env.dead
+        } else {
+            &env.t
+        };
         let stored = group
             .lookup(&env.key(who, *no))
             .expect("a lookup")
@@ -505,7 +535,10 @@ fn a_damaged_metadata_file_is_rebuilt_from_the_snapshot_and_the_wal_suffix() {
         &marked(&env.dead, env.s, DEAD, 1, 10).owner_key,
     ) {
         Err(fault) if fault.code() == Code::Forbidden => {}
-        other => panic!("the deny fence was not restored: {:?}", other.map(|r| r.len())),
+        other => panic!(
+            "the deny fence was not restored: {:?}",
+            other.map(|r| r.len())
+        ),
     }
 }
 
@@ -547,27 +580,28 @@ fn an_open_with_a_damaged_metadata_file_and_no_snapshot_refuses_and_deletes_noth
         .expect("the commit");
     }
     damage_meta(&env);
-    let before = env
-        .disk
-        .with(|d| {
-            let file = d.open(meta_path()).expect("the metadata database");
-            let mut bytes = vec![0u8; d.len(file).expect("a length") as usize];
-            d.read_exact_at(file, 0, &mut bytes).expect("a read");
-            bytes
-        });
+    let before = env.disk.with(|d| {
+        let file = d.open(meta_path()).expect("the metadata database");
+        let mut bytes = vec![0u8; d.len(file).expect("a length") as usize];
+        d.read_exact_at(file, 0, &mut bytes).expect("a read");
+        bytes
+    });
     match env.open(&world, &ProbeState::new()) {
         Err(fault) => assert_eq!(fault.code(), Code::Corrupt),
         Ok(_) => panic!("an open served a store whose metadata it could not rebuild"),
     }
-    let after = env
-        .disk
-        .with(|d| {
-            let file = d.open(meta_path()).expect("the metadata database is still there");
-            let mut bytes = vec![0u8; d.len(file).expect("a length") as usize];
-            d.read_exact_at(file, 0, &mut bytes).expect("a read");
-            bytes
-        });
-    assert_eq!(before, after, "the refusing open changed the damaged database");
+    let after = env.disk.with(|d| {
+        let file = d
+            .open(meta_path())
+            .expect("the metadata database is still there");
+        let mut bytes = vec![0u8; d.len(file).expect("a length") as usize];
+        d.read_exact_at(file, 0, &mut bytes).expect("a read");
+        bytes
+    });
+    assert_eq!(
+        before, after,
+        "the refusing open changed the damaged database"
+    );
 }
 
 /// Flips the commit-slot selector (bit 0 of the "god byte", offset 9) of the metadata database of the new generation.
@@ -629,22 +663,34 @@ fn flip_case(seed: u64, writes: u64) -> OpenReport {
             "writes {writes}: nothing of the certified suffix may be skipped: {report:?}"
         );
     }
-    assert_eq!(group.published(), published, "writes {writes}: the applied cursor moved: {report:?}");
+    assert_eq!(
+        group.published(),
+        published,
+        "writes {writes}: the applied cursor moved: {report:?}"
+    );
     for (no, receipt) in &acked {
-        let who = if (1..=3).contains(no) { &env.dead } else { &env.t };
+        let who = if (1..=3).contains(no) {
+            &env.dead
+        } else {
+            &env.t
+        };
         let stored = group
             .lookup(&env.key(who, *no))
             .expect("a lookup")
             .unwrap_or_else(|| panic!("writes {writes}: the receipt of batch {no} is gone"));
         assert_eq!(stored.cursor, receipt.cursor, "writes {writes}: batch {no}");
-        assert_eq!(stored.hash, *receipt.hash.as_bytes(), "writes {writes}: batch {no}");
+        assert_eq!(
+            stored.hash,
+            *receipt.hash.as_bytes(),
+            "writes {writes}: batch {no}"
+        );
     }
     env.check_serving(&mut group, &acked[..seeded])
         .unwrap_or_else(|e| panic!("writes {writes}: {e}"));
     report
 }
 
-// obligation: I-meta-16, I-meta-15 kind=production
+// obligation: I-meta-16 kind=production
 #[test]
 fn a_flipped_selector_after_an_erasure_is_repaired_through_the_open() {
     // What `redb` does with a flipped selector depends on whether the older commit's pages survived the commits above
@@ -652,9 +698,13 @@ fn a_flipped_selector_after_an_erasure_is_repaired_through_the_open() {
     // slot), or it refuses and shrinks the file, and the open rebuilds from the snapshot. The obligation (R-22,
     // I-meta-16) is the same on every path: identical receipts and cursors. A sweep over the number of commits above
     // the erasure must exercise the rebuild path at least once, and the path that serves the metadata as it opened.
-    let reports: Vec<OpenReport> = (0..=6u64).map(|writes| flip_case(400 + writes, writes)).collect();
+    let reports: Vec<OpenReport> = (0..=6u64)
+        .map(|writes| flip_case(400 + writes, writes))
+        .collect();
     assert!(
-        reports.iter().any(|r| r.meta_rebuilt && r.meta_from_snapshot),
+        reports
+            .iter()
+            .any(|r| r.meta_rebuilt && r.meta_from_snapshot),
         "no case exercised the rebuild from the snapshot: {reports:?}"
     );
     assert!(
@@ -679,7 +729,13 @@ fn partial_cut_case(seed: u64, stop: Option<u64>, policy: CrashPolicy) -> Result
     let t = env.t;
     // three commands applied and published
     for no in 1..=3u64 {
-        env.propose(&mut world, &mut group, &t, no, &env.batch_of(&t, no, KEEP, no as i64));
+        env.propose(
+            &mut world,
+            &mut group,
+            &t,
+            no,
+            &env.batch_of(&t, no, KEEP, no as i64),
+        );
     }
     while group.published() < 3 && !state.is_dead() {
         if !group.pump(&mut world) {
@@ -691,7 +747,13 @@ fn partial_cut_case(seed: u64, stop: Option<u64>, policy: CrashPolicy) -> Result
     if !state.is_dead() {
         group.request_cut(&mut world);
         for no in 4..=5u64 {
-            env.propose(&mut world, &mut group, &t, no, &env.batch_of(&t, no, KEEP, no as i64));
+            env.propose(
+                &mut world,
+                &mut group,
+                &t,
+                no,
+                &env.batch_of(&t, no, KEEP, no as i64),
+            );
         }
     }
     while !state.is_dead() && group.pump(&mut world) {}
@@ -715,7 +777,10 @@ fn partial_cut_case(seed: u64, stop: Option<u64>, policy: CrashPolicy) -> Result
             .map_err(|e| format!("stop {stop:?}: the receipt of batch {no}: {e}"))?
             .ok_or_else(|| format!("stop {stop:?}: the receipt of batch {no} is gone"))?;
         if stored.cursor != receipt.cursor {
-            return Err(format!("stop {stop:?}: batch {no} moved to {:?}", stored.cursor));
+            return Err(format!(
+                "stop {stop:?}: batch {no} moved to {:?}",
+                stored.cursor
+            ));
         }
         let rows = group
             .handle(t.scope())
@@ -726,7 +791,10 @@ fn partial_cut_case(seed: u64, stop: Option<u64>, policy: CrashPolicy) -> Result
             )
             .map_err(|e| format!("stop {stop:?}: the rows of batch {no}: {e}"))?;
         if rows.len() != 1 {
-            return Err(format!("stop {stop:?}: batch {no} reads back {} rows", rows.len()));
+            return Err(format!(
+                "stop {stop:?}: batch {no} reads back {} rows",
+                rows.len()
+            ));
         }
     }
     Ok(used)
@@ -757,7 +825,8 @@ fn partial_cut_sweep(world: &mut World<SimEvent>) -> Result<(), String> {
 
 // obligation: D7.1-10, I-meta-18 kind=sim suite=erase-partial-cut-sim
 #[test]
-fn a_crash_during_a_cut_that_seals_part_of_the_applied_entries_reopens_with_receipts_on_both_sides() {
+fn a_crash_during_a_cut_that_seals_part_of_the_applied_entries_reopens_with_receipts_on_both_sides()
+{
     let suite = Suite::new("erase-partial-cut-sim", partial_cut_sweep);
     sim::evidence(&suite, 0..4);
 }

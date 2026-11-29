@@ -38,13 +38,13 @@ use crate::apply::{EntryRef, Staged};
 use crate::cut::{CutDone, CutReport};
 use crate::deny::{DeletePredicate, DenyCursor, DenyEpoch, DenySet, fence_payload};
 use crate::entry::encode_batch;
-use crate::erase::{EraseReport, ErasePredicate, Installed, SlotErasure};
+use crate::erase::{ErasePredicate, EraseReport, Installed, SlotErasure};
 use crate::erase_guard::EraseGuard;
-use crate::residual::{HeldReason, ResidualReport};
 use crate::group::{CutSchedule, Dispatch, GroupCore, GroupCoreConfig, GroupRt, OpMeta};
 use crate::live::{Feed, SubscribeRequest};
 use crate::pool::{OrderedPool, Pool};
 use crate::receipt::{self, ReceiptRequest};
+use crate::residual::{HeldReason, ResidualReport};
 use crate::scan::{GroupRead, Hooks, ReadEnv, ReadLimits, ReadSite, Scan, ScanRequest};
 use crate::slots::SlotPool;
 use crate::store::{GroupStore, MetaSide, Opened, Retired, SharedCrash, StoreConfig, StoreSource};
@@ -442,9 +442,13 @@ fn start_erase<X: DurableDisk + Send + 'static>(
 where
     X::File: Send + Sync + 'static,
 {
-    let asked = lock(&slot.erasing)
-        .as_ref()
-        .map(|job| (job.cancelled.load(Ordering::SeqCst), job.predicate.clone(), job.ctx.clone()));
+    let asked = lock(&slot.erasing).as_ref().map(|job| {
+        (
+            job.cancelled.load(Ordering::SeqCst),
+            job.predicate.clone(),
+            job.ctx.clone(),
+        )
+    });
     let Some((false, predicate, ctx)) = asked else {
         drop(lock(&slot.erasing).take());
         slot.paused.store(false, Ordering::SeqCst);
@@ -1414,9 +1418,7 @@ where
         for slot in shared.slots.iter().flatten() {
             let predicate = ErasePredicate {
                 org: cap.org(),
-                deny: expired_through_ns
-                    .is_none()
-                    .then(|| slot.deny.snapshot()),
+                deny: expired_through_ns.is_none().then(|| slot.deny.snapshot()),
                 expired_through_ns,
             };
             let done = self.run_erasure(ctx, slot, predicate)?;
@@ -1433,9 +1435,9 @@ where
     }
 
     /// Asks the owner of `slot` to erase and waits for its answer. The owner stops admission, waits until the group is
-    /// quiet, and the erasure runs on the metadata pool. A context that ends first cancels an erasure that has not
-    /// started; one that has started completes (the caller is told the context ended: it must look at the report of
-    /// the next call, or at [`Engine::residual`]).
+    /// quiet, and the erasure runs on the metadata pool. A context that ends first gives up an erasure that has not
+    /// published its generation (the answer is the context's fault); one that has published it stands, and its answer
+    /// (with the readers of the replaced files, which the reclamation must wait for) is still returned.
     fn run_erasure(
         &self,
         ctx: &Ctx,
@@ -1466,8 +1468,11 @@ where
                 Ok(answer) => return answer,
                 Err(RecvTimeoutError::Timeout) => {
                     if let Err(fault) = ctx.check(&*shared.clock) {
+                        // The owner either gives the erasure up (before it started, or before its generation was
+                        // published: its answer is the context's fault) or has published it, and then it stands and
+                        // its answer is what the readers of the replaced files are retired with: never dropped.
                         cancelled.store(true, Ordering::SeqCst);
-                        return Err(fault);
+                        return rx.recv().unwrap_or(Err(fault));
                     }
                 }
                 Err(RecvTimeoutError::Disconnected) => return Err(refusal(Cause::Closing)),

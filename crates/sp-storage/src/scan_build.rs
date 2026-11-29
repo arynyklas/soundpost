@@ -329,11 +329,7 @@ impl PageBuf {
 
 /// A read of a view whose files an erasure replaced is the retryable `stale`, whatever the files answered (a file the
 /// erasure removed is not corruption, and one it kept is not read through an old view).
-fn judged<T>(
-    source: &dyn RecordSource,
-    view: &View,
-    read: Result<T, Fault>,
-) -> Result<T, Fault> {
+fn judged<T>(source: &dyn RecordSource, view: &View, read: Result<T, Fault>) -> Result<T, Fault> {
     if source.era() != view.era {
         return Err(Fault::from(Cause::ReadBehind));
     }

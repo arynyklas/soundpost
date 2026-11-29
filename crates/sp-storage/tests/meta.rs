@@ -73,6 +73,7 @@ fn no_public_function_of_the_meta_store_takes_a_disk_or_a_path_after_open() {
         "tombstone",
         "deny",
         "each_deny",
+        "each_receipt",
         "org_epoch",
         "each_org_epoch",
         "each_tombstone",

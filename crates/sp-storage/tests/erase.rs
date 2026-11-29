@@ -8,10 +8,10 @@ mod erase_support;
 mod group_support;
 mod read_support;
 
-use std::thread;
-use std::time::Duration;
 use std::collections::BTreeSet;
 use std::sync::Mutex;
+use std::thread;
+use std::time::Duration;
 
 use erase_support::*;
 use group_support::*;
@@ -87,7 +87,13 @@ fn erased_bytes_are_absent_after_cleanup() {
     put_log(&engine, &dead, 3, DEAD, 30);
     put_log(&engine, &t, 4, KEEP, 40);
     // a payload that is only ever rejected: batch 2 again, with other content
-    let changed = batch(&dead, slot(S), 2, 99, vec![marked(&dead, slot(S), REJ, 0, 5)]);
+    let changed = batch(
+        &dead,
+        slot(S),
+        2,
+        99,
+        vec![marked(&dead, slot(S), REJ, 0, 5)],
+    );
     match engine.append(&ctx(), &dead.scope(), &changed) {
         Outcome::AppliedRejected(fault) if fault.code() == Code::Conflict => {}
         other => panic!("the changed batch was answered {other:?}"),
@@ -104,7 +110,10 @@ fn erased_bytes_are_absent_after_cleanup() {
             && found.raw.iter().any(|p| p.ends_with(".seg")),
         "the canary is not in a WAL frame, a segment page and its index: {found:?}"
     );
-    assert!(scan(&before, REJ).wal_records > 0, "the rejected payload is in the WAL");
+    assert!(
+        scan(&before, REJ).wal_records > 0,
+        "the rejected payload is in the WAL"
+    );
     assert!(
         found.other_raw.is_empty(),
         "the metadata holds no payload by construction: {found:?}"
@@ -131,7 +140,10 @@ fn erased_bytes_are_absent_after_cleanup() {
     let after = data(&rig);
     for (what, needle) in [("erased", DEAD), ("rejected", REJ)] {
         let found = scan(&after, needle);
-        assert!(found.nowhere(), "{what} bytes survived the cleanup: {found:?}");
+        assert!(
+            found.nowhere(),
+            "{what} bytes survived the cleanup: {found:?}"
+        );
     }
     assert!(
         after.iter().any(|(path, _)| path.contains("/wal-2/")),
@@ -180,7 +192,11 @@ fn a_historical_receipt_survives_erasure_without_its_rows() {
     assert_eq!(report.rows_erased, 2);
     assert!(scan(&data(&rig), DEAD).nowhere());
     let bodies = read_bodies(&engine, &t, i64::MIN, i64::MAX).expect("the rows");
-    assert_eq!(bodies.len(), 1, "only the row outside the denied range is left");
+    assert_eq!(
+        bodies.len(),
+        1,
+        "only the row outside the denied range is left"
+    );
     // the original receipts, deadlines included, are still returned: their rows are gone, the receipts are not
     for (no, receipt, marker, time) in [(1, r1, KEEP, 10), (2, r2, DEAD, 20), (3, r3, DEAD, 30)] {
         let b = log_batch(&t, no, marker, time);
@@ -191,7 +207,9 @@ fn a_historical_receipt_survives_erasure_without_its_rows() {
     }
     // and the lookup did not bring a row back
     assert_eq!(
-        read_bodies(&engine, &t, i64::MIN, i64::MAX).expect("the rows").len(),
+        read_bodies(&engine, &t, i64::MIN, i64::MAX)
+            .expect("the rows")
+            .len(),
         1
     );
     engine.close().ok();
@@ -211,7 +229,10 @@ fn a_rejected_payload_before_the_cut_is_erased_too() {
         other => panic!("the changed batch was answered {other:?}"),
     }
     let before = scan(&data(&rig), REJ);
-    assert!(before.wal_records > 0, "the rejected payload is in the WAL: {before:?}");
+    assert!(
+        before.wal_records > 0,
+        "the rejected payload is in the WAL: {before:?}"
+    );
     // nothing is denied: the erasure replaces the files all the same, and the WAL that held the rejection goes
     let report = engine
         .erase(&ctx(), &admin(&t, 1), &NoGuard)
@@ -221,7 +242,12 @@ fn a_rejected_payload_before_the_cut_is_erased_too() {
     let after = data(&rig);
     assert!(scan(&after, REJ).nowhere(), "{:?}", scan(&after, REJ));
     assert!(scan(&after, KEEP).segment_rows > 0);
-    assert_eq!(read_bodies(&engine, &t, i64::MIN, i64::MAX).expect("rows").len(), 1);
+    assert_eq!(
+        read_bodies(&engine, &t, i64::MIN, i64::MAX)
+            .expect("rows")
+            .len(),
+        1
+    );
     engine.close().ok();
 }
 
@@ -234,7 +260,10 @@ fn a_mixed_batch_keeps_its_unerased_rows_after_erasure() {
     // two batches of four records each: the records at 20 and 30 are erased; batch 1 is sealed, batch 2 is in the window
     let mixed = |no: u64| {
         let mut records = Vec::new();
-        for (i, (marker, time)) in [(KEEP, 10), (DEAD, 20), (DEAD, 30), (KEEP, 40)].into_iter().enumerate() {
+        for (i, (marker, time)) in [(KEEP, 10), (DEAD, 20), (DEAD, 30), (KEEP, 40)]
+            .into_iter()
+            .enumerate()
+        {
             records.push(marked(&t, slot(S), marker, 4 * (no as usize - 1) + i, time));
         }
         batch(&t, slot(S), no, no, records)
@@ -261,13 +290,27 @@ fn a_mixed_batch_keeps_its_unerased_rows_after_erasure() {
     assert!(report.complete, "{report:?}");
     assert_eq!(report.rows_erased, 4);
     let slot_report = &report.slots[0];
-    assert_eq!(slot_report.segments_rewritten, 1, "the sealed segment loses two rows");
-    assert_eq!(slot_report.segments_written, 1, "the window's rows are sealed by the erasure");
+    assert_eq!(
+        slot_report.segments_rewritten, 1,
+        "the sealed segment loses two rows"
+    );
+    assert_eq!(
+        slot_report.segments_written, 1,
+        "the window's rows are sealed by the erasure"
+    );
     let after = data(&rig);
     assert!(scan(&after, DEAD).nowhere());
     let bodies = read_bodies(&engine, &t, i64::MIN, i64::MAX).expect("the rows");
-    assert_eq!(bodies.len(), 4, "each batch keeps the rows at 10 and 40: {bodies:?}");
-    assert!(bodies.iter().all(|b| b.windows(KEEP.len()).any(|w| w == KEEP)));
+    assert_eq!(
+        bodies.len(),
+        4,
+        "each batch keeps the rows at 10 and 40: {bodies:?}"
+    );
+    assert!(
+        bodies
+            .iter()
+            .all(|b| b.windows(KEEP.len()).any(|w| w == KEEP))
+    );
     engine.close().ok();
 }
 
@@ -296,7 +339,11 @@ fn admission_resumes_after_erasure_and_new_writes_outside_the_predicate_succeed(
     let cut = report.slots[0].cut;
     // a write outside the erased predicate succeeds, and is the first entry of the new log
     let fresh = put_log(&engine, &t, 3, KEEP, 60);
-    assert_eq!(fresh.cursor.index, cut + 1, "the new WAL starts after the cut");
+    assert_eq!(
+        fresh.cursor.index,
+        cut + 1,
+        "the new WAL starts after the cut"
+    );
     // a write inside it is still refused, durably
     match engine.append(&ctx(), &t.scope(), &log_batch(&t, 4, DEAD, 30)) {
         Outcome::AppliedRejected(fault) if fault.code() == Code::Forbidden => {}
@@ -306,9 +353,17 @@ fn admission_resumes_after_erasure_and_new_writes_outside_the_predicate_succeed(
     engine.close().expect("close");
     let engine = rig.open(&[S], limits(), 2);
     let bodies = read_bodies(&engine, &t, i64::MIN, i64::MAX).expect("the rows");
-    assert_eq!(bodies.len(), 2, "the row at 10 and the new row at 60: {bodies:?}");
+    assert_eq!(
+        bodies.len(),
+        2,
+        "the row at 10 and the new row at 60: {bodies:?}"
+    );
     let found = engine
-        .lookup_receipt(&ctx(), &t.scope(), &request(&t, &log_batch(&t, 3, KEEP, 60)))
+        .lookup_receipt(
+            &ctx(),
+            &t.scope(),
+            &request(&t, &log_batch(&t, 3, KEEP, 60)),
+        )
         .expect("the receipt of the new write");
     assert_eq!(found, fresh);
     engine.close().ok();
@@ -331,7 +386,10 @@ fn erase_expired_erases_the_rows_past_their_deadline_and_keeps_every_receipt() {
         .erase_expired(&ctx(), eight_days, &admin(&t, 1), &NoGuard)
         .expect("erased");
     assert!(report.complete, "{report:?}");
-    assert_eq!(report.rows_erased, 2, "the two log rows are past their deadline: {report:?}");
+    assert_eq!(
+        report.rows_erased, 2,
+        "the two log rows are past their deadline: {report:?}"
+    );
     assert!(scan(&data(&rig), DEAD).nowhere());
     // the metric row, whose deadline has not passed, stays
     let mut scan_all = engine
@@ -407,18 +465,32 @@ fn the_guard_veto_keeps_bytes_and_reports_held() {
     // the bytes are kept: the old WAL still holds the canary, and the residual report names the files and why
     let found = scan(&data(&rig), DEAD);
     assert!(found.wal_records > 0, "{found:?}");
-    assert!(found.raw.iter().all(|p| p.contains("/wal/seg-")), "{found:?}");
+    assert!(
+        found.raw.iter().all(|p| p.contains("/wal/seg-")),
+        "{found:?}"
+    );
     let residual = engine.residual();
     assert_eq!(residual.held().count(), report.held.len());
-    assert!(residual
-        .held()
-        .all(|f| f.held == [HeldReason::Guard("legal hold".to_owned())]));
+    assert!(
+        residual
+            .held()
+            .all(|f| f.held == [HeldReason::Guard("legal hold".to_owned())])
+    );
     // the logical state is the new generation's whatever is held: the project is denied, the staying row reads
-    match engine.scan(&ctx(), &dead.scope(), request_of(vec![dead.project], Signal::Log, 0, 100)) {
+    match engine.scan(
+        &ctx(),
+        &dead.scope(),
+        request_of(vec![dead.project], Signal::Log, 0, 100),
+    ) {
         Err(fault) => assert_eq!(fault.code(), Code::Forbidden),
         Ok(_) => panic!("a retired project was scanned"),
     }
-    assert_eq!(read_bodies(&engine, &t, i64::MIN, i64::MAX).expect("rows").len(), 1);
+    assert_eq!(
+        read_bodies(&engine, &t, i64::MIN, i64::MAX)
+            .expect("rows")
+            .len(),
+        1
+    );
     // when the hold ends, the next reclamation removes what was kept
     let after = engine.reclaim(&ctx(), &NoGuard).expect("reclaimed");
     assert!(after.complete && after.files_removed > 0, "{after:?}");
@@ -461,7 +533,8 @@ fn a_pinned_reader_delays_reclamation_and_is_reported_held() {
                 &scope,
                 request_of(vec![project], Signal::Log, i64::MIN, i64::MAX),
             )?;
-            scan.next_page(&ctx()).map(|page| page.map_or(0, |p| p.len()))
+            scan.next_page(&ctx())
+                .map(|page| page.map_or(0, |p| p.len()))
         })
     };
     assert!(
@@ -494,19 +567,27 @@ fn a_pinned_reader_delays_reclamation_and_is_reported_held() {
         .iter()
         .filter(|f| f.held.contains(&HeldReason::Lease))
         .collect();
-    assert!(!held.is_empty(), "the leased file is reported held: {report:?}");
+    assert!(
+        !held.is_empty(),
+        "the leased file is reported held: {report:?}"
+    );
     // the held file is still on the disk, with the bytes the erasure removed from the live generation
     let files = data(&rig);
     for file in &held {
         assert!(
-            files.iter().any(|(path, _)| path.ends_with(file.path.as_str())),
+            files
+                .iter()
+                .any(|(path, _)| path.ends_with(file.path.as_str())),
             "{} was removed while a reader held it",
             file.path
         );
     }
     let found = scan(&files, DEAD);
     assert!(
-        found.raw.iter().all(|path| held.iter().any(|f| path.ends_with(f.path.as_str()))),
+        found
+            .raw
+            .iter()
+            .all(|path| held.iter().any(|f| path.ends_with(f.path.as_str()))),
         "erased bytes outside the held files: {found:?}"
     );
     assert!(engine.residual().held().count() >= held.len());
@@ -529,8 +610,10 @@ fn a_pinned_scan_is_stale_after_an_erasure_and_never_reads_the_replaced_files() 
     let rig = Rig::new(912);
     let t = Tenant::new();
     let dead = project_tenant(&t, project_id(7));
-    let mut limits_of_reads = ReadLimits::default();
-    limits_of_reads.page_rows = 1;
+    let limits_of_reads = ReadLimits {
+        page_rows: 1,
+        ..ReadLimits::default()
+    };
     let engine = open_reads(&rig, &[S], limits_of_reads, 1);
     put_log(&engine, &t, 1, KEEP, 10);
     put_log(&engine, &t, 2, KEEP, 20);
@@ -566,7 +649,10 @@ fn a_pinned_scan_is_stale_after_an_erasure_and_never_reads_the_replaced_files() 
                 assert_eq!(fault.code(), Code::Stale, "{fault:?}");
                 assert!(fault.retryable(), "{fault:?}");
             }
-            Ok(page) => panic!("a pinned scan read through the replaced generation: {:?}", page.map(|p| p.len())),
+            Ok(page) => panic!(
+                "a pinned scan read through the replaced generation: {:?}",
+                page.map(|p| p.len())
+            ),
         }
     }
     // a new scan reads the new generation
@@ -593,7 +679,8 @@ impl EraseGuard for HoldAll {
 // before it, and a veto never stops the logical erasure (the new generation is live whatever is held).
 // obligation: O110-4 kind=production
 #[test]
-fn the_guard_is_asked_about_every_superseded_file_and_only_those_and_a_veto_of_all_still_erases_logically() {
+fn the_guard_is_asked_about_every_superseded_file_and_only_those_and_a_veto_of_all_still_erases_logically()
+ {
     let rig = Rig::new(913);
     let t = Tenant::new();
     let dead = project_tenant(&t, project_id(7));
@@ -614,7 +701,12 @@ fn the_guard_is_asked_about_every_superseded_file_and_only_those_and_a_veto_of_a
     let asked = guard.0.lock().expect("the record").clone();
     let residual = engine.residual();
     let superseded: BTreeSet<String> = residual.superseded().map(|f| f.path.clone()).collect();
-    let live: BTreeSet<String> = residual.files.iter().filter(|f| f.live).map(|f| f.path.clone()).collect();
+    let live: BTreeSet<String> = residual
+        .files
+        .iter()
+        .filter(|f| f.live)
+        .map(|f| f.path.clone())
+        .collect();
     assert!(!asked.is_empty());
     for (path, _) in &asked {
         assert!(
@@ -624,19 +716,32 @@ fn the_guard_is_asked_about_every_superseded_file_and_only_those_and_a_veto_of_a
     }
     let asked_paths: BTreeSet<&String> = asked.iter().map(|(p, _)| p).collect();
     for file in residual.superseded() {
-        assert!(asked_paths.contains(&file.path), "{} was never put to the guard", file.path);
+        assert!(
+            asked_paths.contains(&file.path),
+            "{} was never put to the guard",
+            file.path
+        );
     }
     assert!(
-        asked.iter().any(|(_, c)| *c == FileClass::Wal) && asked.iter().any(|(_, c)| *c == FileClass::Segment),
+        asked.iter().any(|(_, c)| *c == FileClass::Wal)
+            && asked.iter().any(|(_, c)| *c == FileClass::Segment),
         "the payload-bearing classes are asked about: {asked:?}"
     );
     // every vetoed file is still on the disk with its bytes; the live generation serves
     let files = data(&rig);
     for path in &superseded {
-        assert!(files.iter().any(|(p, _)| p.ends_with(path.as_str())), "{path} was removed against a veto");
+        assert!(
+            files.iter().any(|(p, _)| p.ends_with(path.as_str())),
+            "{path} was removed against a veto"
+        );
     }
     assert!(scan(&files, DEAD).wal_records > 0);
-    assert_eq!(read_bodies(&engine, &t, i64::MIN, i64::MAX).expect("rows").len(), 1);
+    assert_eq!(
+        read_bodies(&engine, &t, i64::MIN, i64::MAX)
+            .expect("rows")
+            .len(),
+        1
+    );
     // the hold ends: the next reclamation removes everything
     let after = engine.reclaim(&ctx(), &NoGuard).expect("reclaimed");
     assert!(after.complete && after.files_removed > 0, "{after:?}");
@@ -644,7 +749,7 @@ fn the_guard_is_asked_about_every_superseded_file_and_only_those_and_a_veto_of_a
     engine.close().ok();
 }
 
-// obligation: O15-2, R-2 kind=production
+// obligation: O15-2 kind=production
 #[test]
 fn the_production_driver_schedules_the_background_verification_pass() {
     let rig = Rig::new(910);
@@ -755,7 +860,13 @@ mod kill {
             .expect("something to seal");
         put_log(&engine, &dead, 3, DEAD, 30);
         put_log(&engine, &t, 4, KEEP, 40);
-        let changed = batch(&dead, slot(S), 2, 99, vec![marked(&dead, slot(S), REJ, 0, 5)]);
+        let changed = batch(
+            &dead,
+            slot(S),
+            2,
+            99,
+            vec![marked(&dead, slot(S), REJ, 0, 5)],
+        );
         let _ = engine.append(&ctx(), &dead.scope(), &changed);
         deny(&engine, &t, &[retire(&dead)]);
         let erased = engine.erase(&ctx(), &admin(&t, 1), &NoGuard);
@@ -767,7 +878,9 @@ mod kill {
     fn check(root: &str, point: &str) -> String {
         let engine = engine(root, SharedCrash::none(), 2);
         let (t, dead) = (Tenant::new(), dead());
-        let dir = std::path::Path::new(root).join("data").join(format!("g{S:02}"));
+        let dir = std::path::Path::new(root)
+            .join("data")
+            .join(format!("g{S:02}"));
         let residual = engine.residual();
         let committed = matches!(point, "root_committed" | "reclaimed");
         // never an old generation once the root named the new one, never the new one before
@@ -783,26 +896,31 @@ mod kill {
         }
         let files = fs_files(&dir);
         let found = scan(&files, DEAD);
-        let superseded: Vec<&str> = residual
-            .superseded()
-            .map(|f| f.path.as_str())
-            .collect();
+        let superseded: Vec<&str> = residual.superseded().map(|f| f.path.as_str()).collect();
         let in_live = found
             .raw
             .iter()
             .filter(|path| !superseded.iter().any(|s| path.ends_with(s)))
             .count();
         match point {
-            "reclaimed" if !found.nowhere() => return format!("error: bytes after reclaim: {found:?}"),
+            "reclaimed" if !found.nowhere() => {
+                return format!("error: bytes after reclaim: {found:?}");
+            }
             "root_committed" if in_live != 0 => {
                 return format!("error: the new generation serves erased bytes: {found:?}");
             }
             "snapshot_sealed" | "generation_staged" if found.wal_records == 0 => {
-                return format!("error: the old generation lost its bytes before the commit: {found:?}");
+                return format!(
+                    "error: the old generation lost its bytes before the commit: {found:?}"
+                );
             }
             _ => {}
         }
-        match engine.scan(&ctx(), &dead.scope(), request_of(vec![dead.project], Signal::Log, 0, 100)) {
+        match engine.scan(
+            &ctx(),
+            &dead.scope(),
+            request_of(vec![dead.project], Signal::Log, 0, 100),
+        ) {
             Err(fault) if fault.code() == Code::Forbidden => {}
             _ => return "error: the retired project is not denied".to_owned(),
         }
