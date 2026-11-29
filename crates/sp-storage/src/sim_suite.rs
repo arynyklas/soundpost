@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
 use sp_auth::Scope;
-use sp_durablefs::{Domain, DurableDisk, Owner, PositionalRead, ReadHandle};
+use sp_durablefs::{Domain, DurableDisk, Member, Owner, PositionalRead, ReadHandle};
 use sp_model::{Cause, Fault, Id, Outcome, Receipt, RouteSlot};
 use sp_sim::{Clock, Completion, CompletionId, Disk, DiskError, DiskResult, Event, SimDisk, World};
 
@@ -577,6 +577,8 @@ pub struct SimGroup {
     durable: Vec<(Option<u64>, u64, EntryOutcome)>,
     cut_result: Option<Result<Option<CutReport>, Fault>>,
     cuts: u64,
+    /// Test hook: latch the domain right after the next metadata commit returns, before the owner sees its completion.
+    latch_after_apply: bool,
     /// Held for its lifetime lock; dropped last.
     _domain: Domain<SimDiskHandle>,
 }
@@ -654,6 +656,7 @@ impl SimGroup {
                 .map(|(index, outcome)| (None, index, outcome))
                 .collect(),
             cut_result: None,
+            latch_after_apply: false,
             cuts: 0,
             _domain: domain,
         })
@@ -727,6 +730,10 @@ impl SimGroup {
                             outcome.clone(),
                         ));
                     }
+                }
+                if std::mem::take(&mut self.latch_after_apply) {
+                    // a newer failure of the domain (another member) lands before the owner handles this success
+                    self._domain.disk().latch_domain("a failure after the metadata commit");
                 }
                 self.step(world, |rt, fx| rt.on_applied(fx, id, result));
             }
@@ -807,6 +814,12 @@ impl SimGroup {
     /// The last entry the WAL certified.
     pub fn persisted(&self) -> u64 {
         self.rt.core().persisted()
+    }
+
+    /// Test hook: the domain latches right after the next metadata commit returns and before the owner handles its
+    /// completion (a newer failure of another member of the domain), the exact interleaving of the release gate.
+    pub fn latch_after_next_apply(&mut self) {
+        self.latch_after_apply = true;
     }
 
     /// Whether the group latched.

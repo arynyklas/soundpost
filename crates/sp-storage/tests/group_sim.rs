@@ -1099,6 +1099,93 @@ fn a_sync_failure_latches_the_group_and_every_operation_refuses() {
     sim::evidence(&suite, 0..8);
 }
 
+/// The interleaving of the release gate: the metadata commit returned, the domain latches (a newer failure of another
+/// member), and only then does the owner handle the success. The reply must not be released as applied.
+fn release_gate_suite(world: &mut World<SimEvent>) -> Result<(), String> {
+    let env = Env::new(world.seed().0);
+    let state = ProbeState::new();
+    let mut group = env.open(world, &state, false).map_err(|e| e.to_string())?;
+    group.latch_after_next_apply();
+    propose_all(&env, world, &mut group, 1, 1);
+    group.run(world);
+    match group.take_replies().as_slice() {
+        [(1, Outcome::Ambiguous(fault))] if fault.latched() && !fault.retryable() => Ok(()),
+        other => Err(format!(
+            "a reply was released after the domain latched: {other:?}"
+        )),
+    }
+}
+
+// obligation: D7.1-9 kind=sim suite=group-latch-sim
+#[test]
+fn a_reply_is_never_released_as_applied_after_the_domain_latched() {
+    let suite = Suite::new("group-latch-sim", release_gate_suite);
+    sim::evidence(&suite, 0..8);
+}
+
+/// A batch identity reused after its dedup window is a new batch; a crash after both are certified (and one or both
+/// unapplied) must reopen, applying each entry against the dedup window as of its own admission time.
+fn reuse_suite(world: &mut World<SimEvent>) -> Result<(), String> {
+    let env = Env::new(world.seed().0);
+    let state = ProbeState::new();
+    let mut group = env.open(world, &state, false).map_err(|e| e.to_string())?;
+    let first = env.batch(1, 1, 7);
+    let mut reuse = env.batch(1, 1, 9);
+    reuse.records[0].time_ns += 1;
+    let late = group_support::ADMITTED + group_support::DEDUP + 24 * 3600 * 1_000_000_000;
+    reuse.admitted_ns = late;
+    reuse.dedup_until_ns = late + group_support::DEDUP;
+    for r in &mut reuse.records {
+        r.admitted_ns = late;
+        r.retain_until_ns = late + group_support::DEDUP;
+    }
+    for (token, b) in [(1u64, &first), (2, &reuse)] {
+        group.propose(world, token, env.meta(&group), sp_storage::entry::encode_batch(b));
+    }
+    if world.seed().0 % 2 == 0 {
+        // both applied before the crash: the open re-derives them against the store (the verify path)
+        group.run(world);
+        if group.published() != 2 {
+            return Err("the batches were not applied".to_owned());
+        }
+    } else {
+        // certified, not applied: the crash finds committed entries (the commit path)
+        while group.persisted() < 2 {
+            if !group.pump(world) {
+                return Err("the batches were never certified".to_owned());
+            }
+        }
+    }
+    drop(group);
+    env.disk.with(|d| d.crash(CrashPolicy::Lose));
+    world.crash(CrashPolicy::Lose);
+    let mut group = env
+        .open(world, &ProbeState::new(), false)
+        .map_err(|e| format!("a group holding a reused identity did not reopen: {e}"))?;
+    let receipt = group
+        .lookup(&env.receipt_key(1))
+        .map_err(|e| e.to_string())?
+        .ok_or("the receipt of the reused identity is gone")?;
+    if receipt.cursor.index != 2 || receipt.hash != *reuse.hash.as_bytes() {
+        return Err(format!("the reuse is not the receipt of the identity: {receipt:?}"));
+    }
+    let rows = group
+        .handle(env.t.scope())
+        .records(env.t.project, Signal::Metric, &series_key(&env.t, env.s, 1))
+        .map_err(|e| e.to_string())?;
+    if rows.len() != 2 {
+        return Err(format!("both admissions must be readable, found {}", rows.len()));
+    }
+    Ok(())
+}
+
+// obligation: D7.1-10 kind=sim suite=group-replay-sim
+#[test]
+fn a_reused_batch_identity_after_its_dedup_window_is_replayed_by_the_open_against_each_entrys_own_window() {
+    let suite = Suite::new("group-replay-sim", reuse_suite);
+    sim::evidence(&suite, 0..8);
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // Process kill, with a parent-side witness of the reply
 
@@ -1172,6 +1259,48 @@ mod kill {
         format!("the plan ended before {point} #{occurrence}")
     }
 
+    /// The batch of `plan_batch(1)`'s identity reused after its dedup window: admitted a day past the window, other
+    /// content.
+    pub fn reuse_batch() -> NormalizedBatch {
+        let mut b = one(&Tenant::new(), slot(SLOT), 1, 1, 100, 9);
+        let late = ADMITTED + DEDUP + 24 * 3600 * 1_000_000_000;
+        b.admitted_ns = late;
+        b.dedup_until_ns = late + DEDUP;
+        for record in &mut b.records {
+            record.admitted_ns = late;
+            record.retain_until_ns = late + DEDUP;
+        }
+        b
+    }
+
+    /// Appends a batch, the reuse of its identity after the window, and more, killed at `point`.
+    #[cfg(target_os = "linux")]
+    fn blocked_reuse_run(root: &str, point: &str, occurrence: usize) -> String {
+        let hook = HookCrash::at_occurrence(point, occurrence, std::io::stdout());
+        let engine = engine(root, SharedCrash::new(hook), true, 1);
+        let t = Tenant::new();
+        applied(engine.append(&ctx(), &t.scope(), &plan_batch(1)));
+        applied(engine.append(&ctx(), &t.scope(), &reuse_batch()));
+        for no in 2..=BATCHES {
+            applied(engine.append(&ctx(), &t.scope(), &plan_batch(no)));
+        }
+        format!("the plan ended before {point} #{occurrence}")
+    }
+
+    /// A fresh process opens the group (it must) and reads the reuse's receipt with the cursor it was acknowledged at.
+    #[cfg(target_os = "linux")]
+    fn check_reuse(root: &str, cursor: &str) -> String {
+        let engine = engine(root, SharedCrash::none(), false, 2);
+        let t = Tenant::new();
+        let b = reuse_batch();
+        match engine.lookup_receipt(&ctx(), &t.scope(), &request(&t, &b)) {
+            Ok(found) if found.cursor.index.to_string() == cursor && found.hash == b.hash => {}
+            other => return format!("error: the reuse reads back as {other:?}, acknowledged at {cursor}"),
+        }
+        let _ = engine.close();
+        "ok".to_owned()
+    }
+
     /// A fresh process: every acknowledged receipt reads back with its original cursor; the group serves again.
     #[cfg(target_os = "linux")]
     fn check(root: &str, acked: &str) -> String {
@@ -1221,6 +1350,13 @@ mod kill {
                     blocked_run(root, point, occurrence.parse().expect("occurrence"))
                 );
             }
+            ["killreuse", root, point, occurrence] => {
+                panic!(
+                    "{}",
+                    blocked_reuse_run(root, point, occurrence.parse().expect("occurrence"))
+                );
+            }
+            ["checkreuse", root, cursor] => report_result(&check_reuse(root, cursor)),
             ["check", root, acked] => report_result(&check(root, acked)),
             _ => panic!("unknown crash-child scenario {scenario:?}"),
         }
@@ -1377,6 +1513,36 @@ fn a_flipped_selector_on_a_real_file_system_is_repaired_by_replaying_the_certifi
                 "after the flip and the restart: {answer}"
             );
             let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+// obligation: R11-1 kind=process-kill suite=group-kill
+#[test]
+fn a_batch_identity_reused_after_its_dedup_window_survives_a_process_kill_and_the_group_reopens() {
+    if !cfg!(target_os = "linux") {
+        eprintln!("skipped: process-kill tests run on Linux (ext4) only");
+        return;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use sp_durablefs::KillHarness;
+        let _serial = common::serial();
+        for point in ["wal_synced", "meta_committed", "view_published"] {
+            let harness = KillHarness::reexec("group_kill_child_entry").expect("the test binary path");
+            let root = common::scratch(&format!("kill-reuse-{point}"));
+            let root_str = root.to_str().expect("a UTF-8 scratch path").to_owned();
+            // killed while the third append is in flight: the two replies (the batch, then its reuse) were observed
+            let seen = harness
+                .kill_at_seen(&["killreuse", &root_str, point, "3"].join("|"), point)
+                .unwrap_or_else(|e| panic!("{point}: {e}"));
+            let acks: Vec<&str> = seen.iter().filter_map(|l| l.trim().strip_prefix("ACK ")).collect();
+            assert_eq!(acks, ["1 1", "1 2"], "{point}: the replies seen");
+            let answer = harness
+                .run(&["checkreuse", &root_str, "2"].join("|"))
+                .unwrap_or_else(|e| panic!("{point}: the fresh process failed: {e}"));
+            assert_eq!(answer, "ok", "{point}");
+            let _ = std::fs::remove_dir_all(root);
         }
     }
 }
