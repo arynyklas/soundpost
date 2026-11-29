@@ -1705,3 +1705,48 @@ fn the_acknowledgement_deletes_the_failed_stage_durably_before_it_removes_the_ma
     let suite = Suite::new("durablefs-ack-sim", acknowledge_sweep);
     sim::evidence(&suite, 0..16);
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// The incremental manifest (Task 1.6b, review finding I5 of Task 1.6)
+
+/// The bytes the commit of generation `history + 1` (one new sealed file, every earlier file kept) hands to the disk
+/// after `history` generations that each added one sealed file.
+fn commit_bytes_after(history: u64) -> u64 {
+    let disk = sim_disk();
+    let mut root = open_root(disk.clone());
+    assert_eq!(root.current(), Ok(None));
+    let mut kept: Vec<String> = Vec::new();
+    for g in 1..=history + 1 {
+        let name = format!("f{g}");
+        let before = disk.with(|d| Disk::bytes_submitted(d));
+        publish(
+            &mut root,
+            g,
+            g.checked_sub(1).filter(|p| *p > 0),
+            &files(&[(&name, 300, g as u8)]),
+            &Publication {
+                cut: g,
+                keep: kept.clone(),
+                ..plain()
+            },
+        )
+        .expect("commit");
+        if g == history + 1 {
+            return disk.with(|d| Disk::bytes_submitted(d)) - before;
+        }
+        kept.push(sealed(g, &name));
+    }
+    unreachable!("the loop returns at the last generation")
+}
+
+// obligation: I-fs-20
+#[test]
+fn the_bytes_of_a_commit_do_not_grow_with_the_number_of_sealed_files_behind_it() {
+    let few = commit_bytes_after(8);
+    let many = commit_bytes_after(160);
+    eprintln!("bytes of a commit of one new file: after 8 sealed files {few}, after 160 {many}");
+    assert!(
+        (many as f64) / (few as f64) < 1.25,
+        "the bytes of a commit grew with the sealed history: {few} versus {many}"
+    );
+}

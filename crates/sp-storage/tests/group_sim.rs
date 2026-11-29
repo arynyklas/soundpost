@@ -82,6 +82,17 @@ impl Env {
         state: &Arc<ProbeState>,
         acknowledge: bool,
     ) -> Result<SimGroup, sp_model::Fault> {
+        self.open_cutting(world, state, acknowledge, u64::MAX)
+    }
+
+    /// [`Env::open`] with a group that cuts on its own every `cut_every` commands.
+    fn open_cutting(
+        &self,
+        world: &World<SimEvent>,
+        state: &Arc<ProbeState>,
+        acknowledge: bool,
+        cut_every: u64,
+    ) -> Result<SimGroup, sp_model::Fault> {
         SimGroup::open(
             probe(&self.disk, state),
             DIR,
@@ -89,7 +100,7 @@ impl Env {
                 slot: self.s,
                 incarnation: world.incarnation(),
                 segment_bytes: 16 * 512,
-                cut_every: u64::MAX,
+                cut_every,
                 acknowledge,
             },
             self.deny.clone(),
@@ -1615,6 +1626,91 @@ fn prune_suite(world: &mut World<SimEvent>) -> Result<(), String> {
 #[test]
 fn the_outcomes_held_are_the_windows_and_the_cut_that_seals_the_entries_removes_them() {
     let suite = Suite::new("group-replay-sim", prune_suite);
+    sim::evidence(&suite, 0..4);
+}
+
+/// Review finding O81-1 of Task 1.6, fixed by Task 1.6b: a run of entries that make no row (replays, conflicts, invalid
+/// batches and admissions whose samples all collapse into stored ones) used to leave the cut with nothing to seal, so
+/// no generation was published and the outcomes of those entries piled up in the metadata store for ever. The cut
+/// advances the seal for such a window too (a generation without segment files), and the outcomes go with it.
+fn rowless_suite(world: &mut World<SimEvent>) -> Result<(), String> {
+    const EVERY: u64 = 8;
+    const CHUNK: u64 = 5;
+    const ENTRIES: u64 = 61;
+    let env = Env::new(world.seed().0);
+    let state = ProbeState::new();
+    let mut group = env
+        .open_cutting(world, &state, false, EVERY)
+        .map_err(|e| e.to_string())?;
+    // entry 1 admits the only row of the run, and a cut seals it
+    let first = env.batch(1, 1, 7);
+    group.propose(
+        world,
+        1,
+        env.meta(&group),
+        sp_storage::entry::encode_batch(&first),
+    );
+    group.run(world);
+    group
+        .cut_now(world)
+        .map_err(|e| e.to_string())?
+        .ok_or("the first row was not sealed")?;
+    // entries 2 to 61 make no row: a replay of the first, a conflict with it, an invalid batch (no record) and a new
+    // batch whose only sample is the one already stored
+    let mut index = 1u64;
+    while index < ENTRIES {
+        for _ in 0..CHUNK.min(ENTRIES - index) {
+            index += 1;
+            let b = match index % 4 {
+                0 => first.clone(),
+                1 => env.batch(1, 2, 8),
+                2 => batch(&env.t, env.s, 500 + index, 0, vec![]),
+                _ => batch(&env.t, env.s, 500 + index, 3, first.records.clone()),
+            };
+            group.propose(
+                world,
+                index,
+                env.meta(&group),
+                sp_storage::entry::encode_batch(&b),
+            );
+        }
+        group.run(world);
+    }
+    // the table holds the entries above the last cut and no others: at most the cadence and the cohort of the last
+    // cut, wherever the staggered schedule fell
+    let mut held = 0u64;
+    for entry in 1..=ENTRIES {
+        if group.outcome(entry).map_err(|e| e.to_string())?.is_some() {
+            held += 1;
+            if entry + EVERY + CHUNK <= ENTRIES {
+                return Err(format!(
+                    "the outcome of entry {entry} is still held, {} entries behind the newest",
+                    ENTRIES - entry
+                ));
+            }
+        }
+    }
+    if held > EVERY + CHUNK {
+        return Err(format!("{held} outcomes are held, the cadence is {EVERY}"));
+    }
+    // the seal advanced through generations of their own: a restart finds the cut and serves only the rest
+    drop(group);
+    env.disk.with(|d| d.crash(CrashPolicy::Lose));
+    world.crash(CrashPolicy::Lose);
+    let group = env
+        .open_cutting(world, &ProbeState::new(), false, EVERY)
+        .map_err(|e| format!("reopen: {e}"))?;
+    let report = group.report();
+    if report.sealed_cut + EVERY + CHUNK < ENTRIES {
+        return Err(format!("the seal stayed at {}: {report:?}", report.sealed_cut));
+    }
+    Ok(())
+}
+
+// obligation: I-meta-19 kind=sim suite=group-replay-sim
+#[test]
+fn a_rowless_workload_still_cuts_and_keeps_outcome_table_bounded() {
+    let suite = Suite::new("group-replay-sim", rowless_suite);
     sim::evidence(&suite, 0..4);
 }
 

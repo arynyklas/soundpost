@@ -358,12 +358,18 @@ fn cut_after_generations(prior: u64) -> sp_storage::cut::CutReport {
     report
 }
 
-// Open finding of the Task 1.6 review (I5), not fixed in Task 1.6: the generation root lists every sealed file of the
-// generation with its digest and is rewritten whole by each cut, so a cut's bytes (and the kept-file scan) grow with the
-// sealed history (2,638 bytes after 8 generations, 26,412 after 160). The fix is an incremental or tiered manifest in
-// `sp-durablefs` (Task 1.8, with compaction); this probe is the test that fix must turn green. It cites no row until then.
+// Review finding I5 of Task 1.6, fixed by Task 1.6b: the generation root used to list every sealed file with its digest
+// and to be rewritten whole by each cut, so a cut's bytes grew with the sealed history (2,638 bytes after 8
+// generations, 26,412 after 160). The probe keeps both arms (a cut of ten commands after 8 and after 160 sealed
+// generations, each of which added a segment file of its own) and adds an absolute figure: the bytes of the cut do
+// not depend on the history, and they are small.
+
+/// The most bytes a cut of ten one-sample commands may hand to the disk, whatever the history behind it: the segment
+/// file, one manifest segment, the root, `CURRENT` and the verified-set record.
+const TEN_COMMAND_CUT_BYTES: u64 = 3_072;
+
+// obligation: I-fs-20
 #[test]
-#[ignore = "RED finding I5: the generation root is cumulative; fixed with the manifest redesign of Task 1.8"]
 fn the_bytes_of_a_cut_of_ten_new_commands_do_not_grow_with_the_sealed_history_behind_it() {
     let few = cut_after_generations(8);
     let many = cut_after_generations(160);
@@ -377,6 +383,12 @@ fn the_bytes_of_a_cut_of_ten_new_commands_do_not_grow_with_the_sealed_history_be
     assert!(
         hi / lo < 1.25,
         "the bytes of a cut grew with the sealed history: {} versus {}",
+        few.bytes_written,
+        many.bytes_written
+    );
+    assert!(
+        few.bytes_written <= TEN_COMMAND_CUT_BYTES && many.bytes_written <= TEN_COMMAND_CUT_BYTES,
+        "a cut of ten commands wrote {} and {} bytes, above the figure of {TEN_COMMAND_CUT_BYTES}",
         few.bytes_written,
         many.bytes_written
     );
