@@ -41,6 +41,22 @@ Locked at Task 0.4 for `xtask`, which parses `Cargo.lock` and the vendored manif
 | `unicode-ident` | 1.0.27 | (MIT OR Apache-2.0) AND Unicode-3.0 | locked | lock only: `proc-macro2`; not compiled | controller under owner delegation, 2026-11-29, Task 0.4 |
 | `winnow` | 1.0.5 | MIT | locked | parser combinators under `toml_parser` | controller under owner delegation, 2026-11-29, Task 0.4 |
 
+### Locked at Task 1.1
+
+`sha2` (default features off) for the batch hash on the ACK path (`sp-model`: SHA-256 of up to a 4 MiB canonical document; the crate uses the CPU's SHA extensions where present) and for the tool digests of `xtask`, replacing the two owned SHA-256 implementations, so one implementation remains. `cargo tree -p sp-model --target x86_64-unknown-linux-musl` shows these compiled: `sha2`, `digest`, `block-buffer`, `crypto-common`, `hybrid-array`, `typenum`, `cpufeatures`, `cfg-if`; `libc` is in the lock for `cpufeatures` on other targets only. Licenses read from each vendored crate's own manifest and files: every crate has `license = "MIT OR Apache-2.0"` with `LICENSE-APACHE` and `LICENSE-MIT` (`typenum` also a `LICENSE`). Vendored on the egress VM with `cargo vendor vendor-rust` (the source replacement moved aside for the run), then `cargo deny --offline check`, `cargo xtask deps check` and `cargo xtask notices --check` rerun.
+
+| Crate | Version | License | Status | Purpose | Approver |
+|---|---|---|---|---|---|
+| `block-buffer` | 0.12.1 | MIT OR Apache-2.0 | locked | block buffering under `digest` | controller under owner delegation, 2026-11-29, Task 1.1 |
+| `cfg-if` | 1.0.5 | MIT OR Apache-2.0 | locked | `cfg` macro under `sha2` | controller under owner delegation, 2026-11-29, Task 1.1 |
+| `cpufeatures` | 0.3.1 | MIT OR Apache-2.0 | locked | run-time CPU feature detection (SHA extensions) under `sha2` | controller under owner delegation, 2026-11-29, Task 1.1 |
+| `crypto-common` | 0.2.2 | MIT OR Apache-2.0 | locked | shared traits under `digest` | controller under owner delegation, 2026-11-29, Task 1.1 |
+| `digest` | 0.11.3 | MIT OR Apache-2.0 | locked | `Digest` trait under `sha2` | controller under owner delegation, 2026-11-29, Task 1.1 |
+| `hybrid-array` | 0.4.15 | MIT OR Apache-2.0 | locked | fixed-size array types under `digest` | controller under owner delegation, 2026-11-29, Task 1.1 |
+| `libc` | 0.2.191 | MIT OR Apache-2.0 | locked | lock only: `cpufeatures` on non-x86 targets; not compiled for the x86_64 release | controller under owner delegation, 2026-11-29, Task 1.1 |
+| `sha2` | 0.11.2 | MIT OR Apache-2.0 | locked | SHA-256 of the batch hash (`sp-model`) and of the tool digests (`xtask`) | controller under owner delegation, 2026-11-29, Task 1.1 |
+| `typenum` | 1.20.1 | MIT OR Apache-2.0 | locked | type-level numbers under `hybrid-array` | controller under owner delegation, 2026-11-29, Task 1.1 |
+
 ### Candidates (proposed, not in `Cargo.lock`)
 
 The plan's candidate table, resolved on a lab VM with internet access at the versions below (latest stable; `rustls` 0.24-dev and `libc` 1.0-alpha excluded), license read from each crate's own manifest and license files. A candidate becomes `locked` only in the task that first uses it, with `cargo deny`, the license texts and the feature rule rerun then. Transitive packages get their own rows then; the notes record what the probe found.
@@ -64,14 +80,12 @@ The plan's candidate table, resolved on a lab VM with internet access at the ver
 | `serde_json` | 1.0.154 | MIT OR Apache-2.0 | candidate, not locked | JSON; canonical JSON is owned code in `sp-model` | candidate, not approved |
 | `crc32c` | 0.6.9 | MIT OR Apache-2.0 | candidate, not locked | WAL and segment frame checksums | candidate, not approved |
 | `argon2` | 0.6.0 | MIT OR Apache-2.0 | candidate, not locked | password hashing | candidate, not approved |
-| `sha2` | 0.11.2 | MIT OR Apache-2.0 | candidate, not locked | SHA-2 | candidate, not approved |
 | `hmac` | 0.13.0 | MIT OR Apache-2.0 | candidate, not locked | HMAC | candidate, not approved |
 | `rand` | 0.10.4 | MIT OR Apache-2.0 | candidate, not locked | randomness (not in the Raft timeout seam) | candidate, not approved |
 | `openidconnect` | 4.1.0 | MIT | candidate, not locked | OIDC; with default features it pulls `rsa` 0.9.10 (RUSTSEC-2023-0071, no fix), `reqwest` and `webpki-roots` (CDLA-Permissive-2.0, not on the allow list): prefer owned code on `jsonwebtoken` | candidate, not approved |
 | `jsonwebtoken` | 12.0.0 | MIT | candidate, not locked | ID-token signature checks; backend features chosen at adoption | candidate, not approved |
 | `lettre` | 0.11.24 | MIT | candidate, not locked | SMTP provider; pulls `quoted_printable` 0.5.2 (0BSD, not on the allow list) | candidate, not approved |
 | `rustix` | 1.1.6 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | candidate, not locked | syscalls (`perf_event_open`, ring mmap) | candidate, not approved |
-| `libc` | 0.2.191 | MIT OR Apache-2.0 | candidate, not locked | syscall types | candidate, not approved |
 | `seccompiler` | 0.5.0 | Apache-2.0 OR BSD-3-Clause | candidate, not locked | seccomp filters | candidate, not approved |
 | `clap` | 4.6.10 | MIT OR Apache-2.0 | candidate, not locked | command line | candidate, not approved |
 | `proptest` | 1.12.0 | MIT OR Apache-2.0 | candidate, not locked | property tests, dev only | candidate, not approved |
