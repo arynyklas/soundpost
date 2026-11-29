@@ -4,15 +4,33 @@
 mod group_support;
 mod read_support;
 
+use std::sync::Arc;
 use std::thread;
+use std::time::Duration;
 
 use group_support::*;
 use read_support::*;
-use sp_model::{Code, Cursor, Outcome, Signal};
+use sp_model::{Code, Ctx, Cursor, Fault, Outcome, Signal};
 use sp_storage::deny::{DeletePredicate, DenyCursor};
 use sp_storage::engine::Engine;
+use sp_sim::Clock;
 use sp_storage::live::SubscribeRequest;
+use sp_storage::scan::{Scan, ScanRequest};
 use sp_storage::sim_suite::ProbeState;
+
+/// A scan of the tenant's scope whose context ends a second after it starts, on the simulated clock that is moved on
+/// meanwhile: a fence that is not reached ends with its deadline.
+fn scan_until_deadline(engine: &Arc<E>, rig: &Rig, request: ScanRequest) -> Result<Scan, Fault> {
+    let late = Ctx::background().child(&*rig.clock, Duration::from_secs(1));
+    let asker = {
+        let (engine, scope) = (engine.clone(), Tenant::new().scope());
+        thread::spawn(move || engine.scan(&late, &scope, request))
+    };
+    thread::sleep(Duration::from_millis(50));
+    rig.clock
+        .advance_to(rig.clock.now_mono().plus(Duration::from_secs(5)));
+    asker.join().expect("the asker")
+}
 
 fn neighbour(t: &Tenant) -> Tenant {
     Tenant {
@@ -42,25 +60,23 @@ fn a_read_fence_is_answered_in_the_terms_of_the_scope_not_of_the_group() {
         request.fence.allow_partial = partial;
         request
     };
-    // a cursor of the scope's own is served at once, though the context is over
+    // a cursor of the scope's own is served at once
     let mut scan = engine
-        .scan(&expired(&rig), &t.scope(), fenced(mine.index, false))
+        .scan(&ctx(), &t.scope(), fenced(mine.index, false))
         .expect("the scope's own cursor");
     assert_eq!(values_of(&drain(&mut scan).expect("rows")), [1]);
     // a cursor of another project's commit in the same group, and one beyond everything the group has, are answered
     // alike: the group's commit count is not something a scope can probe
     for index in [theirs.index - 1, theirs.index, theirs.index + 95] {
-        let fault = engine
-            .scan(&expired(&rig), &t.scope(), fenced(index, false))
+        let fault = scan_until_deadline(&engine, &rig, fenced(index, false))
             .err()
             .unwrap_or_else(|| panic!("a fence at {index} was answered from the group's progress"));
         assert_eq!(fault.code(), Code::Stale, "fence at {index}");
     }
     // allowed to be partial, they all serve what the scope may read, and the watermark is the scope's own
     for index in [theirs.index - 1, theirs.index + 95] {
-        let mut scan = engine
-            .scan(&expired(&rig), &t.scope(), fenced(index, true))
-            .expect("a partial scan");
+        let mut scan =
+            scan_until_deadline(&engine, &rig, fenced(index, true)).expect("a partial scan");
         assert_eq!(scan.watermarks().expect("watermarks"), [mine]);
         assert_eq!(values_of(&drain(&mut scan).expect("rows")), [1]);
     }
@@ -139,15 +155,12 @@ fn a_deny_published_in_one_group_and_not_yet_in_another_leaves_no_mixed_snapshot
         group: c2.group,
         index: c2.index + 1,
     }];
-    let fault = engine
-        .scan(&expired(&rig), &t.scope(), request.clone())
+    let fault = scan_until_deadline(&engine, &rig, request.clone())
         .err()
         .expect("a fence ahead of the group was served");
     assert_eq!(fault.code(), Code::Stale);
     request.fence.allow_partial = true;
-    let mut scan = engine
-        .scan(&expired(&rig), &t.scope(), request)
-        .expect("a partial scan");
+    let mut scan = scan_until_deadline(&engine, &rig, request).expect("a partial scan");
     assert_eq!(scan.watermarks().expect("watermarks"), [c1]);
     assert_eq!(values_of(&drain(&mut scan).expect("rows")), [1]);
     // a feed over both: the hidden commit of group 31 is neither a row nor progress
