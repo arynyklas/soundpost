@@ -53,9 +53,17 @@ Locked at Task 0.4 for `xtask`, which parses `Cargo.lock` and the vendored manif
 | `crypto-common` | 0.2.2 | MIT OR Apache-2.0 | locked | shared traits under `digest` | controller under owner delegation, 2026-11-29, Task 1.1 |
 | `digest` | 0.11.3 | MIT OR Apache-2.0 | locked | `Digest` trait under `sha2` | controller under owner delegation, 2026-11-29, Task 1.1 |
 | `hybrid-array` | 0.4.15 | MIT OR Apache-2.0 | locked | fixed-size array types under `digest` | controller under owner delegation, 2026-11-29, Task 1.1 |
-| `libc` | 0.2.191 | MIT OR Apache-2.0 | locked | lock only: `cpufeatures` on non-x86 targets; not compiled for the x86_64 release | controller under owner delegation, 2026-11-29, Task 1.1 |
+| `libc` | 0.2.191 | MIT OR Apache-2.0 | locked | `cpufeatures` on non-x86 targets (Task 1.1); compiled on Linux since Task 1.5 as the dependency of `redb` (its `FileBackend`, which `sp-storage` never uses; the `StorageBackend` of the metadata store is `sp-storage`'s own) | controller under owner delegation, 2026-11-29, Task 1.5 (first approved at Task 1.1) |
 | `sha2` | 0.11.2 | MIT OR Apache-2.0 | locked | SHA-256 of the batch hash (`sp-model`), of the tool digests (`xtask`) and, streaming, of the sealed files, generation roots and verified-set records (`sp-durablefs`, Task 1.3: no new crate) | controller under owner delegation, 2026-11-29, Task 1.1 |
 | `typenum` | 1.20.1 | MIT OR Apache-2.0 | locked | type-level numbers under `hybrid-array` | controller under owner delegation, 2026-11-29, Task 1.1 |
+
+### Locked at Task 1.5
+
+`redb` 5.0.0 with its default features (`std`; `logging`, `cache_metrics` and the `uuid` and `log` optional dependencies are off) for the typed metadata store of `sp-storage` (`meta`): four typed tables with fixed-width keys and values, opened with immediate durability through `sp-storage`'s own `redb::StorageBackend` over the `sp_sim::Disk` primitives (the audit below, against 5.0.0 itself). The only transitive package is `libc` (already locked at Task 1.1; its row above records the Linux use). `redb` ships `LICENSE-APACHE` and `LICENSE-MIT` (Apache-2.0 and MIT texts), license `MIT OR Apache-2.0` read from its own `Cargo.toml`. Vendored on the egress VM with `cargo vendor vendor-rust` (the source replacement moved aside for the run): only `vendor-rust/redb` is new and `Cargo.lock` gains the `redb` entry and the two new dependency edges of `sp-storage` (`redb`, `sp-model`); `cargo deny --offline check`, `cargo xtask deps check` and `cargo xtask notices --check` rerun on a build VM.
+
+| Crate | Version | License | Status | Purpose | Approver |
+|---|---|---|---|---|---|
+| `redb` | 5.0.0 | MIT OR Apache-2.0 | locked | typed metadata store of `sp-storage` (`applied`, `receipts`, `tombstones`, `deny`); `StorageBackend` is the simulation seam | controller under owner delegation, 2026-11-29, Task 1.5 |
 
 ### Candidates (proposed, not in `Cargo.lock`)
 
@@ -64,7 +72,6 @@ The plan's candidate table, resolved on a lab VM with internet access at the ver
 | Crate | Version | License | Status | Purpose | Approver |
 |---|---|---|---|---|---|
 | `raft` | 0.7.0 | Apache-2.0 | candidate, not locked | consensus core (Phase 2). Audit below: needs `protoc` with `prost-codec`; depends on `protobuf` 2.28.0 (RUSTSEC-2024-0437) either way | candidate, not approved |
-| `redb` | 5.0.0 | MIT OR Apache-2.0 | candidate, not locked | typed metadata store; `StorageBackend` is the simulation seam (audit below) | candidate, not approved |
 | `tokio` | 1.54.1 | MIT | candidate, not locked | async runtime, network shell only | candidate, not approved |
 | `hyper` | 1.13.0 | MIT | candidate, not locked | HTTP | candidate, not approved |
 | `hyper-util` | 0.1.21 | MIT | candidate, not locked | HTTP client for providers | candidate, not approved |
@@ -116,6 +123,16 @@ License texts read in each crate's source (Task 0.4):
 - Consequence for the Phase 2 plan: the audit that starts that phase decides between the default codec with a recorded `RUSTSEC-2024-0437` exception, a vendored `protoc` lab tool (BSD-3-Clause, archive plus sha256 in `docs/support/rust-toolchain.md`), and replacing the library.
 
 **`redb` 5.0.0, `StorageBackend`.** `pub trait StorageBackend: 'static + Debug + Send + Sync` with `len(&self) -> Result<u64, BackendError>`, `read(&self, offset: u64, out: &mut [u8]) -> Result<(), BackendError>`, `set_len(&self, len: u64) -> Result<(), BackendError>`, `sync_data(&self) -> Result<(), BackendError>`, `write(&self, offset: u64, data: &[u8]) -> Result<(), BackendError>`, and defaulted `close(&self)` and byte-range lock methods (`try_lock_range` and its release, default `BackendError::Unsupported`). All methods take `&self`, so an implementation must synchronise internally. New positions after `set_len` must read as zero. `close` is called exactly once, when the database drops (or when the last live write transaction completes). This is the seam the simulator implements; the Phase 1 plan confirms it again against the version it pins.
+
+**`redb` 5.0.0 at Task 1.5 (read in the vendored source, used through `sp-storage`'s `meta::backend`).** Confirmed against 5.0.0 itself, and what the adapter does about it:
+
+- The backend trait is `StorageBackend: 'static + Debug + Send + Sync`, so a disk behind it must be `Send + Sync`: `sp_sim::SimDisk` (its trace and clock were `Rc`/`Cell`) and `sp_durablefs::DomainDisk` (its owner lock was not `Sync`) were made so at this task, with no other change. The adapter holds the disk behind its own mutex, taken before the domain's.
+- **Locking.** The byte-range lock methods keep the default `BackendError::Unsupported` (level 3 of the trait's documentation: the exclusive-writer mode, whole-file lock unsupported): the domain's `flock` on `<domain>/LOCK`, held for the domain's lifetime, is the lock (controller ruling R-13). No offset near `1 << 62` (the reserved lock range) is ever read or written.
+- **Close.** `close` is called once, when the `Database` drops or the open fails; before it, `redb` records a clean shutdown and its allocator state with writes and syncs (`close_database`). After a latch the adapter refuses those writes and syncs, and `close` itself only releases the file handle.
+- **Commit protocol.** `Durability::Immediate` is "1-phase commit with checksums" (`docs/design.md`): pages, then the commit slot with the primary bit flipped, one `sync_data`. Recovery accepts the primary slot only if its transaction ID is newer and its checksums verify, otherwise it falls back to the other slot (a torn commit is rolled back); the slot switch is a write inside the 512-byte super-header, which relies on an atomic 512-byte write (stated in `docs/storage/format-v1.md`). `Durability::Paranoid` (2-phase) was not needed: no sector-subset crash of the simulator, at either sector size, broke it.
+- **Unclean shutdown.** An open after a crash rebuilds the allocator state by walking every tree (`set_check_integrity_on_open` also verifies every page checksum and reports damage as `StorageError::Corrupted` instead of panicking); the cost of a restart is proportional to the size of the metadata. A file that is not a database is an `Io` error of kind `InvalidData`, which the store reports as corrupt.
+- **Fixed-width tables.** A table of `&[u8; N]` keys and values keeps no length arrays, so `TableStats::stored_bytes` is exactly entries x (key + value) (asserted by `meta_bounds.rs`).
+- **Threads and clock.** `redb` spawns no thread and reads no clock on the paths used here; its `FileBackend` (the only user of `libc`, and of `std::fs`) is compiled in but never constructed.
 
 ## D111 proposal (YAML crate and TLS crypto provider)
 

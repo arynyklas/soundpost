@@ -17,6 +17,10 @@ testing = []
 [dependencies]
 sp-sim = { version = "0.0.0", path = "../sp-sim" }
 sp-durablefs = { version = "0.0.0", path = "../sp-durablefs" }
+sp-model = { version = "0.0.0", path = "../sp-model" }
+# The typed metadata store (`meta`). Its `StorageBackend` is the seam to `sp_sim::Disk`; the file backend that
+# `redb` also ships is never used (`docs/support/rust-dependencies.md`).
+redb = "5.0.0"
 
 [dev-dependencies]
 # The integration tests reach the raw layer through this dev-only edge.
