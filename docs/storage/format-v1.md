@@ -555,7 +555,12 @@ over through the delivery step at every call. The handles of segment files, of t
 held by leases of one read each; at most 16 of each are open per group, counted as open handles (not as entries of a
 cache), a read that finds all of them leased is refused (retryable), and reclamation drains them. The wait for a raw
 group cursor (`read_at_least`) and the per-series `ViewHandle` exist only in test builds (feature `testing`): a
-production read is a scan or a feed.
+production read is a scan or a feed. A scan's `ReadFence` (read-your-ACK) is answered in the terms of the scope: a cursor
+is reached when the last commit the scope may read of the requested projects, no deny hiding it, is at or past it, never
+from the commit count of the group, so a fence at another project's commit or beyond the group is not told apart from any
+cursor the scope has not reached (both wait, then `stale`, or serve partially when allowed). A commit that made no row
+(an admission whose samples all collapsed) is not a cursor a fence can wait for. A feed is pull-only: the periodic call
+that revalidates an unpolled feed within 5 s is the stream owner's duty (controller ruling R-25, row `C05-10`).
 
 ## Not yet specified
 

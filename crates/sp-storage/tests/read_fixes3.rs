@@ -11,9 +11,9 @@ use std::time::Duration;
 use group_support::*;
 use read_support::*;
 use sp_model::{Code, Ctx, Cursor, Fault, Outcome, Signal};
+use sp_sim::Clock;
 use sp_storage::deny::{DeletePredicate, DenyCursor};
 use sp_storage::engine::Engine;
-use sp_sim::Clock;
 use sp_storage::live::SubscribeRequest;
 use sp_storage::scan::{Scan, ScanRequest};
 use sp_storage::sim_suite::ProbeState;
@@ -147,7 +147,10 @@ fn a_deny_published_in_one_group_and_not_yet_in_another_leaves_no_mixed_snapshot
     let rows = handle
         .records(t.project, Signal::Metric, &series_key(&t, s2, 0))
         .expect("rows");
-    assert!(rows.is_empty(), "a row the deny hides in group 30 was read in group 31");
+    assert!(
+        rows.is_empty(),
+        "a row the deny hides in group 30 was read in group 31"
+    );
     // a fence on a commit group 31 has not published is not answered from the group's progress, and the partial scan
     // stays the scope's own view
     let mut request = everything(&t);
@@ -189,7 +192,10 @@ fn a_deny_published_in_one_group_and_not_yet_in_another_leaves_no_mixed_snapshot
     loop {
         match poll(&mut feed, &rig) {
             Polled::Rows(d) => {
-                assert_eq!(d.through.index, c1.index, "progress past what the scope may read");
+                assert_eq!(
+                    d.through.index, c1.index,
+                    "progress past what the scope may read"
+                );
                 assert_eq!(d.progress.tail, c1.index);
                 seen.extend(values_of(&d.rows));
             }

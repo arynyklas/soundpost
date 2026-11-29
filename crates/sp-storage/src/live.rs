@@ -43,10 +43,10 @@
 //!
 //! A feed does nothing between calls: the scope, the epoch and the published deny sets are judged at every call of
 //! [`Feed::next_item`], and at each look round a group inside a call, never on a timer of the feed's own. A holder that
-//! must end a feed within a bound of a revocation (the review of Task 1.7 asks for 5 s) therefore calls `next_item` at
-//! least that often: the periodic call is the duty of the stream owner (the delivery layer of Phase 3), which the
-//! storage API cannot carry out for it. What a feed holds while it is not called (its staging and its slot) is bounded by
-//! the reaper above.
+//! must end a feed within a bound of a revocation (5 s) therefore calls `next_item` at least that often: the periodic
+//! call is the duty of the stream owner (the HTTP layer of Phase 3; controller ruling R-25, row `C05-10`), which the
+//! storage API cannot carry out for it. What a feed holds while it is not called (its staging and its slot) is bounded
+//! by the reaper above.
 
 use core::time::Duration;
 use std::collections::VecDeque;

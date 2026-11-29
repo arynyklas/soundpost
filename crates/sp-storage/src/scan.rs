@@ -207,7 +207,8 @@ pub enum Selector {
     OwnerKeyPrefix(Vec<u8>),
 }
 
-/// The cursors a read must reach before it starts (read-your-ACK).
+/// The cursors a read must reach before it starts (read-your-ACK). A cursor is reached when the last commit the scope may
+/// read of the requested projects is at or past it; the commit count of the group never answers it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ReadFence {
     pub min: Vec<Cursor>,
@@ -472,12 +473,22 @@ pub(crate) fn start(
     }
     crate::handoff::check_visible(&env.deny_sets(), &scan.binding, &scan.projects)?;
 
-    // read-your-ACK: wait for the cursors the request names
+    // read-your-ACK: wait for the cursors the request names. A cursor is reached in the terms of the scope: when the last
+    // commit the scope may read (of the projects it asked for, no deny hiding it) is at or past it. The group's own commit
+    // count is never the answer, so that a fence at some other project's commit, or beyond the group, is not told apart
+    // from any cursor the scope has not reached, and a scope cannot probe how far a group has got.
+    let granted: BTreeSet<Id> = scan.projects.iter().copied().collect();
     for min in &request.fence.min {
         let Some(read) = env.groups.iter().find(|g| g.group == min.group) else {
             return Err(Fault::from(Cause::Invalid(InvalidReason::Id)));
         };
-        while read.cell.current().cut < min.index {
+        loop {
+            let view = read.cell.current();
+            let reached = visible_last(&view, scan.binding.org, &granted, &env.deny_sets())
+                .is_some_and(|last| last >= min.index);
+            if reached {
+                break;
+            }
             read.source.gate()?;
             if let Err(fault) = ctx.check(&*env.clock) {
                 if request.fence.allow_partial {
@@ -488,7 +499,7 @@ pub(crate) fn start(
                     _ => Fault::from(Cause::ReadBehind),
                 });
             }
-            let _ = read.cell.wait_for(min.index, POLL);
+            let _ = read.cell.wait_for(view.cut.saturating_add(1), POLL);
         }
     }
 
