@@ -83,7 +83,7 @@ fn after_dedup_until_a_lookup_answers_not_found_whatever_its_hash() {
     let b = one(&t, s, 1, 0, 100, 7);
     let receipt = applied(engine.append(&ctx(), &t.scope(), &b));
     let same = request(&t, &b);
-    let mut changed = same.clone();
+    let mut changed = same;
     changed.original_hash = hash_of(1, 99);
     // before the deadline a changed hash is a conflict
     rig.clock
