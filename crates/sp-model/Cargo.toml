@@ -7,3 +7,6 @@ publish.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+sp-sim = { version = "0.0.0", path = "../sp-sim" }

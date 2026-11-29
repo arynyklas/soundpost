@@ -74,6 +74,9 @@ dependencies = [
 [[package]]
 name = "sp-model"
 version = "0.0.0"
+dependencies = [
+ "sp-sim",
+]
 
 [[package]]
 name = "sp-sim"

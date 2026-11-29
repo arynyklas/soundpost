@@ -10,12 +10,13 @@ struct Tree {
 }
 
 impl Tree {
-    /// A repository whose core crate `sp-sim` has the given `src/lib.rs`.
+    /// A repository whose core crate `sp-sim` has the given `src/lib.rs` (and whose other core, `sp-model`, is clean).
     fn new(name: &str, lib: &str) -> Tree {
         let dir = std::env::temp_dir().join(format!("xtask-seams-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let tree = Tree { dir };
         tree.write("crates/sp-sim/src/lib.rs", lib);
+        tree.write("crates/sp-model/src/lib.rs", "pub fn model() {}\n");
         tree
     }
 
