@@ -1,6 +1,8 @@
+mod cargo_targets;
 mod deps;
 mod notices;
 mod obligations;
+mod rustmods;
 mod toolchain;
 
 use std::path::PathBuf;
