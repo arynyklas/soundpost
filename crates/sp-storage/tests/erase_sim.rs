@@ -29,6 +29,7 @@ use sp_storage::erase_guard::NoGuard;
 use sp_storage::group::OpMeta;
 use sp_storage::meta::ReceiptKey;
 use sp_storage::sim_suite::{ProbeState, SharedDisk, SimEvent, SimGroup, SimGroupConfig};
+use sp_storage::store::OpenReport;
 use sp_storage::wal::HardState;
 
 const SLOT: u16 = 30;
@@ -580,66 +581,86 @@ fn flip_selector(env: &Env) {
     });
 }
 
-// obligation: I-meta-16, I-meta-15 kind=production
-#[test]
-fn a_flipped_selector_after_an_erasure_is_repaired_through_the_open() {
-    // (a) the selector names an older commit above the base: the certified suffix is replayed beyond it
-    let env = Env::new(304);
-    let mut world: World<SimEvent> = World::new(Seed(304), WorldConfig::default());
+/// One selector flip after an erasure and `writes` commits above it: the receipts, the applied cursor and the rows
+/// after the open are the ones before the crash, whatever `redb` made of the flipped selector. Returns the open's report.
+fn flip_case(seed: u64, writes: u64) -> OpenReport {
+    let env = Env::new(seed);
+    let mut world: World<SimEvent> = World::new(Seed(seed), WorldConfig::default());
     let mut group = env.open(&world, &ProbeState::new()).expect("open");
     let mut acked = env.seed(&mut world, &mut group).expect("the data");
     group
         .erase(&mut world, &env.predicate(), &NoGuard)
         .expect("erased");
-    for no in [5u64, 6, 7] {
+    let seeded = acked.len();
+    for no in 5..5 + writes {
         let outcome = env.write(&mut world, &mut group, &env.t, no, KEEP, 50 + no as i64);
         let Some(Outcome::Applied(receipt)) = outcome else {
-            panic!("batch {no}: {outcome:?}");
+            panic!("writes {writes}, batch {no}: {outcome:?}");
         };
         acked.push((no, receipt));
     }
+    let published = group.published();
     drop(group);
     env.disk.with(|d| d.crash(CrashPolicy::Lose));
     world.crash(CrashPolicy::Lose);
     flip_selector(&env);
-    let mut group = env.open(&world, &ProbeState::new()).expect("reopen");
+    let mut group = env
+        .open(&world, &ProbeState::new())
+        .unwrap_or_else(|e| panic!("writes {writes}: the open after the flip refused: {e}"));
     let report = group.report().clone();
-    assert!(
-        !report.meta_rebuilt
-            && report.replayed_committed > 0
-            && report.meta_applied < report.certified,
-        "an older commit was served silently and the tail replayed: {report:?}"
-    );
-    assert_eq!(report.base_index, 6);
+    assert_eq!(report.base_index, 6, "writes {writes}: {report:?}");
+    assert_eq!(report.certified, 6 + writes, "writes {writes}: {report:?}");
+    if report.meta_rebuilt {
+        // redb refused (or served a database older than the WAL's base): only the snapshot plus the suffix rebuild it
+        assert!(
+            report.meta_from_snapshot,
+            "writes {writes}: the rebuild must come from the snapshot of the generation: {report:?}"
+        );
+        assert_eq!(
+            report.replayed_committed, writes,
+            "writes {writes}: the whole suffix is replayed above the snapshot's cut: {report:?}"
+        );
+    } else {
+        // redb served a commit it could verify (the newest, or an older one): the certified suffix beyond it is replayed
+        assert!(report.meta_applied >= 6, "writes {writes}: {report:?}");
+        assert_eq!(
+            report.meta_applied + report.replayed_committed,
+            report.certified,
+            "writes {writes}: nothing of the certified suffix may be skipped: {report:?}"
+        );
+    }
+    assert_eq!(group.published(), published, "writes {writes}: the applied cursor moved: {report:?}");
     for (no, receipt) in &acked {
         let who = if (1..=3).contains(no) { &env.dead } else { &env.t };
         let stored = group
             .lookup(&env.key(who, *no))
             .expect("a lookup")
-            .unwrap_or_else(|| panic!("the receipt of batch {no} is gone"));
-        assert_eq!(stored.cursor, receipt.cursor, "batch {no}");
+            .unwrap_or_else(|| panic!("writes {writes}: the receipt of batch {no} is gone"));
+        assert_eq!(stored.cursor, receipt.cursor, "writes {writes}: batch {no}");
+        assert_eq!(stored.hash, *receipt.hash.as_bytes(), "writes {writes}: batch {no}");
     }
-    drop(group);
+    env.check_serving(&mut group, &acked[..seeded])
+        .unwrap_or_else(|e| panic!("writes {writes}: {e}"));
+    report
+}
 
-    // (b) the selector names the database as it was created (older than the WAL's base): the snapshot rebuilds it
-    let env = Env::new(305);
-    let mut world: World<SimEvent> = World::new(Seed(305), WorldConfig::default());
-    let mut group = env.open(&world, &ProbeState::new()).expect("open");
-    let acked = env.seed(&mut world, &mut group).expect("the data");
-    group
-        .erase(&mut world, &env.predicate(), &NoGuard)
-        .expect("erased");
-    drop(group);
-    env.disk.with(|d| d.crash(CrashPolicy::Lose));
-    world.crash(CrashPolicy::Lose);
-    flip_selector(&env);
-    let mut group = env.open(&world, &ProbeState::new()).expect("reopen");
-    let report = group.report().clone();
+// obligation: I-meta-16, I-meta-15 kind=production
+#[test]
+fn a_flipped_selector_after_an_erasure_is_repaired_through_the_open() {
+    // What `redb` does with a flipped selector depends on whether the older commit's pages survived the commits above
+    // it (observed on the simulator, vendored redb 5): it serves the newest commit again (its repair leaves the older
+    // slot), or it refuses and shrinks the file, and the open rebuilds from the snapshot. The obligation (R-22,
+    // I-meta-16) is the same on every path: identical receipts and cursors. A sweep over the number of commits above
+    // the erasure must exercise the rebuild path at least once, and the path that serves the metadata as it opened.
+    let reports: Vec<OpenReport> = (0..=6u64).map(|writes| flip_case(400 + writes, writes)).collect();
     assert!(
-        report.meta_rebuilt && report.meta_from_snapshot,
-        "a database older than the WAL's base is rebuilt from the snapshot: {report:?}"
+        reports.iter().any(|r| r.meta_rebuilt && r.meta_from_snapshot),
+        "no case exercised the rebuild from the snapshot: {reports:?}"
     );
-    env.check_serving(&mut group, &acked).expect("the data serves");
+    assert!(
+        reports.iter().any(|r| !r.meta_rebuilt),
+        "no case exercised the metadata served as it opened: {reports:?}"
+    );
 }
 
 // ---------------------------------------------------------------------------------------------------------------
