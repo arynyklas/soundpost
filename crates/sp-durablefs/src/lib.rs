@@ -31,7 +31,7 @@ pub use crashpoints::{
     RESULT_PREFIX, Running, child_scenario, report_result,
 };
 pub use domain::{
-    ChildNameError, Domain, DomainDisk, Member, MemberGate, child_dir, validate_child,
+    ChildNameError, Domain, DomainDisk, LatchPolicy, Member, MemberGate, child_dir, validate_child,
 };
 pub use generation::{
     BackgroundPass, CURRENT_FILE, Committed, CorruptKind, Corruption, Error, FULL_PASS_INTERVAL_MS,

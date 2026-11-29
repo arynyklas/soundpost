@@ -59,7 +59,9 @@ pub const DEFAULT_WALL_BASE: Wall = Wall(1_700_000_000_000_000_000);
 
 // Atomics and an `Arc`, not `Cell` and `Rc`: a [`SimClock`] (and so a `SimDisk`, whose trace holds one) is `Send +
 // Sync`, because the disk of a write domain is reached through `redb`'s `Send + Sync` storage backend. The simulation
-// is still single-threaded: every access is `Relaxed`.
+// is still single-threaded: every access is `Relaxed`, and the clock keeps exactly one writer (the executor that
+// advances it): `advance_to` and `step_wall` are a load and a store, not an atomic update, so concurrent writers could
+// move time backwards or lose a step. Readers on other threads are fine.
 #[derive(Debug)]
 struct State {
     mono: AtomicU64,

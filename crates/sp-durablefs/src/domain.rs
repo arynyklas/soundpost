@@ -54,6 +54,10 @@ pub trait Member: DurableDisk + sealed::Sealed {
     /// The state of the domain as this handle sees it, read under the disk mutex.
     fn gate(&self) -> MemberGate;
 
+    /// Chooses which failed calls of this handle latch the domain ([`LatchPolicy`]); the default of a handle is
+    /// [`LatchPolicy::SyncOnly`]. The choice is the handle's own (a clone made later copies it).
+    fn set_latch_policy(&mut self, policy: LatchPolicy);
+
     /// An owner latches the domain for a reason of its own (an uncertain publication, a failed write): sets the
     /// shared latch under the disk mutex and appends `note` to the `UNCERTAIN` marker at the domain root, best effort.
     fn latch_domain(&mut self, note: &str);
@@ -170,11 +174,42 @@ impl<D: DurableDisk> Inner<D> {
     }
 }
 
+/// Which failed calls of one [`DomainDisk`] handle latch the domain. The latch is set **inside** the critical section
+/// of the failing call, under the same acquisition of the domain's mutex, before the error is returned: no other
+/// member can run between a failure and its latch (rulings R-14 and R-16).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LatchPolicy {
+    /// A failed `sync_data` or `sync_dir` latches (and a refusal of a file that an earlier failed sync latched); every
+    /// other failure is the owner's to judge, through [`Member::latch_domain`]. The default: the WAL and the
+    /// generation root decide for themselves.
+    #[default]
+    SyncOnly,
+    /// Every failed call latches: an I/O error of any kind is an unknown outcome for the owner of this handle (the
+    /// metadata store).
+    AnyError,
+    /// As [`LatchPolicy::AnyError`], except that a missing file is an answer, not a failure (probing for a file that
+    /// may not exist yet).
+    AnyErrorExceptNotFound,
+}
+
+impl LatchPolicy {
+    fn latches(self, error: &DiskError, sync: bool) -> bool {
+        match self {
+            LatchPolicy::SyncOnly => {
+                sync && matches!(error, DiskError::SyncFailed | DiskError::Latched)
+            }
+            LatchPolicy::AnyError => true,
+            LatchPolicy::AnyErrorExceptNotFound => !matches!(error, DiskError::NotFound),
+        }
+    }
+}
+
 /// A handle on the disk of a [`Domain`]. Cloning shares the domain: every clone refuses once any owner latched, and
 /// every clone made before an acknowledgement refuses after it.
 pub struct DomainDisk<D: DurableDisk> {
     inner: Arc<Inner<D>>,
     epoch: u64,
+    policy: LatchPolicy,
 }
 
 impl<D: DurableDisk> Clone for DomainDisk<D> {
@@ -182,6 +217,7 @@ impl<D: DurableDisk> Clone for DomainDisk<D> {
         DomainDisk {
             inner: self.inner.clone(),
             epoch: self.epoch,
+            policy: self.policy,
         }
     }
 }
@@ -190,6 +226,10 @@ impl<D: DurableDisk> sealed::Sealed for DomainDisk<D> {}
 impl<D: DurableDisk> Member for DomainDisk<D> {
     fn root(&self) -> PathBuf {
         self.inner.root.clone()
+    }
+
+    fn set_latch_policy(&mut self, policy: LatchPolicy) {
+        self.policy = policy;
     }
 
     fn gate(&self) -> MemberGate {
@@ -302,6 +342,7 @@ impl<D: DurableDisk> Domain<D> {
                     _owner: Mutex::new(owner),
                 }),
                 epoch: 0,
+                policy: LatchPolicy::SyncOnly,
             },
         })
     }
@@ -312,6 +353,7 @@ impl<D: DurableDisk> Domain<D> {
         DomainDisk {
             inner: self.handle.inner.clone(),
             epoch,
+            policy: LatchPolicy::SyncOnly,
         }
     }
 
@@ -357,7 +399,7 @@ impl<D: DurableDisk> Domain<D> {
     /// hands the domain back while another handle is alive.
     pub fn into_disk(self) -> Result<D, Domain<D>> {
         let Domain { handle } = self;
-        let DomainDisk { inner, epoch } = handle;
+        let DomainDisk { inner, epoch, .. } = handle;
         match Arc::try_unwrap(inner) {
             Ok(inner) => {
                 let Inner {
@@ -375,6 +417,7 @@ impl<D: DurableDisk> Domain<D> {
                 handle: DomainDisk {
                     inner: shared,
                     epoch,
+                    policy: LatchPolicy::SyncOnly,
                 },
             }),
         }
@@ -517,11 +560,15 @@ impl<D: DurableDisk> DomainDisk<D> {
             core.disk.confined(path)?;
         }
         let result = f(&mut core.disk);
-        if sync
-            && let Err(e) = &result
-            && matches!(e, DiskError::SyncFailed | DiskError::Latched)
+        if let Err(e) = &result
+            && self.policy.latches(e, sync)
         {
-            let note = format!("a sync failed ({e}); acknowledge after a reboot");
+            let note = match self.policy {
+                LatchPolicy::SyncOnly => format!("a sync failed ({e}); acknowledge after a reboot"),
+                LatchPolicy::AnyError | LatchPolicy::AnyErrorExceptNotFound => {
+                    format!("a call of a member failed ({e}); acknowledge after a reboot")
+                }
+            };
             latch_locked(&mut core, &self.inner.root, &note);
         }
         result
