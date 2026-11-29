@@ -95,6 +95,12 @@ fn a_deny_published_in_one_group_and_not_yet_in_another_leaves_no_mixed_snapshot
         start_ns: 20,
         end_ns: 50,
     };
+    // the first read of a segment opens its handle under the domain's disk mutex, which a held sync keeps: open them first
+    let mut warm = engine
+        .scan(&ctx(), &t.scope(), everything(&t))
+        .expect("scan");
+    assert_eq!(values_of(&drain(&mut warm).expect("rows")), [1, 2]);
+    drop(warm);
     held.hold_syncs(true);
     let denier = {
         let (engine, cap) = (engine.clone(), admin(&t, 1));
