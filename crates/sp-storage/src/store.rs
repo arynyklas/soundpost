@@ -3,28 +3,31 @@
 //! A group is one **write domain** (a directory owned through one [`sp_durablefs::Domain`]) holding its members, each
 //! opened on a handle of the domain with a child name and no path:
 //!
-//! ```text
-//! <domain>/wal/        the group's WAL (frames and the two-slot frontier)
-//! <domain>/meta/       the metadata database (applied cut, receipts, entry outcomes, tombstone and deny fences)
-//! <domain>/CURRENT     the live generation (root-<n>, gen-<n>/ with the sealed segments)
+//! <domain>/wal/        the group's WAL (frames and the two-slot frontier); `wal-<n>/` after an erasure
+//! <domain>/meta/       the metadata database (applied cut, receipts, entry outcomes, tombstone and deny fences);
+//!                      `meta-<n>/` after an erasure
+//! <domain>/CURRENT     the live generation (root-<n>, gen-<n>/ with the sealed segments and, after an erasure, the
+//!                      snapshot the new files start from)
 //! ```
 //!
 //! [`GroupStore::open`] creates a fresh domain or recovers an existing one, and does not return until the applied cut
 //! reaches the certified commit point: it replays the committed-but-unapplied entries of the certified WAL prefix
 //! (design section 7.1; row `D7.1-10`), which is also what makes the metadata file a cache of the log rather than its
 //! authority (ruling R-20: a damaged or rolled-back metadata file is rebuilt from the log, identically, because apply
-//! is deterministic).
+//! is deterministic). Once an erasure replaced the files (the WAL then starts after a cut and holds no entry below it),
+//! the metadata file is rebuilt from the snapshot of the live generation plus the certified WAL suffix (ruling R-22).
 //!
 //! A domain that has no `CURRENT` was never finished: nothing was ever acknowledged from it, so its half-made members
 //! are removed and creation starts again. Once `CURRENT` exists every member must open, or the open refuses.
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, PoisonError, RwLock, mpsc};
 
 use sp_durablefs::{
-    CrashPoints, DomainDisk, DurableDisk, Error as RootError, GenerationRoot,
-    MAX_MANIFEST_SEGMENTS, Member, MutableFile, Publication, ReadableMember, Verification,
-    read_file,
+    BackgroundPass, CrashPoints, DomainDisk, DurableDisk, Error as RootError, Generation,
+    GenerationRoot, MAX_MANIFEST_SEGMENTS, Member, MutableFile, PassProgress, Publication,
+    ReadableMember, Verification, read_file,
 };
 use sp_model::{Cause, Code, Fault, Id, Refusal, Signal, Value};
 use sp_sim::{Disk, DiskError};
@@ -37,6 +40,7 @@ use crate::lease::FileLeases;
 use crate::meta::{self, Applied, MetaError, MetaStore, ReceiptKey, Snapshot};
 use crate::pool::Pool;
 use crate::segment::{self, Segment, SegmentSet};
+use crate::snapshot::{GenerationSnapshot, SNAPSHOT_FILE};
 use crate::view::{RecordSource, View};
 use crate::wal::{
     GroupConfig, GroupError, HARD_STATE_LEN, HEADER_LEN, HardState, Locator, Proven, ReadError,
@@ -65,15 +69,46 @@ impl CrashPoints for SharedCrash {
     }
 }
 
-/// The file generation of every WAL of this format version (a new WAL generation is a later task's: erasure).
-pub const WAL_GENERATION: u64 = 1;
+/// The first file generation: the WAL and the metadata database of a domain no erasure has replaced. An erasure starts
+/// the next one (a WAL that begins after the cut it chose, and a new metadata database), named by the root of the
+/// generation that publishes it.
+pub const FIRST_FILE_GENERATION: u64 = 1;
 
-/// The child directories of a group's domain.
+/// The child directories of the first file generation of a group's domain.
 pub const WAL_CHILD: &str = "wal";
 pub const META_CHILD: &str = "meta";
 
+/// The child directory of the WAL of file generation `generation` (`wal`, then `wal-2`, `wal-3`, ...).
+pub fn wal_child(generation: u64) -> String {
+    generation_child(WAL_CHILD, generation)
+}
+
+/// The child directory of the metadata database of file generation `generation` (`meta`, then `meta-2`, ...).
+pub fn meta_child(generation: u64) -> String {
+    generation_child(META_CHILD, generation)
+}
+
+fn generation_child(base: &str, generation: u64) -> String {
+    if generation <= FIRST_FILE_GENERATION {
+        base.to_owned()
+    } else {
+        format!("{base}-{generation}")
+    }
+}
+
+/// The file generation the mutable files of a root name: the directory of the WAL says which (`None`: not a name this
+/// build writes).
+fn file_generation_of(mutable: &[MutableFile]) -> Option<u64> {
+    let directory = mutable.first()?.name.strip_suffix("/frontier")?;
+    if directory == WAL_CHILD {
+        return Some(FIRST_FILE_GENERATION);
+    }
+    let generation: u64 = directory.strip_prefix("wal-")?.parse().ok()?;
+    (generation > FIRST_FILE_GENERATION && wal_child(generation) == directory).then_some(generation)
+}
+
 /// The term of a single voter's log.
-const TERM: u64 = 1;
+pub(crate) const TERM: u64 = 1;
 
 /// How many entries one metadata transaction of a replay applies.
 const REPLAY_COHORT: usize = 1024;
@@ -129,11 +164,19 @@ pub struct OpenReport {
     pub sealed_segments: usize,
     /// How much of the sealed content the generation root read at open (`None` for a domain just created).
     pub verification: Option<Verification>,
-    /// The metadata store was damaged and was rebuilt by replaying the whole log (ruling R-20).
+    /// The metadata store was damaged (or older than the WAL's base) and was rebuilt: from the whole log while it starts
+    /// at index 0 (ruling R-20), else from the snapshot of the live generation plus the certified WAL suffix (R-22).
     pub meta_rebuilt: bool,
+    /// The rebuild started from the snapshot of the live generation (the WAL starts after a cut).
+    pub meta_from_snapshot: bool,
+    /// The file generation of the WAL and the metadata database this open served (`1` until an erasure).
+    pub file_generation: u64,
+    /// The cut the WAL starts after (`0` until an erasure) and the hard state the open found.
+    pub base_index: u64,
+    pub hard_state: HardState,
 }
 
-fn wal_fault(e: GroupError) -> Fault {
+pub(crate) fn wal_fault(e: GroupError) -> Fault {
     Fault::from(match e {
         GroupError::Latched(_)
         | GroupError::DomainLatched
@@ -155,7 +198,7 @@ fn record_fault(e: &DiskError) -> Fault {
     })
 }
 
-fn root_fault(e: RootError) -> Fault {
+pub(crate) fn root_fault(e: RootError) -> Fault {
     Fault::from(match e {
         RootError::Latched
         | RootError::NeedsAcknowledgement
@@ -166,7 +209,7 @@ fn root_fault(e: RootError) -> Fault {
     })
 }
 
-fn meta_fault(e: MetaError) -> Fault {
+pub(crate) fn meta_fault(e: MetaError) -> Fault {
     Fault::from(match e {
         MetaError::NeedsAcknowledgement | MetaError::Disk(_) | MetaError::Revoked => Cause::Latched,
         MetaError::Corrupt(_) => Cause::Corrupt,
@@ -181,17 +224,18 @@ type Probed<X> = (
     u64,
 );
 
-/// Opens the metadata store and reads the applied cut of the group: a pinned snapshot and its cut.
+/// Opens the metadata store in the child `child` and reads the applied cut of the group: a pinned snapshot and its cut.
 fn probe_meta<X>(
     disk: &DomainDisk<X>,
     crash: &SharedCrash,
     group: &Id,
+    child: &str,
 ) -> Result<Probed<X>, MetaFailure>
 where
     X: DurableDisk + Send + 'static,
     X::File: Send + Sync + 'static,
 {
-    let store = MetaStore::open_with_crash(disk.clone(), META_CHILD, crash.clone())
+    let store = MetaStore::open_with_crash(disk.clone(), child, crash.clone())
         .map_err(MetaFailure::Open)?;
     let snapshot = store.snapshot().map_err(MetaFailure::Read)?;
     let applied = snapshot
@@ -229,7 +273,9 @@ const READ_ESTIMATE: u64 = 64 * 1024;
 /// The most sealed-segment file handles a group keeps open (held only by leases of one read each).
 pub const MAX_OPEN_HANDLES: usize = 16;
 
-struct SourceInner<X: DurableDisk + Send + 'static>
+/// What reads go through for one file generation: the reader of its WAL, the handles of the sealed segment files and
+/// the sealed files an erasure superseded (never opened again, whoever asks).
+pub(crate) struct SourceInner<X: DurableDisk + Send + 'static>
 where
     X::File: Send + Sync + 'static,
 {
@@ -238,6 +284,9 @@ where
     root: PathBuf,
     /// The handles of the sealed segment files being read: bounded, each held by the lease of one read.
     files: FileLeases,
+    /// The file generation of the WAL and the metadata this reads; a view of another one is read no more.
+    era: u64,
+    retired: Mutex<BTreeSet<String>>,
 }
 
 impl<X: DurableDisk + Send + 'static> SourceInner<X>
@@ -252,6 +301,15 @@ where
     }
 
     fn segment_bytes(&self, path: &str, offset: u64, len: u32) -> Result<Vec<u8>, Fault> {
+        // a file an erasure superseded is not opened again, by any view: a read that names one is the retryable `stale`
+        if self
+            .retired
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(path)
+        {
+            return Err(Fault::from(Cause::ReadBehind));
+        }
         // a handle is leased for this one read: its first read opens the file under the disk mutex (with the lease
         // table unlocked), every later one reads on the handle that is open
         let lease = self
@@ -269,14 +327,46 @@ where
     }
 }
 
-/// Where a view's records are read from: the WAL frames by locator and the sealed segment files, on handles of their
-/// own that never wait for the write domain's disk mutex (ruling R-21), and, in production, on the bounded read pool, so
-/// a read never runs on an owner loop.
-pub struct StoreSource<X: DurableDisk + Send + 'static>
+/// The readers of a file generation an erasure replaced: what its reclamation waits for before it removes the files.
+pub(crate) struct Retired<X: DurableDisk + Send + 'static>
 where
     X::File: Send + Sync + 'static,
 {
     inner: Arc<SourceInner<X>>,
+}
+
+impl<X: DurableDisk + Send + 'static> Retired<X>
+where
+    X::File: Send + Sync + 'static,
+{
+    /// Closes the idle handles of the replaced generation and waits, as long as `ctx` allows, for the reads that hold
+    /// one. New opens on it are refused meanwhile: they are the new generation's.
+    pub(crate) fn drain(&self, ctx: &sp_model::Ctx, clock: &dyn sp_sim::Clock) -> Result<(), Fault> {
+        self.inner.files.drain(ctx, clock)?;
+        self.inner.wal.drain_handles(ctx, clock)
+    }
+
+    /// The files a read still holds a handle on, as the paths the handles were leased under.
+    pub(crate) fn held(&self) -> Vec<String> {
+        let mut held = self.inner.files.open_paths();
+        held.extend(self.inner.wal.open_paths());
+        held
+    }
+
+    /// The handles of the replaced generation that are open now.
+    pub(crate) fn handles(&self) -> usize {
+        self.inner.files.open_handles() + self.inner.wal.open_handles()
+    }
+}
+
+/// Where a view's records are read from: the WAL frames by locator and the sealed segment files, on handles of their
+/// own that never wait for the write domain's disk mutex (ruling R-21), and, in production, on the bounded read pool, so
+/// a read never runs on an owner loop. An erasure installs the readers of the next file generation in place.
+pub struct StoreSource<X: DurableDisk + Send + 'static>
+where
+    X::File: Send + Sync + 'static,
+{
+    inner: RwLock<Arc<SourceInner<X>>>,
     pool: Option<Arc<Pool>>,
 }
 
@@ -284,14 +374,80 @@ impl<X: DurableDisk + Send + 'static> StoreSource<X>
 where
     X::File: Send + Sync + 'static,
 {
+    pub(crate) fn new(
+        wal: WalReader<DomainDisk<X>>,
+        disk: DomainDisk<X>,
+        root: PathBuf,
+        era: u64,
+        pool: Option<Arc<Pool>>,
+    ) -> StoreSource<X> {
+        StoreSource {
+            inner: RwLock::new(Arc::new(SourceInner {
+                wal,
+                disk,
+                root,
+                files: FileLeases::new(MAX_OPEN_HANDLES),
+                era,
+                retired: Mutex::new(BTreeSet::new()),
+            })),
+            pool,
+        }
+    }
+
+    fn current(&self) -> Arc<SourceInner<X>> {
+        self.inner
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Installs the readers of file generation `era` (its WAL reader, no handle open) and refuses, from now on, to open
+    /// the sealed files in `retire` (and every file retired before). Returns the readers of the generation replaced.
+    pub(crate) fn reinstall(
+        &self,
+        wal: WalReader<DomainDisk<X>>,
+        era: u64,
+        retire: &[String],
+    ) -> Retired<X> {
+        let old = self.current();
+        let mut retired = old
+            .retired
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        retired.extend(retire.iter().cloned());
+        let next = Arc::new(SourceInner {
+            wal,
+            disk: old.disk.clone(),
+            root: old.root.clone(),
+            files: FileLeases::new(MAX_OPEN_HANDLES),
+            era,
+            retired: Mutex::new(retired),
+        });
+        *self.inner.write().unwrap_or_else(PoisonError::into_inner) = next;
+        Retired { inner: old }
+    }
+
+    /// Lets go of the retired paths in `gone` (the files are removed: nothing can open them any more).
+    pub(crate) fn forget_retired(&self, gone: &[String]) {
+        let inner = self.current();
+        let mut retired = inner
+            .retired
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        for path in gone {
+            retired.remove(path);
+        }
+    }
+
     /// The handles of sealed segment files open now (never more than [`MAX_OPEN_HANDLES`]).
     pub fn open_handles(&self) -> usize {
-        self.inner.files.open_handles()
+        self.current().files.open_handles()
     }
 
     /// The handles of WAL segments open now (never more than [`crate::wal::io::MAX_OPEN_READERS`]).
     pub fn open_wal_handles(&self) -> usize {
-        self.inner.wal.open_handles()
+        self.current().wal.open_handles()
     }
 
     /// Closes the idle handles of sealed segment files and of the WAL (fencing new opens meanwhile) and waits, as long as
@@ -301,25 +457,21 @@ where
         ctx: &sp_model::Ctx,
         clock: &dyn sp_sim::Clock,
     ) -> Result<(), Fault> {
-        self.inner.files.drain(ctx, clock)?;
-        self.inner.wal.drain_handles(ctx, clock)
+        let inner = self.current();
+        inner.files.drain(ctx, clock)?;
+        inner.wal.drain_handles(ctx, clock)
     }
-}
 
-impl<X: DurableDisk + Send + 'static> StoreSource<X>
-where
-    X::File: Send + Sync + 'static,
-{
     /// Runs `read` on the read pool when there is one (a full queue is a retryable refusal at once), else inline.
     fn offloaded<T: Send + 'static>(
         &self,
         read: impl FnOnce(&SourceInner<X>) -> Result<T, Fault> + Send + 'static,
     ) -> Result<T, Fault> {
+        let inner = self.current();
         let Some(pool) = &self.pool else {
-            return read(&self.inner);
+            return read(&inner);
         };
         let (tx, rx) = mpsc::sync_channel(1);
-        let inner = self.inner.clone();
         pool.submit(
             READ_ESTIMATE,
             Box::new(move || {
@@ -337,7 +489,7 @@ where
     X::File: Send + Sync + 'static,
 {
     fn gate(&self) -> Result<(), Fault> {
-        self.inner.wal.gate().map_err(wal_fault)
+        self.current().wal.gate().map_err(wal_fault)
     }
 
     fn frame(&self, at: &Locator) -> Result<Vec<u8>, Fault> {
@@ -349,42 +501,60 @@ where
         let path = path.to_owned();
         self.offloaded(move |inner| inner.segment_bytes(&path, offset, len))
     }
+
+    fn era(&self) -> u64 {
+        self.current().era
+    }
 }
 
-/// The identities of the mutable files a generation root records.
-fn mutable_files(group: &Id) -> Vec<MutableFile> {
+/// The identities of the mutable files a generation root records for file generation `file_generation`.
+pub(crate) fn mutable_files(group: &Id, file_generation: u64) -> Vec<MutableFile> {
     let incarnation = u128::from_be_bytes(*group.as_bytes());
-    ["wal/frontier", "meta/meta.redb"]
-        .into_iter()
-        .map(|name| MutableFile {
-            name: name.to_owned(),
-            incarnation,
-            format_version: 1,
-            initial_state: b"empty".to_vec(),
-        })
-        .collect()
+    [
+        format!("{}/frontier", wal_child(file_generation)),
+        format!("{}/meta.redb", meta_child(file_generation)),
+    ]
+    .into_iter()
+    .map(|name| MutableFile {
+        name,
+        incarnation,
+        format_version: 1,
+        initial_state: b"empty".to_vec(),
+    })
+    .collect()
 }
 
 /// The metadata side of a group: the metadata store, the apply state, the generation root and a reader of the WAL. One
-/// ordered logical worker owns it; it is the only thing that writes the metadata store.
+/// ordered logical worker owns it; it is the only thing that writes the metadata store. (The erasure of
+/// [`crate::erase`] works on its fields, which is why they are visible in the crate.)
 pub struct MetaSide<X: DurableDisk + Send + 'static>
 where
     X::File: Send + Sync + 'static,
 {
-    store: MetaStore<DomainDisk<X>, SharedCrash>,
-    root: GenerationRoot<DomainDisk<X>, SharedCrash>,
-    reader: WalReader<DomainDisk<X>>,
-    disk: DomainDisk<X>,
-    apply: ApplyState,
-    group: Id,
+    /// `None` only while an erasure moves to the next database (the store is closed first: a write domain has one).
+    pub(crate) store: Option<MetaStore<DomainDisk<X>, SharedCrash>>,
+    pub(crate) root: GenerationRoot<DomainDisk<X>, SharedCrash>,
+    pub(crate) reader: WalReader<DomainDisk<X>>,
+    pub(crate) disk: DomainDisk<X>,
+    pub(crate) apply: ApplyState,
+    pub(crate) group: Id,
+    pub(crate) config: StoreConfig,
+    pub(crate) crash: SharedCrash,
     /// The rows applied since the last cut (what the next cut seals).
-    unsealed: Vec<Row>,
-    generation: u64,
-    applied: u64,
+    pub(crate) unsealed: Vec<Row>,
+    /// The generation of the root that is live.
+    pub(crate) generation: u64,
+    /// The file generation of the WAL and the metadata database that are live.
+    pub(crate) file_generation: u64,
+    /// The snapshot file of the live generation (`None` until an erasure made one).
+    pub(crate) snapshot_path: Option<String>,
+    pub(crate) applied: u64,
     /// The highest admission time of the batches applied: the log's own clock.
-    admitted_high: u64,
+    pub(crate) admitted_high: u64,
     /// Where the sweep over the receipts goes on at the next cut.
-    receipt_cursor: Option<[u8; meta::RECEIPT_KEY_LEN]>,
+    pub(crate) receipt_cursor: Option<[u8; meta::RECEIPT_KEY_LEN]>,
+    /// The background verification pass that is running (see [`MetaSide::verify_step`]).
+    pass: Option<BackgroundPass>,
 }
 
 /// Everything an open hands to the driver.
@@ -425,7 +595,7 @@ pub fn check_rebuild_source(wal_base_index: u64) -> Result<(), Fault> {
 }
 
 /// Removes the files of a half-made child directory (a domain without `CURRENT` was never finished).
-fn clear_child<X>(disk: &mut DomainDisk<X>, child: &str) -> Result<(), Fault>
+pub(crate) fn clear_child<X>(disk: &mut DomainDisk<X>, child: &str) -> Result<(), Fault>
 where
     X: DurableDisk + Send + 'static,
 {
@@ -446,6 +616,70 @@ where
     Ok(())
 }
 
+/// What the metadata store is rebuilt from when it is damaged (rulings R-20 and R-22).
+enum RebuildSource {
+    /// The whole log, replayed from its first entry (it starts at index 0: nothing was ever reclaimed).
+    WholeWal,
+    /// The snapshot of the live generation; the certified WAL suffix is replayed on top of it.
+    Snapshot,
+}
+
+/// Whether the metadata store can be rebuilt, and from what: the whole log while it starts at index 0, else the snapshot
+/// of the live generation, which must say the WAL's own base. With neither complete the answer is `corrupt` and
+/// **nothing has been deleted**: the caller deletes the damaged database only after this returned.
+fn rebuild_source(
+    wal_base_index: u64,
+    snapshot: Option<&GenerationSnapshot>,
+) -> Result<RebuildSource, Fault> {
+    if check_rebuild_source(wal_base_index).is_ok() {
+        return Ok(RebuildSource::WholeWal);
+    }
+    match snapshot {
+        Some(snapshot) if snapshot.base_index == wal_base_index => Ok(RebuildSource::Snapshot),
+        _ => Err(Fault::from(Cause::Corrupt)),
+    }
+}
+
+/// The snapshot file of the live generation, decoded and checked against the WAL it starts: the one snapshot among the
+/// sealed files, of this group and this file generation, naming the WAL's base. Returns its path with it.
+fn load_snapshot<X>(
+    disk: &DomainDisk<X>,
+    generation: &Generation,
+    group: &Id,
+    file_generation: u64,
+    proven: &Proven,
+) -> Result<(String, GenerationSnapshot), Fault>
+where
+    X: DurableDisk + Send + 'static,
+{
+    let suffix = format!("/{SNAPSHOT_FILE}");
+    let mut found = generation
+        .sealed
+        .iter()
+        .filter(|file| file.path.ends_with(&suffix));
+    let (Some(file), None) = (found.next(), found.next()) else {
+        return Err(Fault::from(Cause::Corrupt));
+    };
+    let mut loader = disk.clone();
+    let base = loader.root();
+    let bytes = read_file(&mut loader, &base.join(&file.path))
+        .map_err(|_| Fault::from(Cause::Corrupt))?;
+    let snapshot = GenerationSnapshot::decode(&bytes)?;
+    if snapshot.group != *group
+        || snapshot.file_generation != file_generation
+        || snapshot.base_index != proven.base_index
+        || snapshot.base_term != proven.base_term
+    {
+        return Err(Fault::from(Cause::Corrupt));
+    }
+    Ok((file.path.clone(), snapshot))
+}
+
+/// Whether a sealed file is a segment (the files of a generation are segments and, after an erasure, one snapshot).
+fn is_segment(path: &str) -> bool {
+    path.ends_with(".seg")
+}
+
 impl GroupStore {
     /// Creates or recovers the group in the write domain behind `disk` (a handle of a domain opened by the caller).
     pub fn open<X>(
@@ -459,24 +693,41 @@ impl GroupStore {
         X::File: Send + Sync + 'static,
     {
         let wal_group = wal_group_of(&config.group);
-        let wal_config = GroupConfig {
-            group: wal_group,
-            generation: WAL_GENERATION,
-            incarnation: config.incarnation,
-            segment_bytes: config.segment_bytes,
-        };
         let mut root = GenerationRoot::open_with_crash(disk.clone(), &config.domain, crash.clone())
             .map_err(root_fault)?;
         let current = root.current().map_err(root_fault)?;
-
-        let mut wal = WalIo::open_with_crash(disk.clone(), WAL_CHILD, wal_config, crash.clone())
-            .map_err(wal_fault)?;
+        // The file generation of the WAL and the metadata database: the first, or the one the mutable files of the live
+        // root name. A root of another format, of another group or naming files this build does not write is refused.
+        let file_generation = match &current {
+            None => FIRST_FILE_GENERATION,
+            Some(opened) => match file_generation_of(&opened.generation.mutable) {
+                Some(generation)
+                    if opened.generation.mutable == mutable_files(&config.group, generation) =>
+                {
+                    generation
+                }
+                _ => return Err(Fault::from(Cause::Corrupt)),
+            },
+        };
+        let wal_config = GroupConfig {
+            group: wal_group,
+            generation: file_generation,
+            incarnation: config.incarnation,
+            segment_bytes: config.segment_bytes,
+        };
+        let mut wal = WalIo::open_with_crash(
+            disk.clone(),
+            &wal_child(file_generation),
+            wal_config,
+            crash.clone(),
+        )
+        .map_err(wal_fault)?;
         let (proven, created, opened) = match current {
             None => {
                 // A domain that never finished its creation holds nothing anyone was told about: start again.
                 let mut clearing = disk.clone();
-                for child in [WAL_CHILD, META_CHILD] {
-                    clear_child(&mut clearing, child)?;
+                for child in [wal_child(FIRST_FILE_GENERATION), meta_child(FIRST_FILE_GENERATION)] {
+                    clear_child(&mut clearing, &child)?;
                 }
                 let proven = wal
                     .create(
@@ -492,31 +743,56 @@ impl GroupStore {
                 (proven, true, None)
             }
             Some(opened) => {
-                if opened.generation.mutable != mutable_files(&config.group) {
-                    // a root of another format, or of another group: refuse, never serve
-                    return Err(Fault::from(Cause::Corrupt));
-                }
                 let recovered = wal.recover().map_err(wal_fault)?;
                 (recovered.proven, false, Some(opened))
             }
         };
-        // The metadata store is derived state (rulings R-20 and R-22): an open that finds it damaged rebuilds it only from
-        // a complete authoritative source. Today that is the whole WAL from index 0, replayed from its first entry, which
-        // apply makes identical; [`check_rebuild_source`] refuses (`corrupt`) before anything is deleted when the WAL does
-        // not start there. Once WAL reclamation exists (Task 1.8) the source is the current generation's verified snapshot
-        // plus the certified WAL suffix.
-        let (store, snapshot, meta_applied, meta_rebuilt) =
-            match probe_meta(&disk, &crash, &config.group) {
-                Ok((store, snapshot, applied)) => (store, snapshot, applied, false),
-                Err(failure) if failure.damaged() && opened.is_some() => {
-                    check_rebuild_source(proven.base_index)?;
-                    clear_child(&mut disk.clone(), META_CHILD)?;
-                    let (store, snapshot, applied) =
-                        probe_meta(&disk, &crash, &config.group).map_err(MetaFailure::fault)?;
-                    (store, snapshot, applied, true)
-                }
-                Err(failure) => return Err(failure.fault()),
+        // After an erasure the WAL starts after a cut and the files start from a snapshot: it must be there, be this
+        // group's and this generation's, and name the cut the WAL starts after. An open that finds otherwise refuses.
+        let snapshot = match &opened {
+            Some(opened) if file_generation > FIRST_FILE_GENERATION => Some(load_snapshot(
+                &disk,
+                &opened.generation,
+                &config.group,
+                file_generation,
+                &proven,
+            )?),
+            _ => None,
+        };
+        let meta_dir = meta_child(file_generation);
+        // The metadata store is derived state (rulings R-20 and R-22): an open that finds it damaged, or older than the
+        // WAL's base (nothing can replay what the WAL no longer holds), rebuilds it only from a complete authoritative
+        // source: the whole WAL while it starts at index 0, replayed from its first entry (apply makes it identical), else
+        // the snapshot of the live generation plus the certified WAL suffix. [`rebuild_source`] refuses (`corrupt`)
+        // before anything is deleted when neither is complete.
+        let first = probe_meta(&disk, &crash, &config.group, &meta_dir);
+        let rebuild = opened.is_some()
+            && match &first {
+                Ok((_, _, applied)) => proven.base_index > 0 && *applied < proven.base_index,
+                Err(failure) => failure.damaged(),
             };
+        let (store, meta_snapshot, meta_applied, meta_rebuilt, meta_from_snapshot) = if rebuild {
+            drop(first);
+            let source = rebuild_source(
+                proven.base_index,
+                snapshot.as_ref().map(|(_, snapshot)| snapshot),
+            )?;
+            clear_child(&mut disk.clone(), &meta_dir)?;
+            let from_snapshot = matches!(source, RebuildSource::Snapshot);
+            if let (true, Some((_, snapshot))) = (from_snapshot, &snapshot) {
+                let mut fresh =
+                    MetaStore::open_with_crash(disk.clone(), &meta_dir, crash.clone())
+                        .map_err(meta_fault)?;
+                snapshot.restore(&mut fresh)?;
+                fresh.close()?;
+            }
+            let (store, snapshot, applied) =
+                probe_meta(&disk, &crash, &config.group, &meta_dir).map_err(MetaFailure::fault)?;
+            (store, snapshot, applied, true, from_snapshot)
+        } else {
+            let (store, snapshot, applied) = first.map_err(MetaFailure::fault)?;
+            (store, snapshot, applied, false, false)
+        };
         let reader = wal.reader().map_err(wal_fault)?;
 
         // the generation: created now, or the live one
@@ -528,7 +804,7 @@ impl GroupStore {
                     &Publication {
                         cut: 0,
                         deny_generation: 0,
-                        mutable: mutable_files(&config.group),
+                        mutable: mutable_files(&config.group, file_generation),
                         remove: Vec::new(),
                     },
                 )
@@ -548,18 +824,18 @@ impl GroupStore {
             ),
         };
 
-        let mut apply = ApplyState::new(config.group, WAL_GENERATION);
+        let mut apply = ApplyState::new(config.group, file_generation);
         apply.set_sealed_cut(sealed_cut);
         // the fences the metadata store holds; the entries above its applied cut that the open replays add theirs
         let (mut denies, mut tombstones, mut epochs) = (Vec::new(), Vec::new(), Vec::new());
-        snapshot.each_deny(|key, deny| denies.push((key, deny)))?;
-        snapshot.each_tombstone(|key, tombstone| tombstones.push((key, tombstone)))?;
-        snapshot.each_org_epoch(|org, epoch| epochs.push((org, epoch)))?;
+        meta_snapshot.each_deny(|key, deny| denies.push((key, deny)))?;
+        meta_snapshot.each_tombstone(|key, tombstone| tombstones.push((key, tombstone)))?;
+        meta_snapshot.each_org_epoch(|org, epoch| epochs.push((org, epoch)))?;
         apply.load_deny(DenySet::from_stored(&denies, &tombstones, &epochs));
         let mut segments = Vec::new();
         let mut loader = disk.clone();
         let base = loader.root();
-        for path in &sealed_files {
+        for path in sealed_files.iter().filter(|path| is_segment(path)) {
             let bytes = read_file(&mut loader, &base.join(path))
                 .map_err(|_| Fault::from(Cause::Corrupt))?;
             segments.push(Arc::new(Segment::open(path, &bytes)?));
@@ -597,17 +873,22 @@ impl GroupStore {
             })
             .collect();
         let mut side = MetaSide {
-            store,
+            store: Some(store),
             root,
             reader: wal.reader().map_err(wal_fault)?,
             disk: disk.clone(),
             apply,
             group: config.group,
+            config: config.clone(),
+            crash: crash.clone(),
             unsealed: Vec::new(),
             generation,
+            file_generation,
+            snapshot_path: snapshot.map(|(path, _)| path),
             applied: meta_applied,
             admitted_high: 0,
             receipt_cursor: None,
+            pass: None,
         };
         let mut window = Window::empty();
         let mut replayed: Vec<(u64, EntryOutcome)> = Vec::new();
@@ -621,6 +902,10 @@ impl GroupStore {
             sealed_segments: segments.len(),
             verification,
             meta_rebuilt,
+            meta_from_snapshot,
+            file_generation,
+            base_index: proven.base_index,
+            hard_state: proven.hard_state,
         };
 
         // entries the store applied before: apply them again, to rebuild the window, and check the store against them
@@ -628,7 +913,7 @@ impl GroupStore {
         let (verify, commit) = entries.split_at(split);
         if !verify.is_empty() {
             // served from the outcomes the transaction that applied them stored: nothing is decided again
-            let staged = side.apply.restore(&snapshot, verify)?;
+            let staged = side.apply.restore(&meta_snapshot, verify)?;
             side.apply.install(&staged);
             side.admitted_high = side.admitted_high.max(staged.admitted_ns);
             report.replayed_verified = verify.len() as u64;
@@ -636,7 +921,7 @@ impl GroupStore {
             side.unsealed.extend(staged.rows.iter().cloned());
             window = window.push(staged.rows);
         }
-        drop(snapshot);
+        drop(meta_snapshot);
         // committed but not applied: applied now, in cohorts, each in one metadata transaction
         for cohort in commit.chunks(REPLAY_COHORT) {
             let staged = side.apply(cohort)?;
@@ -655,16 +940,15 @@ impl GroupStore {
             cut: certified,
             window,
             segments: Arc::new(SegmentSet { segments }),
+            era: file_generation,
         };
-        let source = Arc::new(StoreSource {
-            inner: Arc::new(SourceInner {
-                wal: reader,
-                disk: disk.clone(),
-                root: base,
-                files: FileLeases::new(MAX_OPEN_HANDLES),
-            }),
-            pool: reads,
-        });
+        let source = Arc::new(StoreSource::new(
+            reader,
+            disk.clone(),
+            base,
+            file_generation,
+            reads,
+        ));
         // the fences the log holds (those of the metadata store and of the entries the open replayed): the owner publishes
         // them before the group serves, so a restart never opens intake without them (row `D12-13`)
         let deny = side.apply.deny_set();
@@ -698,7 +982,12 @@ where
         }
         let apply = &self.apply;
         let group = self.group;
-        let staged = self.store.commit(|tx| {
+        let file_generation = self.file_generation;
+        let store = self
+            .store
+            .as_mut()
+            .ok_or_else(|| Fault::from(Cause::Closing))?;
+        let staged = store.commit(|tx| {
             let staged = apply.run(tx, entries)?;
             for (key, stored) in &staged.receipts {
                 tx.put_receipt(key, stored)?;
@@ -711,7 +1000,7 @@ where
                 Applied {
                     index: staged.cut,
                     term: staged.term,
-                    generation: WAL_GENERATION,
+                    generation: file_generation,
                 },
             )?;
             Ok(staged)
@@ -738,7 +1027,11 @@ where
         );
         let looked_at = RECEIPT_SWEEP
             .saturating_add(usize::try_from(sealed.saturating_mul(2)).unwrap_or(usize::MAX));
-        self.receipt_cursor = self.store.commit(|tx| {
+        let store = self
+            .store
+            .as_mut()
+            .ok_or_else(|| Fault::from(Cause::Closing))?;
+        self.receipt_cursor = store.commit(|tx| {
             tx.remove_outcomes_through(&group, limit)?;
             tx.prune_receipts(cursor, looked_at, expired_before, limit)
         })?;
@@ -794,7 +1087,7 @@ where
         let publication = Publication {
             cut: limit,
             deny_generation: 0,
-            mutable: mutable_files(&self.group),
+            mutable: mutable_files(&self.group, self.file_generation),
             remove: Vec::new(),
         };
         let committed = self
@@ -848,13 +1141,21 @@ where
 
     /// The stored receipt of an identity, as of the last commit (a read of the metadata store, not a write).
     pub fn lookup(&mut self, key: &ReceiptKey) -> Result<Option<meta::Receipt>, Fault> {
-        self.store.snapshot()?.receipt(key)
+        self.store
+            .as_ref()
+            .ok_or_else(|| Fault::from(Cause::Closing))?
+            .snapshot()?
+            .receipt(key)
     }
 
     /// The stored terminal outcome of entry `index`, as of the last commit: present from the transaction that applied
     /// the entry until the cut that sealed it removes it (a read of the metadata store, not a write).
     pub fn outcome(&mut self, index: u64) -> Result<Option<meta::Outcome>, Fault> {
-        self.store.snapshot()?.outcome(&self.group, index)
+        self.store
+            .as_ref()
+            .ok_or_else(|| Fault::from(Cause::Closing))?
+            .snapshot()?
+            .outcome(&self.group, index)
     }
 
     /// The last entry whose effects the metadata holds.
@@ -862,9 +1163,44 @@ where
         self.applied
     }
 
+    /// One step of the background verification of the sealed files (rulings R-2 and R-23): when a full pass is due (at
+    /// startup and at least daily, by `now_ms`, the wall clock in milliseconds) it re-reads the manifest segments, then
+    /// one sealed file per call, and records the new verified point after the last one. `None`: nothing was due, or the
+    /// pass belonged to a generation a cut or an erasure replaced meanwhile (it starts again at the next call). A
+    /// mismatch fails the root closed (`corrupt`): nothing is served from a store that found its own bit rot.
+    pub fn verify_step(&mut self, now_ms: u64) -> Result<Option<PassProgress>, Fault> {
+        if self.pass.is_none() {
+            if !self.root.pass_due(now_ms) {
+                return Ok(None);
+            }
+            self.pass = self.root.background_pass().map_err(root_fault)?;
+        }
+        let Some(pass) = self.pass.as_mut() else {
+            return Ok(None);
+        };
+        match self.root.pass_step(pass, now_ms) {
+            Ok(PassProgress::Complete) => {
+                self.pass = None;
+                Ok(Some(PassProgress::Complete))
+            }
+            Ok(progress) => Ok(Some(progress)),
+            Err(RootError::Invalid(_)) => {
+                self.pass = None;
+                Ok(None)
+            }
+            Err(e) => {
+                self.pass = None;
+                Err(root_fault(e))
+            }
+        }
+    }
+
     /// Closes the metadata database cleanly (a latched store refuses, and the error says so).
     pub fn close(self) -> Result<(), Fault> {
-        self.store.close()
+        match self.store {
+            Some(store) => store.close(),
+            None => Ok(()),
+        }
     }
 }
 

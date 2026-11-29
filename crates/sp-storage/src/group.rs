@@ -38,7 +38,7 @@ use crate::deny::DenyEpoch;
 use crate::segment::SegmentSet;
 use crate::view::{View, ViewCell};
 use crate::wal::core::{Action as WalAction, AppendError, CoreConfig, Input, IoResult, WalCore};
-use crate::wal::{Locator, MAX_PAYLOAD, Proven, WalEvent};
+use crate::wal::{HardState, Locator, MAX_PAYLOAD, Proven, WalEvent};
 use crate::window::{Row, Window};
 
 /// The milestones of an entry, in their order.
@@ -69,6 +69,9 @@ pub enum Event {
     ApplyFailed { id: CompletionId },
     /// The applied view covering every entry up to `cut` was published.
     ViewPublished { cut: u64 },
+    /// The hard state of the log changes (a term, a vote): made durable in order with the entries around it. A single
+    /// voter has no election; the owner of a later phase decides when this happens, the core only orders it.
+    HardState(HardState),
 }
 
 /// What the core asks a driver to do.
@@ -189,6 +192,7 @@ impl GroupCore {
                 }
             }
             Event::ViewPublished { cut } => self.on_published(cut, gate, &mut out),
+            Event::HardState(hard_state) => self.propose_hard_state(hard_state, &mut out),
         }
         out
     }
@@ -421,6 +425,28 @@ impl GroupCore {
         self.latched
     }
 
+    /// The hard state the WAL certified (the seed at its base when none was written): what an erasure carries into the
+    /// next WAL.
+    pub fn hard_state(&self) -> HardState {
+        self.wal.certified_hard_state()
+    }
+
+    fn propose_hard_state(&mut self, hard_state: HardState, out: &mut Vec<Action>) {
+        if self.latched {
+            return;
+        }
+        match self.wal.append(vec![Input::HardState(hard_state)]) {
+            Ok((_, actions)) => out.extend(actions.actions.into_iter().map(Action::Wal)),
+            Err(_) => self.latch(out),
+        }
+    }
+
+    /// Whether nothing is in flight: every entry proposed is released, no cohort is being applied and the WAL has
+    /// nothing queued or being written.
+    pub fn is_idle(&self) -> bool {
+        self.entries.is_empty() && self.meta_inflight.is_none() && self.wal.is_idle()
+    }
+
     /// The client operation behind the entry `index`, while the entry is not released yet.
     pub fn token_of(&self, index: u64) -> Option<u64> {
         self.entries.get(&index).and_then(|entry| entry.token)
@@ -542,6 +568,8 @@ pub struct GroupRt {
     schedule: CutSchedule,
     cut_inflight: bool,
     cut_limit: u64,
+    /// The file generation the published views are of.
+    era: u64,
 }
 
 impl GroupRt {
@@ -556,6 +584,7 @@ impl GroupRt {
         serving: DomainGate,
         schedule: CutSchedule,
     ) -> GroupRt {
+        let era = cell.current().era;
         GroupRt {
             group: core.config.group,
             core,
@@ -570,7 +599,22 @@ impl GroupRt {
             schedule,
             cut_inflight: false,
             cut_limit: 0,
+            era,
         }
+    }
+
+    /// The hard state of the log changes (a term, a vote): the owner orders it with the entries around it. A single
+    /// voter never does this by itself; the multi-voter phase will, and the log of a group must carry it across an
+    /// erasure (the next WAL's frontier is seeded with the hard state the old one certified).
+    pub fn propose_hard_state(&mut self, d: &mut dyn Dispatch, hard_state: HardState) {
+        let mut gate = RtGate {
+            ops: &self.ops,
+            fences: &self.fences,
+            deny: &self.deny,
+            serving: &self.serving,
+        };
+        let actions = self.core.handle(Event::HardState(hard_state), &mut gate);
+        self.run(d, actions);
     }
 
     /// A client operation proposes a batch (already validated and encoded).
@@ -697,6 +741,7 @@ impl GroupRt {
             cut,
             window: self.window.clone(),
             segments: self.segments.clone(),
+            era: self.era,
         });
     }
 
@@ -746,5 +791,34 @@ impl GroupRt {
     /// Whether a cut is running.
     pub fn cut_inflight(&self) -> bool {
         self.cut_inflight
+    }
+
+    /// Whether the owner has nothing in flight: the core is idle, no cut is running, no applied cohort waits for its
+    /// view and no operation is open. What an erasure waits for once it has stopped admission.
+    pub fn is_quiet(&self) -> bool {
+        self.core.is_idle()
+            && !self.cut_inflight
+            && self.stash.is_empty()
+            && self.ops.is_empty()
+            && self.fences.is_empty()
+    }
+
+    /// Installs what an erasure made: a core over the new WAL (every entry up to its base applied and published), an
+    /// empty window, the segments of the new generation and its era; the new view is published. Only on a quiet owner.
+    pub fn reinstall(&mut self, proven: &Proven, segments: Arc<SegmentSet>, era: u64) {
+        let cut = proven.last_index;
+        self.core = GroupCore::new(self.core.config, proven, cut);
+        self.window = Window::empty();
+        self.segments = segments;
+        self.era = era;
+        self.stash.clear();
+        self.cut_inflight = false;
+        self.schedule.sealed_cut = cut;
+        self.schedule.next = if self.schedule.every == u64::MAX {
+            u64::MAX
+        } else {
+            cut.saturating_add(self.schedule.every.max(1))
+        };
+        self.publish(cut);
     }
 }

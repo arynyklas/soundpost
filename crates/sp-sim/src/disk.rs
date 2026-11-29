@@ -500,6 +500,28 @@ impl SimDisk {
         &self.trace
     }
 
+    /// The names of the immediate subdirectories of `dir`. The simulator's directories are implicit (one exists while a
+    /// file is somewhere below it), so they are the first components below `dir` of the names that lie deeper than one
+    /// level below it: what a real file system's directory listing shows besides the regular files of [`Disk::list`].
+    pub fn list_dirs(&self, dir: &Path) -> DiskResult<Vec<String>> {
+        self.live()?;
+        let key = key_of(dir)?;
+        let prefix = if key.is_empty() {
+            String::new()
+        } else {
+            format!("{key}/")
+        };
+        let mut dirs = BTreeSet::new();
+        for name in self.names.keys() {
+            if let Some(rest) = name.strip_prefix(prefix.as_str())
+                && let Some((first, _)) = rest.split_once('/')
+            {
+                dirs.insert(first.to_owned());
+            }
+        }
+        Ok(dirs.into_iter().collect())
+    }
+
     fn live(&self) -> DiskResult<()> {
         if self.lost {
             Err(DiskError::DiskLost)

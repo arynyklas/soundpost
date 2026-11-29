@@ -37,9 +37,10 @@ pub use domain::{
 };
 pub use generation::{
     BackgroundPass, CURRENT_FILE, Committed, CorruptKind, Corruption, Error, FULL_PASS_INTERVAL_MS,
-    FullReason, Generation, GenerationRoot, MANIFEST_FANOUT, MANIFEST_FILE, MAX_MANIFEST_SEGMENTS,
-    MERGE_BUDGET_ENTRIES, ManifestSegment, MutableFile, Opened, PassProgress, Publication,
-    SealedFile, UNCERTAIN_FILE, VERIFIED_FILE, Verification, VerifiedSet, pick_merge,
+    FullReason, Generation, GenerationRoot, LivePaths, MANIFEST_FANOUT, MANIFEST_FILE,
+    MAX_MANIFEST_SEGMENTS, MERGE_BUDGET_ENTRIES, ManifestSegment, MutableFile, Opened,
+    PassProgress, Publication, SealedFile, UNCERTAIN_FILE, VERIFIED_FILE, Verification,
+    VerifiedSet, pick_merge,
     pick_merge_forced, sealed_path,
 };
 #[cfg(target_os = "linux")]
@@ -98,7 +99,7 @@ pub trait DurableDisk: Disk {
     fn lock_owner(&mut self, path: &Path) -> DiskResult<Option<Owner>>;
 
     /// The names of the entries of `dir` that are not regular files (directories, symbolic links, devices): what
-    /// [`Disk::list`] leaves out. The simulator has implicit directories and cannot tell; it answers none.
+    /// [`Disk::list`] leaves out. The simulator's directories are implicit; it answers the ones that hold a file.
     fn list_other(&self, dir: &Path) -> DiskResult<Vec<String>> {
         let _ = dir;
         Ok(Vec::new())
@@ -145,6 +146,10 @@ impl DurableDisk for SimDisk {
     fn lock_owner(&mut self, path: &Path) -> DiskResult<Option<Owner>> {
         let _ = path;
         Ok(Some(Owner::new(())))
+    }
+
+    fn list_other(&self, dir: &Path) -> DiskResult<Vec<String>> {
+        self.list_dirs(dir)
     }
 
     fn logical_block_size(&self, dir: &Path) -> DiskResult<Option<u32>> {

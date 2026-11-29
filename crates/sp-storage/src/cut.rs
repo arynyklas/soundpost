@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use sp_durablefs::sealed_path;
-use sp_model::{Cause, Fault, NormalizedBatch};
+use sp_model::{Cause, Fault, NormalizedBatch, Record};
 
 use crate::segment::{SegRow, Segment, SegmentKey, day_of, encode, file_name};
 use crate::wal::Locator;
@@ -76,6 +76,17 @@ pub fn build(
     rows: &[Row],
     batch: &mut dyn FnMut(&Locator) -> Result<NormalizedBatch, Fault>,
 ) -> Result<Vec<Built>, Fault> {
+    build_kept(generation, rows, batch, &mut |_, _| true)
+}
+
+/// [`build`] for the rows `keep` says to keep: it is asked, for each row and the record the row names, whether the record
+/// goes into a segment (an erasure drops the rows its predicate matches and keeps the others, row by row).
+pub fn build_kept(
+    generation: u64,
+    rows: &[Row],
+    batch: &mut dyn FnMut(&Locator) -> Result<NormalizedBatch, Fault>,
+    keep: &mut dyn FnMut(&Row, &Record) -> bool,
+) -> Result<Vec<Built>, Fault> {
     let mut batches: BTreeMap<Locator, NormalizedBatch> = BTreeMap::new();
     let mut groups: BTreeMap<SegmentKey, Vec<SegRow>> = BTreeMap::new();
     for row in rows {
@@ -88,6 +99,9 @@ pub fn build(
             .get(usize::from(row.record))
             .ok_or_else(|| Fault::from(Cause::Corrupt))?
             .clone();
+        if !keep(row, &record) {
+            continue;
+        }
         let key = SegmentKey {
             org: row.org,
             project: row.project,

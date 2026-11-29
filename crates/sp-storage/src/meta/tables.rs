@@ -190,6 +190,21 @@ impl ReceiptKey {
         put_id(&mut out, 65, &self.batch);
         out
     }
+
+    /// The identity a stored key names (a snapshot restores the receipts table from its keys).
+    pub(crate) fn decode(bytes: &[u8; RECEIPT_KEY_LEN]) -> Result<ReceiptKey, Corrupt> {
+        if bytes[64] >= SLOTS {
+            return Err(Corrupt("a receipt key names a route slot above 63"));
+        }
+        Ok(ReceiptKey {
+            org: id_at(bytes, 0, "a receipt key holds a zero organization")?,
+            project: id_at(bytes, 16, "a receipt key holds a zero project")?,
+            source: id_at(bytes, 32, "a receipt key holds a zero source")?,
+            producer: id_at(bytes, 48, "a receipt key holds a zero producer")?,
+            slot: bytes[64],
+            batch: id_at(bytes, 65, "a receipt key holds a zero batch")?,
+        })
+    }
 }
 
 /// What a successful ingest receipt persists (ingestion protocol, "Receipts"): the canonical hash of the received

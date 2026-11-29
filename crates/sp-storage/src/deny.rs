@@ -183,6 +183,19 @@ impl DenySet {
         self.projects.contains_key(&(org, project))
     }
 
+    /// Whether a row of kind `kind` of `project` of `org` with a time in `[min_ns, max_ns]` may be hidden: the project
+    /// is retired, or a denied range of the kind overlaps the interval. A file whose rows all lie outside it holds
+    /// nothing an erasure removes.
+    pub fn may_hide(&self, org: Id, project: Id, kind: Signal, min_ns: i64, max_ns: i64) -> bool {
+        if self.denies_project(org, project) {
+            return true;
+        }
+        let (low, high) = (bias(min_ns), bias(max_ns));
+        self.ranges
+            .get(&(org, project, kind.code()))
+            .is_some_and(|ranges| ranges.iter().any(|r| r.start <= high && low < r.end))
+    }
+
     /// Whether the row of kind `kind` at `time_ns` of `project` of `org` is hidden by a denied project or range.
     pub fn hides(&self, org: Id, project: Id, kind: Signal, time_ns: i64) -> bool {
         if self.denies_project(org, project) {

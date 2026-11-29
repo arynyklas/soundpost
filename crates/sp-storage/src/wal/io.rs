@@ -346,6 +346,11 @@ impl<D: ReadableMember + Clone> WalReader<D> {
         self.leases.open_handles()
     }
 
+    /// The segment files that have a handle open now (after a drain: the files a read still holds), as paths.
+    pub fn open_paths(&self) -> Vec<String> {
+        self.leases.open_paths()
+    }
+
     /// Closes the idle handles of this reader and waits, as long as `ctx` allows, for the reads that hold one: what
     /// reclamation of WAL segments does before it removes one. New opens are refused meanwhile (retryable).
     pub fn drain_handles(

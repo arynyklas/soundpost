@@ -327,6 +327,19 @@ impl PageBuf {
     }
 }
 
+/// A read of a view whose files an erasure replaced is the retryable `stale`, whatever the files answered (a file the
+/// erasure removed is not corruption, and one it kept is not read through an old view).
+fn judged<T>(
+    source: &dyn RecordSource,
+    view: &View,
+    read: Result<T, Fault>,
+) -> Result<T, Fault> {
+    if source.era() != view.era {
+        return Err(Fault::from(Cause::ReadBehind));
+    }
+    read
+}
+
 /// Reads and decodes the records of `picks` into `buf` (cleared first), charging the bytes read to `bytes`. Nothing is
 /// filtered here: retention and the deny sets are judged at the handoff ([`PageBuf::mask`]). A frame, a row or a record
 /// that is missing, does not verify or does not say what the view's index says is `corrupt`, never an empty page.
@@ -348,7 +361,7 @@ pub(crate) fn fill(
             Src::Window { locator } => {
                 let key = (pick.pin, locator);
                 if let std::collections::btree_map::Entry::Vacant(slot) = frames.entry(key) {
-                    let payload = source.frame(&locator)?;
+                    let payload = judged(source, &pinned.view, source.frame(&locator))?;
                     *bytes += payload.len() as u64;
                     env.hooks
                         .fire(crate::scan::ReadSite::Decode { scan: reader });
@@ -371,7 +384,11 @@ pub(crate) fn fill(
                     .get(segment as usize)
                     .ok_or_else(corrupt)?;
                 let index = segment.index.get(entry as usize).ok_or_else(corrupt)?;
-                let raw = source.segment_bytes(&segment.path, index.offset, index.len)?;
+                let raw = judged(
+                    source,
+                    &pinned.view,
+                    source.segment_bytes(&segment.path, index.offset, index.len),
+                )?;
                 *bytes += raw.len() as u64;
                 env.hooks
                     .fire(crate::scan::ReadSite::Decode { scan: reader });

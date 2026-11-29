@@ -1,0 +1,767 @@
+//! Erasure by file generations through the engine (Task 1.8): the canary scan of every file after cleanup (raw and
+//! through the format-aware decoders), receipts that outlive their rows, the guard and the leases that hold superseded
+//! files, admission that resumes, rows that expire, the background verification of the production driver, and the
+//! process-kill tests at the named steps of an erasure.
+
+mod common;
+mod erase_support;
+mod group_support;
+mod read_support;
+
+use std::thread;
+use std::time::Duration;
+
+use erase_support::*;
+use group_support::*;
+use read_support::*;
+use sp_durablefs::DurableDisk;
+use sp_model::{Code, Ctx, NormalizedBatch, Outcome, Receipt, Signal};
+use sp_sim::{Clock, Wall};
+use sp_storage::deny::{DeletePredicate, DenyCursor};
+use sp_storage::engine::Engine;
+use sp_storage::erase::{CLEANUP_TARGET_NS, NOT_GUARANTEED};
+use sp_storage::erase_guard::{EraseGuard, NoGuard};
+use sp_storage::residual::{FileClass, HeldReason};
+
+const S: u16 = 30;
+
+fn committed(outcome: Outcome<DenyCursor>) -> DenyCursor {
+    match outcome {
+        Outcome::Applied(cursor) => cursor,
+        other => panic!("the deny was answered {other:?}"),
+    }
+}
+
+/// A batch of one marked log record: batch `no`, with `marker` in its body and its owner key, at `time_ns`.
+fn log_batch(t: &Tenant, no: u64, marker: &[u8], time_ns: i64) -> NormalizedBatch {
+    batch(
+        t,
+        slot(S),
+        no,
+        no,
+        vec![marked(t, slot(S), marker, no as usize, time_ns)],
+    )
+}
+
+fn put_log<X>(engine: &Engine<X>, t: &Tenant, no: u64, marker: &[u8], time_ns: i64) -> Receipt
+where
+    X: DurableDisk + Send + 'static,
+    X::File: Send + Sync + 'static,
+{
+    applied(engine.append(&ctx(), &t.scope(), &log_batch(t, no, marker, time_ns)))
+}
+
+fn deny<X>(engine: &Engine<X>, t: &Tenant, predicates: &[DeletePredicate])
+where
+    X: DurableDisk + Send + 'static,
+    X::File: Send + Sync + 'static,
+{
+    committed(engine.deny(&ctx(), &admin(t, 1), predicates));
+}
+
+fn retire(t: &Tenant) -> DeletePredicate {
+    DeletePredicate::Project { project: t.project }
+}
+
+fn data(rig: &Rig) -> Vec<(String, Vec<u8>)> {
+    sim_files(&rig.disk, "data")
+}
+
+// obligation: O110-1, D12-6, D7.1-11 kind=production
+#[test]
+fn erased_bytes_are_absent_after_cleanup() {
+    let rig = Rig::new(901);
+    let t = Tenant::new();
+    let dead = project_tenant(&t, project_id(7));
+    let engine = rig.open(&[S], limits(), 1);
+    put_log(&engine, &dead, 1, DEAD, 10);
+    put_log(&engine, &dead, 2, DEAD, 20);
+    // a cut: the canary is in a sealed segment page, and (batch 3) in a WAL frame the window still references
+    engine
+        .cut_now(&ctx(), slot(S))
+        .expect("a cut")
+        .expect("something to seal");
+    put_log(&engine, &dead, 3, DEAD, 30);
+    put_log(&engine, &t, 4, KEEP, 40);
+    // a payload that is only ever rejected: batch 2 again, with other content
+    let changed = batch(&dead, slot(S), 2, 99, vec![marked(&dead, slot(S), REJ, 0, 5)]);
+    match engine.append(&ctx(), &dead.scope(), &changed) {
+        Outcome::AppliedRejected(fault) if fault.code() == Code::Conflict => {}
+        other => panic!("the changed batch was answered {other:?}"),
+    }
+
+    // the canary is present in every payload-bearing encoding this run exercised
+    let before = data(&rig);
+    let found = scan(&before, DEAD);
+    assert!(
+        found.wal_records > 0
+            && found.segment_rows > 0
+            && found.index_keys > 0
+            && found.raw.iter().any(|p| p.contains("/wal/seg-"))
+            && found.raw.iter().any(|p| p.ends_with(".seg")),
+        "the canary is not in a WAL frame, a segment page and its index: {found:?}"
+    );
+    assert!(scan(&before, REJ).wal_records > 0, "the rejected payload is in the WAL");
+    assert!(
+        found.other_raw.is_empty(),
+        "the metadata holds no payload by construction: {found:?}"
+    );
+    // (the roots of earlier generations are superseded files too, and hold no payload)
+    assert!(
+        engine
+            .residual()
+            .superseded()
+            .all(|f| f.class == FileClass::Root),
+        "no payload-bearing file is superseded yet"
+    );
+
+    committed(engine.deny(&ctx(), &admin(&t, 1), &[retire(&dead)]));
+    let report = engine
+        .erase(&ctx(), &admin(&t, 1), &NoGuard)
+        .expect("erased");
+    assert!(report.complete && report.held.is_empty(), "{report:?}");
+    assert_eq!(report.slots.len(), 1);
+    assert!(report.slots[0].rows_erased >= 3, "{report:?}");
+    assert_eq!(report.slots[0].to_file_generation, 2);
+
+    // after cleanup, with no held file: absent everywhere, raw and decoded (WAL frames, pages, index structures)
+    let after = data(&rig);
+    for (what, needle) in [("erased", DEAD), ("rejected", REJ)] {
+        let found = scan(&after, needle);
+        assert!(found.nowhere(), "{what} bytes survived the cleanup: {found:?}");
+    }
+    assert!(
+        after.iter().any(|(path, _)| path.contains("/wal-2/")),
+        "the new generation's WAL is in its own directory"
+    );
+    // the retained row moved into the new generation's segment, and the new WAL holds no frame
+    let kept = scan(&after, KEEP);
+    assert!(
+        kept.segment_rows > 0 && kept.index_keys > 0,
+        "the retained row is in a segment page of the new generation: {kept:?}"
+    );
+    assert_eq!(kept.wal_records, 0, "the new WAL is empty: {kept:?}");
+    assert_eq!(kept.snapshots, 1, "one snapshot, the live generation's");
+    assert!(engine.residual().is_clean(), "{:?}", engine.residual());
+    let bodies = read_bodies(&engine, &t, i64::MIN, i64::MAX).expect("the retained rows");
+    assert_eq!(bodies.len(), 1);
+    assert!(bodies[0].windows(KEEP.len()).any(|w| w == KEEP));
+    assert!(report.within_cleanup_target(), "{} ns", report.cleanup_ns);
+    assert!(report.cleanup_ns <= CLEANUP_TARGET_NS);
+    engine.close().ok();
+}
+
+// obligation: D6-8, D12-6, O110-3 kind=production
+#[test]
+fn a_historical_receipt_survives_erasure_without_its_rows() {
+    let rig = Rig::new(902);
+    let t = Tenant::new();
+    let engine = rig.open(&[S], limits(), 1);
+    let r1 = put_log(&engine, &t, 1, KEEP, 10);
+    let r2 = put_log(&engine, &t, 2, DEAD, 20);
+    let r3 = put_log(&engine, &t, 3, DEAD, 30);
+    deny(
+        &engine,
+        &t,
+        &[DeletePredicate::Range {
+            project: t.project,
+            signal: Signal::Log,
+            start_ns: 15,
+            end_ns: 35,
+        }],
+    );
+    let report = engine
+        .erase(&ctx(), &admin(&t, 1), &NoGuard)
+        .expect("erased");
+    assert!(report.complete, "{report:?}");
+    assert_eq!(report.rows_erased, 2);
+    assert!(scan(&data(&rig), DEAD).nowhere());
+    let bodies = read_bodies(&engine, &t, i64::MIN, i64::MAX).expect("the rows");
+    assert_eq!(bodies.len(), 1, "only the row outside the denied range is left");
+    // the original receipts, deadlines included, are still returned: their rows are gone, the receipts are not
+    for (no, receipt, marker, time) in [(1, r1, KEEP, 10), (2, r2, DEAD, 20), (3, r3, DEAD, 30)] {
+        let b = log_batch(&t, no, marker, time);
+        let found = engine
+            .lookup_receipt(&ctx(), &t.scope(), &request(&t, &b))
+            .unwrap_or_else(|e| panic!("the receipt of batch {no}: {e}"));
+        assert_eq!(found, receipt, "batch {no}");
+    }
+    // and the lookup did not bring a row back
+    assert_eq!(
+        read_bodies(&engine, &t, i64::MIN, i64::MAX).expect("the rows").len(),
+        1
+    );
+    engine.close().ok();
+}
+
+// obligation: O110-3 kind=production
+#[test]
+fn a_rejected_payload_before_the_cut_is_erased_too() {
+    let rig = Rig::new(903);
+    let t = Tenant::new();
+    let engine = rig.open(&[S], limits(), 1);
+    put_log(&engine, &t, 1, KEEP, 10);
+    // the same identity with changed content: an ordered, durable rejection whose payload is only in the WAL
+    let changed = batch(&t, slot(S), 1, 99, vec![marked(&t, slot(S), REJ, 0, 5)]);
+    match engine.append(&ctx(), &t.scope(), &changed) {
+        Outcome::AppliedRejected(fault) if fault.code() == Code::Conflict => {}
+        other => panic!("the changed batch was answered {other:?}"),
+    }
+    let before = scan(&data(&rig), REJ);
+    assert!(before.wal_records > 0, "the rejected payload is in the WAL: {before:?}");
+    // nothing is denied: the erasure replaces the files all the same, and the WAL that held the rejection goes
+    let report = engine
+        .erase(&ctx(), &admin(&t, 1), &NoGuard)
+        .expect("erased");
+    assert!(report.complete, "{report:?}");
+    assert_eq!(report.rows_erased, 0);
+    let after = data(&rig);
+    assert!(scan(&after, REJ).nowhere(), "{:?}", scan(&after, REJ));
+    assert!(scan(&after, KEEP).segment_rows > 0);
+    assert_eq!(read_bodies(&engine, &t, i64::MIN, i64::MAX).expect("rows").len(), 1);
+    engine.close().ok();
+}
+
+// obligation: D12-6 kind=production
+#[test]
+fn a_mixed_batch_keeps_its_unerased_rows_after_erasure() {
+    let rig = Rig::new(904);
+    let t = Tenant::new();
+    let engine = rig.open(&[S], limits(), 1);
+    // two batches of four records each: the records at 20 and 30 are erased; batch 1 is sealed, batch 2 is in the window
+    let mixed = |no: u64| {
+        let mut records = Vec::new();
+        for (i, (marker, time)) in [(KEEP, 10), (DEAD, 20), (DEAD, 30), (KEEP, 40)].into_iter().enumerate() {
+            records.push(marked(&t, slot(S), marker, 4 * (no as usize - 1) + i, time));
+        }
+        batch(&t, slot(S), no, no, records)
+    };
+    applied(engine.append(&ctx(), &t.scope(), &mixed(1)));
+    engine
+        .cut_now(&ctx(), slot(S))
+        .expect("a cut")
+        .expect("something to seal");
+    applied(engine.append(&ctx(), &t.scope(), &mixed(2)));
+    deny(
+        &engine,
+        &t,
+        &[DeletePredicate::Range {
+            project: t.project,
+            signal: Signal::Log,
+            start_ns: 15,
+            end_ns: 35,
+        }],
+    );
+    let report = engine
+        .erase(&ctx(), &admin(&t, 1), &NoGuard)
+        .expect("erased");
+    assert!(report.complete, "{report:?}");
+    assert_eq!(report.rows_erased, 4);
+    let slot_report = &report.slots[0];
+    assert_eq!(slot_report.segments_rewritten, 1, "the sealed segment loses two rows");
+    assert_eq!(slot_report.segments_written, 1, "the window's rows are sealed by the erasure");
+    let after = data(&rig);
+    assert!(scan(&after, DEAD).nowhere());
+    let bodies = read_bodies(&engine, &t, i64::MIN, i64::MAX).expect("the rows");
+    assert_eq!(bodies.len(), 4, "each batch keeps the rows at 10 and 40: {bodies:?}");
+    assert!(bodies.iter().all(|b| b.windows(KEEP.len()).any(|w| w == KEEP)));
+    engine.close().ok();
+}
+
+// obligation: D12-5 kind=production
+#[test]
+fn admission_resumes_after_erasure_and_new_writes_outside_the_predicate_succeed() {
+    let rig = Rig::new(905);
+    let t = Tenant::new();
+    let engine = rig.open(&[S], limits(), 1);
+    put_log(&engine, &t, 1, KEEP, 10);
+    put_log(&engine, &t, 2, DEAD, 30);
+    deny(
+        &engine,
+        &t,
+        &[DeletePredicate::Range {
+            project: t.project,
+            signal: Signal::Log,
+            start_ns: 20,
+            end_ns: 50,
+        }],
+    );
+    let report = engine
+        .erase(&ctx(), &admin(&t, 1), &NoGuard)
+        .expect("erased");
+    assert!(report.complete, "{report:?}");
+    let cut = report.slots[0].cut;
+    // a write outside the erased predicate succeeds, and is the first entry of the new log
+    let fresh = put_log(&engine, &t, 3, KEEP, 60);
+    assert_eq!(fresh.cursor.index, cut + 1, "the new WAL starts after the cut");
+    // a write inside it is still refused, durably
+    match engine.append(&ctx(), &t.scope(), &log_batch(&t, 4, DEAD, 30)) {
+        Outcome::AppliedRejected(fault) if fault.code() == Code::Forbidden => {}
+        other => panic!("a write inside the denied range was answered {other:?}"),
+    }
+    // after a restart everything is where the erasure left it
+    engine.close().expect("close");
+    let engine = rig.open(&[S], limits(), 2);
+    let bodies = read_bodies(&engine, &t, i64::MIN, i64::MAX).expect("the rows");
+    assert_eq!(bodies.len(), 2, "the row at 10 and the new row at 60: {bodies:?}");
+    let found = engine
+        .lookup_receipt(&ctx(), &t.scope(), &request(&t, &log_batch(&t, 3, KEEP, 60)))
+        .expect("the receipt of the new write");
+    assert_eq!(found, fresh);
+    engine.close().ok();
+}
+
+// obligation: D12-12 kind=production
+#[test]
+fn erase_expired_erases_the_rows_past_their_deadline_and_keeps_every_receipt() {
+    let rig = Rig::new(906);
+    let t = Tenant::new();
+    let engine = rig.open(&[S], limits(), 1);
+    // two log rows with a 7 day deadline and one metric row with a 30 day deadline
+    let r1 = put_log(&engine, &t, 1, DEAD, 10);
+    let r2 = put_log(&engine, &t, 2, DEAD, 20);
+    let metric_batch = one(&t, slot(S), 3, 0, 30, 7);
+    let r3 = applied(engine.append(&ctx(), &t.scope(), &metric_batch));
+    assert!(!scan(&data(&rig), DEAD).nowhere());
+    let eight_days = Wall::from_nanos(ADMITTED + 8 * 24 * 3600 * 1_000_000_000);
+    let report = engine
+        .erase_expired(&ctx(), eight_days, &admin(&t, 1), &NoGuard)
+        .expect("erased");
+    assert!(report.complete, "{report:?}");
+    assert_eq!(report.rows_erased, 2, "the two log rows are past their deadline: {report:?}");
+    assert!(scan(&data(&rig), DEAD).nowhere());
+    // the metric row, whose deadline has not passed, stays
+    let mut scan_all = engine
+        .scan(&ctx(), &t.scope(), everything(&t))
+        .expect("a scan");
+    let rows = drain(&mut scan_all).expect("rows");
+    assert_eq!(values_of(&rows), [7]);
+    // and every receipt is returned until its own dedup_until, rows or no rows
+    let b1 = log_batch(&t, 1, DEAD, 10);
+    let b2 = log_batch(&t, 2, DEAD, 20);
+    for (b, expected) in [(&b1, r1), (&b2, r2), (&metric_batch, r3)] {
+        let found = engine
+            .lookup_receipt(&ctx(), &t.scope(), &request(&t, b))
+            .expect("the receipt");
+        assert_eq!(found, expected);
+    }
+    engine.close().ok();
+}
+
+// obligation: O42-1 kind=production
+#[test]
+fn the_erase_report_names_what_it_cannot_guarantee() {
+    let rig = Rig::new(907);
+    let t = Tenant::new();
+    let engine = rig.open(&[S], limits(), 1);
+    put_log(&engine, &t, 1, DEAD, 10);
+    deny(&engine, &t, &[retire(&t)]);
+    let report = engine
+        .erase(&ctx(), &admin(&t, 1), &NoGuard)
+        .expect("erased");
+    assert!(report.complete);
+    assert_eq!(report.not_guaranteed, NOT_GUARANTEED);
+    let text = report.not_guaranteed.join(" | ");
+    assert!(text.contains("freed blocks"), "{text}");
+    assert!(text.contains("backups"), "{text}");
+    // the report says files were removed; it never says the bytes of the freed blocks are gone
+    assert!(!text.contains("physically erased"), "{text}");
+    engine.close().ok();
+}
+
+/// A guard that holds the WAL files (a legal hold, a backup being taken).
+struct HoldWal;
+
+impl EraseGuard for HoldWal {
+    fn veto(&self, _path: &str, class: FileClass) -> Option<String> {
+        (class == FileClass::Wal).then(|| "legal hold".to_owned())
+    }
+}
+
+// obligation: O110-4 kind=production
+#[test]
+fn the_guard_veto_keeps_bytes_and_reports_held() {
+    let rig = Rig::new(908);
+    let t = Tenant::new();
+    let dead = project_tenant(&t, project_id(7));
+    let engine = rig.open(&[S], limits(), 1);
+    put_log(&engine, &dead, 1, DEAD, 10);
+    put_log(&engine, &t, 2, KEEP, 20);
+    deny(&engine, &t, &[retire(&dead)]);
+    let report = engine
+        .erase(&ctx(), &admin(&t, 1), &HoldWal)
+        .expect("the erasure stands");
+    assert!(!report.complete, "{report:?}");
+    assert!(!report.held.is_empty());
+    assert!(
+        report.held.iter().all(|f| {
+            f.class == FileClass::Wal
+                && f.held == [HeldReason::Guard("legal hold".to_owned())]
+                && !f.live
+        }),
+        "{report:?}"
+    );
+    // the bytes are kept: the old WAL still holds the canary, and the residual report names the files and why
+    let found = scan(&data(&rig), DEAD);
+    assert!(found.wal_records > 0, "{found:?}");
+    assert!(found.raw.iter().all(|p| p.contains("/wal/seg-")), "{found:?}");
+    let residual = engine.residual();
+    assert_eq!(residual.held().count(), report.held.len());
+    assert!(residual
+        .held()
+        .all(|f| f.held == [HeldReason::Guard("legal hold".to_owned())]));
+    // the logical state is the new generation's whatever is held: the project is denied, the staying row reads
+    match engine.scan(&ctx(), &dead.scope(), request_of(vec![dead.project], Signal::Log, 0, 100)) {
+        Err(fault) => assert_eq!(fault.code(), Code::Forbidden),
+        Ok(_) => panic!("a retired project was scanned"),
+    }
+    assert_eq!(read_bodies(&engine, &t, i64::MIN, i64::MAX).expect("rows").len(), 1);
+    // when the hold ends, the next reclamation removes what was kept
+    let after = engine.reclaim(&ctx(), &NoGuard).expect("reclaimed");
+    assert!(after.complete && after.files_removed > 0, "{after:?}");
+    assert!(scan(&data(&rig), DEAD).nowhere());
+    assert!(engine.residual().is_clean());
+    engine.close().ok();
+}
+
+// obligation: O110-4, D7.1-11 kind=production
+#[test]
+fn a_pinned_reader_delays_reclamation_and_is_reported_held() {
+    let rig = Rig::new(909);
+    let t = Tenant::new();
+    let engine = rig.open(&[S], limits(), 1);
+    put_log(&engine, &t, 1, KEEP, 10);
+    put_log(&engine, &t, 2, DEAD, 20);
+    put_log(&engine, &t, 3, KEEP, 30);
+    // every row is sealed: the erasure reads no WAL frame, and a reader's handle is on the sealed segment
+    engine
+        .cut_now(&ctx(), slot(S))
+        .expect("a cut")
+        .expect("something to seal");
+    deny(
+        &engine,
+        &t,
+        &[DeletePredicate::Range {
+            project: t.project,
+            signal: Signal::Log,
+            start_ns: 15,
+            end_ns: 25,
+        }],
+    );
+    // a reader holds the handle inside its positional read
+    rig.state.hold_reads(true);
+    let reader = {
+        let (engine, scope, project) = (engine.clone(), t.scope(), t.project);
+        thread::spawn(move || {
+            let mut scan = engine.scan(
+                &ctx(),
+                &scope,
+                request_of(vec![project], Signal::Log, i64::MIN, i64::MAX),
+            )?;
+            scan.next_page(&ctx()).map(|page| page.map_or(0, |p| p.len()))
+        })
+    };
+    assert!(
+        rig.state.wait_blocked_reads(1, WAIT),
+        "the reader never got to its read"
+    );
+    // the erasure, with a context that the test lets expire while the reader holds its handle
+    let eraser = {
+        let engine = engine.clone();
+        let cap = admin(&t, 1);
+        let ctx = Ctx::background().child(&*rig.clock, Duration::from_secs(60));
+        thread::spawn(move || engine.erase(&ctx, &cap, &NoGuard))
+    };
+    wait_until("the new generation to be live", || {
+        engine
+            .residual()
+            .files
+            .iter()
+            .any(|f| f.live && f.class == FileClass::Wal && f.path.starts_with("wal-2/"))
+    });
+    rig.clock
+        .advance_to(rig.clock.now_mono().plus(Duration::from_secs(120)));
+    let report = eraser
+        .join()
+        .expect("the eraser")
+        .expect("the erasure stands");
+    assert!(!report.complete, "{report:?}");
+    let held: Vec<_> = report
+        .held
+        .iter()
+        .filter(|f| f.held.contains(&HeldReason::Lease))
+        .collect();
+    assert!(!held.is_empty(), "the leased file is reported held: {report:?}");
+    // the held file is still on the disk, with the bytes the erasure removed from the live generation
+    let files = data(&rig);
+    for file in &held {
+        assert!(
+            files.iter().any(|(path, _)| path.ends_with(file.path.as_str())),
+            "{} was removed while a reader held it",
+            file.path
+        );
+    }
+    let found = scan(&files, DEAD);
+    assert!(
+        found.raw.iter().all(|path| held.iter().any(|f| path.ends_with(f.path.as_str()))),
+        "erased bytes outside the held files: {found:?}"
+    );
+    assert!(engine.residual().held().count() >= held.len());
+    // the reader lets go (a view of the replaced generation is `stale`, never an old file's rows past the erasure)
+    rig.state.hold_reads(false);
+    match reader.join().expect("the reader") {
+        Ok(_) => {}
+        Err(fault) => assert!(fault.retryable(), "{fault:?}"),
+    }
+    let after = engine.reclaim(&ctx(), &NoGuard).expect("reclaimed");
+    assert!(after.complete, "{after:?}");
+    assert!(scan(&data(&rig), DEAD).nowhere());
+    assert!(engine.residual().is_clean());
+    engine.close().ok();
+}
+
+// obligation: O15-2, R-2 kind=production
+#[test]
+fn the_production_driver_schedules_the_background_verification_pass() {
+    let rig = Rig::new(910);
+    let t = Tenant::new();
+    let engine = rig.open(&[S], limits(), 1);
+    put_log(&engine, &t, 1, KEEP, 10);
+    engine
+        .cut_now(&ctx(), slot(S))
+        .expect("a cut")
+        .expect("something to seal");
+    assert!(matches!(engine.background_passes(slot(S)), Some((0, None))));
+    // the startup pass begins after the delay, on the engine's own clock
+    rig.clock
+        .advance_to(rig.clock.now_mono().plus(Duration::from_secs(31)));
+    wait_until("the startup pass", || {
+        engine
+            .background_passes(slot(S))
+            .is_some_and(|(passes, _)| passes >= 1)
+    });
+    assert!(matches!(engine.background_passes(slot(S)), Some((_, None))));
+    // a byte of a sealed file rots after the node is ready; the pass of the next day finds it and the store fails closed
+    let victim = engine
+        .residual()
+        .files
+        .iter()
+        .find(|f| f.live && f.class == FileClass::Segment)
+        .map(|f| f.path.clone())
+        .expect("a sealed segment");
+    rig.disk.with(|d| {
+        use sp_sim::Disk;
+        let path = std::path::PathBuf::from(format!("data/g{S:02}")).join(&victim);
+        let file = d.open(&path).expect("the segment");
+        let mut byte = [0u8; 1];
+        d.read_exact_at(file, 140, &mut byte).expect("a byte");
+        d.write_all_at(file, 140, &[byte[0] ^ 0x40]).expect("rot");
+        d.sync_data(file).expect("sync");
+    });
+    rig.clock
+        .advance_to(rig.clock.now_mono().plus(Duration::from_secs(25 * 3600)));
+    wait_until("the pass to find the rot", || {
+        engine
+            .background_passes(slot(S))
+            .is_some_and(|(_, fault)| fault.is_some())
+    });
+    let (_, fault) = engine.background_passes(slot(S)).expect("a slot");
+    assert_eq!(fault.expect("a fault").code(), Code::Corrupt);
+    engine.close().ok();
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Process kill at the named steps of an erasure
+
+mod kill {
+    use super::*;
+    #[cfg(target_os = "linux")]
+    use sp_durablefs::{HookCrash, LinuxDisk, child_scenario, report_result};
+    #[cfg(target_os = "linux")]
+    use sp_storage::engine::{Engine, EngineConfig};
+    #[cfg(target_os = "linux")]
+    use sp_storage::store::SharedCrash;
+
+    /// The names of the steps of an erasure, in order (the crash points of `sp_storage::erase`).
+    pub const POINTS: [&str; 4] = [
+        "snapshot_sealed",
+        "generation_staged",
+        "root_committed",
+        "reclaimed",
+    ];
+
+    #[cfg(target_os = "linux")]
+    pub fn engine(
+        root: &str,
+        crash: SharedCrash,
+        incarnation: u64,
+    ) -> std::sync::Arc<Engine<LinuxDisk>> {
+        let root = root.to_owned();
+        Engine::open(EngineConfig {
+            dir: "data".to_owned(),
+            disks: Box::new(move |_| {
+                LinuxDisk::new(&root).expect("a disk on the scratch directory")
+            }),
+            clock: super::group_support::clock(),
+            slots: vec![slot(S)],
+            limits: limits(),
+            incarnation,
+            crash,
+            reads: sp_storage::scan::ReadLimits::default(),
+            on_reply: None,
+        })
+        .unwrap_or_else(|e| panic!("open: {e}"))
+    }
+
+    fn dead() -> Tenant {
+        project_tenant(&Tenant::new(), project_id(7))
+    }
+
+    /// Writes the data, denies the dead project and erases: killed at `point` while the erasure runs.
+    #[cfg(target_os = "linux")]
+    fn blocked_run(root: &str, point: &str) -> String {
+        let hook = HookCrash::at_occurrence(point, 1, std::io::stdout());
+        let engine = engine(root, SharedCrash::new(hook), 1);
+        let (t, dead) = (Tenant::new(), dead());
+        put_log(&engine, &dead, 1, DEAD, 10);
+        put_log(&engine, &dead, 2, DEAD, 20);
+        engine
+            .cut_now(&ctx(), slot(S))
+            .expect("a cut")
+            .expect("something to seal");
+        put_log(&engine, &dead, 3, DEAD, 30);
+        put_log(&engine, &t, 4, KEEP, 40);
+        let changed = batch(&dead, slot(S), 2, 99, vec![marked(&dead, slot(S), REJ, 0, 5)]);
+        let _ = engine.append(&ctx(), &dead.scope(), &changed);
+        deny(&engine, &t, &[retire(&dead)]);
+        let erased = engine.erase(&ctx(), &admin(&t, 1), &NoGuard);
+        format!("the erasure ended before {point}: {erased:?}")
+    }
+
+    /// A fresh process after the kill: it serves exactly one generation, the one the root named; it converges on rerun.
+    #[cfg(target_os = "linux")]
+    fn check(root: &str, point: &str) -> String {
+        let engine = engine(root, SharedCrash::none(), 2);
+        let (t, dead) = (Tenant::new(), dead());
+        let dir = std::path::Path::new(root).join("data").join(format!("g{S:02}"));
+        let residual = engine.residual();
+        let committed = matches!(point, "root_committed" | "reclaimed");
+        // never an old generation once the root named the new one, never the new one before
+        let wanted = if committed { "wal-2/" } else { "wal/" };
+        let live: Vec<&str> = residual
+            .files
+            .iter()
+            .filter(|f| f.live && f.class == FileClass::Wal)
+            .map(|f| f.path.as_str())
+            .collect();
+        if live.is_empty() || !live.iter().all(|p| p.starts_with(wanted)) {
+            return format!("error: after {point} the live WAL is {live:?}, expected {wanted}");
+        }
+        let files = fs_files(&dir);
+        let found = scan(&files, DEAD);
+        let superseded: Vec<&str> = residual
+            .superseded()
+            .map(|f| f.path.as_str())
+            .collect();
+        let in_live = found
+            .raw
+            .iter()
+            .filter(|path| !superseded.iter().any(|s| path.ends_with(s)))
+            .count();
+        match point {
+            "reclaimed" if !found.nowhere() => return format!("error: bytes after reclaim: {found:?}"),
+            "root_committed" if in_live != 0 => {
+                return format!("error: the new generation serves erased bytes: {found:?}");
+            }
+            "snapshot_sealed" | "generation_staged" if found.wal_records == 0 => {
+                return format!("error: the old generation lost its bytes before the commit: {found:?}");
+            }
+            _ => {}
+        }
+        match engine.scan(&ctx(), &dead.scope(), request_of(vec![dead.project], Signal::Log, 0, 100)) {
+            Err(fault) if fault.code() == Code::Forbidden => {}
+            _ => return "error: the retired project is not denied".to_owned(),
+        }
+        // rerun: converges on the same state, whatever the kill left
+        let report = match engine.erase(&ctx(), &admin(&t, 1), &NoGuard) {
+            Ok(report) if report.complete => report,
+            other => return format!("error: the rerun gave {other:?}"),
+        };
+        let files = fs_files(&dir);
+        for needle in [DEAD, REJ] {
+            let found = scan(&files, needle);
+            if !found.nowhere() {
+                return format!("error: after the rerun {found:?}");
+            }
+        }
+        if scan(&files, KEEP).segment_rows == 0 || !engine.residual().is_clean() {
+            return "error: the staying row or the cleanliness is wrong after the rerun".to_owned();
+        }
+        match read_bodies(&engine, &t, i64::MIN, i64::MAX) {
+            Ok(rows) if rows.len() == 1 => {}
+            other => return format!("error: the staying rows read back {other:?}"),
+        }
+        // and the group takes writes again
+        match engine.append(&ctx(), &t.scope(), &log_batch(&t, 5, KEEP, 50)) {
+            Outcome::Applied(_) => {}
+            other => return format!("error: a write after the rerun gave {other:?}"),
+        }
+        let _ = engine.close();
+        format!("ok {}", report.slots.len())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn run_from_env() {
+        let Some(scenario) = child_scenario() else {
+            return;
+        };
+        let parts: Vec<&str> = scenario.split('|').collect();
+        match parts.as_slice() {
+            ["kill", root, point] => panic!("{}", blocked_run(root, point)),
+            ["check", root, point] => report_result(&check(root, point)),
+            _ => panic!("unknown crash-child scenario {scenario:?}"),
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn run_from_env() {
+        assert!(
+            sp_durablefs::child_scenario().is_none(),
+            "the process-kill children run on Linux only"
+        );
+    }
+}
+
+/// The crash child: the test binary re-executes itself and runs only this test, with the scenario in the environment.
+#[test]
+#[ignore = "the crash child of the process-kill tests, run by KillHarness"]
+fn erase_kill_child_entry() {
+    kill::run_from_env();
+}
+
+// obligation: O110-2 kind=process-kill suite=erase-kill
+#[test]
+fn a_process_kill_at_each_erase_step_converges_on_rerun_and_never_serves_an_old_generation() {
+    if !cfg!(target_os = "linux") {
+        eprintln!("skipped: process-kill tests run on Linux (ext4) only");
+        return;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use sp_durablefs::KillHarness;
+        let _serial = common::serial();
+        let harness = KillHarness::reexec("erase_kill_child_entry").expect("the test binary path");
+        for point in kill::POINTS {
+            let root = common::scratch(&format!("erase-kill-{point}"));
+            let root_str = root.to_str().expect("a UTF-8 scratch path").to_owned();
+            harness
+                .kill_at(&["kill", &root_str, point].join("|"), point)
+                .unwrap_or_else(|e| panic!("{point}: {e}"));
+            let answer = harness
+                .run(&["check", &root_str, point].join("|"))
+                .unwrap_or_else(|e| panic!("{point}: the fresh process failed: {e}"));
+            assert!(answer.starts_with("ok"), "{point}: {answer}");
+            let _ = std::fs::remove_dir_all(root);
+        }
+    }
+}

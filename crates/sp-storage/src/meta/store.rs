@@ -783,6 +783,20 @@ where
         })
     }
 
+    /// Calls `each` with every receipt, by identity: what a snapshot of the store carries (a receipt outlives the rows
+    /// it answered for, until its `dedup_until`).
+    pub fn each_receipt(&self, mut each: impl FnMut(ReceiptKey, Receipt)) -> Result<(), Fault> {
+        self.read(|txn| {
+            let table = txn.open_table(RECEIPTS)?;
+            for entry in table.iter()? {
+                let (key, value) = entry?;
+                let key = ReceiptKey::decode(key.value()).map_err(corrupted)?;
+                each(key, Receipt::decode(value.value()).map_err(corrupted)?);
+            }
+            Ok(())
+        })
+    }
+
     /// The tombstone fence under `key`.
     pub fn tombstone(&self, key: &TombstoneKey) -> Result<Option<Tombstone>, Fault> {
         let key = key.encode();

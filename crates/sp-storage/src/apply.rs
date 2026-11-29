@@ -200,6 +200,14 @@ impl ApplyState {
         self.sealed_cut = cut;
     }
 
+    /// Forgets the metric samples an erasure removed (the series state is that of the rows that exist): a later write
+    /// over the same series and time is decided against what is stored, not against a row that was erased.
+    pub(crate) fn forget(&mut self, keys: &[Vec<u8>]) {
+        for key in keys {
+            self.series.remove(key);
+        }
+    }
+
     /// Decides `entries` (contiguous, in log order, never applied before) against the current state and the receipts
     /// `tx` holds; nothing is changed until [`ApplyState::install`] and the metadata transaction commit. An entry whose
     /// payload does not decode is `corrupt` (the log is certified, so it is damage, not input), and so is a receipt in

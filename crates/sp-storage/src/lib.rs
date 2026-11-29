@@ -20,11 +20,16 @@
 //! * `sim_suite` (feature `testing`): the same owner step driven by the simulator, and a disk probe.
 //! * [`deny`], [`slots`], [`scan`], [`live`]: the read side on immutable views: the deny fence and its published epoch,
 //!   the slot pools, scans on pinned views and live subscriptions (Task 1.7).
+//! * [`erase`], [`erase_guard`], [`snapshot`], [`residual`]: erasure by file generations (Task 1.8): a new WAL, metadata
+//!   database and sealed segments without the erased rows, published by one compare-and-swap of the generation root,
+//!   then the removal of the superseded files, with the report of every file the store owns.
 
 pub mod apply;
 pub mod cut;
 pub mod deny;
 pub mod engine;
+pub mod erase;
+pub mod erase_guard;
 pub mod entry;
 pub mod group;
 pub(crate) mod handoff;
@@ -33,9 +38,11 @@ pub mod live;
 pub mod meta;
 pub mod pool;
 pub mod receipt;
+pub mod residual;
 pub mod scan;
 pub(crate) mod scan_build;
 pub mod segment;
+pub mod snapshot;
 #[cfg(feature = "testing")]
 pub mod sim_suite;
 pub mod slots;

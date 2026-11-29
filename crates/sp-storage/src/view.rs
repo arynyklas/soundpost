@@ -29,6 +29,9 @@ pub struct View {
     pub cut: u64,
     pub window: Window,
     pub segments: Arc<SegmentSet>,
+    /// The file generation of the files the view's rows are read from (the WAL's and the metadata's: an erasure starts
+    /// the next one). A read of a view whose era is not the source's is the retryable `stale`, never an old file.
+    pub era: u64,
 }
 
 /// The published view of a group.
@@ -104,6 +107,8 @@ pub trait RecordSource: Send + Sync {
     fn frame(&self, at: &Locator) -> Result<Vec<u8>, Fault>;
     /// `len` bytes at `offset` of the sealed segment file `path`.
     fn segment_bytes(&self, path: &str, offset: u64, len: u32) -> Result<Vec<u8>, Fault>;
+    /// The file generation the source reads now (an erasure installs the next): a view of another era is read no more.
+    fn era(&self) -> u64;
 }
 
 #[cfg(feature = "testing")]
@@ -226,6 +231,10 @@ mod legacy {
             // ruling R-21: the latch and the epoch are checked before the positional reads, which run outside the
             // domain's mutex, and again before anything is returned: a read whose domain latched meanwhile returns nothing
             self.source.gate()?;
+            // a view of the files an erasure replaced is not read: the answer is a read on a newer view (`stale`)
+            if self.source.era() != self.view.era {
+                return Err(Fault::from(Cause::ReadBehind));
+            }
             let org = self.scope.org();
             if !self.scope.allows(project, Permission::TelemetryRead) {
                 return Ok(Vec::new());

@@ -18,7 +18,7 @@
 //! ([`crate::group::GroupRt`]).
 
 use core::time::Duration;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -27,7 +27,7 @@ use std::thread::JoinHandle;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use sp_auth::{EraseCapability, Permission, Scope};
-use sp_durablefs::{CrashPoints, Domain, DomainDisk, DurableDisk};
+use sp_durablefs::{CrashPoints, Domain, DomainDisk, DurableDisk, PassProgress};
 use sp_model::{
     Cause, Ctx, Cursor, Fault, Id, InvalidReason, NormalizedBatch, Outcome, ROUTE_SLOTS, Receipt,
     Refusal, RouteSlot,
@@ -38,13 +38,16 @@ use crate::apply::{EntryRef, Staged};
 use crate::cut::{CutDone, CutReport};
 use crate::deny::{DeletePredicate, DenyCursor, DenyEpoch, DenySet, fence_payload};
 use crate::entry::encode_batch;
+use crate::erase::{EraseReport, ErasePredicate, Installed, SlotErasure};
+use crate::erase_guard::EraseGuard;
+use crate::residual::{HeldReason, ResidualReport};
 use crate::group::{CutSchedule, Dispatch, GroupCore, GroupCoreConfig, GroupRt, OpMeta};
 use crate::live::{Feed, SubscribeRequest};
 use crate::pool::{OrderedPool, Pool};
 use crate::receipt::{self, ReceiptRequest};
 use crate::scan::{GroupRead, Hooks, ReadEnv, ReadLimits, ReadSite, Scan, ScanRequest};
 use crate::slots::SlotPool;
-use crate::store::{GroupStore, MetaSide, Opened, SharedCrash, StoreConfig, StoreSource};
+use crate::store::{GroupStore, MetaSide, Opened, Retired, SharedCrash, StoreConfig, StoreSource};
 #[cfg(feature = "testing")]
 use crate::view::ViewHandle;
 use crate::view::{RecordSource, ViewCell};
@@ -53,6 +56,10 @@ use crate::wal::core::{Action as WalAction, IoResult};
 
 /// How often a thread that waits on a reply, a lookup or a view looks at its context.
 const POLL: Duration = Duration::from_millis(5);
+
+/// How long after the engine opened (on its own monotonic clock) the first background verification pass starts: the
+/// startup pass of rulings R-2 and R-23 does not compete with the first requests, nor with the open itself.
+const VERIFY_START_DELAY: Duration = Duration::from_secs(30);
 
 /// The bounds of the engine's threads and queues.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -205,7 +212,38 @@ enum LoopMsg {
         slot: usize,
         reply: CutReply,
     },
+    /// An erasure is asked of the owner of this slot (the job is in the slot's `erasing`): admission is stopped, and the
+    /// owner starts it when the group is quiet.
+    Erase {
+        slot: usize,
+    },
+    /// The erasure job of this slot finished (what it made is in the slot's `erased`).
+    Erased {
+        slot: usize,
+    },
     Stop,
+}
+
+/// What an erasure asks of the owner of a slot, and where the answer goes.
+struct EraseJob<X: DurableDisk + Send + 'static>
+where
+    X::File: Send + Sync + 'static,
+{
+    predicate: ErasePredicate,
+    /// The caller's context: asked at every stage of the erasure that can still be given up.
+    ctx: Ctx,
+    /// The caller gave up before the erasure started: it never starts.
+    cancelled: Arc<AtomicBool>,
+    reply: mpsc::Sender<Result<Done<X>, Fault>>,
+}
+
+/// What a finished erasure hands back to its caller: what it did, and the readers of the generation it replaced.
+struct Done<X: DurableDisk + Send + 'static>
+where
+    X::File: Send + Sync + 'static,
+{
+    erased: SlotErasure,
+    retired: Retired<X>,
 }
 
 /// What the threads that are not the owner use of a group.
@@ -224,6 +262,19 @@ where
     deny: Arc<DenyEpoch>,
     /// Held for its lifetime lock until the engine is closed.
     domain: Mutex<Option<Domain<X>>>,
+    /// Admission is stopped: an erasure waits for the group to go quiet, or runs.
+    paused: AtomicBool,
+    /// The erasure the owner is to run.
+    erasing: Mutex<Option<EraseJob<X>>>,
+    /// What the erasure job made, for the owner to install.
+    erased: Mutex<Option<Result<Installed<X>, Fault>>>,
+    /// The readers of the file generations erasures replaced, until their handles are closed.
+    retired: Mutex<Vec<Retired<X>>>,
+    /// The files a guard vetoed at the last reclamation, with its reason.
+    vetoed: Mutex<BTreeMap<String, String>>,
+    /// The background verification passes that completed, and the fault of the one that found damage.
+    passes: AtomicU64,
+    verify_fault: Mutex<Option<Fault>>,
 }
 
 struct Counts {
@@ -379,6 +430,87 @@ where
     }
 }
 
+/// Starts the erasure a quiet group was asked for: all its disk work is one job on the metadata pool (where the group's
+/// ordered logical worker is), and its completion comes back to the owner as [`LoopMsg::Erased`]. `false`: the caller
+/// gave up before it started, so nothing runs and admission resumes.
+fn start_erase<X: DurableDisk + Send + 'static>(
+    shared: &Arc<Shared<X>>,
+    slot: &Arc<SlotShared<X>>,
+    rt: &GroupRt,
+    ix: usize,
+) -> bool
+where
+    X::File: Send + Sync + 'static,
+{
+    let asked = lock(&slot.erasing)
+        .as_ref()
+        .map(|job| (job.cancelled.load(Ordering::SeqCst), job.predicate.clone(), job.ctx.clone()));
+    let Some((false, predicate, ctx)) = asked else {
+        drop(lock(&slot.erasing).take());
+        slot.paused.store(false, Ordering::SeqCst);
+        return false;
+    };
+    let (hard_state, certified) = (rt.core().hard_state(), rt.core().persisted());
+    let (job_slot, tx, clock) = (
+        slot.clone(),
+        shared.loops[slot.loop_ix].clone(),
+        shared.clock.clone(),
+    );
+    shared.meta_pool.submit_internal(
+        u16::try_from(ix).unwrap_or(u16::MAX),
+        Box::new(move || {
+            let result = (|| {
+                let mut meta = lock(&job_slot.meta);
+                let mut wal = lock(&job_slot.wal);
+                let (Some(meta), Some(wal)) = (meta.as_mut(), wal.as_mut()) else {
+                    return Err(Fault::from(Cause::Closing));
+                };
+                let view = job_slot.cell.current();
+                meta.erase(
+                    wal,
+                    &job_slot.source,
+                    &view.segments,
+                    hard_state,
+                    certified,
+                    &predicate,
+                    &|| ctx.check(&*clock),
+                )
+            })();
+            *lock(&job_slot.erased) = Some(result);
+            let _ = tx.send(LoopMsg::Erased { slot: ix });
+        }),
+    );
+    true
+}
+
+/// Takes over what an erasure job made: the owner is given the new WAL's proven state and the new segments and
+/// publishes the new view, then admission resumes and the caller is answered.
+fn finish_erase<X: DurableDisk + Send + 'static>(slot: &Arc<SlotShared<X>>, rt: &mut GroupRt)
+where
+    X::File: Send + Sync + 'static,
+{
+    let outcome = lock(&slot.erased).take();
+    let job = lock(&slot.erasing).take();
+    let answer = match outcome {
+        Some(Ok(Installed {
+            proven,
+            segments,
+            era,
+            retired,
+            erased,
+        })) => {
+            rt.reinstall(&proven, segments, era);
+            Ok(Done { erased, retired })
+        }
+        Some(Err(fault)) => Err(fault),
+        None => Err(Fault::from(Cause::Untyped)),
+    };
+    slot.paused.store(false, Ordering::SeqCst);
+    if let Some(job) = job {
+        let _ = job.reply.send(answer);
+    }
+}
+
 /// One event loop: the owners of its slots and the table of the operations they have in flight.
 fn run_loop<X: DurableDisk + Send + 'static>(
     shared: Arc<Shared<X>>,
@@ -389,13 +521,17 @@ fn run_loop<X: DurableDisk + Send + 'static>(
 {
     let mut waiters: HashMap<u64, Arc<Waiter>> = HashMap::new();
     let mut cut_waiters: HashMap<usize, Vec<CutReply>> = HashMap::new();
+    // the slots whose erasure waits for the group to go quiet (`false`) or runs (`true`)
+    let mut erase_state: HashMap<usize, bool> = HashMap::new();
     while let Ok(message) = rx.recv() {
         let ix = match &message {
             LoopMsg::Propose { slot, .. }
             | LoopMsg::Wal { slot, .. }
             | LoopMsg::Applied { slot, .. }
             | LoopMsg::Cut { slot, .. }
-            | LoopMsg::CutNow { slot, .. } => *slot,
+            | LoopMsg::CutNow { slot, .. }
+            | LoopMsg::Erase { slot }
+            | LoopMsg::Erased { slot } => *slot,
             LoopMsg::Stop => break,
         };
         let (Some(rt), Some(slot)) = (
@@ -412,6 +548,14 @@ fn run_loop<X: DurableDisk + Send + 'static>(
                 waiter,
                 ..
             } => {
+                // admission is stopped while an erasure waits for the group to go quiet and while it runs
+                if slot.paused.load(Ordering::SeqCst) {
+                    shared.release(waiter.bytes);
+                    waiter.fill(Outcome::not_committed(Cause::RetryableRefusal(
+                        Refusal::Overloaded,
+                    )));
+                    continue;
+                }
                 waiters.insert(token, waiter);
                 let mut fx = Effects {
                     shared: &shared,
@@ -484,7 +628,28 @@ fn run_loop<X: DurableDisk + Send + 'static>(
                     });
                 }
             }
+            LoopMsg::Erase { .. } => {
+                erase_state.insert(ix, false);
+            }
+            LoopMsg::Erased { .. } => {
+                erase_state.remove(&ix);
+                finish_erase(&slot, rt);
+            }
             LoopMsg::Stop => break,
+        }
+        // an erasure that waits starts as soon as the group is quiet
+        if erase_state.get(&ix) == Some(&false)
+            && let (Some(rt), Some(slot)) = (
+                owners.get(&ix),
+                shared.slots.get(ix).and_then(Option::as_ref),
+            )
+            && rt.is_quiet()
+        {
+            if start_erase(&shared, slot, rt, ix) {
+                erase_state.insert(ix, true);
+            } else {
+                erase_state.remove(&ix);
+            }
         }
     }
     for (_, waiter) in waiters {
@@ -499,6 +664,8 @@ where
 {
     shared: Arc<Shared<X>>,
     threads: Mutex<Vec<JoinHandle<()>>>,
+    /// One erasure at a time.
+    erase_serial: Mutex<()>,
 }
 
 fn refusal(cause: Cause) -> Fault {
@@ -630,6 +797,13 @@ where
                 meta: Mutex::new(Some(meta)),
                 deny,
                 domain: Mutex::new(Some(domain)),
+                paused: AtomicBool::new(false),
+                erasing: Mutex::new(None),
+                erased: Mutex::new(None),
+                retired: Mutex::new(Vec::new()),
+                vetoed: Mutex::new(BTreeMap::new()),
+                passes: AtomicU64::new(0),
+                verify_fault: Mutex::new(None),
             }));
         }
 
@@ -724,9 +898,43 @@ where
                 })
                 .map_err(|_| Fault::from(Cause::Untyped))?,
         );
+        // the verification passes (rulings R-2 and R-23): every sealed file is read again at every startup and at least
+        // daily, one file of one group per step, never while that group's metadata worker holds its store. The first
+        // pass starts [`VERIFY_START_DELAY`] after the engine opened, on its own clock.
+        let verify = shared.clone();
+        threads.push(
+            std::thread::Builder::new()
+                .name("sp-verify".to_owned())
+                .spawn(move || {
+                    let born = verify.clock.now_mono();
+                    while !verify.closing.load(Ordering::SeqCst) {
+                        if verify.clock.now_mono().since(born) >= VERIFY_START_DELAY {
+                            let now_ms = verify.clock.now_wall().as_nanos() / 1_000_000;
+                            for slot in verify.slots.iter().flatten() {
+                                let Ok(mut meta) = slot.meta.try_lock() else {
+                                    continue;
+                                };
+                                let Some(meta) = meta.as_mut() else {
+                                    continue;
+                                };
+                                match meta.verify_step(now_ms) {
+                                    Ok(Some(PassProgress::Complete)) => {
+                                        slot.passes.fetch_add(1, Ordering::SeqCst);
+                                    }
+                                    Ok(_) => {}
+                                    Err(fault) => *lock(&slot.verify_fault) = Some(fault),
+                                }
+                            }
+                        }
+                        std::thread::sleep(POLL);
+                    }
+                })
+                .map_err(|_| Fault::from(Cause::Untyped))?,
+        );
         Ok(Arc::new(Engine {
             shared,
             threads: Mutex::new(threads),
+            erase_serial: Mutex::new(()),
         }))
     }
 
@@ -942,6 +1150,9 @@ where
         let Some(slot) = shared.slot(batch.slot) else {
             return Outcome::not_committed(Cause::Invalid(InvalidReason::Route));
         };
+        if slot.paused.load(Ordering::SeqCst) {
+            return Outcome::not_committed(Cause::RetryableRefusal(Refusal::Overloaded));
+        }
         if let Err(reason) = batch.check() {
             return Outcome::not_committed(Cause::Invalid(reason));
         }
@@ -1154,6 +1365,218 @@ where
     /// Every cut the engine made so far, in order, with its slot.
     pub fn cuts(&self) -> Vec<(RouteSlot, CutReport)> {
         lock(&self.shared.cuts).clone()
+    }
+
+    /// Erases the rows the published deny fences of `cap`'s organization hide, physically (design section 12, decision
+    /// D110): in each open group, in turn, admission stops, the group goes quiet, the next file generation (a new WAL,
+    /// metadata database and sealed segments without the erased rows, and the snapshot they start from) is published by
+    /// one compare-and-swap of the generation root and installed, admission resumes, and the superseded files are
+    /// removed once the readers of the old generation have closed their handles (waited for as long as `ctx` allows: a
+    /// file a read still holds is kept and reported held) and `guard` lets them go. A context that ends before the
+    /// generation is published gives the erasure up; after it, the erasure stands and the report names what is held.
+    /// Run it again after a crash: the superseded files are found from the domain's own inventory.
+    pub fn erase(
+        &self,
+        ctx: &Ctx,
+        cap: &EraseCapability,
+        guard: &dyn EraseGuard,
+    ) -> Result<EraseReport, Fault> {
+        self.erase_rows(ctx, cap, guard, None)
+    }
+
+    /// [`Engine::erase`] for the rows whose retention deadline has passed at `now` (the caller's `Clock`): the receipts
+    /// stay until their own `dedup_until` (row `D12-12`).
+    pub fn erase_expired(
+        &self,
+        ctx: &Ctx,
+        now: Wall,
+        cap: &EraseCapability,
+        guard: &dyn EraseGuard,
+    ) -> Result<EraseReport, Fault> {
+        self.erase_rows(ctx, cap, guard, Some(now.as_nanos()))
+    }
+
+    fn erase_rows(
+        &self,
+        ctx: &Ctx,
+        cap: &EraseCapability,
+        guard: &dyn EraseGuard,
+        expired_through_ns: Option<u64>,
+    ) -> Result<EraseReport, Fault> {
+        let shared = &self.shared;
+        if shared.closing.load(Ordering::SeqCst) {
+            return Err(refusal(Cause::Closing));
+        }
+        ctx.check(&*shared.clock)?;
+        let _serial = lock(&self.erase_serial);
+        let (mut erasures, mut removed, mut held) = (Vec::new(), 0usize, Vec::new());
+        let mut cleanup_ns = 0u64;
+        for slot in shared.slots.iter().flatten() {
+            let predicate = ErasePredicate {
+                org: cap.org(),
+                deny: expired_through_ns
+                    .is_none()
+                    .then(|| slot.deny.snapshot()),
+                expired_through_ns,
+            };
+            let done = self.run_erasure(ctx, slot, predicate)?;
+            erasures.push(done.erased);
+            lock(&slot.retired).push(done.retired);
+            let started = shared.clock.now_mono();
+            let reclaimed = self.reclaim_slot(ctx, slot, guard)?;
+            let took = shared.clock.now_mono().since(started).as_nanos();
+            cleanup_ns = cleanup_ns.saturating_add(u64::try_from(took).unwrap_or(u64::MAX));
+            removed += reclaimed.removed.len();
+            held.extend(reclaimed.held);
+        }
+        Ok(EraseReport::new(erasures, removed, held, cleanup_ns))
+    }
+
+    /// Asks the owner of `slot` to erase and waits for its answer. The owner stops admission, waits until the group is
+    /// quiet, and the erasure runs on the metadata pool. A context that ends first cancels an erasure that has not
+    /// started; one that has started completes (the caller is told the context ended: it must look at the report of
+    /// the next call, or at [`Engine::residual`]).
+    fn run_erasure(
+        &self,
+        ctx: &Ctx,
+        slot: &Arc<SlotShared<X>>,
+        predicate: ErasePredicate,
+    ) -> Result<Done<X>, Fault> {
+        let shared = &self.shared;
+        let (tx, rx) = mpsc::channel();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        *lock(&slot.erasing) = Some(EraseJob {
+            predicate,
+            ctx: ctx.clone(),
+            cancelled: cancelled.clone(),
+            reply: tx,
+        });
+        // admission stops now: the owner refuses every proposal from here until the new files serve
+        slot.paused.store(true, Ordering::SeqCst);
+        let asked = shared.loops[slot.loop_ix].send(LoopMsg::Erase {
+            slot: usize::from(slot.slot.get()),
+        });
+        if asked.is_err() {
+            drop(lock(&slot.erasing).take());
+            slot.paused.store(false, Ordering::SeqCst);
+            return Err(refusal(Cause::Closing));
+        }
+        loop {
+            match rx.recv_timeout(POLL) {
+                Ok(answer) => return answer,
+                Err(RecvTimeoutError::Timeout) => {
+                    if let Err(fault) = ctx.check(&*shared.clock) {
+                        cancelled.store(true, Ordering::SeqCst);
+                        return Err(fault);
+                    }
+                }
+                Err(RecvTimeoutError::Disconnected) => return Err(refusal(Cause::Closing)),
+            }
+        }
+    }
+
+    /// Removes the superseded files of one slot's domain. First the readers of the replaced file generations close
+    /// their handles (waited for as long as `ctx` allows; a lease still out when it ends keeps its file, held), then
+    /// every superseded file nothing holds and `guard` allows is removed.
+    fn reclaim_slot(
+        &self,
+        ctx: &Ctx,
+        slot: &Arc<SlotShared<X>>,
+        guard: &dyn EraseGuard,
+    ) -> Result<crate::erase::Reclaimed, Fault> {
+        let retired: Vec<Retired<X>> = std::mem::take(&mut *lock(&slot.retired));
+        for readers in &retired {
+            // a context that ends leaves the lease out; the files it holds are reported held below
+            let _ = readers.drain(ctx, &*self.shared.clock);
+        }
+        let leases: BTreeSet<String> = retired.iter().flat_map(Retired::held).collect();
+        let reclaimed = {
+            let mut meta = lock(&slot.meta);
+            let Some(meta) = meta.as_mut() else {
+                return Err(refusal(Cause::Closing));
+            };
+            meta.reclaim(slot.slot, &leases, guard)?
+        };
+        let gone: Vec<String> = reclaimed.removed.iter().map(|f| f.path.clone()).collect();
+        slot.source.forget_retired(&gone);
+        // the readers that still hold a handle stay until they close it
+        lock(&slot.retired).extend(retired.into_iter().filter(|r| r.handles() > 0));
+        let mut vetoed = lock(&slot.vetoed);
+        vetoed.clear();
+        for file in &reclaimed.held {
+            for reason in &file.held {
+                if let HeldReason::Guard(why) = reason {
+                    vetoed.insert(file.path.clone(), why.clone());
+                }
+            }
+        }
+        Ok(reclaimed)
+    }
+
+    /// Removes the superseded files of every open group that nothing holds any more (the reclamation of
+    /// [`Engine::erase`] without a new erasure): what a rerun after a crash, or after a hold ended, calls.
+    pub fn reclaim(&self, ctx: &Ctx, guard: &dyn EraseGuard) -> Result<EraseReport, Fault> {
+        let shared = &self.shared;
+        if shared.closing.load(Ordering::SeqCst) {
+            return Err(refusal(Cause::Closing));
+        }
+        ctx.check(&*shared.clock)?;
+        let _serial = lock(&self.erase_serial);
+        let (mut removed, mut held) = (0usize, Vec::new());
+        let started = shared.clock.now_mono();
+        for slot in shared.slots.iter().flatten() {
+            let reclaimed = self.reclaim_slot(ctx, slot, guard)?;
+            removed += reclaimed.removed.len();
+            held.extend(reclaimed.held);
+        }
+        let took = shared.clock.now_mono().since(started).as_nanos();
+        Ok(EraseReport::new(
+            Vec::new(),
+            removed,
+            held,
+            u64::try_from(took).unwrap_or(u64::MAX),
+        ))
+    }
+
+    /// Every file the engine's write domains own, by generation, from the domains' own listings: which are live, which
+    /// are superseded, and why a superseded one is still there (a read holds it; a guard vetoed it).
+    pub fn residual(&self) -> ResidualReport {
+        let mut report = ResidualReport::default();
+        for slot in self.shared.slots.iter().flatten() {
+            let listed = {
+                let mut meta = lock(&slot.meta);
+                meta.as_mut().map(|meta| meta.inventory(slot.slot))
+            };
+            let Some(Ok(mut files)) = listed else {
+                report.unavailable.push(slot.slot);
+                continue;
+            };
+            let leases: Vec<String> = lock(&slot.retired).iter().flat_map(Retired::held).collect();
+            let vetoed = lock(&slot.vetoed).clone();
+            for file in files.iter_mut().filter(|file| !file.live) {
+                if leases
+                    .iter()
+                    .any(|held| *held == file.path || held.ends_with(&format!("/{}", file.path)))
+                {
+                    file.held.push(HeldReason::Lease);
+                }
+                if let Some(why) = vetoed.get(&file.path) {
+                    file.held.push(HeldReason::Guard(why.clone()));
+                }
+            }
+            report.files.extend(files);
+        }
+        report
+    }
+
+    /// The background verification passes `slot` completed (`None`: the slot is not open) and the fault of the one that
+    /// found damage, if any: a store that found its own bit rot fails closed.
+    pub fn background_passes(&self, slot: RouteSlot) -> Option<(u64, Option<Fault>)> {
+        let group = self.shared.slot(slot)?;
+        Some((
+            group.passes.load(Ordering::SeqCst),
+            *lock(&group.verify_fault),
+        ))
     }
 
     /// Waits until no operation is in flight.

@@ -61,6 +61,7 @@ fn no_public_function_takes_a_root_together_with_a_disk_or_a_path_for_its_domain
         "discard",
         "encode",
         "into_disk",
+        "live_paths",
         "manifest_segments",
         "merge_manifest",
         "merge_next",

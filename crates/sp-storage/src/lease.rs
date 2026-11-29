@@ -158,6 +158,12 @@ impl FileLeases {
         self.live.load(Ordering::SeqCst)
     }
 
+    /// The files that have a handle open now, idle or leased (after a drain: the files a read still holds). Keys as they
+    /// were leased.
+    pub fn open_paths(&self) -> Vec<String> {
+        self.lock().open.keys().cloned().collect()
+    }
+
     /// Leases the handle of `path`, opening the file with `open` when no handle is open.
     pub fn lease(
         &self,

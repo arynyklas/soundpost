@@ -19,6 +19,9 @@ use sp_sim::{Clock, Completion, CompletionId, Disk, DiskError, DiskResult, Event
 
 use crate::apply::{EntryOutcome, EntryRef};
 use crate::cut::{CutDone, CutReport};
+use crate::erase::{EraseReport, ErasePredicate};
+use crate::erase_guard::EraseGuard;
+use crate::residual::ResidualFile;
 use crate::deny::DenyEpoch;
 use crate::group::{CutSchedule, Dispatch, GroupCore, GroupCoreConfig, GroupRt, Milestone, OpMeta};
 use crate::meta::{self, ReceiptKey};
@@ -26,7 +29,7 @@ use crate::store::{
     GroupStore, MetaSide, OpenReport, Opened, SharedCrash, StoreConfig, StoreSource,
 };
 use crate::view::{ViewCell, ViewHandle};
-use crate::wal::WalIo;
+use crate::wal::{HardState, WalIo};
 use crate::wal::core::{Action as WalAction, IoResult};
 use sp_durablefs::DomainDisk;
 
@@ -877,5 +880,97 @@ impl SimGroup {
     /// stored. Recorded when that transaction returned, which is the moment a history may say "applied".
     pub fn take_durable(&mut self) -> Vec<(Option<u64>, u64, EntryOutcome)> {
         std::mem::take(&mut self.durable)
+    }
+
+    /// Proposes a change of the hard state of the log (a term, a vote): the owner orders it with the entries around it.
+    pub fn propose_hard_state(&mut self, world: &mut World<SimEvent>, hard_state: HardState) {
+        self.step(world, |rt, fx| rt.propose_hard_state(fx, hard_state));
+    }
+
+    /// The hard state the WAL certified.
+    pub fn hard_state(&self) -> HardState {
+        self.rt.core().hard_state()
+    }
+
+    /// Asks for a cut now and does not wait for it: the cut runs when the executor delivers it, so commands proposed
+    /// meanwhile are ordered behind it (a cut that seals only part of what is applied by the time it runs). `false`
+    /// when none was started.
+    pub fn request_cut(&mut self, world: &mut World<SimEvent>) -> bool {
+        if self.rt.core().is_latched() {
+            return false;
+        }
+        self.step(world, |rt, fx| rt.request_cut(fx))
+    }
+
+    /// The published view (its era is the file generation the group serves).
+    pub fn view(&self) -> Arc<crate::view::View> {
+        self.cell.current()
+    }
+
+    /// Erases what `predicate` names in this group, the whole sequence of [`crate::erase`]: the group goes quiet (the
+    /// test is its only client, so nothing is proposed meanwhile), the next file generation is published and installed,
+    /// the readers of the old one are drained, and the superseded files `guard` allows are removed. A simulated process
+    /// that dies in the middle (the probe's stop) leaves the disk as it was at that operation.
+    pub fn erase(
+        &mut self,
+        world: &mut World<SimEvent>,
+        predicate: &ErasePredicate,
+        guard: &dyn EraseGuard,
+    ) -> Result<EraseReport, Fault> {
+        while !self.rt.is_quiet() {
+            if !self.pump(world) {
+                return Err(Fault::from(Cause::Untyped));
+            }
+        }
+        if self.state.is_dead() {
+            return Err(Fault::from(Cause::Latched));
+        }
+        let view = self.cell.current();
+        let installed = self.meta.erase(
+            &mut self.wal,
+            &self.source,
+            &view.segments,
+            self.rt.core().hard_state(),
+            self.rt.core().persisted(),
+            predicate,
+            &|| Ok(()),
+        )?;
+        self.rt
+            .reinstall(&installed.proven, installed.segments.clone(), installed.era);
+        let _ = installed
+            .retired
+            .drain(&sp_model::Ctx::background(), &*self.clock);
+        let leases: std::collections::BTreeSet<String> =
+            installed.retired.held().into_iter().collect();
+        let slot = self.meta.config.slot;
+        let reclaimed = self.meta.reclaim(slot, &leases, guard)?;
+        let gone: Vec<String> = reclaimed.removed.iter().map(|f| f.path.clone()).collect();
+        self.source.forget_retired(&gone);
+        Ok(EraseReport::new(
+            vec![installed.erased],
+            reclaimed.removed.len(),
+            reclaimed.held,
+            0,
+        ))
+    }
+
+    /// Removes the superseded files of the group's domain that the guard allows (what a rerun after a crash does).
+    pub fn reclaim(&mut self, guard: &dyn EraseGuard) -> Result<EraseReport, Fault> {
+        let slot = self.meta.config.slot;
+        let reclaimed = self
+            .meta
+            .reclaim(slot, &std::collections::BTreeSet::new(), guard)?;
+        Ok(EraseReport::new(
+            Vec::new(),
+            reclaimed.removed.len(),
+            reclaimed.held,
+            0,
+        ))
+    }
+
+    /// Every file of the group's write domain, classified against the live generation.
+    pub fn residual(&mut self) -> Result<Vec<ResidualFile>, Fault> {
+        let slot = self.meta.config.slot;
+        self.meta.inventory(slot)
     }
 }

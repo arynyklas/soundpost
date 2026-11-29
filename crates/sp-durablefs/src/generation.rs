@@ -300,6 +300,18 @@ pub struct Committed {
     pub segments: usize,
 }
 
+/// The files of the live generation, by path relative to the domain directory (see [`GenerationRoot::live_paths`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LivePaths {
+    pub generation: u64,
+    /// The root file of the generation (`root-<n>`).
+    pub root: String,
+    /// The manifest segments the root references (`gen-<n>/MANIFEST`).
+    pub manifest: Vec<String>,
+    /// The sealed files of the generation (`gen-<n>/<file>`).
+    pub sealed: Vec<String>,
+}
+
 /// What kind of validation failure a [`Corruption`] is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CorruptKind {
@@ -1500,6 +1512,18 @@ impl<D: Member, C: CrashPoints> GenerationRoot<D, C> {
     /// How many manifest segments the root of the current generation references.
     pub fn manifest_segments(&self) -> usize {
         self.held.as_ref().map_or(0, |h| h.segments.len())
+    }
+
+    /// The files the live generation keeps, by path relative to the domain directory (its root, the manifest segments
+    /// the root references and its sealed files): what a reclamation of superseded files must not touch. `None` before
+    /// [`GenerationRoot::current`] found a generation.
+    pub fn live_paths(&self) -> Option<LivePaths> {
+        self.held.as_ref().map(|h| LivePaths {
+            generation: h.generation,
+            root: root_name(h.generation),
+            manifest: h.segments.iter().map(ManifestSegment::path).collect(),
+            sealed: h.live.keys().cloned().collect(),
+        })
     }
 
     /// The number the next generation takes: the one after the current generation, or above it when the numbers in

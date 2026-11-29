@@ -420,6 +420,11 @@ impl WalCore {
         self.certified.frames == 0
     }
 
+    /// Whether nothing is queued or in flight: every frame handed to the core is certified (or the core latched).
+    pub fn is_idle(&self) -> bool {
+        self.inflight.is_none() && self.queue.is_empty()
+    }
+
     pub fn status(&self) -> Status {
         self.status.clone()
     }
