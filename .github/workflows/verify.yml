@@ -8,8 +8,9 @@ name: verify
 
 on:
   pull_request:
+    branches: [go-reference]
   push:
-    branches: [main]
+    branches: [go-reference]
 
 permissions:
   contents: read

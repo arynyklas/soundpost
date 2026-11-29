@@ -20,8 +20,9 @@ name: qualification
 
 on:
   pull_request:
+    branches: [go-reference]
   push:
-    branches: [main]
+    branches: [go-reference]
   workflow_dispatch:
 
 permissions:
