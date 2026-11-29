@@ -32,7 +32,7 @@ use sp_storage::group::{
 use sp_storage::meta::ReceiptKey;
 use sp_storage::sim_suite::{ProbeState, SharedDisk, SimEvent, SimGroup, SimGroupConfig};
 use sp_storage::store::SharedCrash;
-use sp_storage::view::DenyEpoch;
+use sp_storage::deny::DenyEpoch;
 use sp_storage::wal::{CreateParams, HardState, WalPaths};
 
 /// Sorts the actions of the core: WAL steps are kept to be completed, the rest is counted.
@@ -547,6 +547,7 @@ fn engine_seam(
         },
         incarnation: world.incarnation() + 1,
         crash: SharedCrash::none(),
+        reads: sp_storage::scan::ReadLimits::default(),
         on_reply: None,
     })
     .map_err(|e| format!("the engine did not open the recovered group: {e}"))?;
@@ -1942,6 +1943,7 @@ mod kill {
             limits: limits(),
             incarnation,
             crash,
+            reads: sp_storage::scan::ReadLimits::default(),
             on_reply,
         })
         .unwrap_or_else(|e| panic!("open: {e}"))

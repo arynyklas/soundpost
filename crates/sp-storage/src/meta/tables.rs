@@ -357,6 +357,11 @@ pub enum OutcomeKind {
     InvalidRoute,
     /// A rejection: the batch breaks its shape.
     InvalidBatch,
+    /// A deny fence (`crate::deny`): answered with a receipt whose cursor is the fence entry, nothing stored in the
+    /// receipt table, no row.
+    Fenced,
+    /// An ordered rejection: the batch holds a record that a fence ordered before it denies.
+    Denied,
 }
 
 impl OutcomeKind {
@@ -367,6 +372,8 @@ impl OutcomeKind {
             OutcomeKind::Conflict => 3,
             OutcomeKind::InvalidRoute => 4,
             OutcomeKind::InvalidBatch => 5,
+            OutcomeKind::Fenced => 6,
+            OutcomeKind::Denied => 7,
         }
     }
 
@@ -377,13 +384,18 @@ impl OutcomeKind {
             3 => OutcomeKind::Conflict,
             4 => OutcomeKind::InvalidRoute,
             5 => OutcomeKind::InvalidBatch,
+            6 => OutcomeKind::Fenced,
+            7 => OutcomeKind::Denied,
             _ => return None,
         })
     }
 
     /// Whether an entry decided this way was answered with a receipt.
     pub fn answers_with_receipt(self) -> bool {
-        matches!(self, OutcomeKind::Admitted | OutcomeKind::Replayed)
+        matches!(
+            self,
+            OutcomeKind::Admitted | OutcomeKind::Replayed | OutcomeKind::Fenced
+        )
     }
 }
 

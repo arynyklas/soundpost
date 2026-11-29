@@ -108,7 +108,7 @@ fn row_of(entry: &EntryRef, batch: &NormalizedBatch, record: &Record, ordinal: u
 /// What a stored outcome stands for, for the batch `batch`.
 fn entry_outcome(stored: &meta::Outcome, batch: Id) -> Result<EntryOutcome, Fault> {
     Ok(match stored.kind {
-        OutcomeKind::Admitted | OutcomeKind::Replayed => {
+        OutcomeKind::Admitted | OutcomeKind::Replayed | OutcomeKind::Fenced => {
             let Some(held) = stored.receipt else {
                 return Err(corrupt());
             };
@@ -117,6 +117,7 @@ fn entry_outcome(stored: &meta::Outcome, batch: Id) -> Result<EntryOutcome, Faul
         OutcomeKind::Conflict => EntryOutcome::Rejected(Cause::Conflict),
         OutcomeKind::InvalidRoute => EntryOutcome::Rejected(Cause::Invalid(InvalidReason::Route)),
         OutcomeKind::InvalidBatch => EntryOutcome::Rejected(Cause::Invalid(InvalidReason::Batch)),
+        OutcomeKind::Denied => EntryOutcome::Rejected(Cause::Forbidden),
     })
 }
 
@@ -374,7 +375,12 @@ impl ApplyState {
                         return Err(corrupt());
                     }
                 }
-                OutcomeKind::Conflict | OutcomeKind::InvalidRoute | OutcomeKind::InvalidBatch => {}
+                OutcomeKind::Conflict
+                | OutcomeKind::InvalidRoute
+                | OutcomeKind::InvalidBatch
+                | OutcomeKind::Denied => {}
+                // an entry that holds a batch was never a fence
+                OutcomeKind::Fenced => return Err(corrupt()),
             }
             results.push((entry.index, outcome));
         }

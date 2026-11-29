@@ -298,6 +298,7 @@ impl Rig {
             limits,
             incarnation,
             crash: SharedCrash::none(),
+            reads: sp_storage::scan::ReadLimits::default(),
             on_reply: None,
         }
     }

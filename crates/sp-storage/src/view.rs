@@ -211,29 +211,3 @@ impl ViewHandle {
         Ok(out)
     }
 }
-
-/// The published deny epoch (plan, "Review Focus", and Task 1.7): an immutable set of denied `(org, project)` scopes,
-/// atomically swapped, that every release and every page handoff checks at the moment of the handoff.
-#[derive(Default)]
-pub struct DenyEpoch {
-    current: Mutex<Arc<BTreeMap<(Id, Id), u64>>>,
-}
-
-impl DenyEpoch {
-    pub fn new() -> DenyEpoch {
-        DenyEpoch::default()
-    }
-
-    /// Publishes the denied scopes (each with the deny generation that denied it): the epoch readers see from now on.
-    pub fn publish(&self, denied: BTreeMap<(Id, Id), u64>) {
-        *self.current.lock().unwrap_or_else(PoisonError::into_inner) = Arc::new(denied);
-    }
-
-    /// Whether the scope `(org, project)` is denied by the published epoch.
-    pub fn denies(&self, org: Id, project: Id) -> bool {
-        self.current
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .contains_key(&(org, project))
-    }
-}

@@ -24,7 +24,8 @@ use crate::meta::{self, ReceiptKey};
 use crate::store::{
     GroupStore, MetaSide, OpenReport, Opened, SharedCrash, StoreConfig, StoreSource,
 };
-use crate::view::{DenyEpoch, ViewCell, ViewHandle};
+use crate::deny::DenyEpoch;
+use crate::view::{ViewCell, ViewHandle};
 use crate::wal::WalIo;
 use crate::wal::core::{Action as WalAction, IoResult};
 use sp_durablefs::DomainDisk;
@@ -700,6 +701,11 @@ impl SimGroup {
         payload: Vec<u8>,
     ) {
         self.step(world, |rt, fx| rt.propose(fx, token, meta, payload));
+    }
+
+    /// A client operation proposes a deny fence (an encoded fence entry): the owner orders it with the writes.
+    pub fn propose_fence(&mut self, world: &mut World<SimEvent>, token: u64, payload: Vec<u8>) {
+        let _ = (world, token, payload);
     }
 
     /// Delivers the next event of the executor to the group; `false` when there is none (or the process is dead).

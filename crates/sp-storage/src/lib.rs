@@ -18,16 +18,22 @@
 //! * [`engine`] and [`pool`]: the production driver: 64 groups on a bounded set of event loops, bounded worker pools
 //!   for the WAL, the metadata and the reads.
 //! * `sim_suite` (feature `testing`): the same owner step driven by the simulator, and a disk probe.
+//! * [`deny`], [`slots`], [`scan`], [`live`]: the read side on immutable views: the deny fence and its published epoch,
+//!   the slot pools, scans on pinned views and live subscriptions (Task 1.7).
 
 pub mod apply;
 pub mod cut;
+pub mod deny;
 pub mod engine;
 pub mod entry;
 pub mod group;
+pub mod live;
 pub mod meta;
 pub mod pool;
 pub mod receipt;
+pub mod scan;
 pub mod segment;
+pub mod slots;
 #[cfg(feature = "testing")]
 pub mod sim_suite;
 pub mod store;

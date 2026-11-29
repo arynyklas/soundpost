@@ -105,3 +105,17 @@ pub fn from_stored(batch_id: Id, stored: &meta::Receipt) -> Receipt {
 pub fn is_live(dedup_until_ns: u64, now_ns: u64) -> bool {
     now_ns < dedup_until_ns
 }
+
+/// The fence of a receipt lookup, run after the receipt was read (a lookup is fenced like a release): the answer goes
+/// out only when the domain still serves, the published deny epoch does not deny the project now, and the published
+/// view covers the cursor of the receipt (`view_cut >= receipt_index`; otherwise the receipt is not yet visible and the
+/// caller reads again: `stale`).
+pub fn fence_lookup(
+    gate: Result<(), Fault>,
+    denied: bool,
+    receipt_index: u64,
+    view_cut: u64,
+) -> Result<(), Fault> {
+    let _ = (gate, denied, receipt_index, view_cut);
+    Err(Fault::from(sp_model::Cause::Unsupported))
+}

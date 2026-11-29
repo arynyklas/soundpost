@@ -44,6 +44,7 @@ fn run(slots: u16, seconds: u64, batches_per_second: u64) {
         limits: Limits::default(),
         incarnation: 1,
         crash: SharedCrash::none(),
+        reads: sp_storage::scan::ReadLimits::default(),
         on_reply: None,
     })
     .expect("open");

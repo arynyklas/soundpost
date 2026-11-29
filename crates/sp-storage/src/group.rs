@@ -34,8 +34,9 @@ use sp_sim::{Completion, CompletionId};
 
 use crate::apply::{EntryOutcome, EntryRef, Staged};
 use crate::cut::CutDone;
+use crate::deny::DenyEpoch;
 use crate::segment::SegmentSet;
-use crate::view::{DenyEpoch, View, ViewCell};
+use crate::view::{View, ViewCell};
 use crate::wal::core::{Action as WalAction, AppendError, CoreConfig, Input, IoResult, WalCore};
 use crate::wal::{Locator, MAX_PAYLOAD, Proven, WalEvent};
 use crate::window::{Row, Window};

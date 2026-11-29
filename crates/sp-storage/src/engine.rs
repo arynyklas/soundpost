@@ -26,7 +26,7 @@ use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use sp_auth::{Permission, Scope};
+use sp_auth::{EraseCapability, Permission, Scope};
 use sp_durablefs::{CrashPoints, Domain, DomainDisk, DurableDisk};
 use sp_model::{
     Cause, Ctx, Cursor, Fault, Id, InvalidReason, NormalizedBatch, Outcome, ROUTE_SLOTS, Receipt,
@@ -41,7 +41,11 @@ use crate::group::{CutSchedule, Dispatch, GroupCore, GroupCoreConfig, GroupRt, O
 use crate::pool::{OrderedPool, Pool};
 use crate::receipt::{self, ReceiptRequest};
 use crate::store::{GroupStore, MetaSide, Opened, SharedCrash, StoreConfig, StoreSource};
-use crate::view::{DenyEpoch, RecordSource, ViewCell, ViewHandle};
+use crate::deny::{DeletePredicate, DenyCursor, DenyEpoch, DenySet};
+use crate::live::{Feed, SubscribeRequest};
+use crate::scan::{ReadLimits, Scan, ScanRequest};
+use crate::slots::SlotPool;
+use crate::view::{RecordSource, ViewCell, ViewHandle};
 use crate::wal::WalIo;
 use crate::wal::core::{Action as WalAction, IoResult};
 
@@ -130,6 +134,8 @@ where
     /// The life of this open (a completion of another is dropped).
     pub incarnation: u64,
     pub crash: SharedCrash,
+    /// The bounds of the read side: the slot pools, the pin budget and the live lag limit.
+    pub reads: ReadLimits,
     /// Called with every receipt on the caller's thread just before `append` returns it: the witness of the
     /// process-kill tests.
     #[cfg(feature = "testing")]
@@ -233,6 +239,8 @@ where
     clock: Arc<dyn Clock + Send + Sync>,
     crash: SharedCrash,
     deny: Arc<DenyEpoch>,
+    scan_slots: Arc<SlotPool>,
+    live_slots: Arc<SlotPool>,
     limits: Limits,
     counts: Mutex<Counts>,
     idle: Condvar,
@@ -515,6 +523,7 @@ where
             limits,
             incarnation,
             crash,
+            reads,
             #[cfg(feature = "testing")]
             on_reply,
         } = config;
@@ -623,6 +632,8 @@ where
             clock,
             crash,
             deny,
+            scan_slots: SlotPool::new(reads.scan_slots),
+            live_slots: SlotPool::new(reads.live_slots),
             limits,
             counts: Mutex::new(Counts { ops: 0, bytes: 0 }),
             idle: Condvar::new(),
@@ -659,9 +670,72 @@ where
         crate::store::group_id(slot)
     }
 
-    /// The published deny epoch every release checks (Task 1.7 publishes into it).
-    pub fn deny_epoch(&self) -> &Arc<DenyEpoch> {
-        &self.shared.deny
+    /// The deny set a slot's owner has published (`None`: the slot is not open).
+    pub fn deny_set(&self, slot: RouteSlot) -> Option<Arc<DenySet>> {
+        self.shared.slot(slot)?;
+        Some(self.shared.deny.snapshot())
+    }
+
+    /// The scan slot pool.
+    pub fn scan_slots(&self) -> &Arc<SlotPool> {
+        &self.shared.scan_slots
+    }
+
+    /// The live-subscription slot pool.
+    pub fn live_slots(&self) -> &Arc<SlotPool> {
+        &self.shared.live_slots
+    }
+
+    /// The file handles of sealed segments `slot` has open (`None`: the slot is not open).
+    pub fn open_file_handles(&self, slot: RouteSlot) -> Option<usize> {
+        let _ = slot;
+        None
+    }
+
+    /// Closes the idle file handles of `slot`'s sealed segments, waiting (as long as `ctx` allows) for the leases that
+    /// still hold one: what reclamation of superseded files waits for.
+    pub fn drain_file_handles(&self, ctx: &Ctx, slot: RouteSlot) -> Result<(), Fault> {
+        let _ = (ctx, slot);
+        Err(refusal(Cause::Unsupported))
+    }
+
+    /// The scans that hold a pin on the applied views right now.
+    pub fn open_pins(&self) -> usize {
+        0
+    }
+
+    /// Sets the hook the reads call at their [`crate::scan::ReadSite`]s (feature `testing`).
+    #[cfg(feature = "testing")]
+    pub fn set_read_hook(&self, hook: Option<crate::scan::ReadHook>) {
+        let _ = hook;
+    }
+
+    /// Commits a deny fence in every open group and publishes its epoch before it reports success.
+    pub fn deny(
+        &self,
+        ctx: &Ctx,
+        cap: &EraseCapability,
+        predicates: &[DeletePredicate],
+    ) -> Outcome<DenyCursor> {
+        let _ = (ctx, cap, predicates);
+        Outcome::not_committed(Cause::Unsupported)
+    }
+
+    /// A scan of the rows `scope` may read.
+    pub fn scan(&self, ctx: &Ctx, scope: &Scope, request: ScanRequest) -> Result<Scan, Fault> {
+        let _ = (ctx, scope, request);
+        Err(refusal(Cause::Unsupported))
+    }
+
+    /// A live subscription to the rows `scope` may read.
+    pub fn subscribe(
+        &self,
+        ctx: &Ctx,
+        scope: &Scope,
+        request: SubscribeRequest,
+    ) -> Result<Feed, Fault> {
+        let _ = (ctx, scope, request);
+        Err(refusal(Cause::Unsupported))
     }
 
     /// The operations proposed and not yet answered (what the bound `max_ops` limits).

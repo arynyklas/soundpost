@@ -224,6 +224,9 @@ impl MetaFailure {
 /// What a read of one record may hold in the read pool's byte budget: a frame's size is not known from its locator.
 const READ_ESTIMATE: u64 = 64 * 1024;
 
+/// The most sealed-segment file handles a group keeps open (held only by leases of one read each).
+pub const MAX_OPEN_HANDLES: usize = 16;
+
 struct SourceInner<X: DurableDisk + Send + 'static>
 where
     X::File: Send + Sync + 'static,
