@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::{
     Authorization, BatchId, Call, Counterexample, Event, History, Key, OpId, OpView, Outcome,
-    Receipt, Reply, Violation, Visible,
+    Receipt, Reply, Value, Violation, Visible,
 };
 
 /// The commit evidence of a batch: its first `Applied` outcome in the log.
@@ -151,7 +151,7 @@ pub fn durable_violations(history: &History) -> Vec<Violation> {
         match event {
             Event::Observed {
                 op,
-                reply: Reply::Value(Some(value)),
+                reply: Reply::Value(found),
             } => {
                 let Some(view) = by_op.get(op) else {
                     continue;
@@ -159,20 +159,71 @@ pub fn durable_violations(history: &History) -> Vec<Violation> {
                 let Call::Read { key } = &view.call else {
                     continue;
                 };
-                let explained = commits.values().any(|commit| {
-                    commit.at < at
-                        && matches!(&commit.call, Call::Write { key: k, value: v, .. }
-                            if k == key && v == value)
-                        && !between(erasures.get(key), commit.at, view.invoke)
+                let explained = found.is_none_or(|value| {
+                    commits.values().any(|commit| {
+                        commit.at < at
+                            && matches!(&commit.call, Call::Write { key: k, value: v, .. }
+                                if k == key && *v == value)
+                            && !between(erasures.get(key), commit.at, view.invoke)
+                    })
                 });
                 if !explained {
                     out.push(Violation::VisibleWithoutCommit {
                         at,
                         what: Visible::Value {
                             key: *key,
-                            value: *value,
+                            value: found.unwrap_or_default(),
                         },
                         by: Some(*op),
+                    });
+                    continue;
+                }
+                // A read invoked after a recovery sees the recovered state: the latest live durable write (unless
+                // an erasure removed it since), or a mutation committed or erased after the recovery.
+                let Some(cut) = recoveries
+                    .iter()
+                    .copied()
+                    .filter(|p| *p < view.invoke)
+                    .max()
+                else {
+                    continue;
+                };
+                let live = by_key.get(key).and_then(|list| {
+                    list.iter()
+                        .copied()
+                        .filter(|commit| {
+                            commit.at < cut && !between(erasures.get(key), commit.at, cut)
+                        })
+                        .max_by_key(|commit| (commit.index, commit.at))
+                });
+                let value_of = |commit: &Commit| match &commit.call {
+                    Call::Write { value, .. } => Some(*value),
+                    _ => None,
+                };
+                let mut allowed: Vec<Option<Value>> = Vec::new();
+                match live {
+                    Some(commit) if !between(erasures.get(key), cut, view.invoke) => {
+                        allowed.push(value_of(commit));
+                    }
+                    _ => allowed.push(None),
+                }
+                if let Some(list) = by_key.get(key) {
+                    for commit in list
+                        .iter()
+                        .filter(|commit| cut < commit.at && commit.at < at)
+                    {
+                        allowed.push(value_of(commit));
+                    }
+                }
+                if between(erasures.get(key), cut, at) {
+                    allowed.push(None);
+                }
+                if !allowed.contains(found) {
+                    out.push(Violation::StaleRead {
+                        key: *key,
+                        found: *found,
+                        at,
+                        by: *op,
                     });
                 }
             }
@@ -357,6 +408,9 @@ fn lifecycle(view: &OpView, commits: &BTreeMap<BatchId, Commit>, out: &mut Vec<V
     if let (Some(batch), Some(ack)) = (view.call.batch(), ack_at(view)) {
         match commits.get(&batch) {
             Some(commit) if commit.at < ack => {
+                if view.call != commit.call {
+                    out.push(Violation::ReplayAcked { op, batch });
+                }
                 for (at, reply) in [&view.sent, &view.observed].into_iter().flatten() {
                     if let Reply::Ack { receipt } = reply
                         && *receipt != commit.receipt

@@ -141,6 +141,8 @@ struct Item {
     expect: Expect,
     start: usize,
     end: usize,
+    /// The apply index of a durable `Applied` outcome, if the history records one.
+    index: Option<u64>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -157,16 +159,27 @@ fn legal(items: &[Item], order: &[usize]) -> bool {
             if items[y].end < items[x].start {
                 return false;
             }
+            // Durable applies take effect in the order of their apply indexes.
+            if let (Some(later), Some(earlier)) = (items[y].index, items[x].index)
+                && later < earlier
+            {
+                return false;
+            }
         }
     }
     let mut rows: [Option<u64>; 3] = [None; 3];
     let mut stored = [Stored::Absent; 8];
+    let mut made = [(Kind::Read, 0u32, 0u64); 8];
     for &i in order {
         let item = &items[i];
         match item.kind {
             Kind::Write | Kind::Delete => {
-                let slot = &mut stored[item.batch as usize];
-                let first = *slot == Stored::Absent;
+                let batch = item.batch as usize;
+                let identity = (item.kind, item.key, item.value);
+                let first = stored[batch] == Stored::Absent;
+                // A replay is the same mutation of the same batch; other content is a conflict.
+                let same = first || made[batch] == identity;
+                let slot = &mut stored[batch];
                 match (*slot, item.expect) {
                     (Stored::Absent, Expect::Rejected) => {}
                     (Stored::Absent, Expect::Ack(r)) => *slot = Stored::Known(r),
@@ -174,11 +187,12 @@ fn legal(items: &[Item], order: &[usize]) -> bool {
                     (Stored::Absent, _) => return false,
                     // A replay of an applied batch changes nothing.
                     (_, Expect::Rejected | Expect::Free) => {}
-                    (Stored::Known(x), Expect::Ack(r)) if x == r => {}
-                    (Stored::Unknown, Expect::Ack(r)) => *slot = Stored::Known(r),
+                    (Stored::Known(x), Expect::Ack(r)) if same && x == r => {}
+                    (Stored::Unknown, Expect::Ack(r)) if same => *slot = Stored::Known(r),
                     _ => return false,
                 }
                 if first && item.expect != Expect::Rejected {
+                    made[batch] = identity;
                     rows[item.key as usize] = if item.kind == Kind::Write {
                         Some(item.value)
                     } else {
@@ -228,10 +242,11 @@ fn brute_force(events: &[Event]) -> bool {
         start: usize,
         reply: Option<(usize, Reply)>,
         no_proposal: bool,
-        applied: Option<usize>,
+        applied: Option<(usize, u64)>,
     }
     let mut raws: Vec<Raw> = Vec::new();
     let mut crashes: Vec<usize> = Vec::new();
+    let mut recoveries: Vec<usize> = Vec::new();
     for (at, event) in events.iter().enumerate() {
         match event {
             Event::Invoke { op, call } => raws.push(Raw {
@@ -250,10 +265,11 @@ fn brute_force(events: &[Event]) -> bool {
             }
             Event::Outcome {
                 op,
-                outcome: Outcome::Applied { .. },
-            } => raws.iter_mut().find(|r| r.id == *op).unwrap().applied = Some(at),
+                outcome: Outcome::Applied { index, .. },
+            } => raws.iter_mut().find(|r| r.id == *op).unwrap().applied = Some((at, *index)),
             Event::Proposed { .. } | Event::NodeFailure { .. } => {}
             Event::Crash => crashes.push(at),
+            Event::Recovery { .. } => recoveries.push(at),
             other => panic!("not in the tiny domain: {other:?}"),
         }
     }
@@ -273,6 +289,11 @@ fn brute_force(events: &[Event]) -> bool {
             .copied()
             .find(|crash| *crash > raw.start)
             .unwrap_or(NEVER);
+        // A durable apply is visible to everything invoked after the first recovery that follows its record.
+        let bound = raw
+            .applied
+            .and_then(|(outcome_at, _)| recoveries.iter().copied().find(|r| *r > outcome_at))
+            .unwrap_or(NEVER);
         let mut item = Item {
             kind,
             key,
@@ -281,6 +302,7 @@ fn brute_force(events: &[Event]) -> bool {
             expect: Expect::Free,
             start: raw.start,
             end: cutoff,
+            index: raw.applied.map(|(_, index)| index),
         };
         match &raw.reply {
             Some((_, Reply::Failed)) => {}
@@ -292,7 +314,7 @@ fn brute_force(events: &[Event]) -> bool {
                     Reply::Lookup(found) => Expect::Found(found.map(|receipt| receipt.0)),
                     other => panic!("not in the tiny domain: {other:?}"),
                 };
-                item.end = *at;
+                item.end = (*at).min(bound);
                 required.push(item);
             }
             // No response, or one that says the outcome is unknown.
@@ -300,6 +322,7 @@ fn brute_force(events: &[Event]) -> bool {
                 if matches!(kind, Kind::Read | Kind::Lookup) || raw.no_proposal {
                     // Nothing took effect.
                 } else if raw.applied.is_some() {
+                    item.end = item.end.min(bound);
                     required.push(item);
                 } else {
                     optional.push(item);
@@ -337,6 +360,7 @@ enum Slot {
     Return(usize),
     Crash,
     NodeFailure,
+    Recovery,
 }
 
 /// Every sequence of invoke, return and crash events of `ops` operations, the operations numbered by invocation
@@ -437,6 +461,9 @@ fn assign(completed: &[bool], shapes: &mut Vec<Shape>, visit: &mut dyn FnMut(&[S
 fn crash_event(slot: Slot) -> Event {
     match slot {
         Slot::Crash => Event::Crash,
+        Slot::Recovery => Event::Recovery {
+            snapshot: Snapshot::default(),
+        },
         _ => Event::NodeFailure { node: 1 },
     }
 }
@@ -557,7 +584,8 @@ fn options(i: usize, ops: &[XOp], total: usize, done: bool) -> Vec<XOp> {
             }
         }
     }
-    // A replay of an earlier fresh write: same batch, same row.
+    // A replay of an earlier fresh write: same batch, with the same row, or with another value, or with another key
+    // (changed content under the same identity).
     for op in ops {
         if let XCall::Write {
             key,
@@ -566,14 +594,16 @@ fn options(i: usize, ops: &[XOp], total: usize, done: bool) -> Vec<XOp> {
             fresh: true,
         } = op.call
         {
-            let call = XCall::Write {
-                key,
-                value,
-                batch,
-                fresh: false,
-            };
-            for answer in mutation_answers(done, u64::from(batch) + 1, false) {
-                out.push(XOp { call, answer });
+            for (key, value) in [(key, value), (key, 3 - value), (1 - key, value)] {
+                let call = XCall::Write {
+                    key,
+                    value,
+                    batch,
+                    fresh: false,
+                };
+                for answer in mutation_answers(done, u64::from(batch) + 1, false) {
+                    out.push(XOp { call, answer });
+                }
             }
         }
     }
@@ -763,16 +793,18 @@ fn agrees_with_brute_force_on_the_whole_tiny_domain() {
 // obligation: I-hist-17
 #[test]
 fn agrees_with_brute_force_on_the_extended_domain() {
-    // Up to 3 operations on 2 keys with values 1 and 2: writes, replays of a batch, deletions, reads and receipt
-    // lookups, each pending or completed (acknowledged with the right or a wrong receipt, rejected, failed,
-    // unknown), a pending write or deletion with no record, a durable commit or no proposal, and up to one crash
-    // that is a fenced restart or a node failure, every interleaving.
-    let (total, accepted) = run_domain(3, &[Slot::Crash, Slot::NodeFailure], |skeleton, visit| {
+    // Up to 3 operations on 2 keys with values 1 and 2: writes, replays of a batch (exact, or with a changed value
+    // or key: a conflict), deletions, reads and receipt lookups, each pending or completed (acknowledged with the
+    // right or a wrong receipt, rejected, failed, unknown), a pending write or deletion with no record, a durable
+    // commit (applied in the order of the invocations) or no proposal, and up to one crash that is a fenced
+    // restart, a node failure or a recovery (a serving cut), every interleaving.
+    let kinds = [Slot::Crash, Slot::NodeFailure, Slot::Recovery];
+    let (total, accepted) = run_domain(3, &kinds, |skeleton, visit| {
         assign_x(&completed_flags(skeleton), &mut Vec::new(), &mut |ops| {
             visit(history_of_x(skeleton, ops));
         });
     });
-    assert_eq!(total, 30_128_148);
+    assert_eq!(total, 55_112_571);
     assert!(0 < accepted && accepted < total);
 }
 
@@ -1688,6 +1720,205 @@ fn a_removed_row_does_not_come_back() {
             snapshot: last(&h)
         }]
     );
+}
+// obligation: I-hist-18
+#[test]
+fn a_stale_read_after_a_correct_recovery_is_reported_by_both_checkers() {
+    // Two concurrent pending writes of one key, applied in the order 1 then 2, a fenced restart, a correct
+    // recovery showing 2: a read that starts after it must see 2, not 1. The linearizer may not reorder durable
+    // applies; the durability check may not accept the old commit as an explanation.
+    let build = |result: Option<Value>| {
+        let mut h = History::new();
+        let first = h.invoke(write(1, 1, 1));
+        let second = h.invoke(write(2, 1, 2));
+        h.proposed(first);
+        h.outcome(first, applied(1, 11));
+        h.proposed(second);
+        h.outcome(second, applied(2, 12));
+        h.crash();
+        h.recovery(snapshot(&[(1, 2, 2)], &[(1, 11), (2, 12)]));
+        let r = h.invoke(read(1));
+        h.observed(r, seen(result));
+        (h, r)
+    };
+    let (h, r) = build(Some(2));
+    assert_eq!(lin(&h), Ok(()));
+    assert_eq!(check_durable(&h), Ok(()));
+    let (h, r_stale) = build(Some(1));
+    assert!(matches!(
+        lin(&h).unwrap_err().violation,
+        Violation::NotLinearizable { .. }
+    ));
+    assert_eq!(
+        durable_violations(&h),
+        vec![Violation::StaleRead {
+            key: 1,
+            found: Some(1),
+            at: last(&h),
+            by: r_stale,
+        }]
+    );
+    assert_eq!(r, r_stale);
+
+    // One applied write, a recovery and no restart event: a read of nothing after it is stale too.
+    let build = |result: Option<Value>| {
+        let mut h = History::new();
+        let w = h.invoke(write(1, 1, 7));
+        h.proposed(w);
+        h.outcome(w, applied(1, 11));
+        h.recovery(snapshot(&[(1, 7, 1)], &[(1, 11)]));
+        let r = h.invoke(read(1));
+        h.observed(r, seen(result));
+        (h, r)
+    };
+    let (h, _) = build(Some(7));
+    assert_eq!(lin(&h), Ok(()));
+    assert_eq!(check_durable(&h), Ok(()));
+    let (h, r) = build(None);
+    assert!(lin(&h).is_err());
+    assert_eq!(
+        durable_violations(&h),
+        vec![Violation::StaleRead {
+            key: 1,
+            found: None,
+            at: last(&h),
+            by: r,
+        }]
+    );
+
+    // A node failure without a recovery is no serving cut: the same read of nothing is fine.
+    let mut h = History::new();
+    let w = h.invoke(write(1, 1, 7));
+    h.proposed(w);
+    h.outcome(w, applied(1, 11));
+    h.node_failure(2);
+    let r = h.invoke(read(1));
+    h.observed(r, seen(None));
+    assert_eq!(lin(&h), Ok(()));
+    assert_eq!(check_durable(&h), Ok(()));
+
+    // A read that started before the recovery is not bound by it.
+    let mut h = History::new();
+    let w = h.invoke(write(1, 1, 7));
+    h.proposed(w);
+    h.outcome(w, applied(1, 11));
+    let r = h.invoke(read(1));
+    h.recovery(snapshot(&[(1, 7, 1)], &[(1, 11)]));
+    h.observed(r, seen(None));
+    assert_eq!(lin(&h), Ok(()));
+    assert_eq!(check_durable(&h), Ok(()));
+
+    // Later legal mutations account for a different answer: a write committed after the recovery, an erasure, a
+    // committed deletion.
+    let mut h = History::new();
+    acknowledged(&mut h, 1, 1, 7, 1, 11);
+    h.recovery(snapshot(&[(1, 7, 1)], &[(1, 11)]));
+    acknowledged(&mut h, 2, 1, 8, 2, 12);
+    let r = h.invoke(read(1));
+    h.observed(r, seen(Some(8)));
+    assert_eq!(lin(&h), Ok(()));
+    assert_eq!(check_durable(&h), Ok(()));
+    let mut h = History::new();
+    acknowledged(&mut h, 1, 1, 7, 1, 11);
+    h.recovery(snapshot(&[(1, 7, 1)], &[(1, 11)]));
+    h.authorized(Authorization::EraseKey(1));
+    let r = h.invoke(read(1));
+    h.observed(r, seen(None));
+    assert_eq!(lin(&h), Ok(()));
+    assert_eq!(check_durable(&h), Ok(()));
+    let mut h = History::new();
+    acknowledged(&mut h, 1, 1, 7, 1, 11);
+    let d = h.invoke(Call::Delete {
+        batch: BatchId(2),
+        key: 1,
+    });
+    h.proposed(d);
+    h.outcome(d, applied(2, 12));
+    h.recovery(snapshot(&[], &[(1, 11), (2, 12)]));
+    let r = h.invoke(read(1));
+    h.observed(r, seen(None));
+    assert_eq!(lin(&h), Ok(()));
+    assert_eq!(check_durable(&h), Ok(()));
+    // After the deletion the old value is stale.
+    let r = h.invoke(read(1));
+    h.observed(r, seen(Some(7)));
+    assert!(lin(&h).is_err());
+    assert!(matches!(
+        durable_violations(&h).as_slice(),
+        [Violation::StaleRead { found: Some(7), .. }]
+    ));
+}
+
+// obligation: I-hist-19
+#[test]
+fn a_replay_with_changed_content_is_never_acked() {
+    // The batch committed (1, 1 -> 7). A retry of the same identity with another value, another key, or as a
+    // deletion is answered with the original receipt: a violation for both checkers.
+    let changed: [(Call, &str); 3] = [
+        (write(1, 1, 8), "another value"),
+        (write(1, 2, 7), "another key"),
+        (
+            Call::Delete {
+                batch: BatchId(1),
+                key: 1,
+            },
+            "a deletion",
+        ),
+    ];
+    for (call, what) in changed {
+        let mut h = History::new();
+        acknowledged(&mut h, 1, 1, 7, 1, 11);
+        let retry = h.invoke(call);
+        h.release(retry);
+        h.sent(retry, ack(11));
+        h.observed(retry, ack(11));
+        assert_eq!(
+            durable_violations(&h),
+            vec![Violation::ReplayAcked {
+                op: retry,
+                batch: BatchId(1)
+            }],
+            "{what}"
+        );
+        assert!(
+            matches!(
+                lin(&h).unwrap_err().violation,
+                Violation::NotLinearizable { .. }
+            ),
+            "{what}"
+        );
+    }
+
+    // A durable rejection (a conflict) is the right answer, and a retry whose answer is unknown is fine.
+    let mut h = History::new();
+    acknowledged(&mut h, 1, 1, 7, 1, 11);
+    let retry = h.invoke(write(1, 1, 8));
+    h.proposed(retry);
+    h.outcome(retry, Outcome::AppliedRejected { index: 2 });
+    h.release(retry);
+    h.sent(retry, Reply::Rejected);
+    h.observed(retry, Reply::Rejected);
+    assert_eq!(check_durable(&h), Ok(()));
+    assert_eq!(lin(&h), Ok(()));
+    let r = h.invoke(read(1));
+    h.observed(r, seen(Some(7)));
+    assert_eq!(lin(&h), Ok(()));
+    let mut h = History::new();
+    acknowledged(&mut h, 1, 1, 7, 1, 11);
+    let retry = h.invoke(write(1, 1, 8));
+    h.observed(retry, Reply::Ambiguous);
+    assert_eq!(check_durable(&h), Ok(()));
+    assert_eq!(lin(&h), Ok(()));
+
+    // The exact replay is still legal and the read afterwards sees the original row.
+    let mut h = History::new();
+    acknowledged(&mut h, 1, 1, 7, 1, 11);
+    let retry = h.invoke(write(1, 1, 7));
+    h.release(retry);
+    h.sent(retry, ack(11));
+    h.observed(retry, ack(11));
+    assert_eq!(check_durable(&h), Ok(()));
+    assert_eq!(lin(&h), Ok(()));
 }
 // obligation: I-hist-7
 #[test]

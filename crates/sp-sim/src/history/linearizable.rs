@@ -21,16 +21,25 @@ pub trait Model {
     fn step(&self, state: &Self::State, call: &Call, reply: Option<&Reply>) -> Option<Self::State>;
 }
 
-/// The state of [`KvModel`]: the rows, and the receipts of the applied batches (`None` while the original receipt is
-/// not yet known to the history, because the write that created it is pending).
+/// What the model remembers of an applied batch: its original receipt (`None` while the history does not know it,
+/// because the write that created it is pending) and the mutation that created it, for the replay check.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Applied {
+    receipt: Option<Receipt>,
+    key: Key,
+    put: Option<Value>,
+}
+
+/// The state of [`KvModel`]: the rows and the applied batches.
 #[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct KvState {
     rows: BTreeMap<Key, Value>,
-    receipts: BTreeMap<BatchId, Option<Receipt>>,
+    batches: BTreeMap<BatchId, Applied>,
 }
 
-/// The specification of the store: one row per key; a write or deletion applies a batch once, later replays of the
-/// batch change nothing and return the original receipt; a rejected operation leaves the rows untouched; a receipt
+/// The specification of the store: one row per key; a write or deletion applies a batch once; a later replay of the
+/// batch (the same mutation) changes nothing and returns the original receipt, while the same identity with other
+/// content is a conflict that only a rejection may answer; a rejected operation leaves the rows untouched; a receipt
 /// lookup returns the stored original receipt, never anything else, until the receipt expires; an erasure removes a
 /// row, an expiry removes a receipt.
 #[derive(Clone, Copy, Debug, Default)]
@@ -45,31 +54,36 @@ impl KvModel {
         reply: Option<&Reply>,
     ) -> Option<KvState> {
         let mut next = state.clone();
-        if let Some(stored) = state.receipts.get(&batch) {
-            // A replay of an applied batch: nothing changes and the original receipt comes back.
+        if let Some(stored) = state.batches.get(&batch) {
+            // A replay of an applied batch: nothing changes. The same mutation gets the original receipt back; a
+            // changed one is a conflict and may not be acknowledged.
+            let same = stored.key == key && stored.put == put;
             match reply {
                 None | Some(Reply::Rejected) => {}
-                Some(Reply::Ack { receipt }) => match stored {
+                Some(Reply::Ack { receipt }) if same => match stored.receipt {
                     None => {
-                        next.receipts.insert(batch, Some(*receipt));
+                        next.batches.insert(
+                            batch,
+                            Applied {
+                                receipt: Some(*receipt),
+                                ..stored.clone()
+                            },
+                        );
                     }
-                    Some(original) if original == receipt => {}
+                    Some(original) if original == *receipt => {}
                     Some(_) => return None,
                 },
                 Some(_) => return None,
             }
             return Some(next);
         }
-        match reply {
+        let receipt = match reply {
             Some(Reply::Rejected) => return Some(next),
-            Some(Reply::Ack { receipt }) => {
-                next.receipts.insert(batch, Some(*receipt));
-            }
-            None => {
-                next.receipts.insert(batch, None);
-            }
+            Some(Reply::Ack { receipt }) => Some(*receipt),
+            None => None,
             Some(_) => return None,
-        }
+        };
+        next.batches.insert(batch, Applied { receipt, key, put });
         match put {
             Some(value) => {
                 next.rows.insert(key, value);
@@ -102,17 +116,26 @@ impl Model for KvModel {
                 _ => None,
             },
             Call::Lookup { batch } => match reply {
-                Some(Reply::Lookup(None)) if !state.receipts.contains_key(batch) => {
+                Some(Reply::Lookup(None)) if !state.batches.contains_key(batch) => {
                     Some(state.clone())
                 }
-                Some(Reply::Lookup(Some(receipt))) => match state.receipts.get(batch) {
-                    Some(None) => {
-                        let mut next = state.clone();
-                        next.receipts.insert(*batch, Some(*receipt));
-                        Some(next)
-                    }
-                    Some(Some(original)) if original == receipt => Some(state.clone()),
-                    _ => None,
+                Some(Reply::Lookup(Some(receipt))) => match state.batches.get(batch) {
+                    Some(stored) => match stored.receipt {
+                        None => {
+                            let mut next = state.clone();
+                            next.batches.insert(
+                                *batch,
+                                Applied {
+                                    receipt: Some(*receipt),
+                                    ..stored.clone()
+                                },
+                            );
+                            Some(next)
+                        }
+                        Some(original) if original == *receipt => Some(state.clone()),
+                        Some(_) => None,
+                    },
+                    None => None,
                 },
                 _ => None,
             },
@@ -123,7 +146,7 @@ impl Model for KvModel {
             }
             Call::ExpireReceipt { batch } => {
                 let mut next = state.clone();
-                next.receipts.remove(batch);
+                next.batches.remove(batch);
                 Some(next)
             }
         }
@@ -140,6 +163,8 @@ struct Entry {
     start: usize,
     /// The last moment it may take effect: its response, the restart that resolves it, or never.
     end: usize,
+    /// The apply index of its durable `Applied` outcome: indexed entries take effect in index order.
+    index: Option<u64>,
 }
 
 impl Entry {
@@ -151,6 +176,13 @@ impl Entry {
 
 fn entries(history: &History, views: &[OpView]) -> Vec<Entry> {
     let mut out: Vec<Entry> = Vec::new();
+    let recoveries: Vec<usize> = history
+        .events()
+        .iter()
+        .enumerate()
+        .filter(|(_, event)| matches!(event, Event::Recovery { .. }))
+        .map(|(at, _)| at)
+        .collect();
     for view in views {
         let (reply, required, end) = match &view.observed {
             // Definitely not committed: no effect, nothing to place.
@@ -175,6 +207,19 @@ fn entries(history: &History, views: &[OpView]) -> Vec<Entry> {
                 }
             }
         };
+        // A durable apply is visible to everything invoked after the first recovery that follows its record, and
+        // takes effect in the order of the apply indexes.
+        let (index, end) = match &view.outcome {
+            Some((at, Outcome::Applied { index, .. })) => (
+                Some(*index),
+                recoveries
+                    .iter()
+                    .copied()
+                    .find(|recovery| recovery > at)
+                    .map_or(end, |recovery| end.min(recovery)),
+            ),
+            _ => (None, end),
+        };
         out.push(Entry {
             step: Step::Op(view.id),
             call: view.call.clone(),
@@ -182,6 +227,7 @@ fn entries(history: &History, views: &[OpView]) -> Vec<Entry> {
             required,
             start: view.invoke,
             end,
+            index,
         });
     }
     for (at, event) in history.events().iter().enumerate() {
@@ -193,6 +239,7 @@ fn entries(history: &History, views: &[OpView]) -> Vec<Entry> {
                 required: true,
                 start: at,
                 end: at,
+                index: None,
             });
         }
     }
@@ -247,12 +294,21 @@ impl<M: Model> Search<'_, M> {
             .map(|i| self.entries[i].end)
             .min()
             .unwrap_or(usize::MAX);
+        let earliest_index = (0..self.entries.len())
+            .filter(|i| !is_set(done, *i))
+            .filter_map(|i| self.entries[i].index)
+            .min()
+            .unwrap_or(u64::MAX);
         for c in 0..self.entries.len() {
             if is_set(done, c) {
                 continue;
             }
             let entry = &self.entries[c];
             if earliest_end < entry.start {
+                continue;
+            }
+            // Durable applies take effect in the order of their apply indexes.
+            if entry.index.is_some_and(|index| index > earliest_index) {
                 continue;
             }
             // An entry that must precede one already placed can no longer take effect.

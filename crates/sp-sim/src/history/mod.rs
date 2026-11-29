@@ -29,12 +29,18 @@
 //! the restart. A harness records `Crash` only when it knows those conditions hold. An individual voter failure is
 //! [`Event::NodeFailure`]: it cuts nothing off, a pending write may still be committed by the others and appear
 //! later; a replicated group's own cut (commit and apply evidence, serving boundaries) is the model of Phase 2.
-//! [`Event::Recovery`] only records what a recovery made visible: the snapshot is the whole state after replay.
+//! [`Event::Recovery`] is a complete post-replay serving cut (a harness must not record a lagging replica's local
+//! image as one): it is no cutoff for a write with no durable outcome, but every `Applied` outcome recorded before it
+//! is visible to every operation invoked after it, so a read invoked after it that returns an older value, or
+//! nothing, is stale.
 //!
 //! Evidence beats the cutoff. A write with a durable outcome is not optional: `Applied` means it took effect, so it
-//! must be linearized whatever the client saw (possibly after the outcome record: the effect may not be published
-//! yet; the fenced restart still ends it); `AppliedRejected` and `NoProposal` mean it had no effect on rows. A
-//! pending write with only `Proposed` or no server-side record may or may not have taken effect.
+//! must be linearized whatever the client saw, in the order of the apply indexes of the `Applied` outcomes (possibly
+//! after the outcome record: the effect may not be published yet; the first recovery or fenced restart after the
+//! record ends it); `AppliedRejected` and `NoProposal` mean it had no effect on rows. A pending write with only
+//! `Proposed` or no server-side record may or may not have taken effect. A harness records `Applied` when it
+//! witnesses the durable apply transaction and its original receipt, not a proposal, a log append or an ACK.
+//! A replay of a batch with other content than the batch committed is answered by a durable rejection, never an ACK.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -201,7 +207,8 @@ pub enum Event {
     /// An individual voter or node failed or restarted while the service went on. It is no cutoff: the group may
     /// still commit what the failed node had proposed (the replicated model is Phase 2's).
     NodeFailure { node: u32 },
-    /// A supported recovery completed; the snapshot is what it made visible.
+    /// A supported recovery completed: a complete post-replay serving cut. The snapshot is the whole state, and every
+    /// durable `Applied` outcome recorded before this event is visible to every operation invoked after it.
     Recovery { snapshot: Snapshot },
     /// Data was removed on authority (deletion or expiry).
     Authorized(Authorization),
@@ -564,6 +571,17 @@ pub enum Violation {
     InventedAck { op: OpId },
     /// A rejection (sent or observed) with no durable rejection before it.
     InventedRejection { op: OpId },
+    /// A read invoked after a supported recovery returned a value other than the one the recovered state implies
+    /// (the latest durable write, or a write committed after the recovery) or nothing where a durable write is live.
+    StaleRead {
+        key: Key,
+        found: Option<Value>,
+        at: usize,
+        by: OpId,
+    },
+    /// A replay of a batch (same identity) with other content was acknowledged: the system must answer a changed
+    /// replay with a durable rejection (a conflict), never with the original receipt.
+    ReplayAcked { op: OpId, batch: BatchId },
     /// Something became visible with no commit evidence before it; `by` is the operation that saw it (none for a
     /// recovered snapshot).
     VisibleWithoutCommit {
@@ -616,6 +634,12 @@ impl Violation {
                 blocked: Box::default(),
             },
             Violation::UnknownOp { op, .. } => Violation::UnknownOp { op, at: 0 },
+            Violation::StaleRead { key, found, by, .. } => Violation::StaleRead {
+                key,
+                found,
+                at: 0,
+                by,
+            },
             Violation::VisibleWithoutCommit { what, by, .. } => {
                 Violation::VisibleWithoutCommit { at: 0, what, by }
             }
