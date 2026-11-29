@@ -1,0 +1,302 @@
+//! [`LinuxDisk`]: the [`sp_sim::Disk`] over a directory of a real (ext4) file system.
+//!
+//! Everything is std: `File::sync_data` is `fdatasync`, a directory is synced by opening it and calling `sync_all`
+//! (`fsync` on the directory descriptor), positional I/O is `FileExt`. No `unsafe` is needed and none is allowed
+//! (`unsafe_code = "deny"` in the manifest).
+//!
+//! Paths are relative to the root of the disk and follow the simulator's rules, so one body of code runs on both: the
+//! components `.` and a leading `/` are the root itself, `..` and a prefix are [`DiskError::InvalidPath`], and
+//! directories are implicit: `create` makes the missing parents and `list` of a directory that does not exist is
+//! empty. The root is a trusted tree: a symbolic link inside it is followed.
+
+use std::fs::{self, File, OpenOptions};
+use std::io::ErrorKind;
+use std::os::unix::fs::FileExt;
+use std::path::{Component, Path, PathBuf};
+
+use sp_sim::{Disk, DiskError, DiskResult};
+
+use crate::DurableDisk;
+
+/// A handle on an open file of a [`LinuxDisk`]. A handle is valid until it is closed; its slot may then be reused,
+/// and the old handle is stale.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LinuxFile {
+    slot: u32,
+    serial: u32,
+}
+
+struct Slot {
+    file: Option<File>,
+    /// An earlier `sync_data` of this file failed; it is never retried.
+    latched: bool,
+    /// Incremented when the slot is released, so that a handle of an earlier occupant is stale.
+    serial: u32,
+}
+
+/// A directory of the real file system as a [`Disk`].
+pub struct LinuxDisk {
+    root: PathBuf,
+    slots: Vec<Slot>,
+    free: Vec<u32>,
+    submitted: u64,
+}
+
+/// What a failed call means for the [`Disk`] contract. An error that no variant names (an I/O error, a full disk, no
+/// permission, too many open files) is [`DiskError::DiskLost`]: the device cannot be trusted with the call, and the
+/// callers treat it as fatal for what depends on it.
+fn map_io(e: &std::io::Error) -> DiskError {
+    match e.kind() {
+        ErrorKind::NotFound => DiskError::NotFound,
+        ErrorKind::AlreadyExists => DiskError::AlreadyExists,
+        ErrorKind::InvalidInput
+        | ErrorKind::InvalidFilename
+        | ErrorKind::IsADirectory
+        | ErrorKind::NotADirectory => DiskError::InvalidPath,
+        ErrorKind::UnexpectedEof => DiskError::UnexpectedEof,
+        _ => DiskError::DiskLost,
+    }
+}
+
+impl LinuxDisk {
+    /// A disk rooted at `root` (created if missing). Every path of the [`Disk`] calls is relative to it.
+    pub fn new(root: impl Into<PathBuf>) -> std::io::Result<LinuxDisk> {
+        let root = root.into();
+        fs::create_dir_all(&root)?;
+        Ok(LinuxDisk {
+            root,
+            slots: Vec::new(),
+            free: Vec::new(),
+            submitted: 0,
+        })
+    }
+
+    /// The directory `path` names, below the root.
+    fn resolve(&self, path: &Path) -> DiskResult<PathBuf> {
+        let mut out = self.root.clone();
+        for component in path.components() {
+            match component {
+                Component::Normal(part) => out.push(part),
+                Component::CurDir | Component::RootDir => {}
+                Component::ParentDir | Component::Prefix(_) => return Err(DiskError::InvalidPath),
+            }
+        }
+        Ok(out)
+    }
+
+    /// The file `path` names: at least one component, so never the root itself.
+    fn resolve_file(&self, path: &Path) -> DiskResult<PathBuf> {
+        let named = path
+            .components()
+            .any(|component| matches!(component, Component::Normal(_)));
+        if named {
+            self.resolve(path)
+        } else {
+            Err(DiskError::InvalidPath)
+        }
+    }
+
+    fn insert(&mut self, file: File) -> DiskResult<LinuxFile> {
+        if let Some(slot) = self.free.pop() {
+            let entry = &mut self.slots[slot as usize];
+            entry.file = Some(file);
+            entry.latched = false;
+            return Ok(LinuxFile {
+                slot,
+                serial: entry.serial,
+            });
+        }
+        let slot = u32::try_from(self.slots.len()).map_err(|_| DiskError::DiskLost)?;
+        self.slots.push(Slot {
+            file: Some(file),
+            latched: false,
+            serial: 0,
+        });
+        Ok(LinuxFile { slot, serial: 0 })
+    }
+
+    fn slot(&self, handle: LinuxFile) -> DiskResult<&Slot> {
+        match self.slots.get(handle.slot as usize) {
+            Some(slot) if slot.serial == handle.serial && slot.file.is_some() => Ok(slot),
+            _ => Err(DiskError::StaleHandle),
+        }
+    }
+
+    fn file(&self, handle: LinuxFile) -> DiskResult<&File> {
+        self.slot(handle)?
+            .file
+            .as_ref()
+            .ok_or(DiskError::StaleHandle)
+    }
+
+    /// Creates a new file of `len` bytes of real, zero-filled storage (the zeros are written and synced, so the
+    /// blocks are allocated and a later write cannot fail with `ENOSPC` for want of them). The directory entry is the
+    /// caller's to sync.
+    pub fn preallocate(&mut self, path: &Path, len: u64) -> DiskResult<LinuxFile> {
+        const CHUNK: u64 = 1 << 20;
+        let handle = self.create(path)?;
+        let zeros = vec![0u8; usize::try_from(len.min(CHUNK)).map_err(|_| DiskError::DiskLost)?];
+        let mut done = 0u64;
+        let mut result = Ok(());
+        while done < len && result.is_ok() {
+            let step = usize::try_from((len - done).min(CHUNK)).unwrap_or(zeros.len());
+            result = self.write_all_at(handle, done, &zeros[..step]);
+            done += step as u64;
+        }
+        if result.is_ok() {
+            result = self.sync_data(handle);
+        }
+        match result {
+            Ok(()) => Ok(handle),
+            Err(e) => {
+                // The caller learns of the failure from `e`; a half-allocated file must not stay behind to be
+                // mistaken for a finished one, so it is removed (a failure of the removal changes nothing for it).
+                self.close(handle);
+                let _ = self.remove(path);
+                Err(e)
+            }
+        }
+    }
+}
+
+impl DurableDisk for LinuxDisk {
+    fn close(&mut self, file: LinuxFile) {
+        if self.slot(file).is_err() {
+            return;
+        }
+        let entry = &mut self.slots[file.slot as usize];
+        entry.file = None;
+        entry.serial = entry.serial.wrapping_add(1);
+        self.free.push(file.slot);
+    }
+}
+
+impl Disk for LinuxDisk {
+    type File = LinuxFile;
+
+    fn create(&mut self, path: &Path) -> DiskResult<LinuxFile> {
+        let full = self.resolve_file(path)?;
+        if let Some(parent) = full.parent() {
+            fs::create_dir_all(parent).map_err(|e| map_io(&e))?;
+        }
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&full)
+            .map_err(|e| map_io(&e))?;
+        self.insert(file)
+    }
+
+    fn open(&mut self, path: &Path) -> DiskResult<LinuxFile> {
+        let full = self.resolve_file(path)?;
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&full)
+            .map_err(|e| map_io(&e))?;
+        self.insert(file)
+    }
+
+    fn len(&self, file: LinuxFile) -> DiskResult<u64> {
+        self.file(file)?
+            .metadata()
+            .map(|meta| meta.len())
+            .map_err(|e| map_io(&e))
+    }
+
+    fn set_len(&mut self, file: LinuxFile, len: u64) -> DiskResult<()> {
+        self.file(file)?.set_len(len).map_err(|e| map_io(&e))
+    }
+
+    fn read_exact_at(&mut self, file: LinuxFile, offset: u64, buf: &mut [u8]) -> DiskResult<()> {
+        self.file(file)?
+            .read_exact_at(buf, offset)
+            .map_err(|e| match e.kind() {
+                ErrorKind::UnexpectedEof => DiskError::UnexpectedEof,
+                _ => DiskError::ReadFailed,
+            })
+    }
+
+    fn write_all_at(&mut self, file: LinuxFile, offset: u64, data: &[u8]) -> DiskResult<()> {
+        self.submitted += data.len() as u64;
+        let handle = self.file(file)?;
+        let mut done = 0usize;
+        while done < data.len() {
+            let at = offset
+                .checked_add(done as u64)
+                .ok_or(DiskError::ShortWrite { written: done })?;
+            match handle.write_at(&data[done..], at) {
+                Ok(0) => return Err(DiskError::ShortWrite { written: done }),
+                Ok(n) => done += n,
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(_) => return Err(DiskError::ShortWrite { written: done }),
+            }
+        }
+        Ok(())
+    }
+
+    fn sync_data(&mut self, file: LinuxFile) -> DiskResult<()> {
+        self.slot(file)?;
+        let entry = &mut self.slots[file.slot as usize];
+        if entry.latched {
+            return Err(DiskError::Latched);
+        }
+        let synced = entry
+            .file
+            .as_ref()
+            .ok_or(DiskError::StaleHandle)?
+            .sync_data();
+        match synced {
+            Ok(()) => Ok(()),
+            Err(_) => {
+                // The kernel may have dropped the dirty pages: whether the data reached the medium is unknown,
+                // and a later success would not certify it.
+                entry.latched = true;
+                Err(DiskError::SyncFailed)
+            }
+        }
+    }
+
+    fn sync_dir(&mut self, dir: &Path) -> DiskResult<()> {
+        let full = self.resolve(dir)?;
+        let handle = File::open(&full).map_err(|e| map_io(&e))?;
+        handle.sync_all().map_err(|_| DiskError::SyncFailed)
+    }
+
+    fn rename(&mut self, from: &Path, to: &Path) -> DiskResult<()> {
+        let from = self.resolve_file(from)?;
+        let to = self.resolve_file(to)?;
+        if let Some(parent) = to.parent() {
+            fs::create_dir_all(parent).map_err(|e| map_io(&e))?;
+        }
+        fs::rename(&from, &to).map_err(|e| map_io(&e))
+    }
+
+    fn remove(&mut self, path: &Path) -> DiskResult<()> {
+        let full = self.resolve_file(path)?;
+        fs::remove_file(&full).map_err(|e| map_io(&e))
+    }
+
+    fn list(&self, dir: &Path) -> DiskResult<Vec<String>> {
+        let full = self.resolve(dir)?;
+        let entries = match fs::read_dir(&full) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(map_io(&e)),
+        };
+        let mut names = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|e| map_io(&e))?;
+            if entry.file_type().map_err(|e| map_io(&e))?.is_file() {
+                names.push(entry.file_name().to_string_lossy().into_owned());
+            }
+        }
+        names.sort();
+        Ok(names)
+    }
+
+    fn bytes_submitted(&self) -> u64 {
+        self.submitted
+    }
+}

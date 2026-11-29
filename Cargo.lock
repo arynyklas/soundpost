@@ -149,6 +149,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "sp-durablefs"
+version = "0.0.0"
+dependencies = [
+ "sha2",
+ "sp-sim",
+]
+
+[[package]]
 name = "sp-model"
 version = "0.0.0"
 dependencies = [

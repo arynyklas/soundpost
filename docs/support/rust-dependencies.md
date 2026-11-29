@@ -54,7 +54,7 @@ Locked at Task 0.4 for `xtask`, which parses `Cargo.lock` and the vendored manif
 | `digest` | 0.11.3 | MIT OR Apache-2.0 | locked | `Digest` trait under `sha2` | controller under owner delegation, 2026-11-29, Task 1.1 |
 | `hybrid-array` | 0.4.15 | MIT OR Apache-2.0 | locked | fixed-size array types under `digest` | controller under owner delegation, 2026-11-29, Task 1.1 |
 | `libc` | 0.2.191 | MIT OR Apache-2.0 | locked | lock only: `cpufeatures` on non-x86 targets; not compiled for the x86_64 release | controller under owner delegation, 2026-11-29, Task 1.1 |
-| `sha2` | 0.11.2 | MIT OR Apache-2.0 | locked | SHA-256 of the batch hash (`sp-model`) and of the tool digests (`xtask`) | controller under owner delegation, 2026-11-29, Task 1.1 |
+| `sha2` | 0.11.2 | MIT OR Apache-2.0 | locked | SHA-256 of the batch hash (`sp-model`), of the tool digests (`xtask`) and, streaming, of the sealed files, generation roots and verified-set records (`sp-durablefs`, Task 1.3: no new crate) | controller under owner delegation, 2026-11-29, Task 1.1 |
 | `typenum` | 1.20.1 | MIT OR Apache-2.0 | locked | type-level numbers under `hybrid-array` | controller under owner delegation, 2026-11-29, Task 1.1 |
 
 ### Candidates (proposed, not in `Cargo.lock`)

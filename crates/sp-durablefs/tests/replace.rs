@@ -1,0 +1,248 @@
+//! `replace_atomically`: the old content or the new content, never a torn file.
+
+mod common;
+
+use std::cell::Cell;
+use std::path::Path;
+use std::rc::Rc;
+
+use common::{Gate, Recorder, bytes, child, scratch};
+use sp_durablefs::{
+    DurableDisk, KillHarness, REPLACE_POINTS, ReplaceError, read_file, replace_atomically,
+    replace_atomically_with,
+};
+use sp_sim::sim;
+use sp_sim::{CrashPolicy, DiskConfig, DiskError, Rng, SimDisk, Suite, World};
+
+const DIR: &str = "d";
+const FILE: &str = "d/f";
+
+/// What a read of the target finds: the bytes, or `None` for no file.
+fn read_target<D: DurableDisk>(disk: &mut D) -> Result<Option<Vec<u8>>, String> {
+    match read_file(disk, Path::new(FILE)) {
+        Ok(content) => Ok(Some(content)),
+        Err(DiskError::NotFound) => Ok(None),
+        Err(e) => Err(format!("cannot read the target: {e}")),
+    }
+}
+
+struct Scenario {
+    cfg: DiskConfig,
+    old: Option<Vec<u8>>,
+    new: Vec<u8>,
+}
+
+/// A seeded scenario: sector size, an old content spanning several sectors or no file at all, a new content.
+fn scenario(world: &mut World<()>) -> Scenario {
+    let sector = if world.rng().below(2) == 0 { 512 } else { 4096 };
+    let has_old = world.rng().below(4) != 0;
+    let old_len = world.rng().between(1, 3 * sector as u64) as usize;
+    let new_len = world.rng().between(0, 3 * sector as u64) as usize;
+    let old = has_old.then(|| bytes(world.rng(), old_len));
+    let new = bytes(world.rng(), new_len);
+    Scenario {
+        cfg: DiskConfig {
+            sector_size: sector,
+            ..DiskConfig::default()
+        },
+        old,
+        new,
+    }
+}
+
+fn prepare<D: DurableDisk>(disk: &mut D, old: Option<&Vec<u8>>) -> Result<(), String> {
+    if let Some(old) = old {
+        replace_atomically(disk, Path::new(DIR), "f", old).map_err(|e| format!("setup: {e}"))?;
+    }
+    Ok(())
+}
+
+const POLICIES: [CrashPolicy; 4] = [
+    CrashPolicy::Lose,
+    CrashPolicy::Keep,
+    CrashPolicy::Subset,
+    CrashPolicy::Subset,
+];
+
+/// A crash at every operation boundary of one replace, under every crash policy.
+fn crash_sweep(world: &mut World<()>) -> Result<(), String> {
+    let seed = world.seed();
+    let Scenario { cfg, old, new } = scenario(world);
+
+    // A dry run: how many operations one replace issues, and after how many of them `dir_synced` was reached.
+    let counter = Rc::new(Cell::new(0));
+    let mut dry = Gate::new(
+        SimDisk::standalone(cfg.clone(), seed.fork("dry")),
+        counter.clone(),
+    );
+    prepare(&mut dry, old.as_ref())?;
+    dry.begin(usize::MAX);
+    let recorder = Recorder::new(counter.clone());
+    replace_atomically_with(&mut dry, &recorder, Path::new(DIR), "f", &new)
+        .map_err(|e| format!("the dry run failed: {e}"))?;
+    let total = counter.get();
+    let synced_at = recorder.ops_at("dir_synced");
+    if recorder.names() != REPLACE_POINTS {
+        return Err(format!("points hit: {:?}", recorder.names()));
+    }
+    if synced_at != total {
+        return Err(format!(
+            "dir_synced after {synced_at} of {total} operations"
+        ));
+    }
+
+    for k in 0..=total {
+        for (i, policy) in POLICIES.into_iter().enumerate() {
+            let at = format!("boundary {k} of {total}, policy {policy:?} #{i}");
+            let mut disk = Gate::new(
+                SimDisk::standalone(cfg.clone(), seed.fork(&format!("k{k}p{i}"))),
+                counter.clone(),
+            );
+            prepare(&mut disk, old.as_ref())?;
+            disk.begin(k);
+            let result = replace_atomically(&mut disk, Path::new(DIR), "f", &new);
+            let mut sim = disk.into_inner();
+            sim.crash(policy);
+            let got = read_target(&mut sim)?;
+            let is_old = got == old;
+            let is_new = got.as_ref() == Some(&new);
+            if !is_old && !is_new {
+                return Err(format!(
+                    "{at}: the target is neither the old nor the new content ({:?} bytes)",
+                    got.as_ref().map(Vec::len)
+                ));
+            }
+            if k >= synced_at && !is_new {
+                return Err(format!(
+                    "{at}: dir_synced was observed but the old content came back"
+                ));
+            }
+            if k == total && result.is_err() {
+                return Err(format!(
+                    "{at}: nothing failed but replace returned {result:?}"
+                ));
+            }
+            // The next replace after the restart works, whatever the crash left behind (a stale temporary file).
+            let again = bytes(&mut seed.fork(&at).rng(), 700);
+            replace_atomically(&mut sim, Path::new(DIR), "f", &again)
+                .map_err(|e| format!("{at}: a replace after the restart failed: {e}"))?;
+            if read_target(&mut sim)? != Some(again) {
+                return Err(format!(
+                    "{at}: the replace after the restart was not applied"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+// obligation: I-fs-1 kind=sim suite=durablefs-replace-sim
+#[test]
+fn replace_atomically_leaves_old_or_new_never_torn() {
+    let suite = Suite::new("durablefs-replace-sim", crash_sweep);
+    sim::evidence(&suite, 0..64);
+}
+
+/// A failing operation, at every position: the error says whether the old content is certain.
+fn failure_sweep(world: &mut World<()>) -> Result<(), String> {
+    let seed = world.seed();
+    let Scenario { cfg, old, new } = scenario(world);
+
+    let counter = Rc::new(Cell::new(0));
+    let mut dry = Gate::new(
+        SimDisk::standalone(cfg.clone(), seed.fork("dry")),
+        counter.clone(),
+    );
+    prepare(&mut dry, old.as_ref())?;
+    dry.begin(usize::MAX);
+    replace_atomically(&mut dry, Path::new(DIR), "f", &new)
+        .map_err(|e| format!("the dry run failed: {e}"))?;
+    let total = counter.get();
+
+    for k in 0..total {
+        for (i, policy) in POLICIES.into_iter().enumerate() {
+            let at = format!("failing operation {k} of {total}, policy {policy:?} #{i}");
+            let mut disk = Gate::new(
+                SimDisk::standalone(cfg.clone(), seed.fork(&format!("f{k}p{i}"))),
+                counter.clone(),
+            );
+            prepare(&mut disk, old.as_ref())?;
+            disk.begin_failing(k);
+            let result = replace_atomically(&mut disk, Path::new(DIR), "f", &new);
+            let mut sim = disk.into_inner();
+            // Before any crash the process still sees the old content unless the rename happened.
+            sim.crash(policy);
+            let got = read_target(&mut sim)?;
+            match result {
+                Ok(()) => return Err(format!("{at}: the failed operation was not reported")),
+                // The last operation is the directory sync that follows the rename.
+                Err(ReplaceError::Uncertain(_)) => {
+                    if k + 1 != total {
+                        return Err(format!("{at}: uncertain before the rename was issued"));
+                    }
+                    if got != old && got.as_ref() != Some(&new) {
+                        return Err(format!(
+                            "{at}: neither old nor new after an uncertain replace"
+                        ));
+                    }
+                }
+                Err(ReplaceError::Unchanged(_)) => {
+                    if k + 1 == total {
+                        return Err(format!("{at}: unchanged was reported after the rename"));
+                    }
+                    if got != old {
+                        return Err(format!(
+                            "{at}: unchanged was reported but the target changed"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+// obligation: I-fs-1 kind=sim suite=durablefs-replace-sim
+#[test]
+fn replace_atomically_reports_whether_the_old_content_is_certain() {
+    let suite = Suite::new("durablefs-replace-sim", failure_sweep);
+    sim::evidence(&suite, 0..64);
+}
+
+// obligation: I-fs-1 kind=process-kill suite=durablefs-replace-kill
+#[test]
+fn replace_atomically_after_a_process_kill_leaves_old_or_new_never_torn() {
+    if !cfg!(target_os = "linux") {
+        eprintln!("skipped: process-kill tests run on Linux (ext4) only");
+        return;
+    }
+    let harness = KillHarness::reexec("crash_child_entry").expect("the test binary path");
+    for point in REPLACE_POINTS {
+        let root = scratch(&format!("replace-{point}"));
+        let root = root.to_str().expect("a UTF-8 scratch path");
+        harness
+            .kill_at(&child::scenario(&["replace", root, point]), point)
+            .unwrap_or_else(|e| panic!("{point}: {e}"));
+        let state = harness
+            .run(&child::scenario(&["replace-check", root]))
+            .unwrap_or_else(|e| panic!("{point}: the fresh process failed: {e}"));
+        assert!(
+            state == "old" || state == "new",
+            "{point}: the target is {state:?}, not old or new"
+        );
+        // The page cache survives a killed process: what was renamed is there, what was not is not.
+        let expected = match point {
+            "temp_written" | "temp_synced" => "old",
+            _ => "new",
+        };
+        assert_eq!(state, expected, "after a kill at {point}");
+    }
+}
+
+/// The crash child: the test binary re-executes itself and runs only this test, with the scenario in the
+/// environment (see `common::child`). In a normal run it does nothing and is ignored.
+#[test]
+#[ignore = "the crash child of the process-kill tests, run by KillHarness"]
+fn crash_child_entry() {
+    child::run_from_env();
+}
