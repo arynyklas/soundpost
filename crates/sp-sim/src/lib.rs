@@ -39,7 +39,7 @@ pub use trace::Trace;
 /// Running suites: one run, or a campaign over a seed budget, with replay by `SP_SIM_SEED` and `SP_SIM_SUITE`.
 pub mod sim {
     pub use crate::exec::{
-        Outcome, Replay, assert_campaign, build_digest, campaign, campaign_over, evidence, run,
-        run_reporting, seeds,
+        Outcome, Replay, UNBOUND, assert_campaign, build_digest, campaign, campaign_over,
+        check_deterministic, evidence, run, run_reporting, seeds,
     };
 }

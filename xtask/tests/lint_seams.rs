@@ -294,7 +294,7 @@ fn sources_from_outside_the_scanned_tree_are_rejected_not_skipped() {
     );
     assert_fails(
         tree.lint(),
-        "crates/sp-sim/Cargo.toml:5: a target with a custom path",
+        "crates/sp-sim/Cargo.toml: a target with a custom path",
     );
     // A dependency on a path is not a target path.
     let tree = Tree::new("outside-dependency", "");
@@ -337,4 +337,129 @@ fn the_host_side_harness_file_is_the_one_exemption_and_a_named_one() {
         "pub fn record() { let _ = std::fs::OpenOptions::new(); }\n",
     );
     assert_fails(tree.lint(), "crates/sp-sim/src/other.rs:1: std::fs");
+}
+
+// obligation: I-lint-1
+#[test]
+fn a_conditional_path_attribute_is_rejected_like_a_plain_one() {
+    for (name, code) in [
+        (
+            "outer",
+            "#[cfg_attr(all(), path = \"../../outside.rs\")]\nmod outside;\n",
+        ),
+        (
+            "inner-split",
+            "#[cfg_attr(\n    not(any()),\n    path = \"x.rs\"\n)]\nmod outside;\n",
+        ),
+        (
+            "nested",
+            "#[cfg_attr(unix, cfg_attr(all(), path = \"x.rs\"))]\nmod outside;\n",
+        ),
+    ] {
+        let tree = Tree::new(&format!("cfg-attr-{name}"), code);
+        assert_fails(
+            tree.lint(),
+            "crates/sp-sim/src/lib.rs:1: #[cfg_attr(.. path ..)]",
+        );
+    }
+    // A cfg_attr that sets something else is fine.
+    let tree = Tree::new(
+        "cfg-attr-ok",
+        "#[cfg_attr(test, derive(Debug))]\npub struct S;\n",
+    );
+    assert_passes(tree.lint());
+}
+
+// obligation: I-lint-1
+#[test]
+fn a_custom_target_path_is_found_whatever_its_toml_spelling() {
+    for (name, manifest) in [
+        (
+            "quoted-key",
+            "[package]\nname = \"sp-sim\"\n\n[lib]\n\"path\" = \"other.rs\"\n",
+        ),
+        (
+            "single-quoted",
+            "[package]\nname = \"sp-sim\"\n\n[[bin]]\nname = \"b\"\n'path' = \"b.rs\"\n",
+        ),
+        (
+            "spaced",
+            "[package]\nname = \"sp-sim\"\n\n[ lib ]\npath=\"other.rs\"\n",
+        ),
+        (
+            "quoted-table",
+            "[package]\nname = \"sp-sim\"\n\n[\"lib\"]\npath = \"other.rs\"\n",
+        ),
+        (
+            "inline",
+            "lib = { path = \"other.rs\" }\n\n[package]\nname = \"sp-sim\"\n",
+        ),
+        (
+            "dotted",
+            "lib.path = \"other.rs\"\n\n[package]\nname = \"sp-sim\"\n",
+        ),
+        (
+            "clean",
+            "[package]\nname = \"sp-sim\"\n[lib]\nname = \"x\"\n[test]\n",
+        ),
+        (
+            "bin-array",
+            "[package]\nname = \"sp-sim\"\n\n[[bin]]\nname = \"a\"\npath = \"a.rs\"\n\n[[bin]]\nname = \"b\"\n",
+        ),
+        (
+            "test-target",
+            "[package]\nname = \"sp-sim\"\n\n[[test]]\nname = \"t\"\npath = \"../t.rs\"\n",
+        ),
+    ] {
+        let tree = Tree::new(&format!("manifest-{name}"), "");
+        tree.write("crates/sp-sim/Cargo.toml", manifest);
+        if name == "clean" {
+            // No path anywhere: this one is clean.
+            assert_passes(tree.lint());
+        } else {
+            assert_fails(
+                tree.lint(),
+                "crates/sp-sim/Cargo.toml: a target with a custom path",
+            );
+        }
+    }
+    // A build script named in the manifest, in any spelling.
+    let tree = Tree::new("manifest-build", "");
+    tree.write(
+        "crates/sp-sim/Cargo.toml",
+        "[package]\nname = \"sp-sim\"\n\"build\" = \"gen.rs\"\n",
+    );
+    assert_fails(tree.lint(), "crates/sp-sim/Cargo.toml: a build script");
+    // A manifest that does not parse cannot be checked, so it fails.
+    let tree = Tree::new("manifest-broken", "");
+    tree.write("crates/sp-sim/Cargo.toml", "[package\nname =\n");
+    assert_fails(tree.lint(), "crates/sp-sim/Cargo.toml: cannot parse");
+}
+
+// obligation: I-lint-1
+#[cfg(unix)]
+#[test]
+fn a_core_directory_or_its_src_root_that_is_a_symlink_is_rejected() {
+    let tree = Tree::new("root-link", "");
+    tree.write(
+        "elsewhere/src/lib.rs",
+        "pub fn x() { let _ = std::fs::read(\"x\"); }\n",
+    );
+    fs::remove_dir_all(tree.dir.join("crates/sp-sim")).expect("remove");
+    std::os::unix::fs::symlink(tree.dir.join("elsewhere"), tree.dir.join("crates/sp-sim"))
+        .expect("symlink");
+    assert_fails(tree.lint(), "crates/sp-sim is a symbolic link");
+
+    let tree = Tree::new("src-link", "");
+    tree.write(
+        "elsewhere/lib.rs",
+        "pub fn x() { let _ = std::fs::read(\"x\"); }\n",
+    );
+    fs::remove_dir_all(tree.dir.join("crates/sp-sim/src")).expect("remove");
+    std::os::unix::fs::symlink(
+        tree.dir.join("elsewhere"),
+        tree.dir.join("crates/sp-sim/src"),
+    )
+    .expect("symlink");
+    assert_fails(tree.lint(), "crates/sp-sim/src is a symbolic link");
 }

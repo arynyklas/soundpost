@@ -8,20 +8,24 @@
 
 use std::io::Write;
 
-/// Appends `suite=<name> runs=<n> seeds=<first>..<end>` to the evidence file, if `SP_SIM_EVIDENCE` names one.
-/// Returns `runs`.
+/// Appends `suite=<name> runs=<n> seeds=<first>..<end> digest=<build digest>` to the evidence file, if
+/// `SP_SIM_EVIDENCE` names one. Returns `runs`.
 pub(crate) fn record_evidence(
     suite: &str,
     runs: u64,
     first: u64,
     end: u64,
+    digest: &str,
 ) -> std::io::Result<u64> {
     if let Some(path) = std::env::var_os("SP_SIM_EVIDENCE") {
         let mut file = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(path)?;
-        writeln!(file, "suite={suite} runs={runs} seeds={first}..{end}")?;
+        writeln!(
+            file,
+            "suite={suite} runs={runs} seeds={first}..{end} digest={digest}"
+        )?;
     }
     Ok(runs)
 }

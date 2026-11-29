@@ -11,9 +11,11 @@
 //!
 //! It is a scan of the spelling, not a proof of the dependency boundary, so it also refuses what would let a seam
 //! hide from it, instead of skipping it: an alias or a glob of the whole of `std` (`use std as a`,
-//! `extern crate std as a`, `use std::*`), a `#[path]` attribute, `include!`, `include_str!` and `include_bytes!`
-//! (sources outside the scanned tree), a symbolic link below `src`, a build script, and a Cargo target with a custom
-//! `path`. Code a macro generates is not scanned; cores stay free of macros that expand to I/O.
+//! `extern crate std as a`, `use std::*`), a `#[path]` attribute (also inside `#[cfg_attr(.., path = ..)]`),
+//! `include!`, `include_str!` and `include_bytes!` (sources outside the scanned tree), a symbolic link at the core,
+//! its `src` or below, a build script, and a Cargo target with a custom `path` (the manifest is parsed as TOML, so
+//! quoted, dotted and inline spellings count; one that does not parse is an error). Code a macro generates is not
+//! scanned; cores stay free of macros that expand to I/O.
 //!
 //! The pure value type `core::time::Duration` is not a clock and is allowed; so are a core's `tests` and `benches`
 //! targets and every crate that is not listed here (drivers and adapters own the production I/O). A core may name
@@ -220,14 +222,46 @@ fn violations(text: &str) -> Vec<(usize, String)> {
     let mut found: Vec<(usize, String)> = Vec::new();
     for (k, token) in tokens.iter().enumerate() {
         let Tok::Ident(name) = &token.tok else {
-            if token.tok == Tok::Other('#')
-                && is(&tokens, k + 1, &Tok::Other('['))
-                && ident(&tokens, k + 2) == Some("path")
-            {
-                found.push((
-                    token.line,
-                    "#[path] (a source outside the scanned tree)".to_owned(),
-                ));
+            if token.tok == Tok::Other('#') {
+                let open = if is(&tokens, k + 1, &Tok::Other('!')) {
+                    k + 2
+                } else {
+                    k + 1
+                };
+                if is(&tokens, open, &Tok::Other('[')) {
+                    match ident(&tokens, open + 1) {
+                        Some("path") => found.push((
+                            token.line,
+                            "#[path] (a source outside the scanned tree)".to_owned(),
+                        )),
+                        Some("cfg_attr") => {
+                            // A conditional attribute may set `path` too: `#[cfg_attr(all(), path = "..")]`.
+                            let mut depth = 0usize;
+                            let mut sets_path = false;
+                            for t in &tokens[open..] {
+                                match &t.tok {
+                                    Tok::Other('[') => depth += 1,
+                                    Tok::Other(']') => {
+                                        depth -= 1;
+                                        if depth == 0 {
+                                            break;
+                                        }
+                                    }
+                                    Tok::Ident(word) if word == "path" => sets_path = true,
+                                    _ => {}
+                                }
+                            }
+                            if sets_path {
+                                found.push((
+                                    token.line,
+                                    "#[cfg_attr(.. path ..)] (a conditional #[path]: a source outside the scanned tree)"
+                                        .to_owned(),
+                                ));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
             }
             continue;
         };
@@ -346,7 +380,8 @@ fn rust_files(
 }
 
 /// What the manifest of a core must not say: a build script, or a target with a custom `path`. Both put sources
-/// where the scan of `src` does not look.
+/// where the scan of `src` does not look. The manifest is parsed as TOML, so quoted, dotted, inline and spaced
+/// spellings of a key are all found; a manifest that cannot be read or parsed is an error, never a pass.
 fn manifest_problems(core: &str, root: &Path) -> Vec<String> {
     let mut problems = Vec::new();
     let krate = format!("crates/{core}");
@@ -355,30 +390,42 @@ fn manifest_problems(core: &str, root: &Path) -> Vec<String> {
             "{krate} has a build script: generated code is not scanned"
         ));
     }
-    let Ok(text) = fs::read_to_string(root.join(&krate).join("Cargo.toml")) else {
-        return problems;
+    let manifest = format!("{krate}/Cargo.toml");
+    let text = match fs::read_to_string(root.join(&manifest)) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return problems,
+        Err(e) => {
+            problems.push(format!("{manifest}: cannot read: {e}"));
+            return problems;
+        }
     };
-    let mut table = String::new();
-    for (i, line) in text.lines().enumerate() {
-        let t = line.trim();
-        if t.starts_with('[') {
-            table = t.trim_matches(|c| c == '[' || c == ']').trim().to_owned();
-            continue;
+    let table: toml::Table = match text.parse() {
+        Ok(table) => table,
+        Err(e) => {
+            problems.push(format!("{manifest}: cannot parse: {e}"));
+            return problems;
         }
-        let key = t.split('=').next().unwrap_or("").trim();
-        let target_table = ["lib", "bin", "example", "test", "bench"].contains(&table.as_str());
-        if target_table && key == "path" {
+    };
+    for kind in ["lib", "bin", "example", "test", "bench"] {
+        let targets: Vec<&toml::Value> = match table.get(kind) {
+            Some(toml::Value::Array(items)) => items.iter().collect(),
+            Some(single) => vec![single],
+            None => Vec::new(),
+        };
+        if targets
+            .iter()
+            .any(|t| t.as_table().is_some_and(|t| t.contains_key("path")))
+        {
             problems.push(format!(
-                "{krate}/Cargo.toml:{}: a target with a custom path: its sources may lie outside `src`",
-                i + 1
+                "{manifest}: a target with a custom path ([{kind}] `path`): its sources may lie outside `src`"
             ));
         }
-        if table == "package" && key == "build" && !t.replace(' ', "").ends_with("=false") {
-            problems.push(format!(
-                "{krate}/Cargo.toml:{}: a build script: generated code is not scanned",
-                i + 1
-            ));
-        }
+    }
+    let build = table.get("package").and_then(|p| p.get("build"));
+    if build.is_some_and(|b| b.as_bool() != Some(false)) {
+        problems.push(format!(
+            "{manifest}: a build script: generated code is not scanned"
+        ));
     }
     problems
 }
@@ -387,7 +434,24 @@ fn lint(root: &Path) -> Result<String, String> {
     let mut errors = Vec::new();
     let mut scanned = 0usize;
     for (core, exempt) in CORES {
-        let src = format!("crates/{core}/src");
+        let krate = format!("crates/{core}");
+        let src = format!("{krate}/src");
+        // What is a link cannot be known to be inside the tree: the core's directory and its `src` are checked too.
+        let linked: Vec<&String> = [&krate, &src]
+            .into_iter()
+            .filter(|p| {
+                fs::symlink_metadata(root.join(p.as_str()))
+                    .is_ok_and(|m| m.file_type().is_symlink())
+            })
+            .collect();
+        if !linked.is_empty() {
+            for path in linked {
+                errors.push(format!(
+                    "{path} is a symbolic link: a core's sources must be in its own tree, not behind a link"
+                ));
+            }
+            continue;
+        }
         if !root.join(&src).is_dir() {
             errors.push(format!(
                 "core crate {core} has no source directory {src}: fix CORES in xtask/src/lint_seams.rs"

@@ -241,14 +241,7 @@ fn workload_suite() -> Suite<u64> {
 fn the_same_seed_gives_the_same_trace() {
     let suite = workload_suite();
     for seed in sim::seeds(suite.name(), 0..1000) {
-        let first = sim::run(seed, &suite);
-        let second = sim::run(seed, &suite);
-        first.assert_ok();
-        assert_eq!(
-            first.trace, second.trace,
-            "seed {seed}: the same seed must replay the same trace byte for byte"
-        );
-        assert_eq!(first.trace_digest(), second.trace_digest());
+        sim::check_deterministic(&suite, seed).unwrap_or_else(|report| panic!("{report}"));
     }
     let mut text = String::new();
     for seed in 0..20 {
@@ -566,11 +559,79 @@ fn an_evidence_campaign_is_recorded_for_the_gate_and_ignores_the_replay_environm
     let (ok, text) = probe(&[
         ("SP_PROBE", "evidence"),
         ("SP_SIM_EVIDENCE", &path),
+        ("SP_BUILD_DIGEST", "abc123"),
         ("SP_SIM_SEED", "3"),
         ("SP_SIM_SUITE", "some-other-suite"),
     ]);
     assert!(ok, "{text}");
     let record = std::fs::read_to_string(&file).expect("the evidence record");
     let _ = std::fs::remove_file(&file);
-    assert_eq!(record, "suite=ok-suite runs=7 seeds=0..7\n");
+    assert_eq!(record, "suite=ok-suite runs=7 seeds=0..7 digest=abc123\n");
+
+    // Without a digest the record says so: it is not evidence of any build.
+    let (ok, text) = probe(&[("SP_PROBE", "evidence"), ("SP_SIM_EVIDENCE", &path)]);
+    assert!(ok, "{text}");
+    let record = std::fs::read_to_string(&file).expect("the evidence record");
+    let _ = std::fs::remove_file(&file);
+    assert_eq!(record, "suite=ok-suite runs=7 seeds=0..7 digest=unbound\n");
+}
+
+// obligation: I-sim-8
+#[test]
+fn a_run_without_a_build_digest_is_labeled_unbound() {
+    let (ok, text) = probe(&[("SP_PROBE", "fail")]);
+    assert!(!ok, "{text}");
+    assert!(
+        text.contains("SP_SIM_SEED=0 SP_SIM_SUITE=failing-suite SP_BUILD_DIGEST=unbound"),
+        "{text}"
+    );
+    assert!(text.contains("not bound to a build"), "{text}");
+    assert!(!text.contains("SP_BUILD_DIGEST=unknown"), "{text}");
+    // With a digest there is no such note.
+    let (_, text) = probe(&[("SP_PROBE", "fail"), ("SP_BUILD_DIGEST", "abc123")]);
+    assert!(!text.contains("not bound to a build"), "{text}");
+    let failed = sim::run_reporting(0, &Suite::new("failing-suite", failing), &mut |_| {});
+    assert!(
+        failed
+            .failure_report("unbound")
+            .expect("a report")
+            .contains("not bound to a build")
+    );
+}
+
+static FLAKY_RUNS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A suite that leaks ambient state into its trace: the second run of a seed differs from the first.
+fn flaky(w: &mut World<()>) -> Result<(), String> {
+    let n = FLAKY_RUNS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    w.trace().event("flaky", format_args!("ambient {n}"));
+    Ok(())
+}
+
+// obligation: I-sim-8
+#[test]
+fn a_trace_mismatch_prints_the_full_repro_line() {
+    let suite = Suite::new("flaky-suite", flaky);
+    let report = sim::check_deterministic(&suite, 3).expect_err("the traces differ");
+    assert!(report.contains("different traces"), "{report}");
+    assert!(report.contains("first difference at byte"), "{report}");
+    assert!(
+        report.contains(&format!(
+            "SP_SIM_SEED=3 SP_SIM_SUITE=flaky-suite SP_BUILD_DIGEST={}",
+            sim::build_digest()
+        )),
+        "{report}"
+    );
+    // A deterministic suite passes, and a failing one reports its own failure and repro.
+    assert_eq!(
+        sim::check_deterministic(&Suite::new("quiet-suite", quiet), 3),
+        Ok(())
+    );
+    let report = sim::check_deterministic(&Suite::new("failing-suite", failing), 4)
+        .expect_err("the suite fails");
+    assert!(report.contains("invariant broken at seed 4"), "{report}");
+    assert!(
+        report.contains("SP_SIM_SEED=4 SP_SIM_SUITE=failing-suite"),
+        "{report}"
+    );
 }

@@ -343,11 +343,16 @@ impl Outcome {
         )
     }
 
-    /// What a failed run prints: the failure and its repro line.
+    /// What a failed run prints: the failure and its repro line, and a note when the run is not bound to a build.
     pub fn failure_report(&self, build_digest: &str) -> Option<String> {
         self.failure.as_ref().map(|failure| {
+            let note = if build_digest == UNBOUND {
+                "\nnote: SP_BUILD_DIGEST is unbound: this run is not bound to a build, so it is not reproducible evidence"
+            } else {
+                ""
+            };
             format!(
-                "simulation failed: {failure}\nrepro: {}",
+                "simulation failed: {failure}\nrepro: {}{note}",
                 self.repro_line(build_digest)
             )
         })
@@ -366,12 +371,49 @@ impl Outcome {
     }
 }
 
-/// The identity of the code under test, from `SP_BUILD_DIGEST` (set by the campaign runner), or `unknown`.
+/// What a run without `SP_BUILD_DIGEST` reports as its build digest: the run is bound to no build.
+pub const UNBOUND: &str = "unbound";
+
+/// The identity of the code under test, from `SP_BUILD_DIGEST` (the phase gate sets it), or [`UNBOUND`].
 pub fn build_digest() -> String {
     std::env::var("SP_BUILD_DIGEST")
         .ok()
         .filter(|digest| !digest.is_empty())
-        .unwrap_or_else(|| "unknown".to_owned())
+        .unwrap_or_else(|| UNBOUND.to_owned())
+}
+
+/// Runs `suite` twice with `seed` and checks that both runs succeed and leave the same trace, byte for byte. A
+/// failure, or a difference, is returned as a report that carries the full repro line (seed, suite and build digest).
+pub fn check_deterministic<R: Debug>(suite: &Suite<R>, seed: u64) -> Result<(), String> {
+    let first = run(seed, suite);
+    let second = run(seed, suite);
+    let digest = build_digest();
+    if let Some(report) = first.failure_report(&digest) {
+        return Err(report);
+    }
+    if let Some(report) = second.failure_report(&digest) {
+        return Err(report);
+    }
+    if first.trace != second.trace {
+        let at = first
+            .trace
+            .iter()
+            .zip(&second.trace)
+            .position(|(a, b)| a != b)
+            .unwrap_or_else(|| first.trace.len().min(second.trace.len()));
+        let line = first.repro_line(&digest);
+        let note = if digest == UNBOUND {
+            "\nnote: SP_BUILD_DIGEST is unbound: this run is not bound to a build, so it is not reproducible evidence"
+        } else {
+            ""
+        };
+        return Err(format!(
+            "simulation failed: the same seed produced different traces (first difference at byte {at} of {} and {})\nrepro: {line}{note}",
+            first.trace.len(),
+            second.trace.len()
+        ));
+    }
+    Ok(())
 }
 
 fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
@@ -507,7 +549,7 @@ pub fn evidence<R: Debug>(suite: &Suite<R>, seeds: Range<u64>) -> u64 {
     let (first, end) = (seeds.start, seeds.end);
     let runs =
         campaign_over(suite, seeds, &Replay::default()).unwrap_or_else(|report| panic!("{report}"));
-    crate::harness::record_evidence(suite.name, runs, first, end)
+    crate::harness::record_evidence(suite.name, runs, first, end, &build_digest())
         .unwrap_or_else(|e| panic!("cannot record the evidence of suite {}: {e}", suite.name));
     runs
 }

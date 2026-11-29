@@ -17,7 +17,7 @@ const SPEC: &str =
 const SOURCE: &str = "spec#§6; spec#L3\"ACK waits for durable commit\"";
 
 /// The suite table of the fixture: `s1` (sim) and `s2` (process-kill), both owned by crate `x`.
-const SUITE_ROWS: &str = "| s1 | sim | x |\n| s2 | process-kill | x |\n";
+const SUITE_ROWS: &str = "| s1 | sim | x | 3 |\n| s2 | process-kill | x | — |\n";
 
 struct Tree {
     dir: PathBuf,
@@ -89,7 +89,7 @@ impl Tree {
         let registry = self.registry.borrow();
         let registered = registry.as_ref().unwrap_or(&*self.cited.borrow()).clone();
         let mut text = format!(
-            "| suite | evidence kind | owning crate |\n|---|---|---|\n{}\n| suite | test |\n|---|---|\n",
+            "| suite | evidence kind | owning crate | seeds |\n|---|---|---|---|\n{}\n| suite | test |\n|---|---|\n",
             self.suite_rows.borrow()
         );
         for (suite, test) in registered {
@@ -868,7 +868,7 @@ fn sim_and_process_kill_citations_need_a_registered_suite_of_their_kind() {
     );
 
     // A model checker or drill is not a suite either.
-    tree.suites("| s1 | model | x |\n");
+    tree.suites("| s1 | model | x | 3 |\n");
     assert_fails(tree.check(), "a suite is a lowercase name");
 }
 
@@ -879,7 +879,7 @@ fn a_suite_must_name_a_package_of_the_workspace() {
     tree.ledger(&[row("I-x-1", "sim", "0.2", &format!("{T}::cited"))]);
     tree.tests(&[("I-x-1 kind=sim suite=s1", "cited")]);
     assert_passes(tree.check());
-    tree.suites("| s1 | sim | ghost |\n");
+    tree.suites("| s1 | sim | ghost | 3 |\n");
     assert_fails(
         tree.check(),
         "suite s1 names crate ghost, which is not a package of the workspace",
@@ -940,7 +940,7 @@ fn membership_is_by_registration_not_by_the_crate_that_owns_the_suite() {
         "[package]\nname = \"y\"\nversion = \"0.0.0\"\nedition = \"2024\"\n",
     );
     tree.write("crates/y/src/lib.rs", "");
-    tree.suites("| s1 | sim | x |\n| s3 | sim | y |\n");
+    tree.suites("| s1 | sim | x | 3 |\n| s3 | sim | y | 3 |\n");
     tree.ledger(&[row("I-x-1", "sim", "0.2", &format!("{T}::cited"))]);
     // A test of crate x registered in the suite that crate y owns is a member of it.
     tree.tests(&[("I-x-1 kind=sim suite=s3", "cited")]);
@@ -1136,7 +1136,7 @@ mod gate {
     // A freshly written script must not be exec'd while another test thread is forking with its write fd open.
     static SERIAL: Mutex<()> = Mutex::new(());
 
-    const FAKE_CARGO: &str = "#!/bin/sh\nif [ \"$1\" = metadata ]; then exec \"$SP_REAL_CARGO\" \"$@\"; fi\necho \"$@\" >> \"$0.log\"\nfor a in \"$@\"; do\n  if [ \"$a\" = \"--list\" ]; then\n    while read -r t || [ -n \"$t\" ]; do echo \"$t: test\"; done < \"$0.tests\"\n    exit 0\n  fi\ndone\necho \"digest=${SP_BUILD_DIGEST-unset} seed=${SP_SIM_SEED-unset} suite=${SP_SIM_SUITE-unset}\" >> \"$0.env\"\nif [ -n \"$SP_SIM_EVIDENCE\" ] && [ -f \"$0.evidence\" ]; then cat \"$0.evidence\" >> \"$SP_SIM_EVIDENCE\"; fi\nseen=0\nfor a in \"$@\"; do\n  if [ \"$seen\" = 1 ] && [ \"$a\" != \"--exact\" ]; then\n    if grep -qx \"$a\" \"$0.tests\"; then\n      case \"$a\" in\n        *failing_*) echo \"test $a ... FAILED\" ;;\n        *ignored_*) echo \"test $a ... ignored, not run\" ;;\n        *) echo \"test $a ... ok\" ;;\n      esac\n    fi\n  fi\n  if [ \"$a\" = \"--\" ]; then seen=1; fi\ndone\nif [ -f \"$0.exit\" ]; then exit \"$(cat \"$0.exit\")\"; fi\nexit 0\n";
+    const FAKE_CARGO: &str = "#!/bin/sh\nif [ \"$1\" = metadata ]; then exec \"$SP_REAL_CARGO\" \"$@\"; fi\necho \"$@\" >> \"$0.log\"\nfor a in \"$@\"; do\n  if [ \"$a\" = \"--list\" ]; then\n    while read -r t || [ -n \"$t\" ]; do echo \"$t: test\"; done < \"$0.tests\"\n    exit 0\n  fi\ndone\necho \"digest=${SP_BUILD_DIGEST-unset} seed=${SP_SIM_SEED-unset} suite=${SP_SIM_SUITE-unset}\" >> \"$0.env\"\nfor a in \"$@\"; do\n  if [ -n \"$SP_SIM_EVIDENCE\" ] && [ -f \"$0.evidence.$a\" ]; then cat \"$0.evidence.$a\" >> \"$SP_SIM_EVIDENCE\"; fi\ndone\nseen=0\nfor a in \"$@\"; do\n  if [ \"$seen\" = 1 ] && [ \"$a\" != \"--exact\" ]; then\n    if grep -qx \"$a\" \"$0.tests\"; then\n      case \"$a\" in\n        *failing_*) echo \"test $a ... FAILED\" ;;\n        *ignored_*) echo \"test $a ... ignored, not run\" ;;\n        *) echo \"test $a ... ok\" ;;\n      esac\n    fi\n  fi\n  if [ \"$a\" = \"--\" ]; then seen=1; fi\ndone\nif [ -f \"$0.exit\" ]; then exit \"$(cat \"$0.exit\")\"; fi\nexit 0\n";
 
     struct Gate {
         tree: Tree,
@@ -1166,9 +1166,9 @@ mod gate {
             self.tree.write("cargo.tests", &paths.join("\n"));
         }
 
-        /// What the fake harness reports as the campaigns that ran (lines of `SP_SIM_EVIDENCE`).
-        fn evidence(&self, records: &str) {
-            self.tree.write("cargo.evidence", records);
+        /// What the test `name` reports as the campaigns it ran (lines of `SP_SIM_EVIDENCE`, when it runs).
+        fn evidence(&self, name: &str, records: &str) {
+            self.tree.write(&format!("cargo.evidence.{name}"), records);
         }
 
         /// The environment of each test run of the fake cargo: digest and replay variables as it saw them.
@@ -1601,7 +1601,10 @@ mod gate {
             ("I-x-1", "a_plain"),
         ]);
         gate.exists(&["a_sim", "a_kill", "a_plain"]);
-        gate.evidence("suite=s1 runs=3 seeds=0..3\n");
+        gate.evidence(
+            "a_sim",
+            &format!("suite=s1 runs=3 seeds=0..3 digest={DIGEST}\n"),
+        );
         let (ok, text) = gate.run(&["--phase", "0"]);
         assert!(ok, "{text}");
         assert!(text.contains("3 cited tests passed"), "{text}");
@@ -1630,29 +1633,118 @@ mod gate {
 
     // obligation: I-sim-11
     #[test]
-    fn a_sim_test_is_credited_only_when_a_campaign_of_its_registered_suite_ran() {
+    fn a_sim_test_is_credited_only_when_it_ran_its_registered_suite_over_the_budget_under_the_digest()
+     {
         let gate = Gate::new("gate-evidence", "0.2, 0.7", 0);
         gate.tree
             .ledger(&[row("I-x-1", "sim", "0.2", &format!("{T}::a_sim"))]);
         gate.tree.tests(&[("I-x-1 kind=sim suite=s1", "a_sim")]);
         gate.exists(&["a_sim"]);
+        let record = |suite: &str, runs: u64, digest: &str| {
+            format!("suite={suite} runs={runs} seeds=0..{runs} digest={digest}\n")
+        };
 
         // The test passed but nothing recorded that its suite ran.
         let (ok, text) = gate.run(&["--phase", "0"]);
         assert!(!ok, "{text}");
         assert!(text.contains("recorded no campaign of suite s1"), "{text}");
-        // A campaign of another suite does not stand in for it, nor does an empty one.
-        gate.evidence("suite=s2 runs=3 seeds=0..3\n");
+        // A campaign of another suite does not stand in for it.
+        gate.evidence("a_sim", &record("s2", 3, DIGEST));
         let (ok, text) = gate.run(&["--phase", "0"]);
         assert!(!ok, "{text}");
         assert!(text.contains("recorded no campaign of suite s1"), "{text}");
-        gate.evidence("suite=s1 runs=0 seeds=0..0\n");
-        let (ok, text) = gate.run(&["--phase", "0"]);
-        assert!(!ok, "{text}");
-        assert!(text.contains("recorded no campaign of suite s1"), "{text}");
-        // The registered suite ran a non-empty campaign.
-        gate.evidence("suite=s1 runs=3 seeds=0..3\n");
+        // A campaign below the suite's budget (3 seeds) proves nothing, an empty one least of all.
+        for runs in [0, 2] {
+            gate.evidence("a_sim", &record("s1", runs, DIGEST));
+            let (ok, text) = gate.run(&["--phase", "0"]);
+            assert!(!ok, "{text}");
+            assert!(
+                text.contains(&format!(
+                    "ran {runs} seeds of suite s1, below the suite's budget of 3 seeds"
+                )),
+                "{text}"
+            );
+        }
+        // A campaign bound to another build, or to none, is not evidence of this one.
+        for digest in ["unbound", "feedface"] {
+            gate.evidence("a_sim", &record("s1", 3, digest));
+            let (ok, text) = gate.run(&["--phase", "0"]);
+            assert!(!ok, "{text}");
+            assert!(
+                text.contains(&format!("is bound to build digest {digest}, not {DIGEST}")),
+                "{text}"
+            );
+        }
+        // The registered suite ran its whole budget under this build; more is fine.
+        gate.evidence("a_sim", &record("s1", 5, DIGEST));
         let (ok, text) = gate.run(&["--phase", "0"]);
         assert!(ok, "{text}");
+    }
+
+    // obligation: I-sim-11
+    #[test]
+    fn a_sim_test_is_credited_for_its_own_run_never_for_a_sibling_in_the_same_target() {
+        let gate = Gate::new("gate-own-run", "0.2, 0.7", 0);
+        gate.tree.ledger(&[row(
+            "I-x-1",
+            "sim",
+            "0.2",
+            &format!("{T}::a_sim, {T}::b_sim"),
+        )]);
+        gate.tree.tests(&[
+            ("I-x-1 kind=sim suite=s1", "a_sim"),
+            ("I-x-1 kind=sim suite=s1", "b_sim"),
+        ]);
+        gate.exists(&["a_sim", "b_sim"]);
+        // Only a_sim ran the suite; b_sim passed without running anything.
+        gate.evidence(
+            "a_sim",
+            &format!("suite=s1 runs=3 seeds=0..3 digest={DIGEST}\n"),
+        );
+        let (ok, text) = gate.run(&["--phase", "0"]);
+        assert!(!ok, "{text}");
+        assert!(
+            text.contains("`b_sim` passed but recorded no campaign of suite s1"),
+            "{text}"
+        );
+        assert!(!text.contains("`a_sim` passed but"), "{text}");
+        // Each sim test has its own cargo invocation (its own evidence file).
+        let log = gate.cargo_log();
+        assert!(
+            log.lines()
+                .all(|l| !(l.contains("a_sim") && l.contains("b_sim"))),
+            "{log}"
+        );
+
+        gate.evidence(
+            "b_sim",
+            &format!("suite=s1 runs=3 seeds=0..3 digest={DIGEST}\n"),
+        );
+        let (ok, text) = gate.run(&["--phase", "0"]);
+        assert!(ok, "{text}");
+    }
+
+    // obligation: I-sim-11
+    #[test]
+    fn a_sim_suite_needs_a_positive_seed_budget_and_a_process_kill_suite_needs_none() {
+        let gate = Gate::new("gate-budget-column", "0.2, 0.7", 0);
+        gate.tree
+            .ledger(&[row("I-x-1", "sim", "0.2", &format!("{T}::a_sim"))]);
+        gate.tree.tests(&[("I-x-1 kind=sim suite=s1", "a_sim")]);
+        for bad in [
+            "| s1 | sim | x |\n",
+            "| s1 | sim | x | 0 |\n",
+            "| s1 | sim | x | many |\n",
+            "| s1 | sim | x | — |\n",
+        ] {
+            gate.tree.suites(bad);
+            assert_fails(
+                gate.tree.check(),
+                "a sim suite names a positive seed budget",
+            );
+        }
+        gate.tree
+            .suites("| s1 | sim | x | 3 |\n| s2 | process-kill | x | — |\n");
+        assert_passes(gate.tree.check());
     }
 }

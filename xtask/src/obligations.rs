@@ -226,7 +226,7 @@ struct Ledger {
     /// The controller rulings the README lists (`- R-<n>:`).
     rulings: BTreeSet<u32>,
     /// Registered simulator and crash-point suites (`suites.md`): name to evidence kind and owning crate.
-    suites: BTreeMap<String, (Kind, String)>,
+    suites: BTreeMap<String, SuiteRow>,
     /// The tests each suite lists (`suites.md`, second table): the registry that decides membership.
     registrations: Vec<Registration>,
 }
@@ -463,20 +463,28 @@ fn parse_discrepancy(
     })
 }
 
-/// `suites.md` row: `| suite | evidence kind | owning crate |`, kind `sim` or `process-kill`.
+/// A registered suite: evidence kind, owning crate and seed budget.
+type SuiteRow = (Kind, String, Option<u64>);
+
+/// `suites.md` row: `| suite | evidence kind | owning crate | seeds |`, kind `sim` or `process-kill`; `seeds` is the
+/// least number of seeds a campaign of the suite runs (required for `sim`, `—` for `process-kill`).
 fn parse_suite(
     file: &str,
     line: usize,
     cells: &[String],
     errors: &mut Vec<String>,
-) -> Option<(String, (Kind, String))> {
+) -> Option<(String, SuiteRow)> {
     let at = format!("{file}:{line}");
-    let [name, kind, package] = cells else {
-        errors.push(format!(
-            "{at}: a suite row has {} cells, expected 3 (suite, evidence kind, owning crate)",
-            cells.len()
-        ));
-        return None;
+    let (name, kind, package, budget) = match cells {
+        [name, kind, package] => (name, kind, package, ""),
+        [name, kind, package, budget] => (name, kind, package, budget.as_str()),
+        _ => {
+            errors.push(format!(
+                "{at}: a suite row has {} cells, expected 4 (suite, evidence kind, owning crate, seeds)",
+                cells.len()
+            ));
+            return None;
+        }
     };
     let name_ok = !name.is_empty()
         && name
@@ -488,8 +496,18 @@ fn parse_suite(
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
     let kind = Kind::from_cell(kind).filter(|k| matches!(k, Kind::Sim | Kind::ProcessKill));
+    let budget = match budget {
+        "" | "—" | "-" => None,
+        n => n.parse::<u64>().ok().filter(|n| *n > 0),
+    };
     match (name_ok, kind, package_ok) {
-        (true, Some(kind), true) => Some((name.clone(), (kind, package.to_owned()))),
+        (true, Some(Kind::Sim), true) if budget.is_none() => {
+            errors.push(format!(
+                "{at}: a sim suite names a positive seed budget (the `seeds` column): the least number of seeds a campaign of it runs"
+            ));
+            None
+        }
+        (true, Some(kind), true) => Some((name.clone(), (kind, package.to_owned(), budget))),
         _ => {
             errors.push(format!(
                 "{at}: a suite is a lowercase name, kind `sim` or `process-kill` and an owning crate"
@@ -1079,7 +1097,7 @@ fn validate_suite(
             c.kind.cell()
         )),
         (Kind::Sim | Kind::ProcessKill, Some(s)) => match ledger.suites.get(s) {
-            Some((k, _)) if *k == c.kind => {
+            Some((k, _, _)) if *k == c.kind => {
                 if !registered.contains(&(s.as_str(), c.key().as_str())) {
                     errors.push(format!(
                         "{at}: {} is not registered in suite {s} (suites.md)",
@@ -1087,7 +1105,7 @@ fn validate_suite(
                     ));
                 }
             }
-            Some((k, _)) => errors.push(format!(
+            Some((k, _, _)) => errors.push(format!(
                 "{at}: suite {s} is registered as {} evidence, not {}",
                 k.cell(),
                 c.kind.cell()
@@ -1137,7 +1155,7 @@ fn validate_registry(ledger: &Ledger, scan: &Scan, errors: &mut Vec<String>) {
 
 fn validate(root: &Path, ledger: &Ledger, scan: &Scan, targets: &Targets) -> Vec<String> {
     let mut errors = targets.errors.clone();
-    for (suite, (_, package)) in &ledger.suites {
+    for (suite, (_, package, _)) in &ledger.suites {
         if !targets.has_package(package) {
             errors.push(format!(
                 "{DIR}/suites.md: suite {suite} names crate {package}, which is not a package of the workspace"
@@ -1484,6 +1502,8 @@ struct Job {
     path: String,
     /// The suite the citation names (`suite=`), for `sim` and `process-kill` tests.
     suite: Option<String>,
+    /// The least number of seeds a campaign of that suite runs (`suites.md`, `seeds`).
+    budget: Option<u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -1567,47 +1587,77 @@ fn judge(full: &str, results: &[(&str, &str)], cargo_succeeded: bool, stderr: &s
     }
 }
 
-/// The suites that ran a non-empty campaign, from the records `sp_sim::sim::evidence` appended to the evidence file
-/// (`suite=<name> runs=<n> seeds=<a>..<b>` per line).
-fn campaigns_run(records: &str) -> BTreeSet<String> {
-    let mut suites = BTreeSet::new();
-    for line in records.lines() {
-        let mut suite = None;
-        let mut runs = 0u64;
-        for field in line.split_whitespace() {
-            if let Some(name) = field.strip_prefix("suite=") {
-                suite = Some(name);
-            } else if let Some(n) = field.strip_prefix("runs=") {
-                runs = n.parse().unwrap_or(0);
-            }
-        }
-        if let Some(name) = suite
-            && runs > 0
-        {
-            suites.insert(name.to_owned());
-        }
-    }
-    suites
+/// One campaign a test recorded (`sp_sim::sim::evidence` appends `suite=<name> runs=<n> seeds=<a>..<b>
+/// digest=<build digest>` per campaign to the evidence file).
+struct Campaign {
+    suite: String,
+    runs: u64,
+    digest: String,
 }
 
-/// A `sim` test that passed is credited only if a campaign of the suite its citation names ran: the registry says
-/// which suite the test belongs to, and this says that the suite really ran (a registered test that runs another
-/// suite, or none, or an empty campaign, proves nothing). The evidence is per suite of the run, not per test.
+fn campaign_records(records: &str) -> Vec<Campaign> {
+    let mut out = Vec::new();
+    for line in records.lines() {
+        let (mut suite, mut runs, mut digest) = (None, 0u64, String::new());
+        for field in line.split_whitespace() {
+            if let Some(name) = field.strip_prefix("suite=") {
+                suite = Some(name.to_owned());
+            } else if let Some(n) = field.strip_prefix("runs=") {
+                runs = n.parse().unwrap_or(0);
+            } else if let Some(d) = field.strip_prefix("digest=") {
+                d.clone_into(&mut digest);
+            }
+        }
+        if let Some(suite) = suite {
+            out.push(Campaign {
+                suite,
+                runs,
+                digest,
+            });
+        }
+    }
+    out
+}
+
+/// A `sim` test that passed is credited only if that test itself ran the suite its citation names, over at least the
+/// suite's seed budget, under the build digest the gate evaluates. Each `sim` test runs in its own Cargo invocation
+/// with its own evidence file, so a record is never a sibling's. A registered test that runs nothing, another suite,
+/// too few seeds, or ran unbound or under another build proves nothing.
 fn require_campaign(
     job: &Job,
     full: &str,
     outcome: Outcome,
-    campaigns: &BTreeSet<String>,
+    records: &[Campaign],
+    digest: &str,
 ) -> Outcome {
-    match (&job.suite, job.kind) {
-        (Some(suite), Kind::Sim) if outcome.pass && !campaigns.contains(suite) => Outcome::fail(
-            "fail",
-            format!(
-                "`{full}` passed but recorded no campaign of suite {suite}: a sim test must run its registered suite through `sp_sim::sim::evidence` over a non-empty seed budget"
-            ),
-        ),
-        _ => outcome,
+    let (Some(suite), Kind::Sim) = (&job.suite, job.kind) else {
+        return outcome;
+    };
+    if !outcome.pass {
+        return outcome;
     }
+    let budget = job.budget.unwrap_or(1);
+    let mine: Vec<&Campaign> = records.iter().filter(|c| &c.suite == suite).collect();
+    let fail = |detail: String| Outcome::fail("fail", detail);
+    if mine.is_empty() {
+        return fail(format!(
+            "`{full}` passed but recorded no campaign of suite {suite}: a sim test must run its registered suite through `sp_sim::sim::evidence` over the suite's seed budget"
+        ));
+    }
+    let bound: Vec<&&Campaign> = mine.iter().filter(|c| c.digest == digest).collect();
+    if bound.is_empty() {
+        let other = &mine[0].digest;
+        return fail(format!(
+            "`{full}` ran suite {suite}, but its campaign is bound to build digest {other}, not {digest}: evidence is bound to the build the gate evaluates"
+        ));
+    }
+    let most = bound.iter().map(|c| c.runs).max().unwrap_or(0);
+    if most < budget {
+        return fail(format!(
+            "`{full}` ran {most} seeds of suite {suite}, below the suite's budget of {budget} seeds"
+        ));
+    }
+    outcome
 }
 
 /// The tests a target compiles: `cargo test -- --list` prints `path: test` for each.
@@ -1697,75 +1747,93 @@ impl Runner for CargoRunner {
             if members.is_empty() {
                 continue;
             }
-            let paths: BTreeSet<&str> = members.iter().map(|(_, p)| p.as_str()).collect();
-            // The evidence run is not a replay: the digest of the evaluated build is exported, a developer's
-            // `SP_SIM_SEED` and `SP_SIM_SUITE` are removed, and the campaigns that run are recorded in a file.
-            let evidence_dir = std::path::absolute(root)
-                .unwrap_or_else(|_| root.to_path_buf())
-                .join("target");
-            let evidence_file = evidence_dir.join(format!(
-                "sp-sim-evidence-{}-{group_index}.txt",
-                std::process::id()
-            ));
-            let _ = fs::create_dir_all(&evidence_dir);
-            let _ = fs::remove_file(&evidence_file);
-            let mut command = Command::new(&cargo);
-            command
-                .current_dir(root)
-                .args(["test", "--locked", "--offline", "-p", package.as_str()])
-                .args(&selector)
-                .args(["--", "--exact"])
-                .args(&paths)
-                .env("SP_BUILD_DIGEST", digest)
-                .env("SP_SIM_EVIDENCE", &evidence_file)
-                .env_remove("SP_SIM_SEED")
-                .env_remove("SP_SIM_SUITE");
-            let output = match command.output() {
-                Ok(o) => o,
-                Err(e) => {
-                    for (i, _) in &members {
-                        outcomes[*i] =
-                            Some(Outcome::fail("fail", format!("cannot run cargo: {e}")));
-                    }
-                    continue;
-                }
-            };
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let mut results: Vec<(&str, &str)> = Vec::new();
-            for line in stdout.lines() {
-                if let Some(rest) = line.strip_prefix("test ")
-                    && let Some((path, status)) = rest.split_once(" ... ")
-                {
-                    let status = status.split_whitespace().next().unwrap_or("");
-                    results.push((path.trim(), status.trim_end_matches(',')));
-                }
+            // `sim` tests run one per Cargo invocation, so that a campaign record is the test's own; the others
+            // share one.
+            let (sim, other): (Vec<_>, Vec<_>) = members
+                .into_iter()
+                .partition(|(i, _)| jobs[*i].kind == Kind::Sim);
+            let mut batches = Vec::new();
+            if !other.is_empty() {
+                batches.push(other);
             }
-            let succeeded = output.status.success();
-            let campaigns = campaigns_run(&fs::read_to_string(&evidence_file).unwrap_or_default());
-            let _ = fs::remove_file(&evidence_file);
-            let judged: Vec<(usize, Outcome)> = members
-                .iter()
-                .map(|(i, full)| {
-                    let outcome = judge(full, &results, succeeded, &stderr);
-                    (*i, require_campaign(&jobs[*i], full, outcome, &campaigns))
-                })
-                .collect();
-            // A non-zero exit that no judged test explains (a failing sibling, a missing line) is itself a failure.
-            let explained = judged.iter().any(|(_, o)| !o.pass);
-            for (i, outcome) in judged {
-                outcomes[i] = Some(if outcome.pass && !succeeded && !explained {
-                    Outcome::fail(
-                        "fail",
-                        format!(
-                            "cargo test exited with {} although the test reported ok: {}",
-                            output.status,
-                            tail(&stderr)
-                        ),
-                    )
-                } else {
-                    outcome
-                });
+            for member in sim {
+                batches.push(vec![member]);
+            }
+            for (batch_index, members) in batches.into_iter().enumerate() {
+                let paths: BTreeSet<&str> = members.iter().map(|(_, p)| p.as_str()).collect();
+                // The evidence run is not a replay: the digest of the evaluated build is exported, a developer's
+                // `SP_SIM_SEED` and `SP_SIM_SUITE` are removed, and the campaigns that run are recorded in a file.
+                let evidence_dir = std::path::absolute(root)
+                    .unwrap_or_else(|_| root.to_path_buf())
+                    .join("target");
+                let evidence_file = evidence_dir.join(format!(
+                    "sp-sim-evidence-{}-{group_index}-{batch_index}.txt",
+                    std::process::id()
+                ));
+                let _ = fs::create_dir_all(&evidence_dir);
+                let _ = fs::remove_file(&evidence_file);
+                let mut command = Command::new(&cargo);
+                command
+                    .current_dir(root)
+                    .args(["test", "--locked", "--offline", "-p", package.as_str()])
+                    .args(&selector)
+                    .args(["--", "--exact"])
+                    .args(&paths)
+                    .env("SP_BUILD_DIGEST", digest)
+                    .env("SP_SIM_EVIDENCE", &evidence_file)
+                    .env_remove("SP_SIM_SEED")
+                    .env_remove("SP_SIM_SUITE");
+                let output = match command.output() {
+                    Ok(o) => o,
+                    Err(e) => {
+                        for (i, _) in &members {
+                            outcomes[*i] =
+                                Some(Outcome::fail("fail", format!("cannot run cargo: {e}")));
+                        }
+                        continue;
+                    }
+                };
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                let mut results: Vec<(&str, &str)> = Vec::new();
+                for line in stdout.lines() {
+                    if let Some(rest) = line.strip_prefix("test ")
+                        && let Some((path, status)) = rest.split_once(" ... ")
+                    {
+                        let status = status.split_whitespace().next().unwrap_or("");
+                        results.push((path.trim(), status.trim_end_matches(',')));
+                    }
+                }
+                let succeeded = output.status.success();
+                let records =
+                    campaign_records(&fs::read_to_string(&evidence_file).unwrap_or_default());
+                let _ = fs::remove_file(&evidence_file);
+                let judged: Vec<(usize, Outcome)> = members
+                    .iter()
+                    .map(|(i, full)| {
+                        let outcome = judge(full, &results, succeeded, &stderr);
+                        (
+                            *i,
+                            require_campaign(&jobs[*i], full, outcome, &records, digest),
+                        )
+                    })
+                    .collect();
+                // A non-zero exit that no judged test explains (a failing sibling, a missing line) is itself a failure.
+                let explained = judged.iter().any(|(_, o)| !o.pass);
+                for (i, outcome) in judged {
+                    outcomes[i] = Some(if outcome.pass && !succeeded && !explained {
+                        Outcome::fail(
+                            "fail",
+                            format!(
+                                "cargo test exited with {} although the test reported ok: {}",
+                                output.status,
+                                tail(&stderr)
+                            ),
+                        )
+                    } else {
+                        outcome
+                    });
+                }
             }
         }
         outcomes
@@ -1937,6 +2005,11 @@ fn run_phase(root: &Path, args: &[String]) -> Result<String, String> {
                         file: c.file.clone(),
                         path: c.path(),
                         suite: c.suite.clone(),
+                        budget: c
+                            .suite
+                            .as_ref()
+                            .and_then(|s| ledger.suites.get(s))
+                            .and_then(|(_, _, b)| *b),
                     });
                 }
             }
@@ -1985,6 +2058,11 @@ fn run_phase(root: &Path, args: &[String]) -> Result<String, String> {
                 file: c.file.clone(),
                 path: c.path(),
                 suite: c.suite.clone(),
+                budget: c
+                    .suite
+                    .as_ref()
+                    .and_then(|s| ledger.suites.get(s))
+                    .and_then(|(_, _, b)| *b),
             };
             let outcome = outcomes
                 .get(&job)
