@@ -88,6 +88,8 @@ pub enum ReadSite {
     ReceiptAfterCheck { slot: u16 },
     /// A scan's watermarks were checked against a snapshot of the published deny epochs and are not handed over yet.
     WatermarkAfterCheck { scan: u64 },
+    /// A scan judged its fence ready and has not pinned the views yet.
+    ScanFenceReady { scan: u64 },
 }
 
 /// A hook called at a [`ReadSite`] on the thread of the read.
@@ -502,6 +504,7 @@ pub(crate) fn start(
             let _ = read.cell.wait_for(view.cut.saturating_add(1), POLL);
         }
     }
+    env.hooks.fire(ReadSite::ScanFenceReady { scan: id });
 
     // the pin: every open group's view, as of now
     let started = env.clock.now_mono();
