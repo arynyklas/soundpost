@@ -53,7 +53,10 @@ fn middle(t: &Tenant) -> DeletePredicate {
 
 /// The tenant of another project of the same organization.
 fn neighbour(t: &Tenant) -> Tenant {
-    Tenant { project: id(9), ..*t }
+    Tenant {
+        project: id(9),
+        ..*t
+    }
 }
 
 fn from_start(t: &Tenant, s: sp_model::RouteSlot) -> SubscribeRequest {
@@ -78,18 +81,17 @@ fn at_tail(t: &Tenant) -> SubscribeRequest {
 }
 
 /// One commit of `n` records (series 0 to n-1 of the slot at `time_ns`), values `base + i`.
-fn commit_of(engine: &E, t: &Tenant, s: sp_model::RouteSlot, no: u64, n: usize, time_ns: i64, base: u64) {
+fn commit_of(
+    engine: &E,
+    t: &Tenant,
+    s: sp_model::RouteSlot,
+    no: u64,
+    n: usize,
+    time_ns: i64,
+    base: u64,
+) {
     let records = (0..n)
-        .map(|i| {
-            metric(
-                t,
-                s,
-                i,
-                time_ns,
-                Value::Count(base + i as u64),
-                RETAIN,
-            )
-        })
+        .map(|i| metric(t, s, i, time_ns, Value::Count(base + i as u64), RETAIN))
         .collect();
     applied(engine.append(&ctx(), &t.scope(), &batch(t, s, no, base, records)));
 }
@@ -159,7 +161,9 @@ fn the_watermark_accessor_is_judged_at_every_call() {
         Code::Forbidden
     );
     assert_eq!(
-        scan.next_page(&ctx()).expect_err("a retired project").code(),
+        scan.next_page(&ctx())
+            .expect_err("a retired project")
+            .code(),
         Code::Forbidden
     );
     assert_eq!(
@@ -234,9 +238,16 @@ fn the_age_of_unrelated_traffic_is_no_lag_age() {
     let (t, s) = (Tenant::new(), slot(30));
     let q = neighbour(&t);
     let rig = Rig::new(105);
-    let engine = open_reads(&rig, &[30], reads(|r| r.lag_age = Duration::from_secs(10)), 1);
+    let engine = open_reads(
+        &rig,
+        &[30],
+        reads(|r| r.lag_age = Duration::from_secs(10)),
+        1,
+    );
     put(&engine, &t, s, 1, 0, 10, 1);
-    let mut feed = engine.subscribe(&ctx(), &t.scope(), at_tail(&t)).expect("feed");
+    let mut feed = engine
+        .subscribe(&ctx(), &t.scope(), at_tail(&t))
+        .expect("feed");
     put(&engine, &q, s, 2, 0, 20, 2);
     later(&rig, Duration::from_secs(19));
     put(&engine, &t, s, 3, 0, 30, 7);
@@ -428,7 +439,8 @@ fn the_open_file_handles_of_the_wal_are_counted_not_the_entries_of_a_cache() {
             let request = request_of(vec![t.project], Signal::Log, time, time + 1);
             thread::spawn(move || {
                 let mut scan = engine.scan(&ctx(), &scope, request)?;
-                scan.next_page(&ctx()).map(|page| page.map_or(0, |p| p.len()))
+                scan.next_page(&ctx())
+                    .map(|page| page.map_or(0, |p| p.len()))
             })
         })
         .collect();

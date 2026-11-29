@@ -4,20 +4,20 @@
 //! A [`View`] is the window and the sealed segments as of one applied cut. The owner publishes a new one into the
 //! [`ViewCell`] after every apply cohort (`ViewPublished`) and after every cut; a reader takes an `Arc` of the current
 //! one and keeps it as long as it likes, so a publish never waits for a reader and a reader never sees half of a
-//! cohort. A [`ViewHandle`] is a view with the scope of its reader: it returns only what the scope may read, and it
-//! fetches records through a [`RecordSource`] (the owner's worker pool, never the owner loop).
+//! cohort. Records are fetched through a [`RecordSource`] (the owner's worker pool, never the owner loop).
+//!
+//! The only way to read a view in a production build is a scan or a live feed ([`crate::scan`], [`crate::live`]): both
+//! hand data and progress over through [`crate::handoff::deliver`] and take their cursors from the scope's own receipts
+//! and fences. The per-series [`ViewHandle`] of the early engine tests (feature `testing`) delivers through the same
+//! path; it is not part of the production API, and neither is the wait for a raw group cursor that hands it out.
 
 use core::time::Duration;
-use std::collections::BTreeMap;
 use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
 
-use sp_auth::{Permission, Scope};
-use sp_model::{Cause, Cursor, Fault, Id, NormalizedBatch, Record, Signal};
-use sp_sim::Clock;
+use sp_model::{Fault, Id};
 
-use crate::entry::decode_batch;
 use crate::live::FeedWake;
-use crate::segment::{SegmentSet, decode_row, index_key};
+use crate::segment::SegmentSet;
 use crate::wal::Locator;
 use crate::window::Window;
 
@@ -106,175 +106,195 @@ pub trait RecordSource: Send + Sync {
     fn segment_bytes(&self, path: &str, offset: u64, len: u32) -> Result<Vec<u8>, Fault>;
 }
 
-/// A record as a read returns it, with the cursor of the entry it was applied at.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct StoredRecord {
-    pub cursor: Cursor,
-    pub batch: Id,
-    pub record: Record,
-}
+#[cfg(feature = "testing")]
+pub use legacy::{StoredRecord, ViewHandle};
 
-/// A view with the scope of its reader.
-pub struct ViewHandle {
-    view: Arc<View>,
-    scope: Scope,
-    source: Arc<dyn RecordSource>,
-    clock: Arc<dyn Clock + Send + Sync>,
-    /// The published deny epoch of the group the view is of.
-    deny: Arc<crate::deny::DenyEpoch>,
-}
+/// The per-series read of the early engine tests (feature `testing`): a view with the scope of its reader.
+#[cfg(feature = "testing")]
+mod legacy {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
 
-impl ViewHandle {
-    pub fn new(
+    use sp_auth::{Permission, Scope};
+    use sp_model::{Cause, Cursor, Fault, Id, NormalizedBatch, Record, Signal};
+    use sp_sim::Clock;
+
+    use super::{RecordSource, View};
+    use crate::deny::DenyEpoch;
+    use crate::entry::decode_batch;
+    use crate::segment::{decode_row, index_key};
+    use crate::wal::Locator;
+
+    /// A record as a read returns it, with the cursor of the entry it was applied at.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct StoredRecord {
+        pub cursor: Cursor,
+        pub batch: Id,
+        pub record: Record,
+    }
+
+    /// A view with the scope of its reader.
+    pub struct ViewHandle {
         view: Arc<View>,
         scope: Scope,
         source: Arc<dyn RecordSource>,
         clock: Arc<dyn Clock + Send + Sync>,
-        deny: Arc<crate::deny::DenyEpoch>,
-    ) -> ViewHandle {
-        ViewHandle {
-            view,
-            scope,
-            source,
-            clock,
-            deny,
-        }
+        /// The published deny epoch of **every** open group: the scope and the epoch are judged against all of them, as
+        /// a scan does, not only against the group the view is of.
+        epochs: Arc<Vec<Arc<DenyEpoch>>>,
     }
 
-    /// The immutable view this handle holds: its window and its sealed segments, as of its cut (the raw view is not a
-    /// read path: it exists for the tests).
-    #[cfg(feature = "testing")]
-    pub fn view(&self) -> &View {
-        &self.view
-    }
-
-    /// The cursor the view covers (for the tests: a cursor of a whole group is not something a scope is shown).
-    #[cfg(feature = "testing")]
-    pub fn cut(&self) -> Cursor {
-        Cursor {
-            group: self.view.group,
-            index: self.view.cut,
-        }
-    }
-
-    /// The records of one series of `project` (of the scope's org) of `kind`, oldest entry first, delivered through the
-    /// one delivery path ([`crate::handoff::deliver`]): the scope's policy epoch and the published deny epoch of the
-    /// group are checked against one snapshot, the rows a denied range hides and the records past their retention
-    /// deadline (row `D12-11`) are dropped, and the snapshot is verified still current before anything is returned. A
-    /// project the scope may not read as telemetry is not there: the answer is empty, as for a project that holds
-    /// nothing; a project retired by a deny is a typed `forbidden`.
-    pub fn records(
-        &self,
-        project: Id,
-        kind: Signal,
-        owner_key: &[u8],
-    ) -> Result<Vec<StoredRecord>, Fault> {
-        if !self.scope.allows(project, Permission::TelemetryRead) {
-            self.source.gate()?;
-            return Ok(Vec::new());
-        }
-        let built = self.read(project, kind, owner_key)?;
-        let org = self.scope.org();
-        let binding = crate::scan::Binding::of(&self.scope);
-        crate::handoff::deliver(
-            std::slice::from_ref(&self.deny),
-            &binding,
-            &[project],
-            &|| self.source.gate(),
-            &|| {},
-            &mut |sets| {
-                let now = self.clock.now_wall().as_nanos();
-                Ok(built
-                    .iter()
-                    .filter(|r| {
-                        r.record.retain_until_ns > now
-                            && !sets
-                                .iter()
-                                .any(|s| s.hides(org, project, kind, r.record.time_ns))
-                    })
-                    .cloned()
-                    .collect())
-            },
-        )
-    }
-
-    /// The records of one series as the view holds them, before the delivery path has judged them.
-    fn read(
-        &self,
-        project: Id,
-        kind: Signal,
-        owner_key: &[u8],
-    ) -> Result<Vec<StoredRecord>, Fault> {
-        // ruling R-21: the latch and the epoch are checked before the positional reads, which run outside the domain's
-        // mutex, and again before anything is returned: a read whose domain latched meanwhile returns nothing
-        self.source.gate()?;
-        let org = self.scope.org();
-        if !self.scope.allows(project, Permission::TelemetryRead) {
-            return Ok(Vec::new());
-        }
-        let group = self.view.group;
-        let mut out: Vec<StoredRecord> = Vec::new();
-
-        // The sealed segments: every key of their index begins with the org and the project.
-        let wanted = index_key(&org, &project, kind, owner_key, 0);
-        let prefix = &wanted[..wanted.len() - 8];
-        for segment in &self.view.segments.segments {
-            if segment.header.org != org
-                || segment.header.project != project
-                || segment.header.kind != kind
-            {
-                continue;
+    impl ViewHandle {
+        pub(crate) fn new(
+            view: Arc<View>,
+            scope: Scope,
+            source: Arc<dyn RecordSource>,
+            clock: Arc<dyn Clock + Send + Sync>,
+            epochs: Arc<Vec<Arc<DenyEpoch>>>,
+        ) -> ViewHandle {
+            ViewHandle {
+                view,
+                scope,
+                source,
+                clock,
+                epochs,
             }
-            for entry in &segment.index {
-                if entry.key.len() != prefix.len() + 8 || !entry.key.starts_with(prefix) {
+        }
+
+        /// The immutable view this handle holds: its window and its sealed segments, as of its cut (the raw view is not a
+        /// read path: it exists for the tests).
+        pub fn view(&self) -> &View {
+            &self.view
+        }
+
+        /// The cursor the view covers (for the tests: a cursor of a whole group is not something a scope is shown).
+        pub fn cut(&self) -> Cursor {
+            Cursor {
+                group: self.view.group,
+                index: self.view.cut,
+            }
+        }
+
+        /// The records of one series of `project` (of the scope's org) of `kind`, oldest entry first, delivered through
+        /// the one delivery path ([`crate::handoff::deliver`]): the scope's policy epoch and the published deny epoch of
+        /// every group are checked against one snapshot, the rows a denied range hides and the records past their
+        /// retention deadline (row `D12-11`) are dropped, and the snapshot is verified still current before anything is
+        /// returned. A project the scope may not read as telemetry is not there: the answer is empty, as for a project
+        /// that holds nothing; a project retired by a deny is a typed `forbidden`.
+        pub fn records(
+            &self,
+            project: Id,
+            kind: Signal,
+            owner_key: &[u8],
+        ) -> Result<Vec<StoredRecord>, Fault> {
+            if !self.scope.allows(project, Permission::TelemetryRead) {
+                self.source.gate()?;
+                return Ok(Vec::new());
+            }
+            let built = self.read(project, kind, owner_key)?;
+            let org = self.scope.org();
+            let binding = crate::scan::Binding::of(&self.scope);
+            crate::handoff::deliver(
+                &self.epochs,
+                &binding,
+                &[project],
+                &|| self.source.gate(),
+                &|| {},
+                &mut |sets| {
+                    let now = self.clock.now_wall().as_nanos();
+                    Ok(built
+                        .iter()
+                        .filter(|r| {
+                            r.record.retain_until_ns > now
+                                && !sets
+                                    .iter()
+                                    .any(|s| s.hides(org, project, kind, r.record.time_ns))
+                        })
+                        .cloned()
+                        .collect())
+                },
+            )
+        }
+
+        /// The records of one series as the view holds them, before the delivery path has judged them.
+        fn read(
+            &self,
+            project: Id,
+            kind: Signal,
+            owner_key: &[u8],
+        ) -> Result<Vec<StoredRecord>, Fault> {
+            // ruling R-21: the latch and the epoch are checked before the positional reads, which run outside the
+            // domain's mutex, and again before anything is returned: a read whose domain latched meanwhile returns nothing
+            self.source.gate()?;
+            let org = self.scope.org();
+            if !self.scope.allows(project, Permission::TelemetryRead) {
+                return Ok(Vec::new());
+            }
+            let group = self.view.group;
+            let mut out: Vec<StoredRecord> = Vec::new();
+
+            // The sealed segments: every key of their index begins with the org and the project.
+            let wanted = index_key(&org, &project, kind, owner_key, 0);
+            let prefix = &wanted[..wanted.len() - 8];
+            for segment in &self.view.segments.segments {
+                if segment.header.org != org
+                    || segment.header.project != project
+                    || segment.header.kind != kind
+                {
                     continue;
                 }
-                let bytes = self
-                    .source
-                    .segment_bytes(&segment.path, entry.offset, entry.len)?;
-                let row = decode_row(&bytes)?;
+                for entry in &segment.index {
+                    if entry.key.len() != prefix.len() + 8 || !entry.key.starts_with(prefix) {
+                        continue;
+                    }
+                    let bytes =
+                        self.source
+                            .segment_bytes(&segment.path, entry.offset, entry.len)?;
+                    let row = decode_row(&bytes)?;
+                    out.push(StoredRecord {
+                        cursor: Cursor {
+                            group,
+                            index: row.index,
+                        },
+                        batch: row.batch,
+                        record: row.record,
+                    });
+                }
+            }
+
+            // The window: rows reference WAL frames by locator, read here and not on the owner loop.
+            let mut frames: BTreeMap<Locator, NormalizedBatch> = BTreeMap::new();
+            for row in self.view.window.rows() {
+                if row.org != org
+                    || row.project != project
+                    || row.kind != kind
+                    || *row.owner_key != *owner_key
+                {
+                    continue;
+                }
+                if let std::collections::btree_map::Entry::Vacant(slot) = frames.entry(row.locator)
+                {
+                    let payload = self.source.frame(&row.locator)?;
+                    slot.insert(decode_batch(&payload)?);
+                }
+                let batch = &frames[&row.locator];
+                let record = batch
+                    .records
+                    .get(usize::from(row.record))
+                    .ok_or_else(|| Fault::from(Cause::Corrupt))?;
                 out.push(StoredRecord {
                     cursor: Cursor {
                         group,
                         index: row.index,
                     },
                     batch: row.batch,
-                    record: row.record,
+                    record: record.clone(),
                 });
             }
-        }
 
-        // The window: rows reference WAL frames by locator, read here and not on the owner loop.
-        let mut frames: BTreeMap<Locator, NormalizedBatch> = BTreeMap::new();
-        for row in self.view.window.rows() {
-            if row.org != org
-                || row.project != project
-                || row.kind != kind
-                || *row.owner_key != *owner_key
-            {
-                continue;
-            }
-            if let std::collections::btree_map::Entry::Vacant(slot) = frames.entry(row.locator) {
-                let payload = self.source.frame(&row.locator)?;
-                slot.insert(decode_batch(&payload)?);
-            }
-            let batch = &frames[&row.locator];
-            let record = batch
-                .records
-                .get(usize::from(row.record))
-                .ok_or_else(|| Fault::from(Cause::Corrupt))?;
-            out.push(StoredRecord {
-                cursor: Cursor {
-                    group,
-                    index: row.index,
-                },
-                batch: row.batch,
-                record: record.clone(),
-            });
+            // oldest entry first (a stable sort keeps the order of the records of one entry)
+            out.sort_by_key(|r| r.cursor.index);
+            Ok(out)
         }
-
-        // oldest entry first (a stable sort keeps the order of the records of one entry)
-        out.sort_by_key(|r| r.cursor.index);
-        Ok(out)
     }
 }

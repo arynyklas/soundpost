@@ -601,8 +601,9 @@ fn progress_across_a_split_commit_and_filtered_trailing_commits_is_exact_and_res
         other => panic!("{other:?}"),
     };
     assert_eq!(values_of(&second.rows), [13, 14]);
-    // the commits the scope may not read are passed: the page is through the last commit of the group
-    assert_eq!(second.through, Cursor { group, index: 3 });
+    // the commits the scope may not read are passed silently: the progress it is shown is its last commit (1), never the
+    // tail of the group (3) that the other project's traffic moved (re-review of 1edce15, Important 1)
+    assert_eq!(second.through, Cursor { group, index: 1 });
     assert!(matches!(poll(&mut feed, &rig), Polled::Idle));
     // a feed resumed from that cursor delivers the next commit once, and nothing before it
     let mut resumed = engine

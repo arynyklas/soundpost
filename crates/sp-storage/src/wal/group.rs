@@ -66,6 +66,8 @@ pub enum GroupError {
     DomainLatched,
     /// The domain was acknowledged after this object was opened: open it again.
     Revoked,
+    /// Every segment read handle is leased by a read in flight: come back (retryable).
+    HandlesBusy,
     /// The group is latched: a persistence outcome is unknown. Recovery after an acknowledgement is the only way on.
     Latched(Latch),
     Disk(DiskError),
@@ -86,6 +88,7 @@ impl core::fmt::Display for GroupError {
             }
             GroupError::DomainLatched => write!(f, "another owner latched the domain"),
             GroupError::Revoked => write!(f, "the domain was acknowledged: open the WAL again"),
+            GroupError::HandlesBusy => write!(f, "every segment read handle is in use"),
             GroupError::Latched(l) => write!(f, "the group is latched: {l}"),
             GroupError::Disk(e) => write!(f, "{e}"),
             GroupError::Create(e) => write!(f, "{e}"),

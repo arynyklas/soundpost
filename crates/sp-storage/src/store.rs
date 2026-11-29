@@ -139,6 +139,7 @@ fn wal_fault(e: GroupError) -> Fault {
         | GroupError::DomainLatched
         | GroupError::NeedsAcknowledgement
         | GroupError::Revoked => Cause::Latched,
+        GroupError::HandlesBusy => Cause::RetryableRefusal(Refusal::Overloaded),
         GroupError::Read(ReadError::Io(DiskError::Latched)) => Cause::Latched,
         GroupError::Open(_) | GroupError::Read(_) => Cause::Corrupt,
         _ => Cause::Untyped,
@@ -293,16 +294,15 @@ where
         self.inner.wal.open_handles()
     }
 
-    /// Closes the idle handles of sealed segment files (fencing new opens meanwhile) and waits, as long as `ctx` allows,
-    /// for the leases still out; the WAL reader's handles are let go too.
+    /// Closes the idle handles of sealed segment files and of the WAL (fencing new opens meanwhile) and waits, as long as
+    /// `ctx` allows, for the leases still out.
     pub fn drain_handles(
         &self,
         ctx: &sp_model::Ctx,
         clock: &dyn sp_sim::Clock,
     ) -> Result<(), Fault> {
         self.inner.files.drain(ctx, clock)?;
-        self.inner.wal.close_handles();
-        Ok(())
+        self.inner.wal.drain_handles(ctx, clock)
     }
 }
 
@@ -551,10 +551,11 @@ impl GroupStore {
         let mut apply = ApplyState::new(config.group, WAL_GENERATION);
         apply.set_sealed_cut(sealed_cut);
         // the fences the metadata store holds; the entries above its applied cut that the open replays add theirs
-        let (mut denies, mut tombstones) = (Vec::new(), Vec::new());
+        let (mut denies, mut tombstones, mut epochs) = (Vec::new(), Vec::new(), Vec::new());
         snapshot.each_deny(|key, deny| denies.push((key, deny)))?;
         snapshot.each_tombstone(|key, tombstone| tombstones.push((key, tombstone)))?;
-        apply.load_deny(DenySet::from_stored(&denies, &tombstones));
+        snapshot.each_org_epoch(|org, epoch| epochs.push((org, epoch)))?;
+        apply.load_deny(DenySet::from_stored(&denies, &tombstones, &epochs));
         let mut segments = Vec::new();
         let mut loader = disk.clone();
         let base = loader.root();

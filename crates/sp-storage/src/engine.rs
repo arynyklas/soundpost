@@ -45,7 +45,9 @@ use crate::receipt::{self, ReceiptRequest};
 use crate::scan::{GroupRead, Hooks, ReadEnv, ReadLimits, ReadSite, Scan, ScanRequest};
 use crate::slots::SlotPool;
 use crate::store::{GroupStore, MetaSide, Opened, SharedCrash, StoreConfig, StoreSource};
-use crate::view::{RecordSource, ViewCell, ViewHandle};
+#[cfg(feature = "testing")]
+use crate::view::ViewHandle;
+use crate::view::{RecordSource, ViewCell};
 use crate::wal::WalIo;
 use crate::wal::core::{Action as WalAction, IoResult};
 
@@ -708,6 +710,20 @@ where
                     .map_err(|_| Fault::from(Cause::Untyped))?,
             );
         }
+        // the reaper: a pin (a scan's, a feed's staging) older than the budget is retired on the engine's own clock, so
+        // an idle holder cannot keep a view, rows and slots by never calling again
+        let read = shared.read.clone();
+        threads.push(
+            std::thread::Builder::new()
+                .name("sp-reaper".to_owned())
+                .spawn(move || {
+                    while !read.closing.load(Ordering::SeqCst) {
+                        read.reap();
+                        std::thread::sleep(POLL);
+                    }
+                })
+                .map_err(|_| Fault::from(Cause::Untyped))?,
+        );
         Ok(Arc::new(Engine {
             shared,
             threads: Mutex::new(threads),
@@ -1039,7 +1055,7 @@ where
         };
         let index = found.as_ref().map_or(0, |stored| stored.cursor.index);
         crate::handoff::deliver(
-            std::slice::from_ref(&slot.deny),
+            &shared.read.epochs,
             &binding,
             &[request.project],
             &|| RecordSource::gate(&*slot.source),
@@ -1063,7 +1079,11 @@ where
         Ok(receipt::from_stored(request.batch, &stored))
     }
 
-    /// The applied view once it covers `min` (read-your-ACK), or the `stale` fault when it does not in time.
+    /// The applied view once it covers `min` (read-your-ACK), or the `stale` fault when it does not in time. A wait for a
+    /// raw cursor of a group says how far the group has got whatever the scope is, so it is not part of the production
+    /// API (feature `testing`): a scan asks for its freshness with a [`crate::scan::ReadFence`], which a scope with no
+    /// grant never reaches.
+    #[cfg(feature = "testing")]
     pub fn read_at_least(
         &self,
         ctx: &Ctx,
@@ -1089,7 +1109,7 @@ where
                     scope.clone(),
                     slot.source.clone(),
                     shared.clock.clone(),
-                    slot.deny.clone(),
+                    shared.read.epochs.clone(),
                 ));
             }
             // not applied yet: wait until the context ends, then say so (never an empty answer)

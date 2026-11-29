@@ -6,7 +6,7 @@ tool, no mixed cluster). The Go build's document of its own format stays on the 
 
 This document grows with the storage tasks of Phase 1. It specifies, today, the per-group write-ahead log (its frames,
 its frontier file, the rule by which a log is proven on open, and the assumption about the device on which that rule
-rests), the write-domain directory, and the metadata store (five fixed-width tables on `redb`, with the protocol that
+rests), the write-domain directory, and the metadata store (six fixed-width tables on `redb`, with the protocol that
 makes a commit durable and a creation atomic). The sealed segments and pages, the generation root files and the applied
 cut are specified by the tasks that land them.
 
@@ -289,7 +289,7 @@ The child directory has no `LOCK` file either: the owner takes the in-process lo
 does (controller ruling R-16), so a store and a WAL cannot share a child name. The file lock is the domain's.
 
 **Creation is atomic.** A missing database is built in `meta.redb.new` (`redb` initialises it and a first commit creates
-the five tables, so a reader never meets a missing table), the file is synced as a whole, renamed over `meta.redb`, and
+the six tables, so a reader never meets a missing table), the file is synced as a whole, renamed over `meta.redb`, and
 the directory, its parent and every ancestor up to the root of the disk are synced (crash point `meta_created`), all
 before the store is used. A crash anywhere leaves no `meta.redb` (the next open creates it again) or a complete one. An
 existing but empty `meta.redb` is refused as corrupt, not initialised in place.
@@ -363,7 +363,7 @@ exists. Only the inline form is implemented in this task: the worker, the pool a
 with the Task 1.6 driver (controller ruling; row `I-meta-12`). Until then `&mut self` serialises the calls of one store
 and nothing stops two children of a domain from each creating a database.
 
-### The five tables
+### The six tables
 
 Keys and values are `[u8; N]` arrays (`redb` keeps no length arrays for fixed-width types, so `stored_bytes` of a table
 is exactly entries x (key + value)). An ID is 16 bytes and never all zero; a stored entry that does not decode (a zero
@@ -391,6 +391,9 @@ tombstones   key 57:  0 16 org | 16 16 project | 32 1 signal | 33 8 start_ns (BI
 
 deny         key 32:  0 16 org | 16 16 project
              value 16: 0 8 deny generation | 8 8 fence index
+
+org_epochs   key 16:  0 16 org
+             value 16: 0 8 the newest policy epoch a fence of the organization carried | 8 8 fence index
 ```
 
 The signals, in the order of their one-byte code and of the receipt's deadline array: `metric`, `log`, `span`, `error`,
@@ -515,12 +518,13 @@ The owner publishes the resulting immutable deny set into the group's published 
 the metadata commit, before it releases anything of that cohort (row `I-meta-17`). An open rebuilds the set from the two
 tables and the entries it replays, and publishes it before the group serves (row `D12-13`).
 
-The policy epoch of an organization only goes up. Every fence also writes the **high-water mark** of its organization as
-a `deny` row whose project is the organization's own ID (generation: the highest epoch any fence of the organization
-carried; it is never read as a project), a project row or tombstone keeps the highest epoch it was written with, and an
-open sets the organization's epoch to the highest of the stored rows and the replayed fences, so a reopen never serves
-a scope of an older epoch than before it. A batch ordered after a fence whose policy epoch is older than the
-organization's is an ordered rejection (`Denied`), whatever its project.
+The policy epoch of an organization only goes up. Every fence also writes the **high-water mark** of its organization
+into the `org_epochs` table, a key space of its own that no project or retirement key can equal (the first design kept it
+as a `deny` row whose project was the organization's own ID, which a project with the organization's identifier aliased:
+its retirement was lost across a reopen). A project row or tombstone keeps the highest epoch it was written with, and an
+open sets the organization's epoch to the highest of the stored `org_epochs` rows, the project rows, the tombstones and
+the replayed fences, so a reopen never serves a scope of an older epoch than before it. A batch ordered after a fence
+whose policy epoch is older than the organization's is an ordered rejection (`Denied`), whatever its project.
 
 Everything that hands data or progress over (a scan page, a live page or gap, a receipt lookup, a `ViewHandle` read) goes
 through one delivery step: the scope, the policy epoch, the published deny epoch of every group involved and the domain
@@ -535,12 +539,23 @@ A scan pins the applied view of every open group (`Arc` of an immutable view, no
 and from the indexes of the sealed segments; it reads records by locator or segment row off the owner loop. The deny
 epoch, the scope's policy epoch and the domain are checked at the handoff of every page, after it is built. A pin has an
 age budget (60 s) and a byte budget (256 MiB read through it); past either the next page is a `stale` fault and the pin
-is dropped. A request selects at most 128 projects and takes one scan slot for each; the pool is `MaxConcurrent x
-MaxProjects` = 16 x 128 = 2,048 slots (`docs/queries/admission.md`, ruling R-9), a request waits for its turn first come
-first served within its context, and live subscriptions have a pool of their own (32). A live feed is woken by the
-owner's publication of a view and re-reads the committed rows it has not delivered from the published view; past the lag
-limit (4,096 commits or 30 s) it announces the exact range it skips and resumes at the tail. The handles of sealed
-segment files are held by leases of one read each; at most 16 are open per group, and reclamation drains them.
+is dropped. Pins (a scan's, and the rows a live feed staged) are registered with the engine's reaper, a thread that
+retires every pin older than the budget on the engine's clock whether or not anyone calls again. A request selects at most
+128 projects and takes one scan slot for each; the pool is `MaxConcurrent x MaxProjects` = 16 x 128 = 2,048 slots
+(`docs/queries/admission.md`, ruling R-9), a request waits for its turn first come first served within its context, and
+live subscriptions have a pool of their own (32). A live feed is woken by the owner's publication of a view and re-reads
+the committed rows it has not delivered from the published view. It keeps two cursors: an internal one that passes the
+commits that hold nothing its scope may read silently, and the exported progress (`through`, the progress records, a
+gap's range, the lag and its age counted from the publication of the oldest commit the scope may read) which is made of
+the commits the scope may read that no deny hides, inside the delivery step, so unrelated traffic moves none of it and
+cannot make a row skipped. Past the lag limit (4,096 commits or 30 s) it announces the exact range it skips and resumes
+at the tail; the internal cursor moves only after the announcement was delivered. The rows of a commit already given are
+not given again when the staging expired (the feed remembers the last row it passed). A scan's watermarks are handed
+over through the delivery step at every call. The handles of segment files, of the sealed segments and of the WAL, are
+held by leases of one read each; at most 16 of each are open per group, counted as open handles (not as entries of a
+cache), a read that finds all of them leased is refused (retryable), and reclamation drains them. The wait for a raw
+group cursor (`read_at_least`) and the per-series `ViewHandle` exist only in test builds (feature `testing`): a
+production read is a scan or a feed.
 
 ## Not yet specified
 

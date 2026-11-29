@@ -30,7 +30,7 @@ use sp_sim::{Clock, Mono};
 
 use crate::deny::{DenyEpoch, DenySet};
 use crate::scan_build::{
-    Candidate, MAX_SELECTORS, PageBuf, PinnedGroup, Query, fill, order, select, visible_span,
+    Candidate, MAX_SELECTORS, PageBuf, PinnedGroup, Query, fill, order, select, visible_last,
 };
 use crate::slots::{MAX_PROJECTS, POLL, SlotPool, Slots};
 use crate::view::{RecordSource, ViewCell};
@@ -86,6 +86,8 @@ pub enum ReadSite {
     FeedAfterCheck { feed: u64 },
     /// The same for a receipt lookup.
     ReceiptAfterCheck { slot: u16 },
+    /// A scan's watermarks were checked against a snapshot of the published deny epochs and are not handed over yet.
+    WatermarkAfterCheck { scan: u64 },
 }
 
 /// A hook called at a [`ReadSite`] on the thread of the read.
@@ -141,8 +143,8 @@ pub(crate) struct ReadEnv {
     pub hooks: Arc<Hooks>,
     pub pins: Arc<AtomicUsize>,
     pub ids: Arc<AtomicU64>,
-    /// The pins of the scans in flight, so that an expired one can be retired while its holder is idle.
-    pub registry: Arc<Mutex<Vec<Weak<PinCell>>>>,
+    /// The holders of pinned views (scans, feeds) that an idle, expired one can be taken from by the reaper.
+    pub registry: Arc<Mutex<Vec<Weak<dyn Expire>>>>,
 }
 
 impl ReadEnv {
@@ -175,26 +177,26 @@ impl ReadEnv {
         )
     }
 
-    /// Retires the pins whose age is past the budget (the holder is idle or slow: its views, its rows and its slots go
-    /// back at once; its next call is the `stale` fault). A pin that is being used is left to its own check.
+    /// Retires what is pinned past the budget (the holder is idle or slow: its views, its rows and its slots go back at
+    /// once; its next call is the `stale` fault). Something that is being used is left to its own check. The engine's
+    /// reaper calls this on its own clock, so an idle pin is retired without anyone asking for a slot.
     pub(crate) fn reap(&self) {
         let (now, max) = (self.clock.now_mono(), self.limits.pin_max_age);
         let mut registry = self.registry.lock().unwrap_or_else(PoisonError::into_inner);
         registry.retain(|weak| {
-            let Some(cell) = weak.upgrade() else {
+            let Some(held) = weak.upgrade() else {
                 return false;
             };
-            if let Ok(mut held) = cell.slot.try_lock()
-                && held
-                    .as_ref()
-                    .is_some_and(|pin| now.since(pin.started) >= max)
-            {
-                *held = None;
-                cell.expired.store(true, Ordering::SeqCst);
-            }
+            held.expire(now, max);
             true
         });
     }
+}
+
+/// Pinned views that the engine's reaper can let go of once they are older than the pin budget.
+pub(crate) trait Expire: Send + Sync {
+    /// Lets go of what is held if it was pinned `max` ago or earlier, as of `now` (never waits for a holder in use).
+    fn expire(&self, now: Mono, max: Duration);
 }
 
 /// Which rows of the projects a request selects: by the owner key of the record. A row is selected when any selector
@@ -342,10 +344,10 @@ impl<'a> Page<'a> {
 }
 
 /// Counts a pin while it lives (what [`crate::engine::Engine::open_pins`] reports).
-struct PinCount(Arc<AtomicUsize>);
+pub(crate) struct PinCount(Arc<AtomicUsize>);
 
 impl PinCount {
-    fn new(counter: &Arc<AtomicUsize>) -> PinCount {
+    pub(crate) fn new(counter: &Arc<AtomicUsize>) -> PinCount {
         counter.fetch_add(1, Ordering::SeqCst);
         PinCount(counter.clone())
     }
@@ -374,6 +376,19 @@ struct Pin {
 pub(crate) struct PinCell {
     slot: Mutex<Option<Pin>>,
     expired: AtomicBool,
+}
+
+impl Expire for PinCell {
+    fn expire(&self, now: Mono, max: Duration) {
+        if let Ok(mut held) = self.slot.try_lock()
+            && held
+                .as_ref()
+                .is_some_and(|pin| now.since(pin.started) >= max)
+        {
+            *held = None;
+            self.expired.store(true, Ordering::SeqCst);
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -499,18 +514,18 @@ pub(crate) fn start(
     select(&groups, 0..groups.len(), &query, None, &mut candidates)?;
     order(&mut candidates);
     // the watermarks are the progress of what the scope may read: the last entry of each group that holds a row of a
-    // project the scope may read, never the cursor of a group's other traffic; they are exported through the delivery
-    // path like a page
+    // project the scope may read that no deny hides, never the cursor of a group's other traffic; they are made inside
+    // the delivery step, against the snapshot that validates them, and an accessor judges them again at every call
     let (org, granted) = (scan.binding.org, &query.projects);
     scan.watermarks = env.deliver(
         &scan.binding,
         &scan.projects,
         ReadSite::ScanAfterCheck { scan: id },
-        &mut |_| {
+        &mut |sets| {
             Ok(groups
                 .iter()
                 .filter_map(|g| {
-                    visible_span(&g.view, org, granted, 0).map(|(_, last)| Cursor {
+                    visible_last(&g.view, org, granted, sets).map(|last| Cursor {
                         group: g.view.group,
                         index: last,
                     })
@@ -531,10 +546,11 @@ pub(crate) fn start(
         _slots: slots,
         _count: count,
     });
+    let weak = Arc::downgrade(&scan.cell);
     env.registry
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .push(Arc::downgrade(&scan.cell));
+        .push(weak);
     Ok(scan)
 }
 
@@ -549,14 +565,23 @@ impl Scan {
         &self.binding
     }
 
-    /// The progress of what the scope may read: for each group that holds a row of a selected project the scope may
-    /// read, the last entry that holds one. None for a scope that holds no grant on any selected project; a group with
-    /// no such row has no watermark.
+    /// The progress of what the scope may read at the moment the scan was admitted: for each group that holds a row of
+    /// a selected project the scope may read that no deny hides, the last entry that holds one. Empty for a scope that
+    /// holds no grant on any selected project. It is handed over through the delivery path at every call: a project
+    /// retired, or a policy epoch overtaken, since the scan began is the fault `forbidden`, and so is a scan that failed.
     pub fn watermarks(&self) -> Result<Vec<Cursor>, Fault> {
-        match self.state {
-            State::Failed(fault) => Err(fault),
-            _ => Ok(self.watermarks.clone()),
+        if let State::Failed(fault) = self.state {
+            return Err(fault);
         }
+        if self.projects.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.env.deliver(
+            &self.binding,
+            &self.projects,
+            ReadSite::WatermarkAfterCheck { scan: self.id },
+            &mut |_| Ok(self.watermarks.clone()),
+        )
     }
 
     /// Whether the scan still holds its pin (it lets go at the end of the rows, on a fault, when it is retired as

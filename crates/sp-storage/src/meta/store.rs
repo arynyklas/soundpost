@@ -48,9 +48,10 @@ use sp_sim::DiskError;
 use super::backend::{Backend, Shared, sync_dir_chain};
 use super::tables::{
     APPLIED, APPLIED_KEY_LEN, APPLIED_LEN, Applied, Corrupt, DENY, DENY_KEY_LEN, DENY_LEN, Deny,
-    DenyKey, OUTCOME_KEY_LEN, OUTCOME_LEN, OUTCOMES, Outcome, RECEIPT_KEY_LEN, RECEIPT_LEN,
-    RECEIPTS, Receipt, ReceiptKey, TOMBSTONE_KEY_LEN, TOMBSTONE_LEN, TOMBSTONES, Tombstone,
-    TombstoneKey, applied_key, outcome_key,
+    DenyKey, ORG_EPOCH_KEY_LEN, ORG_EPOCH_LEN, ORG_EPOCHS, OUTCOME_KEY_LEN, OUTCOME_LEN, OUTCOMES,
+    OrgEpoch, Outcome, RECEIPT_KEY_LEN, RECEIPT_LEN, RECEIPTS, Receipt, ReceiptKey,
+    TOMBSTONE_KEY_LEN, TOMBSTONE_LEN, TOMBSTONES, Tombstone, TombstoneKey, applied_key,
+    org_epoch_org, outcome_key,
 };
 
 /// The database file of a store, in its child directory.
@@ -437,6 +438,7 @@ type AppliedT<'a> = Table<'a, &'static [u8; APPLIED_KEY_LEN], &'static [u8; APPL
 type ReceiptsT<'a> = Table<'a, &'static [u8; RECEIPT_KEY_LEN], &'static [u8; RECEIPT_LEN]>;
 type TombstonesT<'a> = Table<'a, &'static [u8; TOMBSTONE_KEY_LEN], &'static [u8; TOMBSTONE_LEN]>;
 type DenyT<'a> = Table<'a, &'static [u8; DENY_KEY_LEN], &'static [u8; DENY_LEN]>;
+type OrgEpochsT<'a> = Table<'a, &'static [u8; ORG_EPOCH_KEY_LEN], &'static [u8; ORG_EPOCH_LEN]>;
 type OutcomesT<'a> = Table<'a, &'static [u8; OUTCOME_KEY_LEN], &'static [u8; OUTCOME_LEN]>;
 
 /// The key of a receipt, where a sweep over the receipts goes on.
@@ -451,6 +453,7 @@ pub struct Tx<'a> {
     receipts: Option<ReceiptsT<'a>>,
     tombstones: Option<TombstonesT<'a>>,
     deny: Option<DenyT<'a>>,
+    org_epochs: Option<OrgEpochsT<'a>>,
     outcomes: Option<OutcomesT<'a>>,
 }
 
@@ -480,16 +483,18 @@ impl<'a> Tx<'a> {
             receipts: None,
             tombstones: None,
             deny: None,
+            org_epochs: None,
             outcomes: None,
         }
     }
 
-    /// Opens (creating them) the five tables.
+    /// Opens (creating them) the six tables.
     fn create_all(&mut self) -> Result<(), Fault> {
         table!(self, applied, APPLIED);
         table!(self, receipts, RECEIPTS);
         table!(self, tombstones, TOMBSTONES);
         table!(self, deny, DENY);
+        table!(self, org_epochs, ORG_EPOCHS);
         table!(self, outcomes, OUTCOMES);
         Ok(())
     }
@@ -669,6 +674,29 @@ impl<'a> Tx<'a> {
         Ok(previous.map(|guard| Deny::decode(guard.value())))
     }
 
+    /// The newest policy epoch a fence of `org` carried (its own table: never a project's row).
+    pub fn org_epoch(&mut self, org: &Id) -> Result<Option<OrgEpoch>, Fault> {
+        let key = *org.as_bytes();
+        let latch = self.latch;
+        let table = table!(self, org_epochs, ORG_EPOCHS);
+        let found = table
+            .get(&key)
+            .map_err(|e| fault(latch, Stage::NotCommitted, e))?;
+        Ok(found.map(|guard| OrgEpoch::decode(guard.value())))
+    }
+
+    /// Stores the newest policy epoch of `org`; the previous one, if any, is returned.
+    pub fn put_org_epoch(&mut self, org: &Id, epoch: &OrgEpoch) -> Result<Option<OrgEpoch>, Fault> {
+        let key = *org.as_bytes();
+        let value = epoch.encode();
+        let latch = self.latch;
+        let table = table!(self, org_epochs, ORG_EPOCHS);
+        let previous = table
+            .insert(&key, &value)
+            .map_err(|e| fault(latch, Stage::NotCommitted, e))?;
+        Ok(previous.map(|guard| OrgEpoch::decode(guard.value())))
+    }
+
     /// Stores the terminal outcome of entry `index` of `group` (an entry has one: it is decided once, in the
     /// transaction that applies it).
     pub fn put_outcome(&mut self, group: &Id, index: u64, outcome: &Outcome) -> Result<(), Fault> {
@@ -788,6 +816,31 @@ where
         })
     }
 
+    /// The newest policy epoch a fence of `org` carried.
+    pub fn org_epoch(&self, org: &Id) -> Result<Option<OrgEpoch>, Fault> {
+        let key = *org.as_bytes();
+        self.read(|txn| {
+            let table = txn.open_table(ORG_EPOCHS)?;
+            Ok(table
+                .get(&key)?
+                .map(|guard| OrgEpoch::decode(guard.value())))
+        })
+    }
+
+    /// Calls `each` with the newest policy epoch of every organization a fence raised: what an open rebuilds the
+    /// published deny set from (a table of its own, so a project can never be mistaken for it).
+    pub fn each_org_epoch(&self, mut each: impl FnMut(Id, OrgEpoch)) -> Result<(), Fault> {
+        self.read(|txn| {
+            let table = txn.open_table(ORG_EPOCHS)?;
+            for entry in table.iter()? {
+                let (key, value) = entry?;
+                let org = org_epoch_org(key.value()).map_err(corrupted)?;
+                each(org, OrgEpoch::decode(value.value()));
+            }
+            Ok(())
+        })
+    }
+
     /// Calls `each` with every tombstone fence (a denied range): what an open rebuilds the published deny set from.
     pub fn each_tombstone(
         &self,
@@ -816,7 +869,7 @@ where
         })
     }
 
-    /// The names of the tables of the database: exactly the five typed tables, nothing else.
+    /// The names of the tables of the database: exactly the six typed tables, nothing else.
     pub fn table_names(&self) -> Result<Vec<String>, Fault> {
         self.read(|txn| {
             let mut names: Vec<String> = txn
@@ -828,20 +881,22 @@ where
         })
     }
 
-    /// The shape of each table, in the order `applied`, `receipts`, `tombstones`, `deny`, `outcomes`.
-    pub fn shapes(&self) -> Result<[TableShape; 5], Fault> {
+    /// The shape of each table, in the order `applied`, `receipts`, `tombstones`, `deny`, `outcomes`, `org_epochs`.
+    pub fn shapes(&self) -> Result<[TableShape; 6], Fault> {
         self.read(|txn| {
             let applied = txn.open_table(APPLIED)?;
             let receipts = txn.open_table(RECEIPTS)?;
             let tombstones = txn.open_table(TOMBSTONES)?;
             let deny = txn.open_table(DENY)?;
             let outcomes = txn.open_table(OUTCOMES)?;
+            let org_epochs = txn.open_table(ORG_EPOCHS)?;
             Ok([
                 shape("applied", &applied)?,
                 shape("receipts", &receipts)?,
                 shape("tombstones", &tombstones)?,
                 shape("deny", &deny)?,
                 shape("outcomes", &outcomes)?,
+                shape("org_epochs", &org_epochs)?,
             ])
         })
     }

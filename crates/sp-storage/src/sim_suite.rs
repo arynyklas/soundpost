@@ -820,7 +820,7 @@ impl SimGroup {
             scope,
             self.source.clone(),
             self.clock.clone(),
-            self.deny.clone(),
+            Arc::new(vec![self.deny.clone()]),
         )
     }
 

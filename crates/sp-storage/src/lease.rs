@@ -1,19 +1,25 @@
-//! File handles of sealed segments, held only by bounded, short leases (row `O109-9`: "reclamation waits for file
-//! handles to close").
+//! File handles of segments (sealed segments and the WAL), held only by bounded, short leases (row `O109-9`:
+//! "reclamation waits for file handles to close").
 //!
-//! A read of a sealed segment leases the handle of its file for the length of one positional read: the table keeps at
-//! most [`crate::store::MAX_OPEN_HANDLES`] handles open **or being opened** (room is reserved before the file is opened,
-//! the least recently used idle handle is closed to make it), and refuses (a retryable `overloaded`) when every handle is
-//! leased and no room is left, so a flood of reads cannot hold the process's descriptors. Acquiring a lease never waits:
-//! it succeeds or is refused at once. Nothing else holds a handle: a scan holds none between its pages, so a pin never
-//! keeps a file open. Reclamation of a superseded file (Task 1.8) calls [`FileLeases::drain`], which fences new opens
-//! while it runs (they are refused, retryable), closes the idle handles and waits, as long as its context allows, for the
-//! leases still out and the opens still going on.
+//! A read of a segment leases the handle of its file for the length of one positional read: the table keeps at most
+//! `max_open` handles open **or being opened** (room is reserved before the file is opened, the least recently used idle
+//! handle is closed to make it), and refuses (a retryable `overloaded`) when every handle is leased and no room is left,
+//! so a flood of reads cannot hold the process's descriptors. Acquiring a lease never waits: it succeeds or is refused at
+//! once. Nothing else holds a handle: a scan holds none between its pages, so a pin never keeps a file open.
+//! Reclamation of a superseded file (Task 1.8) calls [`FileLeases::drain`], which fences new opens while it runs (they
+//! are refused, retryable), closes the idle handles and waits, as long as its context allows, for the leases still out
+//! and the opens still going on.
+//!
+//! The bound is on **open handles**, not on the entries of a cache: a handle is counted from the moment its file is
+//! opened to the moment the handle is dropped, whoever holds it ([`FileLeases::open_handles`] is that count). A handle
+//! is closed only when it is idle, so a read in flight never holds a handle the table has let go of, and the count never
+//! exceeds the bound.
 //!
 //! Opening a file takes the write domain's disk mutex (the handle is made under it, once); that is done with the table
 //! unlocked, so a lease of an open file never waits behind it, and so never behind an `fsync` (ruling R-21).
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
 use sp_durablefs::FileReader;
@@ -22,8 +28,30 @@ use sp_sim::{Clock, DiskError};
 
 use crate::slots::POLL;
 
+/// An open file, counted while it lives.
+struct Handle {
+    reader: FileReader,
+    live: Arc<AtomicUsize>,
+}
+
+impl Handle {
+    fn new(reader: FileReader, live: &Arc<AtomicUsize>) -> Handle {
+        live.fetch_add(1, Ordering::SeqCst);
+        Handle {
+            reader,
+            live: live.clone(),
+        }
+    }
+}
+
+impl Drop for Handle {
+    fn drop(&mut self) {
+        self.live.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 struct Entry {
-    reader: Arc<FileReader>,
+    handle: Arc<Handle>,
     leases: usize,
     /// When the handle was last leased (a counter, for the least-recently-used choice).
     used: u64,
@@ -38,11 +66,13 @@ struct State {
     tick: u64,
 }
 
-/// The open handles of a group's sealed segment files.
+/// The open handles of a group's segment files.
 pub(crate) struct FileLeases {
     max_open: usize,
     state: Mutex<State>,
     released: Condvar,
+    /// The handles alive now (opened and not yet dropped).
+    live: Arc<AtomicUsize>,
 }
 
 /// A handle leased for one read; dropping it ends the lease (the handle is let go before the lease is counted out, so a
@@ -50,20 +80,22 @@ pub(crate) struct FileLeases {
 pub(crate) struct Lease<'a> {
     table: &'a FileLeases,
     path: String,
-    reader: Option<Arc<FileReader>>,
+    handle: Option<Arc<Handle>>,
 }
 
 impl Lease<'_> {
     pub fn reader(&self) -> &FileReader {
-        self.reader
+        &self
+            .handle
             .as_deref()
             .expect("a lease holds its handle until it is dropped")
+            .reader
     }
 }
 
 impl Drop for Lease<'_> {
     fn drop(&mut self) {
-        drop(self.reader.take());
+        drop(self.handle.take());
         let mut state = self.table.lock();
         if let Some(entry) = state.open.get_mut(&self.path) {
             entry.leases = entry.leases.saturating_sub(1);
@@ -83,8 +115,23 @@ impl Drop for Draining<'_> {
     }
 }
 
-fn refused() -> Fault {
-    Fault::from(Cause::RetryableRefusal(Refusal::Overloaded))
+/// Why a lease was not given.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum LeaseError {
+    /// Every handle is leased (or a drain is on): come back (retryable).
+    Refused,
+    /// The file could not be opened.
+    Open(DiskError),
+}
+
+impl From<LeaseError> for Fault {
+    fn from(e: LeaseError) -> Fault {
+        Fault::from(match e {
+            LeaseError::Refused => Cause::RetryableRefusal(Refusal::Overloaded),
+            LeaseError::Open(DiskError::Latched) => Cause::Latched,
+            LeaseError::Open(_) => Cause::Corrupt,
+        })
+    }
 }
 
 impl FileLeases {
@@ -98,6 +145,7 @@ impl FileLeases {
                 tick: 0,
             }),
             released: Condvar::new(),
+            live: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -105,9 +153,9 @@ impl FileLeases {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The handles open now.
+    /// The file handles alive now: counted when a file is opened and when its handle is dropped.
     pub fn open_handles(&self) -> usize {
-        self.lock().open.len()
+        self.live.load(Ordering::SeqCst)
     }
 
     /// Leases the handle of `path`, opening the file with `open` when no handle is open.
@@ -115,7 +163,7 @@ impl FileLeases {
         &self,
         path: &str,
         open: impl FnOnce() -> Result<FileReader, DiskError>,
-    ) -> Result<Lease<'_>, Fault> {
+    ) -> Result<Lease<'_>, LeaseError> {
         {
             let mut state = self.lock();
             state.tick += 1;
@@ -126,11 +174,11 @@ impl FileLeases {
                 return Ok(Lease {
                     table: self,
                     path: path.to_owned(),
-                    reader: Some(entry.reader.clone()),
+                    handle: Some(entry.handle.clone()),
                 });
             }
             if state.draining > 0 {
-                return Err(refused());
+                return Err(LeaseError::Refused);
             }
             // room first: a handle being opened counts, so the bound holds whatever the reads do at once
             while state.open.len() + state.opening >= self.max_open {
@@ -141,10 +189,11 @@ impl FileLeases {
                     .min_by_key(|(_, e)| e.used)
                     .map(|(name, _)| name.clone());
                 match idle {
+                    // an idle entry is the only holder of its handle: removing it closes the file
                     Some(name) => {
                         state.open.remove(&name);
                     }
-                    None => return Err(refused()),
+                    None => return Err(LeaseError::Refused),
                 }
             }
             state.opening += 1;
@@ -154,20 +203,17 @@ impl FileLeases {
         let mut state = self.lock();
         state.opening -= 1;
         let reader = match opened {
-            Ok(reader) => Arc::new(reader),
+            Ok(reader) => reader,
             Err(e) => {
                 drop(state);
                 self.released.notify_all();
-                return Err(match e {
-                    DiskError::Latched => Fault::from(Cause::Latched),
-                    _ => Fault::from(Cause::Corrupt),
-                });
+                return Err(LeaseError::Open(e));
             }
         };
         state.tick += 1;
         let tick = state.tick;
         let entry = state.open.entry(path.to_owned()).or_insert(Entry {
-            reader,
+            handle: Arc::new(Handle::new(reader, &self.live)),
             leases: 0,
             used: tick,
         });
@@ -176,7 +222,7 @@ impl FileLeases {
         Ok(Lease {
             table: self,
             path: path.to_owned(),
-            reader: Some(entry.reader.clone()),
+            handle: Some(entry.handle.clone()),
         })
     }
 

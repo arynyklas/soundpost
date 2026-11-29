@@ -35,7 +35,7 @@ use sp_model::{
 use crate::deny::{self, DeletePredicate, DenySet};
 use crate::entry::decode_batch;
 use crate::meta::{
-    self, Deny, DenyKey, OutcomeKind, ReceiptKey, Snapshot, Tombstone, TombstoneKey, Tx,
+    self, Deny, DenyKey, OrgEpoch, OutcomeKind, ReceiptKey, Snapshot, Tombstone, TombstoneKey, Tx,
 };
 use crate::receipt;
 use crate::segment::index_key;
@@ -217,18 +217,14 @@ impl ApplyState {
         for entry in entries {
             if deny::is_fence(&entry.payload) {
                 let fence = deny::decode_fence(&entry.payload)?;
-                // the organization's high-water mark of the policy epoch is a row of its own (the `deny` row of the
-                // organization itself, never a project): it only goes up, so it survives a reopen and the removal of the
-                // fences it came from
-                let marker = DenyKey {
-                    org: fence.org,
-                    project: fence.org,
-                };
-                let high = tx.deny(&marker)?.map_or(0, |d| d.generation);
-                tx.put_deny(
-                    &marker,
-                    &Deny {
-                        generation: high.max(fence.epoch),
+                // the organization's high-water mark of the policy epoch is a row of the `org_epochs` table, a key space
+                // of its own that no project or retirement key can equal: it only goes up, so it survives a reopen and
+                // the removal of the fences it came from
+                let high = tx.org_epoch(&fence.org)?.map_or(0, |held| held.epoch);
+                tx.put_org_epoch(
+                    &fence.org,
+                    &OrgEpoch {
+                        epoch: high.max(fence.epoch),
                         fence_index: entry.index,
                     },
                 )?;
@@ -434,6 +430,12 @@ impl ApplyState {
                     return Err(corrupt());
                 }
                 // the tables hold what the fence decided: its own rows, or those of a later fence over the same keys
+                if store
+                    .org_epoch(&fence.org)?
+                    .is_none_or(|held| held.fence_index < entry.index || held.epoch < fence.epoch)
+                {
+                    return Err(corrupt());
+                }
                 for predicate in &fence.predicates {
                     let held = match *predicate {
                         DeletePredicate::Project { project } => store

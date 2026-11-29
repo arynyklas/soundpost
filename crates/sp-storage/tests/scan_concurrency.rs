@@ -730,7 +730,10 @@ fn a_read_fence_waits_for_its_cursor_and_serves_partially_only_when_allowed() {
     thread::sleep(Duration::from_millis(50));
     later(&rig, Duration::from_secs(5));
     let mut scan = asker.join().expect("the asker").expect("a partial scan");
-    assert_eq!(scan.watermarks().expect("watermarks")[0].index, cursor.index);
+    assert_eq!(
+        scan.watermarks().expect("watermarks")[0].index,
+        cursor.index
+    );
     assert_eq!(values_of(&drain(&mut scan).expect("rows")), [1]);
     // a cursor the group reached is served at once
     let mut request = everything(&t);

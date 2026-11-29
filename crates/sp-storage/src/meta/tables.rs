@@ -1,4 +1,4 @@
-//! The five typed tables of the metadata store and their key and value encodings (`docs/storage/format-v1.md`).
+//! The six typed tables of the metadata store and their key and value encodings (`docs/storage/format-v1.md`).
 //!
 //! Every key and every value is a **fixed-width byte array** built from identifiers, hashes and integers: there is no
 //! variable-length field, no string and no byte string in any of them. A record payload, an index body or a
@@ -54,6 +54,10 @@ pub const TOMBSTONE_LEN: usize = 24;
 pub const DENY_KEY_LEN: usize = 2 * ID_LEN;
 /// Value of `deny`: generation, fence index.
 pub const DENY_LEN: usize = 16;
+/// Key of `org_epochs`: the organization.
+pub const ORG_EPOCH_KEY_LEN: usize = ID_LEN;
+/// Value of `org_epochs`: policy epoch, fence index.
+pub const ORG_EPOCH_LEN: usize = 16;
 /// The width of the bitmap of the records of one batch that became rows: one bit for each of the most records a batch
 /// may hold.
 pub const OUTCOME_ROW_BYTES: usize = MAX_RECORDS.div_ceil(8);
@@ -79,6 +83,8 @@ pub(crate) type TombstoneTable =
     TableDefinition<'static, &'static [u8; TOMBSTONE_KEY_LEN], &'static [u8; TOMBSTONE_LEN]>;
 pub(crate) type DenyTable =
     TableDefinition<'static, &'static [u8; DENY_KEY_LEN], &'static [u8; DENY_LEN]>;
+pub(crate) type OrgEpochTable =
+    TableDefinition<'static, &'static [u8; ORG_EPOCH_KEY_LEN], &'static [u8; ORG_EPOCH_LEN]>;
 pub(crate) type OutcomeTable =
     TableDefinition<'static, &'static [u8; OUTCOME_KEY_LEN], &'static [u8; OUTCOME_LEN]>;
 
@@ -86,6 +92,7 @@ pub(crate) const APPLIED: AppliedTable = TableDefinition::new("applied");
 pub(crate) const RECEIPTS: ReceiptTable = TableDefinition::new("receipts");
 pub(crate) const TOMBSTONES: TombstoneTable = TableDefinition::new("tombstones");
 pub(crate) const DENY: DenyTable = TableDefinition::new("deny");
+pub(crate) const ORG_EPOCHS: OrgEpochTable = TableDefinition::new("org_epochs");
 pub(crate) const OUTCOMES: OutcomeTable = TableDefinition::new("outcomes");
 
 fn id_at(bytes: &[u8], at: usize, what: &'static str) -> Result<Id, Corrupt> {
@@ -358,6 +365,40 @@ impl Deny {
             fence_index: u64_le(bytes, 8),
         }
     }
+}
+
+/// The newest policy epoch a fence of an organization carried (row `D4-6`), and the cursor index of the fence that
+/// raised it. It lives in a table of its own, keyed by the organization alone, so that no project or retirement key can
+/// ever be mistaken for it (a project may have the same identifier as its organization).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OrgEpoch {
+    pub epoch: u64,
+    pub fence_index: u64,
+}
+
+impl OrgEpoch {
+    pub(crate) fn encode(&self) -> [u8; ORG_EPOCH_LEN] {
+        let mut out = [0u8; ORG_EPOCH_LEN];
+        put_u64(&mut out, 0, self.epoch);
+        put_u64(&mut out, 8, self.fence_index);
+        out
+    }
+
+    pub(crate) fn decode(bytes: &[u8; ORG_EPOCH_LEN]) -> OrgEpoch {
+        OrgEpoch {
+            epoch: u64_le(bytes, 0),
+            fence_index: u64_le(bytes, 8),
+        }
+    }
+}
+
+/// The organization a key of `org_epochs` names.
+pub(crate) fn org_epoch_org(bytes: &[u8; ORG_EPOCH_KEY_LEN]) -> Result<Id, Corrupt> {
+    id_at(
+        bytes,
+        0,
+        "an organization epoch key holds a zero organization",
+    )
 }
 
 /// How an entry of the log was decided (what [`Outcome`] records).

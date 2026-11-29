@@ -17,8 +17,8 @@ use sp_durablefs::{DomainDisk, LatchPolicy, Member};
 use sp_model::{Cause, Cursor, Fault, Id};
 use sp_sim::{CrashPolicy, Disk, DiskError, Rng, Seed, SimDisk, Suite, World, sim};
 use sp_storage::meta::{
-    Applied, Deny, DenyKey, META_POINTS, MetaError, MetaStore, Outcome, OutcomeKind, Receipt,
-    ReceiptKey, SIGNALS, Signal, Tombstone, TombstoneKey,
+    Applied, Deny, DenyKey, META_POINTS, MetaError, MetaStore, OrgEpoch, Outcome, OutcomeKind,
+    Receipt, ReceiptKey, SIGNALS, Signal, Tombstone, TombstoneKey,
 };
 use sp_storage::wal::{GroupConfig, GroupError, GroupWal};
 
@@ -63,6 +63,8 @@ fn no_public_function_of_the_meta_store_takes_a_disk_or_a_path_after_open() {
         "remove_tombstone",
         "deny",
         "put_deny",
+        "org_epoch",
+        "put_org_epoch",
         "put_outcome",
         "remove_outcomes_through",
         // Snapshot
@@ -71,6 +73,8 @@ fn no_public_function_of_the_meta_store_takes_a_disk_or_a_path_after_open() {
         "tombstone",
         "deny",
         "each_deny",
+        "org_epoch",
+        "each_org_epoch",
         "each_tombstone",
         "outcome",
         "table_names",
@@ -406,7 +410,16 @@ fn creation_sweep(world: &mut World<()>) -> Result<(), String> {
                 .snapshot()
                 .map_err(|e| format!("{at}: snapshot: {e}"))?;
             let names = snap.table_names().map_err(|e| format!("{at}: {e}"))?;
-            if names != ["applied", "deny", "outcomes", "receipts", "tombstones"] {
+            if names
+                != [
+                    "applied",
+                    "deny",
+                    "org_epochs",
+                    "outcomes",
+                    "receipts",
+                    "tombstones",
+                ]
+            {
                 return Err(format!("{at}: the tables are {names:?}"));
             }
             let shapes = snap.shapes().map_err(|e| format!("{at}: {e}"))?;
@@ -687,6 +700,17 @@ fn every_entry_round_trips_through_its_encoding_at_the_extremes() {
         generation: u64::MAX,
         fence_index: 0,
     };
+    // the epoch of an organization is a row of its own table: a project that has the organization's own identifier is a
+    // row of `deny`, and neither can stand for the other (row D4-6)
+    let same_id_key = DenyKey { org: a, project: a };
+    let same_id = Deny {
+        generation: 7,
+        fence_index: 3,
+    };
+    let org_epoch = OrgEpoch {
+        epoch: u64::MAX,
+        fence_index: 9,
+    };
     store
         .commit(|tx| {
             tx.put_receipt(&key63, &full)?;
@@ -696,6 +720,8 @@ fn every_entry_round_trips_through_its_encoding_at_the_extremes() {
                 tx.put_tombstone(key, &tomb)?;
             }
             tx.put_deny(&deny_key, &deny)?;
+            tx.put_deny(&same_id_key, &same_id)?;
+            tx.put_org_epoch(&a, &org_epoch)?;
             Ok(())
         })
         .expect("commit");
@@ -710,6 +736,20 @@ fn every_entry_round_trips_through_its_encoding_at_the_extremes() {
         assert!(key.signal().is_some());
     }
     assert_eq!(snap.deny(&deny_key).expect("get"), Some(deny));
+    assert_eq!(snap.deny(&same_id_key).expect("get"), Some(same_id));
+    assert_eq!(snap.org_epoch(&a).expect("get"), Some(org_epoch));
+    assert_eq!(snap.org_epoch(&b).expect("get"), None);
+    let (mut denies, mut epochs) = (Vec::new(), Vec::new());
+    snap.each_deny(|key, held| denies.push((key, held)))
+        .expect("each deny");
+    snap.each_org_epoch(|org, held| epochs.push((org, held)))
+        .expect("each epoch");
+    assert_eq!(
+        denies.len(),
+        2,
+        "the epoch of an organization is not a deny row"
+    );
+    assert_eq!(epochs, [(a, org_epoch)]);
     assert_eq!(
         snap.receipt(&ReceiptKey::new(a, b, c, d, 1, e).expect("key"))
             .expect("get"),

@@ -15,8 +15,9 @@ use meta_support::{
 use sp_durablefs::KillHarness;
 use sp_sim::{CrashPolicy, Disk, Rng, Seed, SimDisk, Suite, World, sim};
 use sp_storage::meta::{
-    APPLIED_KEY_LEN, APPLIED_LEN, DENY_KEY_LEN, DENY_LEN, MetaError, OUTCOME_KEY_LEN, OUTCOME_LEN,
-    Outcome, OutcomeKind, RECEIPT_KEY_LEN, RECEIPT_LEN, TOMBSTONE_KEY_LEN, TOMBSTONE_LEN,
+    APPLIED_KEY_LEN, APPLIED_LEN, DENY_KEY_LEN, DENY_LEN, MetaError, ORG_EPOCH_KEY_LEN,
+    ORG_EPOCH_LEN, OUTCOME_KEY_LEN, OUTCOME_LEN, OrgEpoch, Outcome, OutcomeKind, RECEIPT_KEY_LEN,
+    RECEIPT_LEN, TOMBSTONE_KEY_LEN, TOMBSTONE_LEN,
 };
 
 const PAGE: u64 = 4096;
@@ -828,7 +829,7 @@ fn the_metadata_tables_hold_only_fixed_width_ids_hashes_and_integers() {
     }
     assert!(checked > 40, "the scan looked at {checked} items only");
 
-    // By measurement: the database holds exactly the five tables, and every entry is its fixed width.
+    // By measurement: the database holds exactly the six tables, and every entry is its fixed width.
     let (dom, _ctl) = domain_on(sim_disk(4096, 3));
     let mut store = Store::open(dom.disk(), CHILD).expect("open");
     let plan = plan(9, 4, 300);
@@ -861,14 +862,28 @@ fn the_metadata_tables_hold_only_fixed_width_ids_hashes_and_integers() {
                 }
                 tx.put_outcome(&w.group, index, &outcome)?;
             }
+            tx.put_org_epoch(
+                &w.group,
+                &OrgEpoch {
+                    epoch: 3,
+                    fence_index: 1,
+                },
+            )?;
             Ok(())
         })
         .expect("commit the outcomes");
     let snap = store.snapshot().expect("snapshot");
     assert_eq!(
         snap.table_names().expect("names"),
-        ["applied", "deny", "outcomes", "receipts", "tombstones"],
-        "the database holds a table that is not one of the five"
+        [
+            "applied",
+            "deny",
+            "org_epochs",
+            "outcomes",
+            "receipts",
+            "tombstones"
+        ],
+        "the database holds a table that is not one of the six"
     );
     let widths = [
         APPLIED_KEY_LEN + APPLIED_LEN,
@@ -876,10 +891,11 @@ fn the_metadata_tables_hold_only_fixed_width_ids_hashes_and_integers() {
         TOMBSTONE_KEY_LEN + TOMBSTONE_LEN,
         DENY_KEY_LEN + DENY_LEN,
         OUTCOME_KEY_LEN + OUTCOME_LEN,
+        ORG_EPOCH_KEY_LEN + ORG_EPOCH_LEN,
     ];
     assert_eq!(
         widths,
-        [40, 234, 81, 48, 267],
+        [40, 234, 81, 48, 267, 32],
         "an entry width changed: update docs/storage/format-v1.md"
     );
     for (shape, width) in snap.shapes().expect("shapes").iter().zip(widths) {

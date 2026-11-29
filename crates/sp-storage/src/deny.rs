@@ -102,19 +102,19 @@ pub struct DenySet {
 }
 
 impl DenySet {
-    /// The set the stored fences make: the rows of the `deny` and `tombstones` tables.
+    /// The set the stored fences make: the rows of the `deny`, `tombstones` and `org_epochs` tables. The organization's
+    /// epoch comes from its own table only, so a project whose identifier equals its organization's is a retirement.
     pub(crate) fn from_stored(
         denies: &[(crate::meta::DenyKey, crate::meta::Deny)],
         tombstones: &[(crate::meta::TombstoneKey, crate::meta::Tombstone)],
+        org_epochs: &[(Id, crate::meta::OrgEpoch)],
     ) -> DenySet {
         let mut set = DenySet::default();
+        for (org, held) in org_epochs {
+            set.add_org_epoch(*org, held.epoch);
+        }
         for (key, deny) in denies {
-            if key.project == key.org {
-                // the organization's high-water mark of the policy epoch (never a project)
-                set.add_org_epoch(key.org, deny.generation);
-            } else {
-                set.add_project(key.org, key.project, deny.generation);
-            }
+            set.add_project(key.org, key.project, deny.generation);
         }
         for (key, tombstone) in tombstones {
             set.add_range(

@@ -389,31 +389,93 @@ pub(crate) fn fill(
     Ok(())
 }
 
-/// The first and the last entry above `after` that hold a row (of any signal) of a project in `projects` of `org`, or
-/// `None`: the progress of what a scope may read, never of the traffic it may not (it is what watermarks, gaps and the
-/// progress records of a live feed are made of).
-pub(crate) fn visible_span(
+/// What a scope may read of the entries of one view, judged against the deny sets of one snapshot: the entries (the
+/// commits) that hold a row of a project it may read that no deny hides. Progress, gaps and lag are made of these and
+/// of nothing else; the physical traversal of a group is a separate, internal cursor.
+pub(crate) struct Survey {
+    /// The visible commits above `after`, in order.
+    pub above: BTreeSet<u64>,
+    /// The newest visible commit in `(floor, after]` (`None`: there is none).
+    pub below: Option<u64>,
+}
+
+/// Calls `note` with the entry index of every row of `view` that a scope of `org` over `projects` may read and no set of
+/// `sets` hides, among the entries above `above` (a row is `hidden` by a denied project or range, row `D12-3`).
+fn for_each_visible(
     view: &View,
     org: Id,
     projects: &BTreeSet<Id>,
-    after: u64,
-) -> Option<(u64, u64)> {
-    let mut span: Option<(u64, u64)> = None;
-    let mut note = |index: u64| {
-        if index > after {
-            span = Some(span.map_or((index, index), |(a, b)| (a.min(index), b.max(index))));
-        }
+    sets: &[Arc<DenySet>],
+    above: u64,
+    mut note: impl FnMut(u64),
+) {
+    let hidden = |project: Id, kind: Signal, time_ns: i64| {
+        sets.iter().any(|s| s.hides(org, project, kind, time_ns))
     };
     for segment in &view.segments.segments {
         let h = &segment.header;
-        if h.org == org && projects.contains(&h.project) && h.last_index > after {
-            segment.index.iter().for_each(|entry| note(entry.index));
+        if h.org != org || !projects.contains(&h.project) || h.last_index <= above {
+            continue;
+        }
+        for entry in &segment.index {
+            let key = &entry.key;
+            if key.len() < 41 || entry.index <= above {
+                continue;
+            }
+            // the key ends with the time of the row (eight bytes, big endian)
+            let mut raw = [0u8; 8];
+            raw.copy_from_slice(&key[key.len() - 8..]);
+            if !hidden(h.project, h.kind, i64::from_be_bytes(raw)) {
+                note(entry.index);
+            }
         }
     }
     for row in view.window.rows() {
-        if row.org == org && projects.contains(&row.project) {
+        if row.org == org
+            && row.index > above
+            && projects.contains(&row.project)
+            && !hidden(row.project, row.kind, row.time_ns)
+        {
             note(row.index);
         }
     }
-    span
+}
+
+/// The last entry of `view` that holds a row (of any signal) of a project in `projects` of `org` that no set hides, or
+/// `None`: the progress of what a scope may read, never of the traffic it may not (what watermarks are made of).
+pub(crate) fn visible_last(
+    view: &View,
+    org: Id,
+    projects: &BTreeSet<Id>,
+    sets: &[Arc<DenySet>],
+) -> Option<u64> {
+    let mut last = None;
+    for_each_visible(view, org, projects, sets, 0, |index| {
+        last = last.max(Some(index));
+    });
+    last
+}
+
+/// The visible commits of `view` above `after`, and the newest one in `(floor, after]` (what a live feed's progress, lag
+/// and gaps are made of).
+pub(crate) fn survey(
+    view: &View,
+    org: Id,
+    projects: &BTreeSet<Id>,
+    sets: &[Arc<DenySet>],
+    floor: u64,
+    after: u64,
+) -> Survey {
+    let mut out = Survey {
+        above: BTreeSet::new(),
+        below: None,
+    };
+    for_each_visible(view, org, projects, sets, floor, |index| {
+        if index > after {
+            out.above.insert(index);
+        } else {
+            out.below = out.below.max(Some(index));
+        }
+    });
+    out
 }

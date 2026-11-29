@@ -1,6 +1,6 @@
 //! The metadata store (design §7.1): the small typed database of a write domain, on `redb`.
 //!
-//! It holds exactly five tables of fixed-width keys and values (`docs/storage/format-v1.md`, "The metadata store"):
+//! It holds exactly six tables of fixed-width keys and values (`docs/storage/format-v1.md`, "The metadata store"):
 //!
 //! * `applied`: the applied position of each group;
 //! * `receipts`: the idempotency receipts, by the dedup identity of the batch;
@@ -8,7 +8,9 @@
 //!   decided, the WAL frame, the records that became rows, the receipt it was answered with): committed in the
 //!   transaction that applies the entry and removed once a cut sealed it;
 //! * `tombstones`: the tombstone fences of the deletion saga (C12);
-//! * `deny`: the read-deny fences of the same saga.
+//! * `deny`: the read-deny fences of the same saga;
+//! * `org_epochs`: the newest policy epoch a fence of each organization carried (a table of its own: never a row of
+//!   `deny`, whose keys are projects).
 //!
 //! No record payload, no per-record index body and no deletable string is in it, by construction ([`tables`]: every
 //! type is made of identifiers, hashes and integers, and no constructor takes anything else), so a commit writes one
@@ -31,7 +33,7 @@ mod tables;
 pub use store::{META_POINTS, MetaError, MetaStore, Snapshot, TableShape, Tx};
 pub use tables::{
     APPLIED_KEY_LEN, APPLIED_LEN, Applied, Corrupt, DENY_KEY_LEN, DENY_LEN, Deny, DenyKey,
-    OUTCOME_KEY_LEN, OUTCOME_LEN, OUTCOME_ROW_BYTES, Outcome, OutcomeKind, RECEIPT_KEY_LEN,
-    RECEIPT_LEN, Receipt, ReceiptKey, SIGNALS, SLOTS, Signal, TOMBSTONE_KEY_LEN, TOMBSTONE_LEN,
-    Tombstone, TombstoneKey,
+    ORG_EPOCH_KEY_LEN, ORG_EPOCH_LEN, OUTCOME_KEY_LEN, OUTCOME_LEN, OUTCOME_ROW_BYTES, OrgEpoch,
+    Outcome, OutcomeKind, RECEIPT_KEY_LEN, RECEIPT_LEN, Receipt, ReceiptKey, SIGNALS, SLOTS,
+    Signal, TOMBSTONE_KEY_LEN, TOMBSTONE_LEN, Tombstone, TombstoneKey,
 };

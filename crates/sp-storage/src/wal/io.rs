@@ -10,14 +10,12 @@
 //! loop and hands each action to a worker pool that calls [`WalIo::execute`], so the loop never waits for a disk;
 //! [`WalReader`] reads frames by locator from any thread, off the loop (the read ruled here from Task 1.4).
 
-use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, PoisonError};
 
-use sp_durablefs::{
-    CrashPoints, FileReader, Member, MemberGate, NoCrash, Owner, ReadableMember, child_dir,
-};
+use sp_durablefs::{CrashPoints, Member, MemberGate, NoCrash, Owner, ReadableMember, child_dir};
 use sp_sim::{Completion, DiskError};
+
+use crate::lease::{FileLeases, LeaseError};
 
 use super::core::{Action, Actions, IoResult, Latch, WalCore, WalEvent};
 use super::driver::WalDriver;
@@ -292,7 +290,7 @@ impl<D: Member, C: CrashPoints> WalIo<D, C> {
             paths: self.paths.clone(),
             unit: *unit,
             identity: (self.config.group, self.config.generation),
-            files: Mutex::new(BTreeMap::new()),
+            leases: FileLeases::new(MAX_OPEN_READERS),
         })
     }
 
@@ -315,19 +313,21 @@ impl<D: Member, C: CrashPoints> WalIo<D, C> {
     }
 }
 
-/// The most segment handles a [`WalReader`] keeps open.
+/// The most segment handles a [`WalReader`] has open (or is opening) at once.
 pub const MAX_OPEN_READERS: usize = 16;
 
-/// Reads frames of one WAL by locator, from any thread: a handle of the write domain, the position of the files and a
-/// reader of each segment file it has read from, with no state of the writer. A read checks the latch and the epoch of
+/// Reads frames of one WAL by locator, from any thread: a handle of the write domain, the position of the files and the
+/// leases of the segment files it reads from, with no state of the writer. A read checks the latch and the epoch of
 /// the domain, reads with the segment's own file handle **outside** the disk mutex, and checks them again before it
-/// returns the frame (ruling R-21). The first read of a segment opens its reader under the mutex.
+/// returns the frame (ruling R-21). A read leases the handle of its segment for the length of the read (the first read
+/// of a segment opens it under the mutex): the handles open are counted, not the entries of a cache, and never more
+/// than [`MAX_OPEN_READERS`]; a read that finds every handle leased is refused ([`GroupError::HandlesBusy`]), retryable.
 pub struct WalReader<D: ReadableMember> {
     disk: D,
     paths: WalPaths,
     unit: u32,
     identity: (u64, u64),
-    files: Mutex<BTreeMap<u64, Arc<FileReader>>>,
+    leases: FileLeases,
 }
 
 impl<D: ReadableMember + Clone> WalReader<D> {
@@ -341,59 +341,39 @@ impl<D: ReadableMember + Clone> WalReader<D> {
         }
     }
 
-    /// The reader of segment `segment`, opened on first use.
-    fn segment(&self, segment: u64) -> Result<Arc<FileReader>, GroupError> {
-        if let Some(found) = self
-            .files
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&segment)
-        {
-            return Ok(found.clone());
-        }
-        let opened = match self.disk.open_reader(&self.paths.segment(segment)) {
-            Ok(reader) => Arc::new(reader),
-            Err(DiskError::NotFound) => {
-                return Err(GroupError::Read(ReadError::Corrupt(
-                    Corruption::SegmentMissing { segment },
-                )));
-            }
-            Err(e) => return Err(GroupError::Read(ReadError::Io(e))),
-        };
-        let mut files = self.files.lock().unwrap_or_else(PoisonError::into_inner);
-        // at most `MAX_OPEN_READERS` handles are kept: the oldest segment's is let go to make room (a read in flight holds
-        // its own `Arc` and finishes on it)
-        while files.len() >= MAX_OPEN_READERS && !files.contains_key(&segment) {
-            let Some(oldest) = files.keys().next().copied() else {
-                break;
-            };
-            files.remove(&oldest);
-        }
-        Ok(files.entry(segment).or_insert(opened).clone())
-    }
-
-    /// The segment handles this reader keeps open.
+    /// The segment handles this reader has open now (alive, not entries of a cache).
     pub fn open_handles(&self) -> usize {
-        self.files
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .len()
+        self.leases.open_handles()
     }
 
-    /// Lets go of every handle this reader keeps (a read in flight finishes on the handle it holds): what reclamation
-    /// of WAL segments does before it removes one.
-    pub fn close_handles(&self) {
-        self.files
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clear();
+    /// Closes the idle handles of this reader and waits, as long as `ctx` allows, for the reads that hold one: what
+    /// reclamation of WAL segments does before it removes one. New opens are refused meanwhile (retryable).
+    pub fn drain_handles(
+        &self,
+        ctx: &sp_model::Ctx,
+        clock: &dyn sp_sim::Clock,
+    ) -> Result<(), sp_model::Fault> {
+        self.leases.drain(ctx, clock)
     }
 
     /// Reads and verifies the frame a locator names.
     pub fn read_frame(&self, at: &Locator) -> Result<Frame, GroupError> {
         self.gate()?;
-        let reader = self.segment(at.segment)?;
-        read_frame_via(&reader, self.unit, at).map_err(|e| match e {
+        let path = self.paths.segment(at.segment);
+        let key = path.to_string_lossy().into_owned();
+        let lease = self
+            .leases
+            .lease(&key, || self.disk.open_reader(&path))
+            .map_err(|e| match e {
+                LeaseError::Refused => GroupError::HandlesBusy,
+                LeaseError::Open(DiskError::NotFound) => {
+                    GroupError::Read(ReadError::Corrupt(Corruption::SegmentMissing {
+                        segment: at.segment,
+                    }))
+                }
+                LeaseError::Open(e) => GroupError::Read(ReadError::Io(e)),
+            })?;
+        read_frame_via(lease.reader(), self.unit, at).map_err(|e| match e {
             ReadError::Io(DiskError::Latched) => GroupError::DomainLatched,
             other => GroupError::Read(other),
         })
