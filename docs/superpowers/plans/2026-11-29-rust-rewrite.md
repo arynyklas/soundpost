@@ -436,6 +436,23 @@ Tests are derived from the Phase 1 obligation rows. The Go storage tests are a s
 - [ ] **Step 4:** Run them. Expected: PASS.
 - [ ] **Step 5:** Commit.
 
+### Task 1.6b: Incremental generation manifest (added 2026-11-29 after the Task 1.6 review)
+
+Found in the Task 1.6 review (finding I5): the generation root lists every sealed file and is rewritten whole by each cut, so a 10-command cut wrote 2,638 bytes after 8 sealed generations and 26,412 bytes after 160 — per-commit cost growing with history (Review Focus 3). Tasks 1.7 and 1.8 build on the root format, so this task runs before them.
+
+**Files:**
+- Modify: `crates/sp-durablefs/src/generation.rs` (root format), `crates/sp-storage/src/{cut.rs,group.rs,store.rs}`, `docs/storage/format-v1.md`
+- Test: `crates/sp-durablefs/tests/generation.rs`, `crates/sp-storage/tests/cut_cost.rs`
+
+**Interfaces:**
+- The `CURRENT` root references a bounded number of checksummed, immutable manifest segments (tiered or incremental); a cut writes only the new sealed files, at most one new manifest segment and the root, and merges manifest segments in the background with a bounded per-cut cost. Sealed-file digests and the R-2 verified-set rules carry over unchanged (a merge is itself a verified, sealed generation). Mutable-file identities stay in the root.
+- A cut is also triggered by the size of the outcome/receipt tables, not only by row count, so a rowless workload (e.g. only rejected batches) cannot grow per-commit cost without bound (review finding O81-1).
+- [ ] **Step 1:** Tests: the ignored cut-cost probe from Task 1.6 (10-command cut after 8 and after 160 sealed generations) becomes a normal test with the 1.25× bound and an absolute figure; `a_rowless_workload_still_cuts_and_keeps_outcome_table_bounded`; manifest crash at every boundary (sim + process kill) never serves an old or partial generation; manifest merge keeps R-2 verification.
+- [ ] **Step 2:** Run them. Expected: FAIL.
+- [ ] **Step 3:** Implement.
+- [ ] **Step 4:** Run them, the Task 1.3/1.6 suites and `models check`. Expected: PASS.
+- [ ] **Step 5:** Commit.
+
 ### Task 1.7: Scans, subscriptions and the deny fence on immutable views
 
 **Files:**
