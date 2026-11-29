@@ -15,7 +15,7 @@ use sp_durablefs::{
     GENERATION_POINTS, GenerationRoot, KillHarness, MANIFEST_FANOUT, MANIFEST_FILE,
     MAX_MANIFEST_SEGMENTS, MERGE_BUDGET_ENTRIES, ManifestSegment, Member, MutableFile, NoCrash,
     Opened, PassProgress, Publication, VERIFIED_FILE, Verification, VerifiedSet, pick_merge,
-    read_file, replace_atomically, sealed_path,
+    pick_merge_forced, read_file, replace_atomically, sealed_path,
 };
 use sp_sim::sim;
 use sp_sim::{CrashPolicy, Disk, DiskConfig, DiskError, Rng, SimDisk, Suite, World};
@@ -1928,7 +1928,9 @@ fn the_merge_picker_takes_the_lowest_level_within_the_budget_and_never_mixes_ver
         .collect();
     over[10].entries = 1;
     over[11].entries = 1;
-    assert_eq!(pick_merge(&over, &none), Some(10..12));
+    // pairs are the last resort of a forced merge only; the ordinary merge leaves them
+    assert_eq!(pick_merge(&over, &none), None);
+    assert_eq!(pick_merge_forced(&over, &none), Some(10..12));
     // segments too large for any pair stay as they are: the budget is a bound, not a preference
     let huge: Vec<ManifestSegment> = (0..=MAX_MANIFEST_SEGMENTS / 2)
         .map(|i| {
@@ -1946,9 +1948,9 @@ fn the_merge_picker_takes_the_lowest_level_within_the_budget_and_never_mixes_ver
     assert_eq!(pick_merge(&over, &none), None);
 }
 
-// obligation: I-fs-24
+// obligation: I-fs-27
 #[test]
-fn a_commit_that_needs_a_segment_above_the_bound_is_refused_and_a_merge_makes_room() {
+fn a_forced_merge_at_the_bound_makes_room_whatever_the_sizes_and_never_mixes_status() {
     let disk = sim_disk();
     let mut root = open_root(disk.clone());
     assert_eq!(root.current(), Ok(None));
@@ -1956,24 +1958,84 @@ fn a_commit_that_needs_a_segment_above_the_bound_is_refused_and_a_merge_makes_ro
     for g in 1..=bound {
         commit_files(&mut root, g, &files(&[(&name_of(g), 10, g as u8)]), g);
     }
-    let before = read_rel(&disk, "CURRENT");
-    let n = bound + 1;
-    let err = publish(&mut root, n, Some(bound), &files(&[("x", 10, 1)]), &plain())
-        .expect_err("the root is full");
-    assert_eq!(err, Error::ManifestFull);
-    assert_eq!(read_rel(&disk, "CURRENT"), before);
-    root.discard(n).expect("discard what the refusal left");
-    // a commit that adds and removes nothing needs no segment
-    root.commit(n, Some(bound), &Publication { cut: n, ..plain() })
-        .expect("no segment is needed");
-    // a merge makes room
+    assert_eq!(root.manifest_segments(), MAX_MANIFEST_SEGMENTS);
+    // verified ones (the record exists after an open) and unverified ones stay apart
     let merged = root
-        .merge_manifest(n + 1, Some(n))
+        .merge_next(Some(bound), true)
         .expect("merge")
-        .expect("a merge is due");
+        .expect("a forced merge is always possible");
     assert!(merged.segments < MAX_MANIFEST_SEGMENTS, "{merged:?}");
     drop(root);
-    assert_eq!(open_ok(disk).generation.manifest.len(), merged.segments);
+    let opened = open_ok(disk);
+    assert_eq!(opened.generation.manifest.len(), merged.segments);
+    assert_eq!(opened.generation.sealed.len(), MAX_MANIFEST_SEGMENTS);
+}
+
+/// What a store does around a commit (ruling R-24): above half the bound tiered merges without the budget until the root
+/// is at or below it, the commit, and an ordinary merge after it. Returns the live generation and the bytes the whole
+/// step handed to the disk, merges included.
+fn store_step<D: Member, C: CrashPoints>(
+    root: &mut GenerationRoot<D, C>,
+    disk: &Sim,
+    mut live: u64,
+    fs: &Files,
+    cut: u64,
+) -> (u64, u64) {
+    let before = disk.with(|d| Disk::bytes_submitted(d));
+    let expected = |live: u64| (live > 0).then_some(live);
+    while root.manifest_segments() > MAX_MANIFEST_SEGMENTS / 2 {
+        let Some(done) = root.merge_next(expected(live), true).expect("a merge") else {
+            break;
+        };
+        live = done.generation;
+    }
+    publish(
+        root,
+        live + 1,
+        expected(live),
+        fs,
+        &Publication { cut, ..plain() },
+    )
+    .expect("a cut is never refused for the capacity of the manifest");
+    live += 1;
+    if let Some(done) = root.merge_next(expected(live), false).expect("merge") {
+        live = done.generation;
+    }
+    (live, disk.with(|d| Disk::bytes_submitted(d)) - before)
+}
+
+// obligation: I-fs-27
+#[test]
+fn over_ten_thousand_commits_none_is_refused_and_the_bytes_per_commit_are_amortized() {
+    let disk = sim_disk();
+    let mut root = open_root(disk.clone());
+    assert_eq!(root.current(), Ok(None));
+    let (mut live, mut window, mut worst, mut windows) = (0u64, 0u64, 0u64, Vec::new());
+    for i in 1..=10_000u64 {
+        let fs: Files = (0..4usize)
+            .map(|j| (format!("f{i}-{j}"), vec![(i % 251) as u8; 40 + j]))
+            .collect();
+        let (next, bytes) = store_step(&mut root, &disk, live, &fs, i);
+        live = next;
+        window += bytes;
+        worst = worst.max(bytes);
+        assert!(root.manifest_segments() <= MAX_MANIFEST_SEGMENTS);
+        if i % 1_000 == 0 {
+            windows.push(window / 1_000);
+            window = 0;
+        }
+    }
+    eprintln!(
+        "10,000 commits of 4 files: average bytes per commit in each window of 1,000 {windows:?}, the worst commit {worst}"
+    );
+    // one fixed budget for the average of any 1,000 commits; the worst single commit is reported, not bounded by it
+    for average in &windows {
+        assert!(*average <= 8 * 1024, "{windows:?}");
+    }
+    drop(root);
+    let opened = open_ok(disk);
+    assert_eq!(opened.generation.sealed.len(), 40_000);
+    assert!(opened.generation.manifest.len() <= MAX_MANIFEST_SEGMENTS);
 }
 
 // obligation: I-fs-27
@@ -2102,7 +2164,8 @@ fn a_merge_over_the_segment_bound_neither_mixes_verified_and_unverified_nor_exce
         .map(|i| segment(i as u64 + 1, (i % 2) as u32, 300, i as u8))
         .collect();
     let verified = |digest: &[u8; 32]| (digest[0] / 2).is_multiple_of(2);
-    let picked = pick_merge(&over, &verified).expect("a merge of neighbours of one status is due");
+    let picked = pick_merge_forced(&over, &verified)
+        .expect("a forced merge of neighbours of one status is due");
     let window = &over[picked.clone()];
     assert!(
         window

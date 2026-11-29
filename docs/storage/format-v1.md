@@ -242,10 +242,11 @@ base 4, so a root holds at most three segments per level and `log4` levels. The 
 inputs) holds the adds of its inputs less the files a later input removes, and the removals that reach an older segment
 than the first input; the inputs are read back and checked against the digests the root records. A merge reads and
 writes at most `MERGE_BUDGET_ENTRIES` (2,048) entries and never combines a verified with an unverified segment;
-neighbours whose entries do not fit stay as they are. Above half of `MAX_MANIFEST_SEGMENTS` (64) two neighbours of one
-status within the budget are merged as well, whatever their levels. The bound is a capacity: a commit that needs a
-segment while the root references 64 is refused (`ManifestFull`, nothing changed), a root that references more is
-`corrupt`, and an operator frees room by compaction (Task 1.8). A store runs at most one merge after each cut, accounted
+neighbours whose entries do not fit stay as they are. A cut is never refused for the capacity (ruling R-24): when the
+root holds more than half of `MAX_MANIFEST_SEGMENTS` (64) the cut first runs tiered merges without the budget (each of
+`MANIFEST_FANOUT` segments of one level and one verified status, the cheapest pair of one status as a last resort) until
+it is at or below half the bound, before it publishes, and the cost is amortized, a tiered merge rewriting each entry once
+per level. A store also runs at most one ordinary merge after each cut, accounted
 apart from the cut's own bytes. A merge that fails is a fault of the domain (a failed sync latches it, R-14; another
 failed disk call latches it; damage found in the inputs fails the root closed); the generation number it burned is
 skipped by the next cut after the acknowledgement (`next_generation`). A failed update of the verified-set record is

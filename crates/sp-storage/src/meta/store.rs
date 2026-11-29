@@ -572,6 +572,7 @@ impl<'a> Tx<'a> {
         after: Option<ReceiptCursor>,
         limit: usize,
         expired_before_ns: u64,
+        sealed_through: u64,
     ) -> Result<Option<ReceiptCursor>, Fault> {
         let latch = self.latch;
         let table = table!(self, receipts, RECEIPTS);
@@ -589,9 +590,9 @@ impl<'a> Tx<'a> {
                 }
                 scanned += 1;
                 last = Some(key);
-                if Receipt::decode(value.value())
-                    .is_ok_and(|r| r.dedup_until_ns < expired_before_ns)
-                {
+                if Receipt::decode(value.value()).is_ok_and(|r| {
+                    r.dedup_until_ns < expired_before_ns && r.cursor.index <= sealed_through
+                }) {
                     expired.push(key);
                 }
                 if scanned >= limit {

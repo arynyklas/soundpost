@@ -596,10 +596,14 @@ fn the_receipt_sweep_never_removes_a_receipt_above_the_sealed_cursor() {
         })
         .expect("two expired receipts, one below and one above the sealed cut 20");
     store
-        .commit(|tx| tx.prune_receipts(None, 100, 1_000))
+        .commit(|tx| tx.prune_receipts(None, 100, 1_000, 20))
         .expect("a sweep");
     let snapshot = store.snapshot().expect("snapshot");
-    assert_eq!(snapshot.receipt(&low).expect("read"), None, "sealed and expired: removed");
+    assert_eq!(
+        snapshot.receipt(&low).expect("read"),
+        None,
+        "sealed and expired: removed"
+    );
     assert_eq!(
         snapshot.receipt(&high).expect("read"),
         Some(above),

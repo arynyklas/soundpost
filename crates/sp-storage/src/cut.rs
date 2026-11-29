@@ -44,6 +44,9 @@ pub struct CutReport {
     /// The bytes handed to the disk by that merge (a manifest segment, the root, `CURRENT`, the record): at most the
     /// merge budget, whatever the history.
     pub merge_bytes_written: u64,
+    /// Merges that ran before this cut because the root was at capacity (ruling R-24): their bytes are in
+    /// `merge_bytes_written` and may exceed the budget; the bound is amortized over the cuts.
+    pub forced_merges: u32,
     /// Why the merge failed (the cut is published all the same; the next cut tries again).
     pub merge_error: Option<Fault>,
     /// Why the verified-set record could not be advanced by the cut or the merge (a failed sync latched the domain; the

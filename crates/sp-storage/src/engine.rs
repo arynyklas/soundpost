@@ -786,11 +786,12 @@ where
         let Some(stored) = found else {
             return Err(refusal(Cause::NotFound));
         };
-        if stored.hash != *request.original_hash.as_bytes() {
-            return Err(refusal(Cause::Conflict));
-        }
+        // an identity past its dedup window is absent, whatever hash asks (ruling R-7): expiry before the comparison
         if !receipt::is_live(stored.dedup_until_ns, shared.clock.now_wall().as_nanos()) {
             return Err(refusal(Cause::NotFound));
+        }
+        if stored.hash != *request.original_hash.as_bytes() {
+            return Err(refusal(Cause::Conflict));
         }
         Ok(receipt::from_stored(request.batch, &stored))
     }

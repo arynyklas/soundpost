@@ -61,7 +61,9 @@ fn no_public_function_takes_a_root_together_with_a_disk_or_a_path_for_its_domain
         "discard",
         "encode",
         "into_disk",
+        "manifest_segments",
         "merge_manifest",
+        "merge_next",
         "next_generation",
         "open",
         "open_with_crash",
@@ -69,6 +71,7 @@ fn no_public_function_takes_a_root_together_with_a_disk_or_a_path_for_its_domain
         "pass_step",
         "path",
         "pick_merge",
+        "pick_merge_forced",
         "sealed_path",
         "stage_file",
     ];

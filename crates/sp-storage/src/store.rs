@@ -23,8 +23,9 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 
 use sp_durablefs::{
-    CrashPoints, DomainDisk, DurableDisk, Error as RootError, FileReader, GenerationRoot, Member,
-    MutableFile, Publication, ReadableMember, Verification, read_file,
+    CrashPoints, DomainDisk, DurableDisk, Error as RootError, FileReader, GenerationRoot,
+    MAX_MANIFEST_SEGMENTS, Member, MutableFile, Publication, ReadableMember, Verification,
+    read_file,
 };
 use sp_model::{Cause, Code, Fault, Id, Refusal, Signal, Value};
 use sp_sim::{Disk, DiskError};
@@ -623,7 +624,7 @@ impl GroupStore {
         // entries at or below the cut of the live generation that the replay applied (the metadata was rebuilt, or rolled
         // back below the cut) wrote outcomes nobody will read: the open does not leave them behind
         if meta_applied < sealed_cut {
-            side.prune_outcomes(sealed_cut)?;
+            side.prune_outcomes(sealed_cut, 0)?;
         }
 
         let view = View {
@@ -697,18 +698,22 @@ where
 
     /// Removes the outcomes of the entries up to `limit` (the entries a cut sealed: an open serves the entries above the
     /// cut only) in a metadata transaction of their own, so that no ACK carries the removal. The same transaction takes
-    /// one bounded step of the sweep that removes the receipts past their dedup window for good (a day after
-    /// `dedup_until`, by the log's own clock, the highest admission time applied), so a workload that makes no row cannot
-    /// make the receipt table grow without bound either.
-    fn prune_outcomes(&mut self, limit: u64) -> Result<(), Fault> {
+    /// one bounded step of the sweep that removes the receipts past their dedup window for good: a receipt goes only when
+    /// its entry is covered by the seal (`cursor.index <= limit`: a replay of the entries above the cut needs theirs) and
+    /// its `dedup_until` is a day behind the log's own clock (the highest admission time applied). The step looks at
+    /// `RECEIPT_SWEEP` receipts and twice as many as the `sealed` entries of this cut, so the service capacity of the
+    /// sweep grows with the entries admitted and a workload that makes no row cannot make the table grow without bound.
+    fn prune_outcomes(&mut self, limit: u64, sealed: u64) -> Result<(), Fault> {
         let group = self.group;
         let (cursor, expired_before) = (
             self.receipt_cursor,
             self.admitted_high.saturating_sub(RECEIPT_GRACE_NS),
         );
+        let looked_at = RECEIPT_SWEEP
+            .saturating_add(usize::try_from(sealed.saturating_mul(2)).unwrap_or(usize::MAX));
         self.receipt_cursor = self.store.commit(|tx| {
             tx.remove_outcomes_through(&group, limit)?;
-            tx.prune_receipts(cursor, RECEIPT_SWEEP, expired_before)
+            tx.prune_receipts(cursor, looked_at, expired_before, limit)
         })?;
         Ok(())
     }
@@ -720,11 +725,30 @@ where
     /// as a generation of its own (at most one, bounded by the merge budget); its cost is reported apart, and a failed
     /// merge does not undo the cut.
     pub fn cut(&mut self, limit: u64) -> Result<Option<CutDone>, Fault> {
-        if limit <= self.apply.sealed_cut() {
+        let prev_sealed = self.apply.sealed_cut();
+        if limit <= prev_sealed {
             return Ok(None);
         }
         let split = self.unsealed.partition_point(|row| row.index <= limit);
         let rows: Vec<Row> = self.unsealed[..split].to_vec();
+        // A cut is never refused for the capacity of the manifest (ruling R-24): a root at the bound is merged first, by
+        // forced merges that may exceed the per-cut budget (the cost is amortized over the cuts). A merge that fails here
+        // is a fault of the domain and fails the cut before anything of it was staged.
+        let before_pre_merges = Disk::bytes_submitted(&self.disk);
+        let mut forced_merges = 0u32;
+        // above K = half the bound the same cut merges first, tiered and without the budget (ruling R-24: every merge
+        // combines segments of one level, so the cost is amortized and a post-cut step cannot be starved)
+        while self.root.manifest_segments() > MAX_MANIFEST_SEGMENTS / 2 {
+            match self.root.merge_next(Some(self.generation), true) {
+                Ok(Some(merged)) => {
+                    self.generation = merged.generation;
+                    forced_merges += 1;
+                }
+                Ok(None) => break,
+                Err(e) => return Err(root_fault(e)),
+            }
+        }
+        let pre_merge_bytes = Disk::bytes_submitted(&self.disk) - before_pre_merges;
         let generation = self.root.next_generation().map_err(root_fault)?;
         let before = Disk::bytes_submitted(&self.disk);
         let (mut frames_read, mut bytes_read) = (0u64, 0u64);
@@ -755,7 +779,7 @@ where
         self.unsealed.drain(..split);
         // the entries up to the cut are served from the segments now. A crash before this transaction leaves their
         // outcomes behind, and the next cut removes them with its own.
-        self.prune_outcomes(limit)?;
+        self.prune_outcomes(limit, limit - prev_sealed)?;
         let bytes_written = Disk::bytes_submitted(&self.disk) - before;
         // the merge is a generation of its own: the cut above is published and stands whatever happens to it
         let before_merge = Disk::bytes_submitted(&self.disk);
@@ -763,10 +787,7 @@ where
         let mut record_error = committed.record_error.as_ref().map(record_fault);
         // the merge takes the next number that is not burned; a fault of its own latches the domain (R-14), the cut above
         // is published and stands
-        let merged = self
-            .root
-            .next_generation()
-            .and_then(|next| self.root.merge_manifest(next, Some(generation)));
+        let merged = self.root.merge_next(Some(generation), false);
         let (merge_generation, merge_error) = match merged {
             Ok(Some(merged)) => {
                 self.generation = merged.generation;
@@ -786,7 +807,9 @@ where
             bytes_written,
             manifest_segments,
             merge_generation,
-            merge_bytes_written: Disk::bytes_submitted(&self.disk) - before_merge,
+            merge_bytes_written: pre_merge_bytes
+                + (Disk::bytes_submitted(&self.disk) - before_merge),
+            forced_merges,
             merge_error,
             record_error,
         };
