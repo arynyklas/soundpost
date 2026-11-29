@@ -6,10 +6,10 @@ mod common;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
-use common::{Ctl, Gate, Recorder, child, put, scratch};
+use common::{Ctl, Gate, Recorder, Rooted, child, put, scratch};
 use sp_durablefs::{
-    Domain, DomainDisk, DurableDisk, Error, FullReason, GenerationRoot, KillHarness, LinuxDisk,
-    Publication, Verification, read_file, replace_atomically, sealed_path,
+    DurableDisk, Error, FullReason, KillHarness, LinuxDisk, NoCrash, Publication, Verification,
+    read_file, replace_atomically, sealed_path,
 };
 use sp_sim::{Disk, DiskError};
 
@@ -134,8 +134,8 @@ fn a_preallocated_file_is_zero_filled_real_storage() {
 }
 
 /// Opens the domain `dom` on `disk` (the lifetime lock) and its generation roots on it.
-fn gr<D: sp_durablefs::DurableDisk>(disk: D) -> Result<GenerationRoot<DomainDisk<D>>, Error> {
-    GenerationRoot::open(Domain::open(disk, "dom")?.disk(), "dom", "dom")
+fn gr<D: sp_durablefs::DurableDisk>(disk: D) -> Result<Rooted<D>, Error> {
+    Rooted::open(disk, "dom", "dom", NoCrash)
 }
 
 // obligation: I-fs-6
@@ -158,7 +158,7 @@ fn replace_and_generation_commit_run_over_the_real_file_system() {
         .expect("commit");
     assert_eq!(committed.generation, 1);
     let disk = generations.into_disk(); // one owner at a time
-    let mut reopened = GenerationRoot::open(disk, "dom", "dom").expect("open");
+    let mut reopened = gr(disk).expect("open");
     let opened = reopened.current().expect("open").expect("a generation");
     assert_eq!(opened.generation.sealed.len(), 1);
     assert_eq!(opened.generation.sealed[0].path, sealed_path(1, "seg"));
@@ -173,7 +173,7 @@ fn crash_child_entry() {
 }
 
 /// Generation 1 of the domain `dom` on `disk`; the disk comes back.
-fn domain_with_generation_one<D: sp_durablefs::DurableDisk>(disk: D) -> DomainDisk<D> {
+fn domain_with_generation_one<D: sp_durablefs::DurableDisk>(disk: D) -> D {
     let mut domain = gr(disk).expect("open");
     domain.current().expect("open");
     domain.stage_file(1, "seg", &[1u8; 4000]).expect("stage");
@@ -294,8 +294,7 @@ fn after_an_uncertain_publication_the_domain_needs_an_acknowledgement() {
         );
         let disk = domain_with_generation_one(disk);
         let recorder = Recorder::new(&ctl);
-        let mut domain =
-            GenerationRoot::open_with_crash(disk, "dom", "dom", &recorder).expect("open");
+        let mut domain = Rooted::open(disk, "dom", "dom", &recorder).expect("open");
         domain.current().expect("open");
         ctl.begin(usize::MAX);
         domain.stage_file(2, "t", &[2u8; 1000]).expect("stage");
@@ -309,7 +308,7 @@ fn after_an_uncertain_publication_the_domain_needs_an_acknowledgement() {
     let ctl = Ctl::new();
     let disk = Gate::new(LinuxDisk::new(&root).expect("a disk"), &ctl);
     let disk = domain_with_generation_one(disk);
-    let mut publisher = GenerationRoot::open(disk, "dom", "dom").expect("open");
+    let mut publisher = gr(disk).expect("open");
     publisher.current().expect("open");
     // Counted from here, as in the dry run: the staging operations, then the commit's.
     ctl.begin_failing(at);

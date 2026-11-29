@@ -16,7 +16,7 @@
 //! * A failed sync is an unknown persistence outcome: it is never retried to certify the old write. Callers get an
 //!   error that says whether the old state is certain ([`ReplaceError`], [`Error::PublicationUncertain`]).
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use sp_sim::{Disk, DiskError, DiskResult, SimDisk, SimFile};
 
@@ -25,13 +25,14 @@ mod domain;
 mod generation;
 #[cfg(target_os = "linux")]
 mod linux;
-mod uncertain;
 
 pub use crashpoints::{
     CHILD_ENV, CrashPoints, GENERATION_POINTS, HookCrash, KillHarness, NoCrash, REPLACE_POINTS,
     RESULT_PREFIX, Running, child_scenario, report_result,
 };
-pub use domain::{Domain, DomainDisk, Member};
+pub use domain::{
+    ChildNameError, Domain, DomainDisk, Member, MemberGate, child_dir, validate_child,
+};
 pub use generation::{
     BackgroundPass, CURRENT_FILE, Committed, CorruptKind, Corruption, Error, FULL_PASS_INTERVAL_MS,
     FullReason, Generation, GenerationRoot, MutableFile, Opened, PassProgress, Publication,
@@ -39,7 +40,6 @@ pub use generation::{
 };
 #[cfg(target_os = "linux")]
 pub use linux::{LinuxDisk, LinuxFile};
-pub use uncertain::{UncertainError, check_uncertain, clear_uncertain, mark_uncertain};
 
 /// A held lock: dropping it releases the lock (and, for a process that dies, the system does).
 pub struct Owner {
@@ -97,19 +97,6 @@ pub trait DurableDisk: Disk {
         let _ = dir;
         Ok(None)
     }
-
-    /// The directory of the write domain this disk belongs to, when it is a handle of one ([`Domain`]); `None`
-    /// otherwise.
-    fn domain_dir(&self) -> Option<PathBuf> {
-        None
-    }
-
-    /// An owner of the domain latched it (rulings R-14, R-15): a [`DomainDisk`] refuses every later call, for every
-    /// owner that shares it, until [`DurableDisk::on_acknowledge`].
-    fn on_latch(&mut self) {}
-
-    /// The operator acknowledged the latch after a host reboot (R-15).
-    fn on_acknowledge(&mut self) {}
 }
 
 impl DurableDisk for SimDisk {

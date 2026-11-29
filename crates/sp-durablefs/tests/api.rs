@@ -54,7 +54,6 @@ fn no_public_function_takes_a_root_together_with_a_disk_or_a_path_for_its_domain
     let mut names: Vec<&str> = signatures.iter().map(|(n, _)| n.as_str()).collect();
     names.sort_unstable();
     let mut expected = vec![
-        "acknowledge_uncertain",
         "background_pass",
         "commit",
         "current",
@@ -120,7 +119,19 @@ fn a_domain_is_the_only_source_of_a_domain_disk_and_cannot_be_cloned() {
         .collect();
     names.sort_unstable();
     // `open` is the one constructor; `disk` hands out the handle the owners are opened on.
-    assert_eq!(names, ["dir", "disk", "into_disk", "is_latched", "open"]);
+    assert_eq!(
+        names,
+        [
+            "acknowledge_uncertain",
+            "child_dir",
+            "dir",
+            "disk",
+            "into_disk",
+            "is_latched",
+            "open",
+            "validate_child"
+        ]
+    );
     let handles: Vec<String> = public_signatures(&source)
         .into_iter()
         .filter(|(_, signature)| signature.contains("-> DomainDisk"))

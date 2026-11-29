@@ -22,6 +22,7 @@ Registration is bound to execution: a `sim` test runs its suite through `sp_sim:
 | wal-crash-sim | sim | sp-storage | 16 |
 | wal-order-sim | sim | sp-storage | 8 |
 | wal-kill | process-kill | sp-storage | — |
+| wal-barrier-kill | process-kill | sp-storage | — |
 
 | suite | test |
 |---|---|
@@ -34,3 +35,4 @@ Registration is bound to execution: a `sim` test runs its suite through `sp_sim:
 | wal-crash-sim | crates/sp-storage/tests/wal.rs::every_certified_frame_survives_a_crash_at_any_operation |
 | wal-order-sim | crates/sp-storage/tests/wal.rs::a_batch_is_certified_only_after_its_frames_frontier_and_new_segments_are_durable |
 | wal-kill | crates/sp-storage/tests/wal.rs::every_frame_certified_before_the_kill_reads_back |
+| wal-barrier-kill | crates/sp-storage/tests/wal.rs::a_restart_after_a_kill_at_frontier_written_syncs_the_proven_prefix_before_certifying |

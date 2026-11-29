@@ -160,9 +160,10 @@ duplicate, or an answer to nothing certifies nothing.
    group, generation, base equal to the header's, sequence belonging to the slot, a certified frame at an aligned
    position, and the two sequences exactly one apart. A slot that fails is media corruption, not a torn update: the
    store refuses service. There is no fallback to the other slot.
-2. The slot with the higher sequence is the proven prefix. The older slot must name an earlier frame (a smaller
-   ordinal), and it is checked against the log as well: the frame at the position it names must be the frame it
-   describes.
+2. The slot with the higher sequence is the proven prefix. An empty slot (nothing certified) has sequence 0 or 1 and the
+   header's seed hard state; a slot that certifies a frame has sequence 2 or more. The older slot must name an earlier
+   frame (a smaller ordinal), and it is checked against the log as well: the frame at the position it names must be the
+   frame it describes, and its hard state must equal the hard state of the scanned log right after that frame.
 3. Every frame from the start of the log to the frame the slot names must validate: checksum, zero padding, position,
    contiguous offsets and segments, ordinals counting up from 0 without a gap, indexes one after the other, hard-state
    frames at the last entry; the last frame must be the one the slot describes, and the last hard-state frame must
@@ -175,7 +176,13 @@ duplicate, or an answer to nothing certifies nothing.
 
 The proven prefix may be longer than any live sync reported: a frontier write whose sync failed, or never returned,
 may have landed, and recovery then proves the longer prefix (it is a recovery proof, the model's `rp`, not a live
-sync). That is sound because a frontier is written only after the frames and directory entries it names are durable.
+sync). That is sound only if the prefix is durable, and a process restart cannot tell: a kill right after a frontier
+write leaves the newer slot (and the frames it names) possibly only in the page cache. So the owner object
+(`GroupWal::recover`) runs the **restart barrier** (controller ruling R-18) before it exposes anything: `sync_data` of
+every segment up to the proven prefix and of the frontier file, then the directory chain. fsync makes the cached data
+durable or fails, and a failure latches the domain; only then are the certified locator and hard state reported. One
+extra sync per start, none per acknowledgement. The raw `open` (testing only) validates and truncates but does not
+establish the barrier.
 
 ### Reading a frame
 

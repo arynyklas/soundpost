@@ -1,63 +1,246 @@
-//! One owner per write domain, by construction (controller ruling R-16).
+//! One owner per write domain, by construction (controller rulings R-16 and R-18's companion rules).
 //!
 //! A write domain is a directory. [`Domain::open`] is the only way to obtain a [`DomainDisk`], and the generation
-//! roots ([`crate::GenerationRoot`]) and the group WALs of `sp-storage` can only be opened on one: their opening
-//! functions take a [`DomainDisk`] (the sealed trait [`Member`]). So:
+//! root ([`crate::GenerationRoot`]) and the group WALs of `sp-storage` can only be opened on one: their opening
+//! functions take a [`DomainDisk`] (the sealed trait [`Member`]) and **no path**. The root lives in the domain
+//! directory itself, a WAL lives in a child directory named by one validated name ([`child_dir`]), so every member
+//! path is a path under the domain's root by construction, and the disk handle refuses any other path
+//! ([`sp_sim::DiskError::InvalidPath`]).
 //!
-//! * **One lifetime lock (R-13).** `Domain::open` takes the exclusive, non-waiting `flock(2)` on `<dir>/LOCK` through
-//!   the disk it is given and holds it until the last handle is dropped; a second opener, in this process or another,
-//!   gets [`Error::Owned`]. The owners opened on it take no file lock of their own: each takes an in-process lock on
-//!   its own name (the generation root, each WAL directory), so two roots or two owners of one WAL cannot coexist
-//!   either ([`Error::Owned`] / `GroupError::Owned`).
-//! * **One latch (R-14).** Every owner of the domain shares one latch: when any of them latches (a failed sync, an
-//!   uncertain publication) the [`DomainDisk`] refuses every later call of every owner with
-//!   [`sp_sim::DiskError::Latched`], so a failure in the root latches the WALs and the other way round.
-//! * **One UNCERTAIN state (R-15).** The in-process quarantine is keyed by the domain directory for all of them, and
-//!   an owner that latches writes the `UNCERTAIN` marker into the domain directory; every owner's open refuses it
-//!   until the operator acknowledges after a host reboot.
-//!
-//! The disk is behind a mutex: each call locks it for the duration of that call, so the owners of a domain take turns.
+//! * **One lifetime lock (R-13).** `Domain::open` takes the exclusive, non-waiting `flock(2)` on `<root>/LOCK` and holds
+//!   it until the last handle is dropped; a second opener, in this process or another, gets [`Error::Owned`]. In
+//!   this process a root nested in or around a live domain's root is refused too. The owners opened on it take an
+//!   in-process lock on their own name (the root, each WAL directory), keyed by the validated path under the root.
+//! * **One latch (R-14), under the disk mutex.** The shared latch lives next to the disk behind the same mutex.
+//!   Every call checks it, and every `sync_data` or `sync_dir` error sets it (and writes the `UNCERTAIN` marker, best
+//!   effort) before the error is returned, so no other owner can slip an operation in between the failure and the
+//!   latch. An owner that latches for its own reasons calls [`Member::latch_domain`], which does the same.
+//! * **One UNCERTAIN state (R-15) and one acknowledgement.** The marker is always at the domain root.
+//!   [`Domain::acknowledge_uncertain`] is the only acknowledgement: it removes the verified-set record, abandons every
+//!   unpublished generation, makes the WAL directories durable, removes the marker, and only after all of that
+//!   succeeded clears the latch and bumps the owner epoch, so every member opened before it refuses until it is
+//!   opened again.
 
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use sp_sim::{Disk, DiskError, DiskResult};
 
-use crate::generation::LOCK_FILE;
-use crate::{DurableDisk, Error, Owner};
+use crate::generation::{LOCK_FILE, check_quarantine, quarantine, recover_domain, unquarantine};
+use crate::{DurableDisk, Error, Owner, UNCERTAIN_FILE, replace_atomically, sync_dir_chain};
 
 mod sealed {
     pub trait Sealed {}
 }
 
+/// What a member sees of the domain it is opened on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MemberGate {
+    /// Open for work.
+    Ready,
+    /// The domain is latched: a sync failed, or an owner latched it, or it carries an unacknowledged marker.
+    Latched,
+    /// The domain was acknowledged after this handle was made: the member must be opened again.
+    Stale,
+}
+
 /// A [`DurableDisk`] that is a handle of a [`Domain`]: the only kind an owner of a write domain can be opened on.
 /// Sealed: it is implemented for [`DomainDisk`] alone.
-pub trait Member: DurableDisk + sealed::Sealed {}
+pub trait Member: DurableDisk + sealed::Sealed {
+    /// The domain's root, a relative path of normal components.
+    fn root(&self) -> PathBuf;
+
+    /// The state of the domain as this handle sees it, read under the disk mutex.
+    fn gate(&self) -> MemberGate;
+
+    /// An owner latches the domain for a reason of its own (an uncertain publication, a failed write): sets the
+    /// shared latch under the disk mutex and appends `note` to the `UNCERTAIN` marker at the domain root, best effort.
+    fn latch_domain(&mut self, note: &str);
+
+    /// Replaces the file `name` of the domain root with `content`, on the restricted internal path: it works while
+    /// the domain is latched (the owners record what a failure left, e.g. a burned generation number) and only for a
+    /// plain file name. `false` when it could not be written.
+    fn replace_in_root(&mut self, name: &str, content: &[u8]) -> bool;
+}
+
+/// Why a child name is refused.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChildNameError(pub &'static str);
+
+impl core::fmt::Display for ChildNameError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "a domain-relative name {}", self.0)
+    }
+}
+
+impl std::error::Error for ChildNameError {}
+
+/// The files of a generation root that a child directory must not shadow.
+const RESERVED: [&str; 5] = ["CURRENT", "VERIFIED", "UNCERTAIN", "LOCK", "staging"];
+
+/// Validates a domain-relative child name: one level (no separator, not `.` or `..`, not absolute), letters, digits,
+/// `_` and `-` only, and not a name the generation root uses.
+pub fn validate_child(name: &str) -> Result<(), ChildNameError> {
+    if name.is_empty() {
+        return Err(ChildNameError("is empty"));
+    }
+    if name.len() > 128 {
+        return Err(ChildNameError("is too long"));
+    }
+    if !name
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(ChildNameError(
+            "has a character other than a letter, digit, `_` or `-` (one level only: no separators, no `..`, no absolute path)",
+        ));
+    }
+    if RESERVED.contains(&name)
+        || ["root-", "gen-", "BURNED-"]
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+    {
+        return Err(ChildNameError("is a name the generation root uses"));
+    }
+    Ok(())
+}
+
+/// The directory of the child `name` of the domain whose root is `root`.
+pub fn child_dir(root: &Path, name: &str) -> Result<PathBuf, ChildNameError> {
+    validate_child(name)?;
+    Ok(root.join(name))
+}
+
+/// Validates the root of a domain: relative, normal components only, not empty.
+fn validate_root(dir: &Path) -> DiskResult<PathBuf> {
+    let mut root = PathBuf::new();
+    for component in dir.components() {
+        match component {
+            Component::Normal(part) => root.push(part),
+            _ => return Err(DiskError::InvalidPath),
+        }
+    }
+    if root.as_os_str().is_empty() {
+        return Err(DiskError::InvalidPath);
+    }
+    Ok(root)
+}
+
+struct Core<D: DurableDisk> {
+    disk: D,
+    latched: bool,
+    epoch: u64,
+}
+
+/// The roots of the live domains of this process, by [`DurableDisk::domain_key`]: a domain nested in or around
+/// another one is refused, so two domains cannot share a member path.
+static LIVE_ROOTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 struct Inner<D: DurableDisk> {
-    disk: Mutex<D>,
-    dir: PathBuf,
+    core: Mutex<Core<D>>,
+    root: PathBuf,
     key: Option<String>,
-    latched: AtomicBool,
     /// The names of the owners opened on the domain (in-process locks).
     locks: Arc<Mutex<BTreeSet<PathBuf>>>,
     /// The lifetime lock of the directory.
     _owner: Owner,
+    _live: LiveRoot,
 }
 
-/// A handle on the disk of a [`Domain`]. Cloning shares the domain: every clone refuses once any owner latched.
-pub struct DomainDisk<D: DurableDisk>(Arc<Inner<D>>);
+/// Removes a root from [`LIVE_ROOTS`] when the domain is dropped.
+struct LiveRoot(Option<String>);
+
+impl Drop for LiveRoot {
+    fn drop(&mut self) {
+        if let Some(key) = &self.0 {
+            let mut live = LIVE_ROOTS.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(at) = live.iter().position(|k| k == key) {
+                live.remove(at);
+            }
+        }
+    }
+}
+
+impl<D: DurableDisk> Inner<D> {
+    fn core(&self) -> MutexGuard<'_, Core<D>> {
+        self.core.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// A handle on the disk of a [`Domain`]. Cloning shares the domain: every clone refuses once any owner latched, and
+/// every clone made before an acknowledgement refuses after it.
+pub struct DomainDisk<D: DurableDisk> {
+    inner: Arc<Inner<D>>,
+    epoch: u64,
+}
 
 impl<D: DurableDisk> Clone for DomainDisk<D> {
     fn clone(&self) -> DomainDisk<D> {
-        DomainDisk(self.0.clone())
+        DomainDisk {
+            inner: self.inner.clone(),
+            epoch: self.epoch,
+        }
     }
 }
 
 impl<D: DurableDisk> sealed::Sealed for DomainDisk<D> {}
-impl<D: DurableDisk> Member for DomainDisk<D> {}
+impl<D: DurableDisk> Member for DomainDisk<D> {
+    fn root(&self) -> PathBuf {
+        self.inner.root.clone()
+    }
+
+    fn gate(&self) -> MemberGate {
+        let core = self.inner.core();
+        if core.epoch != self.epoch {
+            MemberGate::Stale
+        } else if core.latched {
+            MemberGate::Latched
+        } else {
+            MemberGate::Ready
+        }
+    }
+
+    fn latch_domain(&mut self, note: &str) {
+        let mut core = self.inner.core();
+        latch_locked(&mut core, &self.inner.root, note);
+    }
+
+    fn replace_in_root(&mut self, name: &str, content: &[u8]) -> bool {
+        if validate_plain(name).is_err() {
+            return false;
+        }
+        let mut core = self.inner.core();
+        if core.epoch != self.epoch {
+            return false;
+        }
+        replace_atomically(&mut core.disk, &self.inner.root, name, content).is_ok()
+    }
+}
+
+/// A plain file name for the restricted path: one component, no separator.
+fn validate_plain(name: &str) -> Result<(), ChildNameError> {
+    if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\', '\0']) {
+        return Err(ChildNameError("is not a plain file name"));
+    }
+    Ok(())
+}
+
+/// Sets the latch and records `note` in the marker. Called with the disk mutex held.
+fn latch_locked<D: DurableDisk>(core: &mut Core<D>, root: &Path, note: &str) {
+    core.latched = true;
+    quarantine(&core.disk, root);
+    let marker = root.join(UNCERTAIN_FILE);
+    let mut content = crate::read_file(&mut core.disk, &marker).unwrap_or_default();
+    if !content.is_empty() && !content.ends_with(b"\n") {
+        content.push(b'\n');
+    }
+    content.extend_from_slice(note.as_bytes());
+    if !note.ends_with('\n') {
+        content.push(b'\n');
+    }
+    let _ = replace_atomically(&mut core.disk, root, UNCERTAIN_FILE, &content);
+}
 
 /// The write domain in a directory, opened once: holds the lifetime lock and the disk.
 pub struct Domain<D: DurableDisk> {
@@ -65,56 +248,275 @@ pub struct Domain<D: DurableDisk> {
 }
 
 impl<D: DurableDisk> Domain<D> {
-    /// Opens the write domain whose files live in `dir` of `disk` and takes ownership of both: the exclusive,
+    /// Opens the write domain whose files live in `dir` of `disk` and takes ownership of both. `dir` is relative to
+    /// the disk's root and made of normal components only (no `..`, no absolute path, not empty). The exclusive,
     /// non-waiting lock on `<dir>/LOCK` is held until the domain and every [`DomainDisk`] taken from it are dropped
-    /// ([`Error::Owned`] for a second opener). Nothing else is read: the owners check the `UNCERTAIN` marker when
-    /// they open.
-    pub fn open(mut disk: D, dir: impl Into<PathBuf>) -> Result<Domain<D>, Error> {
-        let dir = dir.into();
-        let owner = disk
-            .lock_owner(&dir.join(LOCK_FILE))
-            .map_err(Error::Disk)?
-            .ok_or(Error::Owned)?;
-        let key = disk.domain_key(&dir);
+    /// ([`Error::Owned`] for a second opener, and for a root nested in or around another live domain of this process).
+    /// A domain that carries an `UNCERTAIN` marker, or was latched earlier in this process, opens latched: only
+    /// [`Domain::acknowledge_uncertain`] clears it.
+    pub fn open(mut disk: D, dir: impl AsRef<Path>) -> Result<Domain<D>, Error> {
+        let root = validate_root(dir.as_ref()).map_err(Error::Disk)?;
+        let key = disk.domain_key(&root);
+        if let Some(key) = &key {
+            let mut live = LIVE_ROOTS.lock().unwrap_or_else(PoisonError::into_inner);
+            let nested = live.iter().any(|other| {
+                Path::new(other).starts_with(key) || Path::new(key).starts_with(other)
+            });
+            if nested {
+                return Err(Error::Owned);
+            }
+            live.push(key.clone());
+        }
+        let opened = open_locked(&mut disk, &root);
+        let (owner, latched) = match opened {
+            Ok(opened) => opened,
+            Err(e) => {
+                if let Some(key) = &key {
+                    let mut live = LIVE_ROOTS.lock().unwrap_or_else(PoisonError::into_inner);
+                    if let Some(at) = live.iter().position(|k| k == key) {
+                        live.remove(at);
+                    }
+                }
+                return Err(e);
+            }
+        };
         Ok(Domain {
-            handle: DomainDisk(Arc::new(Inner {
-                disk: Mutex::new(disk),
-                dir,
-                key,
-                latched: AtomicBool::new(false),
-                locks: Arc::new(Mutex::new(BTreeSet::new())),
-                _owner: owner,
-            })),
+            handle: DomainDisk {
+                inner: Arc::new(Inner {
+                    core: Mutex::new(Core {
+                        disk,
+                        latched,
+                        epoch: 0,
+                    }),
+                    root,
+                    _live: LiveRoot(key.clone()),
+                    key,
+                    locks: Arc::new(Mutex::new(BTreeSet::new())),
+                    _owner: owner,
+                }),
+                epoch: 0,
+            },
         })
     }
 
     /// A handle for an owner to be opened on: `GenerationRoot::open(domain.disk(), ..)`, the WAL of a group.
     pub fn disk(&self) -> DomainDisk<D> {
-        self.handle.clone()
+        let epoch = self.handle.inner.core().epoch;
+        DomainDisk {
+            inner: self.handle.inner.clone(),
+            epoch,
+        }
     }
 
     pub fn dir(&self) -> &Path {
-        &self.handle.0.dir
+        &self.handle.inner.root
+    }
+
+    /// Whether the domain is latched and was not acknowledged.
+    pub fn is_latched(&self) -> bool {
+        self.handle.inner.core().latched
+    }
+
+    /// The operator's acknowledgement that the host was rebooted (or its page cache dropped) after the domain was
+    /// latched (R-15): the one acknowledgement of the domain, for the generation root and every WAL in it. Removes the
+    /// verified-set record (the next open verifies every sealed file, R-2), abandons every unpublished generation's
+    /// staged files and root, makes every WAL directory durable, removes the `UNCERTAIN` marker, and only when all of
+    /// that succeeded lifts the latch and bumps the owner epoch: every member opened before this call refuses until
+    /// it is opened again on [`Domain::disk`]. A failure anywhere leaves the domain latched, and the call can be
+    /// repeated. Acknowledging without the reboot defeats the point: a process restart alone may read data the kernel
+    /// kept in the page cache after its write-back failed.
+    pub fn acknowledge_uncertain(&self) -> Result<(), Error> {
+        let root = &self.handle.inner.root;
+        let mut core = self.handle.inner.core();
+        recover_domain(&mut core.disk, root)?;
+        for name in core.disk.list_other(root).map_err(Error::Disk)? {
+            if name.starts_with("gen-") {
+                continue;
+            }
+            sync_dir_chain(&mut core.disk, &root.join(name)).map_err(Error::Disk)?;
+        }
+        match core.disk.remove(&root.join(UNCERTAIN_FILE)) {
+            Ok(()) | Err(DiskError::NotFound) => {}
+            Err(e) => return Err(Error::Disk(e)),
+        }
+        sync_dir_chain(&mut core.disk, root).map_err(Error::Disk)?;
+        unquarantine(&core.disk, root);
+        core.latched = false;
+        core.epoch += 1;
+        Ok(())
     }
 
     /// Gives the disk back once nothing else uses it (every owner opened on this domain was dropped or returned its
     /// handle), releasing the lifetime lock: how a test, or a restart inside one process, reopens a domain. `Err`
     /// hands the domain back while another handle is alive.
     pub fn into_disk(self) -> Result<D, Domain<D>> {
-        match Arc::try_unwrap(self.handle.0) {
-            Ok(inner) => Ok(inner
-                .disk
-                .into_inner()
-                .unwrap_or_else(PoisonError::into_inner)),
+        let Domain { handle } = self;
+        let DomainDisk { inner, epoch } = handle;
+        match Arc::try_unwrap(inner) {
+            Ok(inner) => {
+                let Inner {
+                    core,
+                    _owner,
+                    _live,
+                    ..
+                } = inner;
+                Ok(core
+                    .into_inner()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .disk)
+            }
             Err(shared) => Err(Domain {
-                handle: DomainDisk(shared),
+                handle: DomainDisk {
+                    inner: shared,
+                    epoch,
+                },
             }),
         }
     }
+}
 
-    /// Whether an owner of the domain latched it and it was not acknowledged.
-    pub fn is_latched(&self) -> bool {
-        self.handle.0.latched.load(Ordering::SeqCst)
+fn open_locked<D: DurableDisk>(disk: &mut D, root: &Path) -> Result<(Owner, bool), Error> {
+    let owner = disk
+        .lock_owner(&root.join(LOCK_FILE))
+        .map_err(Error::Disk)?
+        .ok_or(Error::Owned)?;
+    let mut latched = check_quarantine(disk, root).is_err();
+    if !latched {
+        match disk.open(&root.join(UNCERTAIN_FILE)) {
+            Ok(marker) => {
+                disk.close(marker);
+                latched = true;
+            }
+            Err(DiskError::NotFound) => {}
+            Err(e) => return Err(Error::Disk(e)),
+        }
+    }
+    Ok((owner, latched))
+}
+
+impl<D: DurableDisk> DomainDisk<D> {
+    /// Locks the disk, refusing when the domain is latched or this handle is stale: the check and the operation are
+    /// one step under the mutex.
+    fn gated<R>(
+        &self,
+        path: Option<&Path>,
+        sync: bool,
+        f: impl FnOnce(&mut D) -> DiskResult<R>,
+    ) -> DiskResult<R> {
+        if let Some(path) = path {
+            self.check_path(path, sync)?;
+        }
+        let mut core = self.inner.core();
+        if core.epoch != self.epoch || core.latched {
+            return Err(DiskError::Latched);
+        }
+        let result = f(&mut core.disk);
+        if sync
+            && let Err(e) = &result
+            && matches!(e, DiskError::SyncFailed | DiskError::Latched)
+        {
+            let note = format!("a sync failed ({e}); acknowledge after a reboot");
+            latch_locked(&mut core, &self.inner.root, &note);
+        }
+        result
+    }
+
+    /// A path of a member: under the domain root with normal components only; a directory sync may also name an
+    /// ancestor of the root (the entry of the root itself).
+    fn check_path(&self, path: &Path, allow_ancestor: bool) -> DiskResult<()> {
+        let root = &self.inner.root;
+        if allow_ancestor && root.starts_with(path) {
+            return Ok(());
+        }
+        let rest = path
+            .strip_prefix(root)
+            .map_err(|_| DiskError::InvalidPath)?;
+        if rest.components().all(|c| matches!(c, Component::Normal(_))) {
+            Ok(())
+        } else {
+            Err(DiskError::InvalidPath)
+        }
+    }
+}
+
+impl<D: DurableDisk> Disk for DomainDisk<D> {
+    type File = D::File;
+
+    fn create(&mut self, path: &Path) -> DiskResult<D::File> {
+        self.gated(Some(path), false, |disk| disk.create(path))
+    }
+    fn open(&mut self, path: &Path) -> DiskResult<D::File> {
+        self.gated(Some(path), false, |disk| disk.open(path))
+    }
+    fn len(&self, file: D::File) -> DiskResult<u64> {
+        self.gated(None, false, |disk| disk.len(file))
+    }
+    fn set_len(&mut self, file: D::File, len: u64) -> DiskResult<()> {
+        self.gated(None, false, |disk| disk.set_len(file, len))
+    }
+    fn read_exact_at(&mut self, file: D::File, offset: u64, buf: &mut [u8]) -> DiskResult<()> {
+        self.gated(None, false, |disk| disk.read_exact_at(file, offset, buf))
+    }
+    fn write_all_at(&mut self, file: D::File, offset: u64, data: &[u8]) -> DiskResult<()> {
+        self.gated(None, false, |disk| disk.write_all_at(file, offset, data))
+    }
+    fn sync_data(&mut self, file: D::File) -> DiskResult<()> {
+        self.gated(None, true, |disk| disk.sync_data(file))
+    }
+    fn sync_dir(&mut self, dir: &Path) -> DiskResult<()> {
+        self.gated(Some(dir), true, |disk| disk.sync_dir(dir))
+    }
+    fn rename(&mut self, from: &Path, to: &Path) -> DiskResult<()> {
+        self.check_path(from, false)?;
+        self.gated(Some(to), false, |disk| disk.rename(from, to))
+    }
+    fn remove(&mut self, path: &Path) -> DiskResult<()> {
+        self.gated(Some(path), false, |disk| disk.remove(path))
+    }
+    fn list(&self, dir: &Path) -> DiskResult<Vec<String>> {
+        self.gated(Some(dir), false, |disk| disk.list(dir))
+    }
+    fn bytes_submitted(&self) -> u64 {
+        self.inner.core().disk.bytes_submitted()
+    }
+}
+
+impl<D: DurableDisk> DurableDisk for DomainDisk<D> {
+    fn close(&mut self, file: D::File) {
+        self.inner.core().disk.close(file);
+    }
+
+    /// The domain's file lock is held by the [`Domain`]; here the lock is the in-process one on `path`, so a second
+    /// owner of the same name (a second root, a second owner of one WAL) fails at once. The key is the validated path
+    /// under the domain root.
+    fn lock_owner(&mut self, path: &Path) -> DiskResult<Option<Owner>> {
+        self.check_path(path, false)?;
+        let mut held = self
+            .inner
+            .locks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !held.insert(path.to_owned()) {
+            return Ok(None);
+        }
+        Ok(Some(Owner::new(VirtualLock {
+            locks: self.inner.locks.clone(),
+            path: path.to_owned(),
+        })))
+    }
+
+    fn list_other(&self, dir: &Path) -> DiskResult<Vec<String>> {
+        self.gated(Some(dir), false, |disk| disk.list_other(dir))
+    }
+
+    /// One key for every directory of the domain: the quarantine is the domain's, not a subdirectory's.
+    fn domain_key(&self, _dir: &Path) -> Option<String> {
+        self.inner.key.clone()
+    }
+
+    fn logical_block_size(&self, dir: &Path) -> DiskResult<Option<u32>> {
+        self.check_path(dir, true)?;
+        self.inner.core().disk.logical_block_size(dir)
     }
 }
 
@@ -129,116 +531,5 @@ impl Drop for VirtualLock {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&self.path);
-    }
-}
-
-impl<D: DurableDisk> DomainDisk<D> {
-    fn disk(&self) -> MutexGuard<'_, D> {
-        self.0.disk.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    fn live(&self) -> DiskResult<()> {
-        if self.0.latched.load(Ordering::SeqCst) {
-            Err(DiskError::Latched)
-        } else {
-            Ok(())
-        }
-    }
-}
-
-impl<D: DurableDisk> Disk for DomainDisk<D> {
-    type File = D::File;
-
-    fn create(&mut self, path: &Path) -> DiskResult<D::File> {
-        self.live()?;
-        self.disk().create(path)
-    }
-    fn open(&mut self, path: &Path) -> DiskResult<D::File> {
-        self.live()?;
-        self.disk().open(path)
-    }
-    fn len(&self, file: D::File) -> DiskResult<u64> {
-        self.live()?;
-        self.disk().len(file)
-    }
-    fn set_len(&mut self, file: D::File, len: u64) -> DiskResult<()> {
-        self.live()?;
-        self.disk().set_len(file, len)
-    }
-    fn read_exact_at(&mut self, file: D::File, offset: u64, buf: &mut [u8]) -> DiskResult<()> {
-        self.live()?;
-        self.disk().read_exact_at(file, offset, buf)
-    }
-    fn write_all_at(&mut self, file: D::File, offset: u64, data: &[u8]) -> DiskResult<()> {
-        self.live()?;
-        self.disk().write_all_at(file, offset, data)
-    }
-    fn sync_data(&mut self, file: D::File) -> DiskResult<()> {
-        self.live()?;
-        self.disk().sync_data(file)
-    }
-    fn sync_dir(&mut self, dir: &Path) -> DiskResult<()> {
-        self.live()?;
-        self.disk().sync_dir(dir)
-    }
-    fn rename(&mut self, from: &Path, to: &Path) -> DiskResult<()> {
-        self.live()?;
-        self.disk().rename(from, to)
-    }
-    fn remove(&mut self, path: &Path) -> DiskResult<()> {
-        self.live()?;
-        self.disk().remove(path)
-    }
-    fn list(&self, dir: &Path) -> DiskResult<Vec<String>> {
-        self.live()?;
-        self.disk().list(dir)
-    }
-    fn bytes_submitted(&self) -> u64 {
-        self.disk().bytes_submitted()
-    }
-}
-
-impl<D: DurableDisk> DurableDisk for DomainDisk<D> {
-    fn close(&mut self, file: D::File) {
-        self.disk().close(file);
-    }
-
-    /// The domain's file lock is held by the [`Domain`]; here the lock is the in-process one on `path`, so a second
-    /// owner of the same name (a second root, a second owner of one WAL) fails at once.
-    fn lock_owner(&mut self, path: &Path) -> DiskResult<Option<Owner>> {
-        let mut held = self.0.locks.lock().unwrap_or_else(PoisonError::into_inner);
-        if !held.insert(path.to_owned()) {
-            return Ok(None);
-        }
-        Ok(Some(Owner::new(VirtualLock {
-            locks: self.0.locks.clone(),
-            path: path.to_owned(),
-        })))
-    }
-
-    fn list_other(&self, dir: &Path) -> DiskResult<Vec<String>> {
-        self.live()?;
-        self.disk().list_other(dir)
-    }
-
-    /// One key for every directory of the domain: the quarantine is the domain's, not a subdirectory's.
-    fn domain_key(&self, _dir: &Path) -> Option<String> {
-        self.0.key.clone()
-    }
-
-    fn logical_block_size(&self, dir: &Path) -> DiskResult<Option<u32>> {
-        self.disk().logical_block_size(dir)
-    }
-
-    fn domain_dir(&self) -> Option<PathBuf> {
-        Some(self.0.dir.clone())
-    }
-
-    fn on_latch(&mut self) {
-        self.0.latched.store(true, Ordering::SeqCst);
-    }
-
-    fn on_acknowledge(&mut self) {
-        self.0.latched.store(false, Ordering::SeqCst);
     }
 }

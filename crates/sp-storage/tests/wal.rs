@@ -1793,6 +1793,46 @@ mod kill {
         Ok(format!("ok proven={j} certified={certified_batches}"))
     }
 
+    /// The fresh process after a kill: opens the WAL through the owner object on a gated disk and checks that
+    /// recovery synced the tail segment, the frontier file and a directory before it certified anything (R-18).
+    #[cfg(target_os = "linux")]
+    fn barrier_check(root: &str) -> Result<String, String> {
+        let ctl = super::common::Ctl::new();
+        let disk = super::common::Gate::new(LinuxDisk::new(root).map_err(|e| e.to_string())?, &ctl);
+        let domain = sp_durablefs::Domain::open(disk, "w").map_err(|e| e.to_string())?;
+        let mut group = sp_storage::wal::GroupWal::open(
+            domain.disk(),
+            "wal-3",
+            sp_storage::wal::GroupConfig {
+                group: GROUP,
+                generation: GENERATION,
+                incarnation: 2,
+                segment_bytes: 16 * 4096,
+            },
+        )
+        .map_err(|e| e.to_string())?;
+        ctl.begin(usize::MAX);
+        let recovered = group.recover().map_err(|e| e.to_string())?;
+        let log = ctl.log();
+        let tail = paths().segment(recovered.proven.tail_segment);
+        let frontier = paths().frontier();
+        for file in [&tail, &frontier] {
+            let want = format!("sync_data {}", file.display());
+            if !log.contains(&want) {
+                return Err(format!("recovery never issued {want:?}: {log:?}"));
+            }
+        }
+        if !log.iter().any(|line| line.starts_with("sync_dir")) {
+            return Err(format!("recovery never synced a directory: {log:?}"));
+        }
+        let certified = group.certified_upto().map_err(|e| e.to_string())?;
+        Ok(format!(
+            "ok syncs={} certified_index={}",
+            log.len(),
+            certified.index
+        ))
+    }
+
     #[cfg(target_os = "linux")]
     pub fn run_from_env() {
         let Some(scenario) = child_scenario() else {
@@ -1811,6 +1851,9 @@ mod kill {
             ["wal-check", root, variant] => {
                 let variant = variant.parse().expect("variant");
                 report_result(&check(root, variant).unwrap_or_else(|e| format!("error: {e}")));
+            }
+            ["wal-barrier-check", root] => {
+                report_result(&barrier_check(root).unwrap_or_else(|e| format!("error: {e}")));
             }
             _ => panic!("unknown crash-child scenario {scenario:?}"),
         }
@@ -1892,6 +1935,42 @@ fn every_frame_certified_before_the_kill_reads_back() {
     }
 }
 
+// obligation: I-wal-7 kind=process-kill suite=wal-barrier-kill
+#[test]
+fn a_restart_after_a_kill_at_frontier_written_syncs_the_proven_prefix_before_certifying() {
+    if !cfg!(target_os = "linux") {
+        eprintln!("skipped: process-kill tests run on Linux (ext4) only");
+        return;
+    }
+    let _serial = serial();
+    let harness = KillHarness::reexec("wal_crash_child_entry").expect("the test binary path");
+    for rep in 0..24usize {
+        let root = scratch_for("barrier", rep);
+        let root_str = root.to_str().expect("a UTF-8 scratch path");
+        let occurrence = 1 + rep % 8;
+        let variant = rep % 2;
+        let child = [
+            "wal",
+            root_str,
+            "frontier_written",
+            &occurrence.to_string(),
+            &variant.to_string(),
+        ]
+        .join("|");
+        harness
+            .kill_at(&child, "frontier_written")
+            .unwrap_or_else(|e| panic!("frontier_written #{occurrence} variant {variant}: {e}"));
+        let state = harness
+            .run(&["wal-barrier-check", root_str].join("|"))
+            .unwrap_or_else(|e| panic!("#{occurrence}: the fresh process failed: {e}"));
+        assert!(
+            state.starts_with("ok "),
+            "frontier_written #{occurrence} variant {variant}: {state}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
 fn scratch_for(point: &str, rep: usize) -> std::path::PathBuf {
     common::scratch(&format!("{point}-{rep}"))
 }
@@ -1902,4 +1981,127 @@ fn scratch_for(point: &str, rep: usize) -> std::path::PathBuf {
 #[ignore = "the crash child of the process-kill test, run by KillHarness"]
 fn wal_crash_child_entry() {
     kill::run_from_env();
+}
+
+/// A frontier slot rewritten with `edit` (CRC-valid, one 512-byte record), as a damaged-but-checksummed record.
+fn rewrite_slot(disk: &mut SimDisk, n: u8, edit: &dyn Fn(&mut sp_storage::wal::Slot)) {
+    let region = peek(disk, &paths().frontier(), slot_offset(n), REGION as usize);
+    let mut slot = sp_storage::wal::decode_slot(&region, n).expect("a valid slot");
+    edit(&mut slot);
+    poke(
+        disk,
+        &paths().frontier(),
+        slot_offset(n),
+        &sp_storage::wal::encode_slot(&slot),
+    );
+}
+
+// obligation: D7.1-5
+#[test]
+fn a_checksummed_older_slot_that_disagrees_with_the_log_or_the_header_is_corrupt() {
+    let unit = 4096usize;
+    let a = vec![e(1, 1, 0xA1, 100), h(1, 2, 1)];
+    let b = vec![e(2, 2, 0xB1, 100), h(2, 3, 2)];
+    let two_batches = || {
+        let mut rig = Rig::new(
+            sim_disk(unit, 51),
+            params(0, 0, HardState::default()),
+            16 * unit as u64,
+            1,
+        );
+        rig.certify(a.clone());
+        rig.certify(b.clone());
+        rig.into_disk()
+    };
+    // Slots hold sequences 2 (slot 0, older) and 3 (slot 1, the proven prefix).
+    let control = open_wal(&mut two_batches()).expect("the intact log opens");
+    assert_eq!((control.proven.seq, control.proven.frames), (3, 4));
+
+    type SlotEdit = Box<dyn Fn(&mut sp_storage::wal::Slot)>;
+    let cases: Vec<(&str, u8, SlotEdit)> = vec![
+        (
+            "the older slot's hard state is not the log's at its boundary",
+            0,
+            Box::new(|s| s.hard_state.vote += 1),
+        ),
+        (
+            "the older slot is an empty record at a later sequence",
+            0,
+            Box::new(|s| {
+                s.last = None;
+                s.hard_state = HardState::default();
+            }),
+        ),
+        (
+            "the older slot is empty with another hard state than the header's",
+            0,
+            Box::new(|s| {
+                s.last = None;
+                s.seq = 0;
+                s.hard_state.term = 9;
+            }),
+        ),
+        (
+            "the older slot names a frame at an impossible position",
+            0,
+            Box::new(|s| {
+                if let Some(last) = s.last.as_mut() {
+                    last.offset += 1;
+                }
+            }),
+        ),
+    ];
+    for (name, slot, edit) in &cases {
+        let mut disk = two_batches();
+        rewrite_slot(&mut disk, *slot, edit.as_ref());
+        let before = snapshot(&mut disk);
+        match open_wal(&mut disk) {
+            Err(OpenError::Corrupt(
+                Corruption::HardStateMismatch
+                | Corruption::FrontierSlot { .. }
+                | Corruption::FrontierPair(_)
+                | Corruption::FrontierMismatch(_),
+            )) => {}
+            got => panic!("{name}: expected a corruption, got {got:?}"),
+        }
+        assert_eq!(snapshot(&mut disk), before, "{name}: nothing was changed");
+    }
+
+    // Fresh WAL: an empty slot with another hard state than the header's, and a slot that certifies a frame at an
+    // initial sequence, are corrupt too.
+    let fresh = |edit: &dyn Fn(&mut sp_storage::wal::Slot)| {
+        let mut disk = sim_disk(unit, 52);
+        create(
+            &mut disk,
+            &paths(),
+            &params(
+                0,
+                0,
+                HardState {
+                    term: 1,
+                    vote: 1,
+                    commit: 0,
+                },
+            ),
+        )
+        .expect("create");
+        rewrite_slot(&mut disk, 1, edit);
+        open_wal(&mut disk)
+    };
+    assert!(matches!(
+        fresh(&|s| s.hard_state.commit = 5),
+        Err(OpenError::Corrupt(Corruption::FrontierSlot { slot: 1, .. }))
+    ));
+    assert!(matches!(
+        fresh(&|s| s.last = Some(sp_storage::wal::SlotFrame {
+            segment: 0,
+            offset: 0,
+            index: 1,
+            term: 1,
+            checksum: 0,
+            length: 0,
+            ordinal: 0,
+        })),
+        Err(OpenError::Corrupt(Corruption::FrontierSlot { slot: 1, .. }))
+    ));
 }

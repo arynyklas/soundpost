@@ -308,6 +308,28 @@ fn recover_from<D: DurableDisk>(
         if slot.seq % 2 != u64::from(n) {
             return Err(wrong("the sequence does not belong to this slot"));
         }
+        // Creation writes sequences 0 and 1 with nothing certified; every later frontier certifies at least one
+        // more frame. So an empty slot has sequence 0 or 1 and a slot that certifies a frame has sequence 2 or more,
+        // and an empty slot holds the seed hard state of the header.
+        match &slot.last {
+            None => {
+                if slot.seq > 1 {
+                    return Err(wrong("an empty slot after the initial sequence"));
+                }
+                if slot.hard_state != header.hard_state {
+                    return Err(wrong(
+                        "an empty slot with another hard state than the header's",
+                    ));
+                }
+            }
+            Some(_) => {
+                if slot.seq < 2 {
+                    return Err(wrong(
+                        "a slot with a certified frame at an initial sequence",
+                    ));
+                }
+            }
+        }
         if let Some(last) = &slot.last {
             // A frame starts at a multiple of the alignment, and an ordinal counts the frames before it, so the
             // frame at ordinal 0 is the first of segment 0.
@@ -344,6 +366,10 @@ fn recover_from<D: DurableDisk>(
 
     let scanned = scan(disk, paths, &header, unit, &proven, older.last)?;
     if scanned.hard_state != proven.hard_state {
+        return Err(corrupt(Corruption::HardStateMismatch));
+    }
+    // The older slot's hard state is checked against the log at its own boundary.
+    if older.last.is_some() && scanned.other_hard_state != Some(older.hard_state) {
         return Err(corrupt(Corruption::HardStateMismatch));
     }
 
@@ -424,6 +450,8 @@ struct Scanned {
     tail_len: u64,
     /// The frame the older slot names was met on the way.
     other_seen: bool,
+    /// The hard state of the scanned log right after that frame.
+    other_hard_state: Option<HardState>,
 }
 
 fn open_segment<D: DurableDisk>(
@@ -463,6 +491,7 @@ fn scan<D: DurableDisk>(
         tail: (0, 0),
         tail_len: 0,
         other_seen: false,
+        other_hard_state: None,
     };
     let mut open: Option<D::File> = None;
     let result = walk(
@@ -582,6 +611,7 @@ fn walk<D: DurableDisk>(
                 ))));
             }
             state.other_seen = true;
+            state.other_hard_state = Some(state.hard_state);
         }
         if segment == target.segment && offset == target.offset {
             if frame.index != target.index
@@ -641,4 +671,31 @@ pub fn open<D: DurableDisk>(
         disk.sync_dir(paths.dir()).map_err(OpenError::Io)?;
     }
     Ok(recovered)
+}
+
+/// The restart barrier (controller ruling R-18): makes durable, by `sync_data` of every file and of the directory
+/// chain, everything a process-level recovery is about to certify: the segments up to the proven prefix and the frontier
+/// file. A process that died after a frontier write and before its sync can leave the valid newer slot, and the frames
+/// it names, only in the page cache, with no sync error and no marker; [`open`] validates by reading and cannot tell.
+/// Call it after [`open`] and before certifying anything; a failure means the prefix may not be durable and the owner
+/// latches. One sync per file per start.
+pub fn sync_proven<D: DurableDisk>(
+    disk: &mut D,
+    paths: &WalPaths,
+    proven: &Proven,
+) -> Result<(), DiskError> {
+    for segment in 0..=proven.tail_segment {
+        let file = disk.open(&paths.segment(segment))?;
+        let synced = disk.sync_data(file);
+        disk.close(file);
+        synced?;
+    }
+    let file = disk.open(&paths.frontier())?;
+    let synced = disk.sync_data(file);
+    disk.close(file);
+    synced?;
+    for ancestor in paths.dir().ancestors() {
+        disk.sync_dir(ancestor)?;
+    }
+    Ok(())
 }

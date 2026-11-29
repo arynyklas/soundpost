@@ -61,7 +61,7 @@ fn replace_check(root: &str) -> Result<String, String> {
 fn generation(root: &str, point: &str) -> Result<(), String> {
     let disk = LinuxDisk::new(root).map_err(|e| e.to_string())?;
     let mut first = Domain::open(disk, "dom")
-        .and_then(|d| GenerationRoot::open(d.disk(), "dom", "dom"))
+        .and_then(|d| GenerationRoot::open(d.disk(), "dom"))
         .map_err(|e| e.to_string())?;
     if first.current().map_err(|e| e.to_string())?.is_some() {
         return Err("the domain is not empty".to_owned());
@@ -79,7 +79,7 @@ fn generation(root: &str, point: &str) -> Result<(), String> {
 
     let hook = HookCrash::new(point, std::io::stdout());
     let mut second =
-        GenerationRoot::open_with_crash(disk, "dom", "dom", hook).map_err(|e| e.to_string())?;
+        GenerationRoot::open_with_crash(disk, "dom", hook).map_err(|e| e.to_string())?;
     second.current().map_err(|e| e.to_string())?;
     second
         .stage_file(2, "seg-2", &pattern(13, 9000))
@@ -104,7 +104,7 @@ fn generation(root: &str, point: &str) -> Result<(), String> {
 fn generation_check(root: &str) -> Result<String, String> {
     let disk = LinuxDisk::new(root).map_err(|e| e.to_string())?;
     let mut domain = Domain::open(disk, "dom")
-        .and_then(|d| GenerationRoot::open(d.disk(), "dom", "dom"))
+        .and_then(|d| GenerationRoot::open(d.disk(), "dom"))
         .map_err(|e| e.to_string())?;
     let opened = match domain.current() {
         Ok(None) => return Ok("empty".to_owned()),
@@ -146,7 +146,7 @@ fn own(root: &str) -> String {
     let run = || -> Result<String, String> {
         let disk = LinuxDisk::new(root).map_err(|e| e.to_string())?;
         let mut domain = Domain::open(disk, "dom")
-            .and_then(|d| GenerationRoot::open(d.disk(), "dom", "dom"))
+            .and_then(|d| GenerationRoot::open(d.disk(), "dom"))
             .map_err(|e| e.to_string())?;
         domain.current().map_err(|e| e.to_string())?;
         let root = std::path::Path::new(root);
@@ -168,9 +168,7 @@ fn open_domain(root: &str) -> String {
     let run = || -> Result<String, String> {
         let disk = LinuxDisk::new(root).map_err(|e| e.to_string())?;
         Ok(
-            match Domain::open(disk, "dom")
-                .and_then(|d| GenerationRoot::open(d.disk(), "dom", "dom"))
-            {
+            match Domain::open(disk, "dom").and_then(|d| GenerationRoot::open(d.disk(), "dom")) {
                 Ok(_) => "opened".to_owned(),
                 Err(sp_durablefs::Error::Owned) => "owned".to_owned(),
                 Err(e) => format!("error: {e}"),

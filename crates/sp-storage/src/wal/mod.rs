@@ -53,6 +53,6 @@ pub use frontier::{
     slot_offset, valid_unit,
 };
 #[cfg(feature = "testing")]
-pub use recover::{open, recover};
+pub use recover::{open, recover, sync_proven};
 #[cfg(feature = "testing")]
 pub use segment::{CreateParams, WalPaths, create, parse_segment_name, read_frame};

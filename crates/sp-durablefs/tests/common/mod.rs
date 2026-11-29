@@ -8,7 +8,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use sp_durablefs::{CrashPoints, DurableDisk};
+use sp_durablefs::{CrashPoints, Domain, DomainDisk, DurableDisk, GenerationRoot};
 use sp_sim::{Disk, DiskError, DiskResult, Rng};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -609,5 +609,72 @@ impl<D: DurableDisk> DurableDisk for Shared<D> {
 
     fn domain_key(&self, dir: &Path) -> Option<String> {
         self.inner.borrow().domain_key(dir)
+    }
+}
+
+/// A generation root together with the [`Domain`] that owns its write domain: the domain's one acknowledgement
+/// (`Domain::acknowledge_uncertain`) revokes the root, so the helper opens it again afterwards, and `into_disk`
+/// gives the disk back once nothing else holds the domain. Derefs to the root.
+pub struct Rooted<D: DurableDisk, C: CrashPoints + Clone = sp_durablefs::NoCrash> {
+    domain: Domain<D>,
+    name: String,
+    crash: C,
+    root: Option<GenerationRoot<DomainDisk<D>, C>>,
+}
+
+impl<D: DurableDisk, C: CrashPoints + Clone> Rooted<D, C> {
+    /// The domain in the directory `dir` of `disk`, and its generation root for the domain name `name`.
+    pub fn open(
+        disk: D,
+        dir: &str,
+        name: &str,
+        crash: C,
+    ) -> Result<Rooted<D, C>, sp_durablefs::Error> {
+        let domain = Domain::open(disk, dir)?;
+        let root = GenerationRoot::open_with_crash(domain.disk(), name, crash.clone())?;
+        Ok(Rooted {
+            domain,
+            name: name.to_owned(),
+            crash,
+            root: Some(root),
+        })
+    }
+
+    /// The domain's acknowledgement, then a new root on a fresh handle.
+    pub fn acknowledge_uncertain(&mut self) -> Result<(), sp_durablefs::Error> {
+        self.domain.acknowledge_uncertain()?;
+        self.root = None;
+        self.root = Some(GenerationRoot::open_with_crash(
+            self.domain.disk(),
+            &self.name,
+            self.crash.clone(),
+        )?);
+        Ok(())
+    }
+
+    pub fn domain(&self) -> &Domain<D> {
+        &self.domain
+    }
+
+    /// Drops the root and gives the disk back.
+    pub fn into_disk(mut self) -> D {
+        self.root = None;
+        match self.domain.into_disk() {
+            Ok(disk) => disk,
+            Err(_) => panic!("another handle of the domain is alive"),
+        }
+    }
+}
+
+impl<D: DurableDisk, C: CrashPoints + Clone> std::ops::Deref for Rooted<D, C> {
+    type Target = GenerationRoot<DomainDisk<D>, C>;
+    fn deref(&self) -> &Self::Target {
+        self.root.as_ref().expect("the root is open")
+    }
+}
+
+impl<D: DurableDisk, C: CrashPoints + Clone> std::ops::DerefMut for Rooted<D, C> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.root.as_mut().expect("the root is open")
     }
 }

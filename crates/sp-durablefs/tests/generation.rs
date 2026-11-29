@@ -8,13 +8,13 @@ mod common;
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use common::{Ctl, Gate, ReadLog, Recorder, Shared, bytes, child, scratch};
+use common::{Ctl, Gate, ReadLog, Recorder, Rooted, Shared, bytes, child, scratch};
 use sha2::{Digest, Sha256};
 use sp_durablefs::{
-    CorruptKind, CrashPoints, Domain, DomainDisk, DurableDisk, Error, FULL_PASS_INTERVAL_MS,
-    FullReason, GENERATION_POINTS, GenerationRoot, KillHarness, MutableFile, Opened, PassProgress,
-    Publication, VERIFIED_FILE, Verification, VerifiedSet, read_file, replace_atomically,
-    sealed_path,
+    CorruptKind, CrashPoints, Domain, DurableDisk, Error, FULL_PASS_INTERVAL_MS, FullReason,
+    GENERATION_POINTS, GenerationRoot, KillHarness, Member, MutableFile, NoCrash, Opened,
+    PassProgress, Publication, VERIFIED_FILE, Verification, VerifiedSet, read_file,
+    replace_atomically, sealed_path,
 };
 use sp_sim::sim;
 use sp_sim::{CrashPolicy, Disk, DiskConfig, DiskError, Rng, SimDisk, Suite, World};
@@ -44,21 +44,21 @@ fn sim_disk() -> Sim {
 }
 
 /// Opens the domain on `disk` (the root owns it until it is dropped).
-fn open_root<D: DurableDisk>(disk: D) -> GenerationRoot<DomainDisk<D>> {
+fn open_root<D: DurableDisk>(disk: D) -> Rooted<D> {
     open_gr(disk, DOM).expect("open the domain")
 }
 
-/// Opens the domain `DOM` on `disk` (the lifetime lock) and the generation roots of the domain `name` on it.
-fn open_gr<D: DurableDisk>(disk: D, name: &str) -> Result<GenerationRoot<DomainDisk<D>>, Error> {
-    GenerationRoot::open(Domain::open(disk, DOM)?.disk(), DOM, name)
+/// Opens the domain `DOM` on `disk` (the lifetime lock) and the generation root of the domain `name` on it.
+fn open_gr<D: DurableDisk>(disk: D, name: &str) -> Result<Rooted<D>, Error> {
+    Rooted::open(disk, DOM, name, NoCrash)
 }
 
 /// [`open_gr`] with crash points.
-fn open_gr_crash<D: DurableDisk, C: CrashPoints>(
+fn open_gr_crash<D: DurableDisk, C: CrashPoints + Clone>(
     disk: D,
     crash: C,
-) -> Result<GenerationRoot<DomainDisk<D>, C>, Error> {
-    GenerationRoot::open_with_crash(Domain::open(disk, DOM)?.disk(), DOM, DOM, crash)
+) -> Result<Rooted<D, C>, Error> {
+    Rooted::open(disk, DOM, DOM, crash)
 }
 
 /// Opens the domain, reads the live generation and lets go of the domain again.
@@ -73,7 +73,7 @@ fn open_ok<D: DurableDisk>(disk: D) -> Opened {
 }
 
 /// Stages `files` as generation `n` through the root.
-fn stage_all<D: DurableDisk, C: CrashPoints>(
+fn stage_all<D: Member, C: CrashPoints>(
     root: &mut GenerationRoot<D, C>,
     n: u64,
     files: &Files,
@@ -84,7 +84,7 @@ fn stage_all<D: DurableDisk, C: CrashPoints>(
     Ok(())
 }
 
-fn publish<D: DurableDisk, C: CrashPoints>(
+fn publish<D: Member, C: CrashPoints>(
     root: &mut GenerationRoot<D, C>,
     n: u64,
     expected: Option<u64>,
