@@ -50,7 +50,7 @@ const USAGE: &str = "usage: cargo xtask obligations check [--root DIR]\n       c
 const CITATION_ROOTS: [&str; 3] = ["crates", "xtask", "models"];
 
 /// Directory names never searched (build output, vendored sources, test fixtures).
-const SKIPPED_DIRS: [&str; 4] = ["target", "vendor", "fixtures", ".git"];
+const SKIPPED_DIRS: [&str; 4] = ["target", "vendor-rust", "fixtures", ".git"];
 
 /// The ledger files that must exist and carry rows: every source inventory.
 const REQUIRED_FILES: [&str; 6] = [

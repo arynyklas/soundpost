@@ -10,4 +10,4 @@
 /conformance/query/fixtures/adapters/real/** -text -whitespace
 # Vendored crates (cargo vendor) are kept byte for byte: .cargo-checksum.json holds a sha256 of every file, so no
 # end-of-line conversion and no whitespace policing.
-/vendor/** -text -whitespace
+/vendor-rust/** -text -whitespace

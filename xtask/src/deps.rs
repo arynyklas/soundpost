@@ -383,12 +383,12 @@ pub fn check_licenses(
     }
 }
 
-/// The `license` of every vendored crate, from `vendor/*/Cargo.toml`.
+/// The `license` of every vendored crate, from `vendor-rust/*/Cargo.toml`.
 pub fn vendored_licenses(
     root: &Path,
 ) -> Result<BTreeMap<(String, String), Option<String>>, String> {
     let mut out = BTreeMap::new();
-    let dir = root.join("vendor");
+    let dir = root.join("vendor-rust");
     let entries = fs::read_dir(&dir).map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
     for entry in entries {
         let path = entry.map_err(|e| e.to_string())?.path().join("Cargo.toml");
