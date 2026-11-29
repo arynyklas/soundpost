@@ -165,7 +165,24 @@ fn tokenize(text: &str) -> Vec<Token> {
             while i < chars.len() && is_ident_char(chars[i]) {
                 i += 1;
             }
-            let word: String = chars[start..i].iter().collect();
+            let mut word: String = chars[start..i].iter().collect();
+            // A raw identifier (`r#fs`, `r#std`) names the same item as the plain one: match on the plain name.
+            if word == "r"
+                && chars.get(i) == Some(&'#')
+                && chars.get(i + 1).is_some_and(|c| is_ident_char(*c))
+            {
+                i += 1;
+                let raw_start = i;
+                while i < chars.len() && is_ident_char(chars[i]) {
+                    i += 1;
+                }
+                word = chars[raw_start..i].iter().collect();
+                out.push(Token {
+                    tok: Tok::Ident(word),
+                    line,
+                });
+                continue;
+            }
             match (word.as_str(), chars.get(i)) {
                 ("r" | "br" | "cr", Some('#' | '"')) => {
                     if let Some(end) = skip_raw(&chars, i, &mut line) {
@@ -328,6 +345,12 @@ fn violations(text: &str) -> Vec<(usize, String)> {
                             item_start = false;
                             if forbidden_std(module) {
                                 found.push((tokens[j].line, format!("std::{module}")));
+                            } else if module == "self" && ident(&tokens, j + 1) == Some("as") {
+                                found.push((
+                                    tokens[j].line,
+                                    "alias of std (it would hide std::time, std::fs and std::net)"
+                                        .to_owned(),
+                                ));
                             }
                         }
                         _ => {}

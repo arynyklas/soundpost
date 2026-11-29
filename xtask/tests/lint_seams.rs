@@ -463,3 +463,77 @@ fn a_core_directory_or_its_src_root_that_is_a_symlink_is_rejected() {
     .expect("symlink");
     assert_fails(tree.lint(), "crates/sp-sim/src is a symbolic link");
 }
+
+// obligation: I-lint-1
+#[test]
+fn a_raw_identifier_cannot_hide_a_seam() {
+    for (name, code, needle) in [
+        (
+            "module",
+            "pub fn f() { let _ = std::r#fs::read(\"x\"); }\n",
+            "crates/sp-sim/src/lib.rs:1: std::fs",
+        ),
+        (
+            "root",
+            "pub fn f() { let _ = r#std::time::Instant::now(); }\n",
+            "crates/sp-sim/src/lib.rs:1: std::time",
+        ),
+        (
+            "grouped",
+            "use std::{io, r#net::TcpStream};\n",
+            "crates/sp-sim/src/lib.rs:1: std::net",
+        ),
+        (
+            "alias",
+            "use r#std as ambient;\n",
+            "crates/sp-sim/src/lib.rs:1: alias of std",
+        ),
+        (
+            "rng",
+            "use rand::r#thread_rng;\n",
+            "crates/sp-sim/src/lib.rs:1: rand::thread_rng",
+        ),
+    ] {
+        let tree = Tree::new(&format!("raw-{name}"), code);
+        assert_fails(tree.lint(), needle);
+    }
+    // A raw identifier that is not a seam is fine, and `r#"..."#` is still a raw string.
+    let tree = Tree::new(
+        "raw-ok",
+        "pub fn r#match() {}\npub const S: &str = r#\"std::fs\"#;\n",
+    );
+    assert_passes(tree.lint());
+}
+
+// obligation: I-lint-1
+#[test]
+fn a_self_import_or_an_alias_inside_a_group_of_std_is_rejected() {
+    for (name, code, needle) in [
+        (
+            "self-alias",
+            "use std::{self as x};\n",
+            "crates/sp-sim/src/lib.rs:1: alias of std",
+        ),
+        (
+            "self-alias-later",
+            "use std::{fmt, self as x};\n",
+            "crates/sp-sim/src/lib.rs:1: alias of std",
+        ),
+        (
+            "seam-alias",
+            "use std::{fs as f, io};\n",
+            "crates/sp-sim/src/lib.rs:1: std::fs",
+        ),
+        (
+            "raw-self-alias",
+            "use std::{r#self as x};\n",
+            "crates/sp-sim/src/lib.rs:1: alias of std",
+        ),
+    ] {
+        let tree = Tree::new(&format!("group-{name}"), code);
+        assert_fails(tree.lint(), needle);
+    }
+    // Plain `self` and a renamed non-seam module are fine.
+    let tree = Tree::new("group-ok", "use std::{self, io as stdio};\n");
+    assert_passes(tree.lint());
+}
