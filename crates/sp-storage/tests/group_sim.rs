@@ -704,6 +704,52 @@ fn a_group_survives_a_crash_at_every_operation_boundary_with_checked_histories()
     sim::evidence(&suite, 0..16);
 }
 
+/// Seven rounds of a write and a cut, and after every second one a replay (a window that makes no row) and a cut: ten
+/// cuts, so that the manifest of the generation root is merged twice (Task 1.6b).
+fn merge_plan() -> Vec<Step> {
+    let mut out = Vec::new();
+    for i in 0..7usize {
+        out.push(Step::Write {
+            key: (i % KEYS as usize) as u32,
+            value: 1 + (i as u64 % 3),
+        });
+        out.push(Step::Pump(12));
+        out.push(Step::Cut);
+        if i % 2 == 1 {
+            out.push(Step::Replay { of: 0 });
+            out.push(Step::Pump(12));
+            out.push(Step::Cut);
+        }
+    }
+    out
+}
+
+fn merge_crash_sweep(world: &mut World<SimEvent>) -> Result<(), String> {
+    let seed = world.seed().0;
+    let mut rng = world.seed().fork("merge plan").rng();
+    let policy = [CrashPolicy::Lose, CrashPolicy::Keep, CrashPolicy::Subset][rng.below(3) as usize];
+    let steps = merge_plan();
+    let total = run_case(seed, &steps, None, policy)?;
+    // a seeded sample of the operation boundaries (the first and the last included)
+    let mut points = vec![1, total];
+    for _ in 0..60 {
+        points.push(1 + rng.below(total));
+    }
+    points.sort_unstable();
+    points.dedup();
+    for n in points {
+        run_case(seed, &steps, Some(n), policy)?;
+    }
+    Ok(())
+}
+
+// obligation: I-fs-21 kind=sim suite=group-crash-sim
+#[test]
+fn a_group_that_cuts_ten_times_and_merges_its_manifest_survives_a_crash_at_any_operation() {
+    let suite = Suite::new("group-crash-sim", merge_crash_sweep);
+    sim::evidence(&suite, 0..8);
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // Milestone order on every trace
 

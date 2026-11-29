@@ -19,6 +19,9 @@ Registration is bound to execution: a `sim` test runs its suite through `sp_sim:
 | durablefs-generation-sim | sim | sp-durablefs | 32 |
 | durablefs-ack-sim | sim | sp-durablefs | 16 |
 | durablefs-generation-kill | process-kill | sp-durablefs | — |
+| durablefs-manifest-sim | sim | sp-durablefs | 16 |
+| durablefs-manifest-kill | process-kill | sp-durablefs | — |
+| durablefs-manifest-model-sim | sim | sp-durablefs | 16 |
 | wal-crash-sim | sim | sp-storage | 16 |
 | wal-order-sim | sim | sp-storage | 8 |
 | wal-kill | process-kill | sp-storage | — |
@@ -44,6 +47,9 @@ Registration is bound to execution: a `sim` test runs its suite through `sp_sim:
 | durablefs-generation-sim | crates/sp-durablefs/tests/generation.rs::a_generation_commit_is_all_or_nothing |
 | durablefs-generation-kill | crates/sp-durablefs/tests/generation.rs::a_generation_commit_after_a_process_kill_is_old_or_new_with_all_its_files |
 | durablefs-ack-sim | crates/sp-durablefs/tests/generation.rs::the_acknowledgement_deletes_the_failed_stage_durably_before_it_removes_the_marker |
+| durablefs-manifest-sim | crates/sp-durablefs/tests/generation.rs::a_manifest_merge_a_removal_and_a_window_without_files_are_all_or_nothing_at_every_operation |
+| durablefs-manifest-kill | crates/sp-durablefs/tests/generation.rs::a_manifest_merge_after_a_process_kill_is_the_old_or_the_new_generation_with_all_its_files |
+| durablefs-manifest-model-sim | crates/sp-durablefs/tests/generation.rs::a_random_history_of_commits_removals_and_merges_seals_the_files_of_its_model |
 | wal-crash-sim | crates/sp-storage/tests/wal.rs::every_certified_frame_survives_a_crash_at_any_operation |
 | wal-order-sim | crates/sp-storage/tests/wal.rs::a_batch_is_certified_only_after_its_frames_frontier_and_new_segments_are_durable |
 | wal-kill | crates/sp-storage/tests/wal.rs::every_frame_certified_before_the_kill_reads_back |
@@ -70,3 +76,4 @@ Registration is bound to execution: a `sim` test runs its suite through `sp_sim:
 | group-kill | crates/sp-storage/tests/group_sim.rs::rejected_and_acknowledged_entries_are_served_as_decided_after_a_process_kill_past_a_cut_and_a_reuse |
 | group-replay-sim | crates/sp-storage/tests/group_sim.rs::the_outcomes_held_are_the_windows_and_the_cut_that_seals_the_entries_removes_them |
 | group-replay-sim | crates/sp-storage/tests/group_sim.rs::a_rowless_workload_still_cuts_and_keeps_outcome_table_bounded |
+| group-crash-sim | crates/sp-storage/tests/group_sim.rs::a_group_that_cuts_ten_times_and_merges_its_manifest_survives_a_crash_at_any_operation |

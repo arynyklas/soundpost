@@ -258,6 +258,31 @@ fn a_landed_row_with_its_citing_test_passes() {
     assert_passes(tree.check());
 }
 
+// obligation: I-oblig-1
+#[test]
+fn the_task_1_6b_the_plan_added_is_a_landed_and_owning_task_and_no_other_lettered_task_is() {
+    let tree = Tree::new("lettered-task", "0.2, 1.6, 1.6b", 1);
+    tree.ledger(&[row(
+        "I-x-1",
+        "production test",
+        "1.6b",
+        &format!("{T}::cited"),
+    )]);
+    tree.tests(&[("I-x-1", "cited")]);
+    assert_passes(tree.check());
+    for (n, owner) in ["1.7b", "0.1b", "1.6c", "1.6B", "1.b"]
+        .into_iter()
+        .enumerate()
+    {
+        let tree = Tree::new(&format!("lettered-task-{n}"), "0.2, 1.6, 1.6b", 1);
+        tree.ledger(&[row("I-x-1", "production test", owner, "—")]);
+        assert_fails(tree.check(), "is not an owning task");
+    }
+    let tree = Tree::new("lettered-landed", "1.7b", 1);
+    tree.ledger(&[row("I-x-1", "production test", "1.6", "—")]);
+    assert_fails(tree.check(), "`1.7b` is not a task of the plan");
+}
+
 // obligation: I-oblig-2
 #[test]
 fn a_test_citing_an_unknown_id_fails() {

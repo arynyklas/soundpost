@@ -204,6 +204,60 @@ Domains cannot nest or overlap (controller ruling R-19): opening a root is refus
 holds a `DOMAIN` file or any directory under the root (other than `gen-*`) does, whether or not the other domain's
 owner is alive. Member paths are used without following symbolic links, so no second name can alias a member directory.
 
+### The generation root and the manifest (Task 1.6b, controller ruling R-23)
+
+Every file below is little endian, begins with a four-byte magic and a `u32` format version (1), carries strings and byte
+strings with a `u32` length, and ends with the SHA-256 of everything before it; a document that fails its checksum, is
+malformed or is of another version is not read.
+
+```text
+CURRENT        "SPGC" | version | generation u64 | root digest [32] | domain
+root-<n>       "SPGR" | version | domain | generation u64 | parent flag u8, parent root digest [32] | cut u64 |
+               deny generation u64 | segment count u32, per manifest segment: {generation u64, level u32,
+               entries u32, length u64, SHA-256 [32]} | mutable count u32, per mutable file: {name, incarnation
+               u128, format version u32, initial state}
+gen-<n>/MANIFEST  "SPGM" | version | add count u32, per file: {path, length u64, SHA-256 [32]} | removal count u32,
+               per path: path        (both lists strictly ascending by path)
+VERIFIED       "SPVR" | version | domain | root digest [32] | cut u64 | time of the last full pass u64 |
+               count u32, per manifest segment: SHA-256 [32]
+```
+
+The root does not list the sealed files: it references **manifest segments**, immutable sealed files (`gen-<g>/MANIFEST`,
+their length and SHA-256 are in the root and each carries its own checksum) that name sealed files with their digests and
+the files they removed again. The sealed files of a generation are the adds of its segments, oldest first, less the
+removals; a removal names a file an older segment added, an add names a file nobody added before, and a segment that
+breaks either rule makes the open `corrupt` (never an older generation). A commit of generation `n` hands the disk the
+files it staged in `gen-<n>/`, **at most one** new manifest segment (`gen-<n>/MANIFEST`, level 0: the files it adds and
+the files `Publication::remove` removes; none when there is nothing to add or remove, as for the cut of a window that
+made no row), the root, `CURRENT` and `VERIFIED`: nothing in it depends on the number of files sealed before, except
+that the root lists at most a bounded number of segments (about 56 bytes each). `MANIFEST` is a reserved name: a
+staged file cannot have it. The crash point `manifest_written` follows the segment's write and the sync of its
+directory entry; the segment is durable before the root that names it is written (`root_written`), and `CURRENT` names
+the root last.
+
+**Merges keep the number of segments bounded.** `GenerationRoot::merge_manifest(n, expected)` is a generation of its own
+(the cut, deny generation, mutable files and sealed files of the generation it follows) that stages no file and whose
+root references one segment in place of `MANIFEST_FANOUT` (4) neighbours of one level: tiered, a binary counter of
+base 4, so a root holds at most three segments per level and `log4` levels. The merged segment (one level above its
+inputs) holds the adds of its inputs less the files a later input removes, and the removals that reach an older segment
+than the first input; the inputs are read back and checked against the digests the root records. A merge reads and
+writes at most `MERGE_BUDGET_ENTRIES` (2,048) entries; neighbours whose entries do not fit stay as they are, and only a
+root above `MAX_MANIFEST_SEGMENTS` (64) pays a merge that ignores the budget and combines the cheapest neighbours (the
+live files of one domain beyond roughly 64 x 2,048 are the capacity at which that happens; compaction, Task 1.8,
+removes files and keeps a domain far below it). A store runs at most one merge after each cut, accounted apart from
+the cut's own bytes. Merged-away segment files stay on disk: removing them belongs to Task 1.8.
+
+**The verified-set record (R-2, R-23)** lists manifest segments, not files: a segment names its files with their digests
+and cannot change without its digest changing, so the digest of a segment stands for every file it adds. The record is
+bound to the digest of the root (or of the generation it replaced, for the window between a commit and the record
+update after it). Open reads every manifest segment (they are the manifest), checks it against the root, and verifies
+the content of the files of every segment the record does not list; the length of every file is checked. A commit carries
+the record over for the segments that stay; its own segment is unlisted, so its files are read at the next open. A merge
+lists the merged segment when all its inputs were listed, so it never makes verified files be read again, and a merge
+only combines segments of one verified status (an unverified segment is never merged into verified neighbours) for the
+same reason; a record that is absent, unreadable, corrupt, foreign or bound to another root forces full verification.
+The background pass re-reads every file of every segment at each start and daily.
+
 ## The metadata store
 
 The small typed metadata of a write domain: the applied position of each group, the idempotency receipts, the terminal
@@ -391,9 +445,14 @@ judged lazily against the receipt's own dedup deadline at lookup and, at apply, 
 A window is an immutable chain of rows `{org, project, kind, owner key, entry index, batch, record ordinal, locator}`;
 a row references its WAL frame by locator (group, generation, segment, offset, index, term), never copies the payload.
 Readers hold an `Arc` of the view (window, sealed segments, cut) and a publish never waits for a reader. A cut seals the
-rows of the entries since the last cut into segment files in a new generation (staged, then published by the generation
-root with a compare-and-swap; earlier files stay live through the root's `keep` list), so the bytes a cut writes depend
-on the new commands only. A segment file is `<org><project>-<kind>-d<day>-c<class>-p<policy epoch>-<ordinal>.seg`:
+entries since the last cut: their rows go into segment files in a new generation (staged, then published by the
+generation root with a compare-and-swap; every file of the earlier generations stays live and is named by the root's
+manifest segments, see above), so the bytes a cut writes depend on the new commands only. A window that made no row
+(replays, ordered rejections, invalid batches, admissions whose samples all collapse) is sealed all the same, by a
+generation without segment files, and the outcomes of its entries are removed with the cut: the cadence counts entries,
+the rows of the outcome table, so a workload that makes no row cannot make the table grow without bound (review finding
+O81-1). A manifest merge, when one is due, follows the cut as a generation of its own. A segment file is
+`<org><project>-<kind>-d<day>-c<class>-p<policy epoch>-<ordinal>.seg`:
 
 ```text
   0  4  magic "SPSG"            4  4  version, 1

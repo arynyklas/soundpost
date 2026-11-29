@@ -117,7 +117,7 @@ enum Evidence {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Owner {
-    Task(u8, u8),
+    Task(u8, u8, u8),
     Phase(u8),
     Nobody,
 }
@@ -125,25 +125,31 @@ enum Owner {
 impl Owner {
     fn phase(self) -> Option<u8> {
         match self {
-            Owner::Task(p, _) | Owner::Phase(p) => Some(p),
+            Owner::Task(p, _, _) | Owner::Phase(p) => Some(p),
             Owner::Nobody => None,
         }
     }
 }
 
-/// Phase 0 has tasks 0.1 to 0.10, phase 1 has tasks 1.1 to 1.9 (the plan's task list).
-fn valid_task(phase: u8, task: u8) -> bool {
-    match phase {
-        0 => (1..=10).contains(&task),
-        1 => (1..=9).contains(&task),
+/// Phase 0 has tasks 0.1 to 0.10, phase 1 has tasks 1.1 to 1.9 and the task 1.6b the plan added after the Task 1.6 review
+/// (the plan's task list); `suffix` is 0 for a task of the numbered list and the letter of a task added between two.
+fn valid_task(phase: u8, task: u8, suffix: u8) -> bool {
+    match (phase, suffix) {
+        (0, 0) => (1..=10).contains(&task),
+        (1, 0) => (1..=9).contains(&task),
+        (1, b'b') => task == 6,
         _ => false,
     }
 }
 
-fn parse_task(text: &str) -> Option<(u8, u8)> {
+fn parse_task(text: &str) -> Option<(u8, u8, u8)> {
     let (p, t) = text.split_once('.')?;
+    let (t, suffix) = match t.strip_suffix(|c: char| c.is_ascii_lowercase()) {
+        Some(digits) => (digits, t.as_bytes()[t.len() - 1]),
+        None => (t, 0),
+    };
     let (p, t) = (p.parse::<u8>().ok()?, t.parse::<u8>().ok()?);
-    valid_task(p, t).then_some((p, t))
+    valid_task(p, t, suffix).then_some((p, t, suffix))
 }
 
 fn parse_owner(text: &str) -> Option<Owner> {
@@ -154,7 +160,7 @@ fn parse_owner(text: &str) -> Option<Owner> {
         let n = n.parse::<u8>().ok()?;
         return (n <= 8).then_some(Owner::Phase(n));
     }
-    parse_task(text).map(|(p, t)| Owner::Task(p, t))
+    parse_task(text).map(|(p, t, s)| Owner::Task(p, t, s))
 }
 
 #[derive(Debug)]
@@ -223,7 +229,7 @@ struct Scan {
 struct Ledger {
     rows: Vec<Row>,
     discrepancies: Vec<Discrepancy>,
-    landed: BTreeSet<(u8, u8)>,
+    landed: BTreeSet<(u8, u8, u8)>,
     phase: u8,
     aliases: BTreeMap<String, String>,
     /// The controller rulings the README lists (`- R-<n>:`).
@@ -373,7 +379,7 @@ fn parse_row(file: &str, line: usize, cells: &[String], errors: &mut Vec<String>
 }
 
 struct Readme {
-    landed: BTreeSet<(u8, u8)>,
+    landed: BTreeSet<(u8, u8, u8)>,
     phase: u8,
     aliases: BTreeMap<String, String>,
     rulings: BTreeSet<u32>,
@@ -1061,7 +1067,7 @@ fn scan(root: &Path) -> Scan {
 // The check
 
 fn is_landed(ledger: &Ledger, owner: Owner) -> bool {
-    matches!(owner, Owner::Task(p, t) if ledger.landed.contains(&(p, t)))
+    matches!(owner, Owner::Task(p, t, s) if ledger.landed.contains(&(p, t, s)))
 }
 
 /// The decisions the inventory covers: every `decision:D<n>` in a source cell of `decisions.md`.
