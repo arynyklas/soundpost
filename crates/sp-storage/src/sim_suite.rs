@@ -793,6 +793,11 @@ impl SimGroup {
         self.meta.lookup(key)
     }
 
+    /// The stored terminal outcome of entry `index`.
+    pub fn outcome(&mut self, index: u64) -> Result<Option<meta::Outcome>, Fault> {
+        self.meta.outcome(index)
+    }
+
     /// Seals the window now (a cut); `None` when nothing was applied since the last one.
     pub fn cut_now(&mut self, world: &mut World<SimEvent>) -> Result<Option<CutReport>, Fault> {
         if self.rt.core().is_latched() {

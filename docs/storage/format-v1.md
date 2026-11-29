@@ -339,9 +339,11 @@ ingestion protocol says a receipt persists (version, hash, cursor, minimum `reta
 `signal_deadlines`, `dedup_until_ns`); it lives until its `dedup_until` (controller ruling R-7), which the lifecycle work
 of a later task enforces; this task stores and removes receipts, it does not sweep them. An `outcomes` row is the
 terminal outcome of one entry of the log, written in the transaction that applies the entry (and the applied cut) and
-removed by the first transaction after a cut has sealed the entry; the table therefore holds the entries of the window
-and nothing older, and a row never outlives the history it describes by more than one cut. The 64-byte bitmap is wide
-enough for the 512 records a batch may hold.
+removed in a metadata transaction of its own that the cut that sealed the entry makes right after it publishes the new
+generation (an ACK never carries the removal); a crash in between leaves the rows, which the next cut removes with its
+own (an open that replayed entries at or below the cut removes theirs too). The table therefore holds the entries of the
+window, and the bytes of an ACK do not grow with the history behind the window. The 64-byte bitmap is wide enough for
+the 512 records a batch may hold.
 
 ### The write-set bound
 

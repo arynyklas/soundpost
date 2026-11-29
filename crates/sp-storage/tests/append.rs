@@ -536,7 +536,16 @@ fn bytes_of_one_ack(prior: u64, stride: u64) -> u64 {
     let rig = Rig::new(100 + prior);
     let t = Tenant::new();
     let s = slot(18);
-    let engine = rig.open(&[18], limits(), 1);
+    // The production cut cadence. The metadata store holds the terminal outcome of each entry since the last cut (it is
+    // bounded by the window, as the window itself is), so an engine that never cuts would pile the whole history into
+    // that table and the path of an ACK would grow with it: that is not the engine this obligation is about. The first
+    // cut of this slot is due at 2,944 commands and then every 4,096, so none is due near the measured ACK of either
+    // arm (the last one before it, at 97,152 of 100,000, is done long before).
+    let cadence = sp_storage::engine::Limits {
+        cut_commands: 4096,
+        ..limits()
+    };
+    let engine = rig.open(&[18], cadence, 1);
     prefill(&engine, &t, s, prior, 16);
     engine.flush(&ctx()).expect("flush");
     let before = rig.disk.with(|d| sp_sim::Disk::bytes_submitted(d));
@@ -546,7 +555,7 @@ fn bytes_of_one_ack(prior: u64, stride: u64) -> u64 {
     engine.close().expect("close");
 
     // exact read-back after reopen: every receipt (every `stride`-th of the prior ones, and the last) is there
-    let engine = rig.open(&[18], limits(), 2);
+    let engine = rig.open(&[18], cadence, 2);
     let mut no = 0;
     while no < prior {
         let b = one(&t, s, 1000 + no, (no % 64) as usize, 1000 + no as i64, no);

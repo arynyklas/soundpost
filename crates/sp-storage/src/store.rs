@@ -353,8 +353,6 @@ where
     generation: u64,
     sealed_paths: Vec<String>,
     applied: u64,
-    /// The outcomes of the entries up to this one were removed from the metadata store (the entries a cut sealed).
-    pruned: u64,
 }
 
 /// Everything an open hands to the driver.
@@ -569,7 +567,6 @@ impl GroupStore {
             generation,
             sealed_paths: sealed_files,
             applied: meta_applied,
-            pruned: 0,
         };
         let mut window = Window::empty();
         let mut replayed: Vec<(u64, EntryOutcome)> = Vec::new();
@@ -604,6 +601,11 @@ impl GroupStore {
             report.replayed_committed += cohort.len() as u64;
             replayed.extend(staged.results.iter().cloned());
             window = window.push(staged.rows);
+        }
+        // entries at or below the cut of the live generation that the replay applied (the metadata was rebuilt, or rolled
+        // back below the cut) wrote outcomes nobody will read: the open does not leave them behind
+        if meta_applied < sealed_cut {
+            side.prune_outcomes(sealed_cut)?;
         }
 
         let view = View {
@@ -643,16 +645,13 @@ where
     X::File: Send + Sync + 'static,
 {
     /// Applies `entries` and commits the metadata transaction (the applied cut, the receipts and the terminal outcome of
-    /// every entry): one commit per cohort. The outcomes of the entries a cut has sealed are removed in the same
-    /// transaction, so the table holds the window's entries and nothing older.
+    /// every entry): one commit per cohort. The outcomes are removed again by the cut that seals their entries.
     pub fn apply(&mut self, entries: &[EntryRef]) -> Result<Staged, Fault> {
         if entries.is_empty() {
             return Err(Fault::from(Cause::Untyped));
         }
         let apply = &self.apply;
         let group = self.group;
-        let sealed = apply.sealed_cut();
-        let prune = sealed > self.pruned;
         let staged = self.store.commit(|tx| {
             let staged = apply.run(tx, entries)?;
             for (key, stored) in &staged.receipts {
@@ -660,9 +659,6 @@ where
             }
             for (index, outcome) in &staged.outcomes {
                 tx.put_outcome(&group, *index, outcome)?;
-            }
-            if prune {
-                tx.remove_outcomes_through(&group, sealed)?;
             }
             tx.set_applied(
                 &group,
@@ -677,10 +673,15 @@ where
         self.apply.install(&staged);
         self.unsealed.extend(staged.rows.iter().cloned());
         self.applied = staged.cut;
-        if prune {
-            self.pruned = sealed;
-        }
         Ok(staged)
+    }
+
+    /// Removes the outcomes of the entries up to `limit` (the entries a cut sealed: an open serves the entries above the
+    /// cut only) in a metadata transaction of their own, so that no ACK carries the removal.
+    fn prune_outcomes(&mut self, limit: u64) -> Result<(), Fault> {
+        let group = self.group;
+        self.store
+            .commit(|tx| tx.remove_outcomes_through(&group, limit))
     }
 
     /// Seals the rows of the entries up to `limit` into a new generation; `None` when there is nothing to seal.
@@ -719,6 +720,9 @@ where
             .extend(built.iter().map(|b| sealed_path(generation, &b.name)));
         self.apply.set_sealed_cut(limit);
         self.unsealed.drain(..split);
+        // the entries up to the cut are served from the segments now. A crash before this transaction leaves their
+        // outcomes behind, and the next cut removes them with its own.
+        self.prune_outcomes(limit)?;
         let report = CutReport {
             cut: limit,
             generation,
@@ -736,6 +740,12 @@ where
     /// The stored receipt of an identity, as of the last commit (a read of the metadata store, not a write).
     pub fn lookup(&mut self, key: &ReceiptKey) -> Result<Option<meta::Receipt>, Fault> {
         self.store.snapshot()?.receipt(key)
+    }
+
+    /// The stored terminal outcome of entry `index`, as of the last commit: present from the transaction that applied
+    /// the entry until the cut that sealed it removes it (a read of the metadata store, not a write).
+    pub fn outcome(&mut self, index: u64) -> Result<Option<meta::Outcome>, Fault> {
+        self.store.snapshot()?.outcome(&self.group, index)
     }
 
     /// The last entry whose effects the metadata holds.

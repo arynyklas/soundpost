@@ -1512,6 +1512,112 @@ fn an_entry_decided_before_a_crash_is_served_with_its_own_outcome_after_a_cut_an
     sim::evidence(&suite, 0..8);
 }
 
+/// The outcomes the apply transactions store are the window's: every entry of a cohort has one (admitted, replay,
+/// rejection, each with its frame and the records that became rows) from the transaction that applied it, and the cut
+/// that seals the entries removes theirs, so the table is bounded by the window; a reopen serves only the entries above
+/// the cut.
+fn prune_suite(world: &mut World<SimEvent>) -> Result<(), String> {
+    use sp_storage::meta::OutcomeKind;
+    let env = Env::new(world.seed().0);
+    let state = ProbeState::new();
+    let mut group = env.open(world, &state, false).map_err(|e| e.to_string())?;
+    let first = env.batch(1, 1, 7);
+    let batches = [
+        first.clone(),
+        // a replay of the first, a conflict with it (another content under its identity) and an unrelated batch
+        first,
+        env.batch(1, 2, 8),
+        env.batch(2, 0, 5),
+    ];
+    for (at, b) in batches.iter().enumerate() {
+        group.propose(
+            world,
+            1 + at as u64,
+            env.meta(&group),
+            sp_storage::entry::encode_batch(b),
+        );
+    }
+    group.run(world);
+    let want = [
+        (1u64, OutcomeKind::Admitted),
+        (2, OutcomeKind::Replayed),
+        (3, OutcomeKind::Conflict),
+        (4, OutcomeKind::Admitted),
+    ];
+    for (index, kind) in want {
+        let Some(stored) = group.outcome(index).map_err(|e| e.to_string())? else {
+            return Err(format!("entry {index} has no stored outcome"));
+        };
+        if stored.kind != kind || stored.term != 1 {
+            return Err(format!("entry {index} is stored as {stored:?}"));
+        }
+        // the records that became rows: the one record of an admitted batch, none of the others
+        if stored.has_row(0) != (kind == OutcomeKind::Admitted) || stored.has_row_from(1) {
+            return Err(format!("entry {index} has the wrong rows: {stored:?}"));
+        }
+        if stored.receipt.is_some() != kind.answers_with_receipt() {
+            return Err(format!("entry {index} holds the wrong receipt: {stored:?}"));
+        }
+    }
+    if group.outcome(5).map_err(|e| e.to_string())?.is_some() {
+        return Err("an entry nobody proposed has an outcome".to_owned());
+    }
+    // the cut seals entries 1 to 4: their outcomes go with it
+    let report = group
+        .cut_now(world)
+        .map_err(|e| e.to_string())?
+        .ok_or("nothing was sealed")?;
+    if report.cut != 4 {
+        return Err(format!("the cut sealed through {}", report.cut));
+    }
+    for index in 1..=4 {
+        if group.outcome(index).map_err(|e| e.to_string())?.is_some() {
+            return Err(format!("the outcome of sealed entry {index} was kept"));
+        }
+    }
+    group.propose(
+        world,
+        5,
+        env.meta(&group),
+        sp_storage::entry::encode_batch(&env.batch(3, 1, 9)),
+    );
+    group.run(world);
+    if group.outcome(5).map_err(|e| e.to_string())?.map(|o| o.kind) != Some(OutcomeKind::Admitted) {
+        return Err("the entry after the cut has no outcome".to_owned());
+    }
+    // a restart serves the entries above the cut from their outcomes, and only those
+    drop(group);
+    env.disk.with(|d| d.crash(CrashPolicy::Lose));
+    world.crash(CrashPolicy::Lose);
+    let mut group = env
+        .open(world, &ProbeState::new(), false)
+        .map_err(|e| format!("reopen: {e}"))?;
+    let served: Vec<u64> = group
+        .take_durable()
+        .into_iter()
+        .map(|(_, i, _)| i)
+        .collect();
+    if served != [5] || group.report().replayed_verified != 1 {
+        return Err(format!(
+            "the open served {served:?}, not the entry above the cut: {:?}",
+            group.report()
+        ));
+    }
+    for index in 1..=4 {
+        if group.outcome(index).map_err(|e| e.to_string())?.is_some() {
+            return Err(format!("the outcome of sealed entry {index} is back"));
+        }
+    }
+    Ok(())
+}
+
+// obligation: I-meta-18 kind=sim suite=group-replay-sim
+#[test]
+fn the_outcomes_held_are_the_windows_and_the_cut_that_seals_the_entries_removes_them() {
+    let suite = Suite::new("group-replay-sim", prune_suite);
+    sim::evidence(&suite, 0..4);
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // Process kill, with a parent-side witness of the reply
 
@@ -2089,7 +2195,7 @@ fn rejected_and_acknowledged_entries_are_served_as_decided_after_a_process_kill_
         let harness = KillHarness::reexec("group_kill_child_entry").expect("the test binary path");
         let cases = [
             ("wal_synced", 6usize),
-            ("meta_committed", 6),
+            ("meta_committed", 7),
             ("view_published", 6),
             ("reply_sent", 5),
         ];
@@ -2103,12 +2209,16 @@ fn rejected_and_acknowledged_entries_are_served_as_decided_after_a_process_kill_
                         point,
                     )
                     .unwrap_or_else(|e| panic!("{point} #{occurrence}: {e}"));
-                // the entries whose reply the client had received: the replies of the entries before the one in flight,
-                // or at `reply_sent` those through the `occurrence`-th acknowledgement (entries 1, 3, 4, 5, 6)
-                let replied = if point == "reply_sent" {
-                    [1usize, 3, 4, 5, 6][occurrence - 1]
-                } else {
-                    occurrence - 1
+                // the entries whose reply the client had received: the replies of the entries before the one in flight;
+                // at `meta_committed` the cut's own transaction (the removal of the sealed entry's outcome) is the
+                // second commit, after entry 1 and before entry 2; at `reply_sent` those through the `occurrence`-th
+                // acknowledgement (entries 1, 3, 4, 5, 6)
+                let replied = match (point, occurrence) {
+                    ("reply_sent", n) => [1usize, 3, 4, 5, 6][n - 1],
+                    ("meta_committed", 1) => 0,
+                    ("meta_committed", 2) => 1,
+                    ("meta_committed", n) => n - 2,
+                    (_, n) => n - 1,
                 };
                 let acks: Vec<(u64, String)> = seen
                     .iter()
