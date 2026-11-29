@@ -5,6 +5,8 @@ use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use sp_durablefs::{CrashPoints, DurableDisk};
 use sp_sim::{Disk, DiskError, DiskResult, Rng};
@@ -20,39 +22,88 @@ enum Op {
     Remove,
 }
 
-/// Counts the state-changing operations that pass through it (every call of `create`, `set_len`, `write_all_at`,
-/// `sync_data`, `sync_dir`, `rename` and `remove`; reads change no state, so no boundary lies between them).
+/// The control of a [`Gate`], shared with the test that drives it (a [`GenerationRoot`](sp_durablefs::GenerationRoot)
+/// owns the disk, so the test keeps a handle to it instead of the disk).
+///
+/// Counts the state-changing operations that pass through the gate (every call of `create`, `set_len`,
+/// `write_all_at`, `sync_data`, `sync_dir`, `rename` and `remove`; reads change no state, so no boundary lies between
+/// them).
 ///
 /// * `begin(k)` restarts the count: operation number `k` (0-based) and every later one is refused with
 ///   `DiskLost`, without effect. The process died at that boundary.
-/// * `fail_at(k, ..)` makes operation number `k` return an error without effect; the later ones run normally.
+/// * `begin_failing(k)` restarts the count and makes operation number `k` return an error without effect; the
+///   later ones run normally.
+#[derive(Clone, Default)]
+pub struct Ctl(Rc<CtlState>);
+
+struct CtlState {
+    counter: Cell<usize>,
+    limit: Cell<usize>,
+    fail: Cell<Option<usize>>,
+}
+
+impl Default for CtlState {
+    fn default() -> CtlState {
+        CtlState {
+            counter: Cell::new(0),
+            limit: Cell::new(usize::MAX),
+            fail: Cell::new(None),
+        }
+    }
+}
+
+impl Ctl {
+    pub fn new() -> Ctl {
+        Ctl::default()
+    }
+
+    pub fn begin(&self, limit: usize) {
+        self.0.counter.set(0);
+        self.0.limit.set(limit);
+        self.0.fail.set(None);
+    }
+
+    pub fn begin_failing(&self, fail: usize) {
+        self.0.counter.set(0);
+        self.0.limit.set(usize::MAX);
+        self.0.fail.set(Some(fail));
+    }
+
+    /// The operations counted since the last `begin`.
+    pub fn count(&self) -> usize {
+        self.0.counter.get()
+    }
+
+    fn gate(&self, op: Op) -> DiskResult<()> {
+        let index = self.0.counter.get();
+        self.0.counter.set(index + 1);
+        if index >= self.0.limit.get() {
+            return Err(DiskError::DiskLost);
+        }
+        if self.0.fail.get() == Some(index) {
+            return Err(match op {
+                Op::SyncData | Op::SyncDir => DiskError::SyncFailed,
+                Op::Write => DiskError::ShortWrite { written: 0 },
+                Op::Create | Op::SetLen | Op::Rename | Op::Remove => DiskError::ReadFailed,
+            });
+        }
+        Ok(())
+    }
+}
+
+/// A disk that counts, stops or fails operations as its [`Ctl`] says.
+#[derive(Clone)]
 pub struct Gate<D> {
     inner: D,
-    counter: Rc<Cell<usize>>,
-    limit: usize,
-    fail: Option<usize>,
+    ctl: Ctl,
 }
 
 impl<D> Gate<D> {
-    pub fn new(inner: D, counter: Rc<Cell<usize>>) -> Gate<D> {
+    pub fn new(inner: D, ctl: &Ctl) -> Gate<D> {
         Gate {
             inner,
-            counter,
-            limit: usize::MAX,
-            fail: None,
+            ctl: ctl.clone(),
         }
-    }
-
-    pub fn begin(&mut self, limit: usize) {
-        self.counter.set(0);
-        self.limit = limit;
-        self.fail = None;
-    }
-
-    pub fn begin_failing(&mut self, fail: usize) {
-        self.counter.set(0);
-        self.limit = usize::MAX;
-        self.fail = Some(fail);
     }
 
     pub fn into_inner(self) -> D {
@@ -64,19 +115,7 @@ impl<D> Gate<D> {
     }
 
     fn gate(&mut self, op: Op) -> DiskResult<()> {
-        let index = self.counter.get();
-        self.counter.set(index + 1);
-        if index >= self.limit {
-            return Err(DiskError::DiskLost);
-        }
-        if self.fail == Some(index) {
-            return Err(match op {
-                Op::SyncData | Op::SyncDir => DiskError::SyncFailed,
-                Op::Write => DiskError::ShortWrite { written: 0 },
-                Op::Create | Op::SetLen | Op::Rename | Op::Remove => DiskError::ReadFailed,
-            });
-        }
-        Ok(())
+        self.ctl.gate(op)
     }
 }
 
@@ -148,14 +187,14 @@ impl<D: DurableDisk> DurableDisk for Gate<D> {
 
 /// A crash-point hook that records how many operations the [`Gate`] had counted when each point was hit.
 pub struct Recorder {
-    counter: Rc<Cell<usize>>,
+    ctl: Ctl,
     hits: RefCell<Vec<(&'static str, usize)>>,
 }
 
 impl Recorder {
-    pub fn new(counter: Rc<Cell<usize>>) -> Recorder {
+    pub fn new(ctl: &Ctl) -> Recorder {
         Recorder {
-            counter,
+            ctl: ctl.clone(),
             hits: RefCell::new(Vec::new()),
         }
     }
@@ -178,7 +217,18 @@ impl Recorder {
 
 impl CrashPoints for Recorder {
     fn hit(&self, point: &'static str) {
-        self.hits.borrow_mut().push((point, self.counter.get()));
+        self.hits.borrow_mut().push((point, self.ctl.count()));
+    }
+}
+
+/// The bytes read per path, shared between a [`ReadLog`] and the test.
+#[derive(Clone, Default)]
+pub struct Reads(Rc<RefCell<BTreeMap<String, u64>>>);
+
+impl Reads {
+    /// The bytes read per path since the last call.
+    pub fn take(&self) -> BTreeMap<String, u64> {
+        std::mem::take(&mut *self.0.borrow_mut())
     }
 }
 
@@ -186,7 +236,7 @@ impl CrashPoints for Recorder {
 pub struct ReadLog<D: Disk> {
     inner: D,
     open: Vec<(D::File, String)>,
-    reads: BTreeMap<String, u64>,
+    reads: Reads,
 }
 
 impl<D: Disk> ReadLog<D>
@@ -197,7 +247,7 @@ where
         ReadLog {
             inner,
             open: Vec::new(),
-            reads: BTreeMap::new(),
+            reads: Reads::default(),
         }
     }
 
@@ -205,9 +255,13 @@ where
         &mut self.inner
     }
 
-    /// The bytes read per path since the last call.
-    pub fn take_reads(&mut self) -> BTreeMap<String, u64> {
-        std::mem::take(&mut self.reads)
+    pub fn into_inner(self) -> D {
+        self.inner
+    }
+
+    /// The handle on the log of what is read.
+    pub fn reads(&self) -> Reads {
+        self.reads.clone()
     }
 
     fn remember(&mut self, file: D::File, path: &Path) {
@@ -242,7 +296,7 @@ where
     fn read_exact_at(&mut self, file: D::File, offset: u64, buf: &mut [u8]) -> DiskResult<()> {
         let result = self.inner.read_exact_at(file, offset, buf);
         if let Some((_, path)) = self.open.iter().find(|(f, _)| *f == file) {
-            *self.reads.entry(path.clone()).or_default() += buf.len() as u64;
+            *self.reads.0.borrow_mut().entry(path.clone()).or_default() += buf.len() as u64;
         }
         result
     }
@@ -439,4 +493,121 @@ pub fn serial() -> std::sync::MutexGuard<'static, ()> {
     SERIAL
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+impl<D: Disk> Clone for ReadLog<D>
+where
+    D: Clone,
+{
+    fn clone(&self) -> ReadLog<D> {
+        ReadLog {
+            inner: self.inner.clone(),
+            open: Vec::new(),
+            reads: self.reads.clone(),
+        }
+    }
+}
+
+/// One disk with several handles: a [`GenerationRoot`](sp_durablefs::GenerationRoot) owns one handle, the test keeps
+/// another to inspect and damage the files and to crash the disk. The domain lock of the disk is modelled here, so
+/// that the single-owner rule (R-13) holds on the simulator too: a second `open` while a handle's root lives is
+/// `Owned`.
+pub struct Shared<D> {
+    inner: Rc<RefCell<D>>,
+    locked: Arc<AtomicBool>,
+}
+
+impl<D> Clone for Shared<D> {
+    fn clone(&self) -> Shared<D> {
+        Shared {
+            inner: self.inner.clone(),
+            locked: self.locked.clone(),
+        }
+    }
+}
+
+impl<D> Shared<D> {
+    pub fn new(inner: D) -> Shared<D> {
+        Shared {
+            inner: Rc::new(RefCell::new(inner)),
+            locked: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// Runs `f` on the disk itself: the fault injection and crash calls of the simulator.
+    pub fn with<R>(&self, f: impl FnOnce(&mut D) -> R) -> R {
+        f(&mut self.inner.borrow_mut())
+    }
+}
+
+impl<D: Disk> Disk for Shared<D> {
+    type File = D::File;
+
+    fn create(&mut self, path: &Path) -> DiskResult<D::File> {
+        self.inner.borrow_mut().create(path)
+    }
+    fn open(&mut self, path: &Path) -> DiskResult<D::File> {
+        self.inner.borrow_mut().open(path)
+    }
+    fn len(&self, file: D::File) -> DiskResult<u64> {
+        self.inner.borrow().len(file)
+    }
+    fn set_len(&mut self, file: D::File, len: u64) -> DiskResult<()> {
+        self.inner.borrow_mut().set_len(file, len)
+    }
+    fn read_exact_at(&mut self, file: D::File, offset: u64, buf: &mut [u8]) -> DiskResult<()> {
+        self.inner.borrow_mut().read_exact_at(file, offset, buf)
+    }
+    fn write_all_at(&mut self, file: D::File, offset: u64, data: &[u8]) -> DiskResult<()> {
+        self.inner.borrow_mut().write_all_at(file, offset, data)
+    }
+    fn sync_data(&mut self, file: D::File) -> DiskResult<()> {
+        self.inner.borrow_mut().sync_data(file)
+    }
+    fn sync_dir(&mut self, dir: &Path) -> DiskResult<()> {
+        self.inner.borrow_mut().sync_dir(dir)
+    }
+    fn rename(&mut self, from: &Path, to: &Path) -> DiskResult<()> {
+        self.inner.borrow_mut().rename(from, to)
+    }
+    fn remove(&mut self, path: &Path) -> DiskResult<()> {
+        self.inner.borrow_mut().remove(path)
+    }
+    fn list(&self, dir: &Path) -> DiskResult<Vec<String>> {
+        self.inner.borrow().list(dir)
+    }
+    fn bytes_submitted(&self) -> u64 {
+        self.inner.borrow().bytes_submitted()
+    }
+}
+
+struct SharedLock(Arc<AtomicBool>);
+
+impl Drop for SharedLock {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+impl<D: DurableDisk> DurableDisk for Shared<D> {
+    fn close(&mut self, file: D::File) {
+        self.inner.borrow_mut().close(file);
+    }
+
+    fn lock_owner(&mut self, _path: &Path) -> DiskResult<Option<sp_durablefs::Owner>> {
+        if self.locked.swap(true, Ordering::SeqCst) {
+            return Ok(None);
+        }
+        Ok(Some(sp_durablefs::Owner::new(SharedLock(
+            self.locked.clone(),
+        ))))
+    }
+
+    fn list_other(&self, dir: &Path) -> DiskResult<Vec<String>> {
+        self.inner.borrow().list_other(dir)
+    }
+
+    fn domain_key(&self, dir: &Path) -> Option<String> {
+        self.inner.borrow().domain_key(dir)
+    }
 }

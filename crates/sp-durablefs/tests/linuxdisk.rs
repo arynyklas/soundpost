@@ -6,13 +6,10 @@ mod common;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
-use std::cell::Cell;
-use std::rc::Rc;
-
-use common::{Gate, Recorder, child, put, scratch};
+use common::{Ctl, Gate, Recorder, child, put, scratch};
 use sp_durablefs::{
-    DurableDisk, Error, GenerationRoot, KillHarness, LinuxDisk, Publication, read_file,
-    replace_atomically, sealed_path,
+    DurableDisk, Error, FullReason, GenerationRoot, KillHarness, LinuxDisk, Publication,
+    Verification, read_file, replace_atomically, sealed_path,
 };
 use sp_sim::{Disk, DiskError};
 
@@ -146,19 +143,18 @@ fn replace_and_generation_commit_run_over_the_real_file_system() {
     replace_atomically(&mut disk, p("d"), "f", b"two").expect("replace");
     assert_eq!(read_file(&mut disk, p("d/f")), Ok(b"two".to_vec()));
 
-    let mut generations = GenerationRoot::new("dom", "dom");
-    assert_eq!(generations.current(&mut disk), Ok(None));
-    put(&mut disk, &generations.stage(1).join("seg"), &[5u8; 6000]);
+    let mut generations = GenerationRoot::open(disk, "dom", "dom").expect("open");
+    assert_eq!(generations.current(), Ok(None));
+    generations
+        .stage_file(1, "seg", &[5u8; 6000])
+        .expect("stage");
     let committed = generations
-        .commit(&mut disk, 1, None, &Publication::default())
+        .commit(1, None, &Publication::default())
         .expect("commit");
     assert_eq!(committed.generation, 1);
-    drop(generations); // one owner at a time
-    let mut reopened = GenerationRoot::new("dom", "dom");
-    let opened = reopened
-        .current(&mut disk)
-        .expect("open")
-        .expect("a generation");
+    let disk = generations.into_disk(); // one owner at a time
+    let mut reopened = GenerationRoot::open(disk, "dom", "dom").expect("open");
+    let opened = reopened.current().expect("open").expect("a generation");
     assert_eq!(opened.generation.sealed.len(), 1);
     assert_eq!(opened.generation.sealed[0].path, sealed_path(1, "seg"));
     assert_eq!(opened.generation.sealed[0].len, 6000);
@@ -171,16 +167,15 @@ fn crash_child_entry() {
     child::run_from_env();
 }
 
-/// Generation 1 of the domain `dom` under `disk`.
-fn domain_with_generation_one<D: DurableDisk>(disk: &mut D) {
-    let mut domain = GenerationRoot::new("dom", "dom");
-    domain.current(disk).expect("open");
+/// Generation 1 of the domain `dom` on `disk`; the disk comes back.
+fn domain_with_generation_one<D: sp_durablefs::DurableDisk>(disk: D) -> D {
+    let mut domain = GenerationRoot::open(disk, "dom", "dom").expect("open");
+    domain.current().expect("open");
+    domain.stage_file(1, "seg", &[1u8; 4000]).expect("stage");
     domain
-        .stage_file(disk, 1, "seg", &[1u8; 4000])
-        .expect("stage");
-    domain
-        .commit(disk, 1, None, &Publication::default())
+        .commit(1, None, &Publication::default())
         .expect("commit generation 1");
+    domain.into_disk()
 }
 
 // obligation: I-fs-10
@@ -188,21 +183,20 @@ fn domain_with_generation_one<D: DurableDisk>(disk: &mut D) {
 fn a_second_object_cannot_open_a_domain_that_is_owned() {
     let _serial = common::serial();
     let root = scratch("owner-in-process");
-    let mut disk_a = LinuxDisk::new(&root).expect("a disk");
-    let mut a = GenerationRoot::new("dom", "dom");
-    assert_eq!(a.current(&mut disk_a), Ok(None));
+    let disk_a = LinuxDisk::new(&root).expect("a disk");
+    let mut a = GenerationRoot::open(disk_a, "dom", "dom").expect("open");
+    assert_eq!(a.current(), Ok(None));
     // The owner holds the domain for its whole lifetime, whatever disk another object brings.
-    let mut disk_b = LinuxDisk::new(&root).expect("a disk");
-    assert_eq!(
-        GenerationRoot::new("dom", "dom").current(&mut disk_b),
+    let disk_b = LinuxDisk::new(&root).expect("a disk");
+    assert!(matches!(
+        GenerationRoot::open(disk_b, "dom", "dom"),
         Err(Error::Owned)
-    );
+    ));
     // Dropping the owner releases it.
     drop(a);
-    assert_eq!(
-        GenerationRoot::new("dom", "dom").current(&mut disk_b),
-        Ok(None)
-    );
+    let disk_b = LinuxDisk::new(&root).expect("a disk");
+    let mut b = GenerationRoot::open(disk_b, "dom", "dom").expect("the domain is free again");
+    assert_eq!(b.current(), Ok(None));
 }
 
 // obligation: I-fs-10
@@ -223,11 +217,11 @@ fn a_second_process_cannot_open_a_domain_that_is_owned() {
     }
     assert!(signal.exists(), "the owner never opened the domain");
     // This process and a fresh child are both second owners.
-    let mut disk = LinuxDisk::new(&root).expect("a disk");
-    assert_eq!(
-        GenerationRoot::new("dom", "dom").current(&mut disk),
+    let disk = LinuxDisk::new(&root).expect("a disk");
+    assert!(matches!(
+        GenerationRoot::open(disk, "dom", "dom"),
         Err(Error::Owned)
-    );
+    ));
     assert_eq!(
         harness
             .run(&child::scenario(&["open", root.to_str().expect("UTF-8")]))
@@ -237,10 +231,9 @@ fn a_second_process_cannot_open_a_domain_that_is_owned() {
     std::fs::write(root.join("release"), b"").expect("release the owner");
     assert_eq!(owner.finish().expect("the owner"), "done");
     // A dead owner holds nothing.
-    assert_eq!(
-        GenerationRoot::new("dom", "dom").current(&mut disk),
-        Ok(None)
-    );
+    let disk = LinuxDisk::new(&root).expect("a disk");
+    let mut domain = GenerationRoot::open(disk, "dom", "dom").expect("the owner is gone");
+    assert_eq!(domain.current(), Ok(None));
 }
 
 // obligation: I-fs-11
@@ -295,70 +288,54 @@ fn after_an_uncertain_publication_the_domain_needs_an_acknowledgement() {
     let _serial = common::serial();
     // Where the directory sync that follows the rename of CURRENT falls.
     let at = {
-        let counter = Rc::new(Cell::new(0));
-        let mut disk = Gate::new(
+        let ctl = Ctl::new();
+        let disk = Gate::new(
             LinuxDisk::new(scratch("quarantine-dry")).expect("a disk"),
-            counter.clone(),
+            &ctl,
         );
-        domain_with_generation_one(&mut disk);
-        let recorder = Recorder::new(counter.clone());
-        let mut domain = GenerationRoot::with_crash("dom", "dom", &recorder);
-        domain.current(&mut disk).expect("open");
-        disk.begin(usize::MAX);
+        let disk = domain_with_generation_one(disk);
+        let recorder = Recorder::new(&ctl);
+        let mut domain =
+            GenerationRoot::open_with_crash(disk, "dom", "dom", &recorder).expect("open");
+        domain.current().expect("open");
+        ctl.begin(usize::MAX);
+        domain.stage_file(2, "t", &[2u8; 1000]).expect("stage");
         domain
-            .stage_file(&mut disk, 2, "t", &[2u8; 1000])
-            .expect("stage");
-        domain
-            .commit(&mut disk, 2, Some(1), &Publication::default())
+            .commit(2, Some(1), &Publication::default())
             .expect("commit");
         recorder.ops_at("current_replaced")
     };
 
     let root = scratch("quarantine");
-    let counter = Rc::new(Cell::new(0));
-    let mut disk = Gate::new(LinuxDisk::new(&root).expect("a disk"), counter);
-    domain_with_generation_one(&mut disk);
-    let mut publisher = GenerationRoot::new("dom", "dom");
-    publisher.current(&mut disk).expect("open");
+    let ctl = Ctl::new();
+    let disk = Gate::new(LinuxDisk::new(&root).expect("a disk"), &ctl);
+    let disk = domain_with_generation_one(disk);
+    let mut publisher = GenerationRoot::open(disk, "dom", "dom").expect("open");
+    publisher.current().expect("open");
     // Counted from here, as in the dry run: the staging operations, then the commit's.
-    disk.begin_failing(at);
-    publisher
-        .stage_file(&mut disk, 2, "t", &[2u8; 1000])
-        .expect("stage");
+    ctl.begin_failing(at);
+    publisher.stage_file(2, "t", &[2u8; 1000]).expect("stage");
     assert_eq!(
-        publisher.commit(&mut disk, 2, Some(1), &Publication::default()),
+        publisher.commit(2, Some(1), &Publication::default()),
         Err(Error::PublicationUncertain(DiskError::SyncFailed))
     );
     // The renamed CURRENT is visible through the page cache, but nothing proves it is on the medium. While the
     // failed owner lives nobody else can open the domain; once it is gone the next open meets the marker, which
     // only an operator's acknowledgement (after a reboot or a cache drop) clears.
-    let mut other_disk = LinuxDisk::new(&root).expect("a disk");
-    assert_eq!(
-        GenerationRoot::new("dom", "dom").current(&mut other_disk),
+    let other_disk = LinuxDisk::new(&root).expect("a disk");
+    assert!(matches!(
+        GenerationRoot::open(other_disk, "dom", "dom"),
         Err(Error::Owned)
-    );
+    ));
     drop(publisher);
     assert!(root.join("dom").join("UNCERTAIN").exists(), "the marker");
-    let mut successor = GenerationRoot::new("dom", "dom");
-    assert_eq!(
-        successor.current(&mut other_disk),
-        Err(Error::NeedsAcknowledgement)
-    );
-    assert_eq!(
-        successor.current(&mut other_disk),
-        Err(Error::NeedsAcknowledgement)
-    );
-    successor
-        .acknowledge_uncertain(&mut other_disk)
-        .expect("acknowledge");
-    let opened = successor
-        .current(&mut other_disk)
-        .expect("open")
-        .expect("a generation");
-    assert_eq!(
-        opened.verification,
-        sp_durablefs::Verification::Full(sp_durablefs::FullReason::Absent)
-    );
+    let other_disk = LinuxDisk::new(&root).expect("a disk");
+    let mut successor = GenerationRoot::open(other_disk, "dom", "dom").expect("open");
+    assert_eq!(successor.current(), Err(Error::NeedsAcknowledgement));
+    assert_eq!(successor.current(), Err(Error::NeedsAcknowledgement));
+    successor.acknowledge_uncertain().expect("acknowledge");
+    let opened = successor.current().expect("open").expect("a generation");
+    assert_eq!(opened.verification, Verification::Full(FullReason::Absent));
     assert!(!root.join("dom").join("UNCERTAIN").exists());
 }
 
@@ -368,27 +345,30 @@ fn nested_entries_in_a_staged_generation_are_refused_not_dropped() {
     let _serial = common::serial();
     for (what, nested) in [("a subdirectory", "sub/deep"), ("a symbolic link", "")] {
         let root = scratch(&format!("nested-{}", what.replace(' ', "-")));
-        let mut disk = LinuxDisk::new(&root).expect("a disk");
-        let mut domain = GenerationRoot::new("dom", "dom");
-        domain.current(&mut disk).expect("open");
-        domain
-            .stage_file(&mut disk, 1, "seg", &[1u8; 100])
-            .expect("stage");
+        let disk = LinuxDisk::new(&root).expect("a disk");
+        let mut domain = GenerationRoot::open(disk, "dom", "dom").expect("open");
+        domain.current().expect("open");
+        domain.stage_file(1, "seg", &[1u8; 100]).expect("stage");
+        let staging = root.join("dom").join(sealed_path(1, "x"));
+        let staging = staging.parent().expect("the staging directory");
         if nested.is_empty() {
-            std::os::unix::fs::symlink("/dev/null", root.join(domain.stage(1)).join("link"))
-                .expect("symlink");
+            std::os::unix::fs::symlink("/dev/null", staging.join("link")).expect("symlink");
         } else {
-            put(&mut disk, &domain.stage(1).join(nested), b"hidden");
+            let target = staging.join(nested);
+            std::fs::create_dir_all(target.parent().expect("a parent")).expect("mkdir");
+            std::fs::write(&target, b"hidden").expect("write");
         }
-        let refused = domain.commit(&mut disk, 1, None, &Publication::default());
+        let refused = domain.commit(1, None, &Publication::default());
         assert!(
             matches!(refused, Err(Error::Invalid(_))),
             "{what}: {refused:?}"
         );
-        drop(domain); // one owner at a time
+        let disk = domain.into_disk(); // one owner at a time
         // Nothing was published.
         assert_eq!(
-            GenerationRoot::new("dom", "dom").current(&mut disk),
+            GenerationRoot::open(disk, "dom", "dom")
+                .expect("open")
+                .current(),
             Ok(None),
             "{what}"
         );

@@ -2,11 +2,9 @@
 
 mod common;
 
-use std::cell::Cell;
 use std::path::Path;
-use std::rc::Rc;
 
-use common::{Gate, Recorder, SyncLog, bytes, child, scratch};
+use common::{Ctl, Gate, Recorder, SyncLog, bytes, child, scratch};
 use sp_durablefs::{
     DurableDisk, KillHarness, REPLACE_POINTS, ReplaceError, read_file, replace_atomically,
     replace_atomically_with,
@@ -70,17 +68,14 @@ fn crash_sweep(world: &mut World<()>) -> Result<(), String> {
     let Scenario { cfg, old, new } = scenario(world);
 
     // A dry run: how many operations one replace issues, and after how many of them `dir_synced` was reached.
-    let counter = Rc::new(Cell::new(0));
-    let mut dry = Gate::new(
-        SimDisk::standalone(cfg.clone(), seed.fork("dry")),
-        counter.clone(),
-    );
+    let ctl = Ctl::new();
+    let mut dry = Gate::new(SimDisk::standalone(cfg.clone(), seed.fork("dry")), &ctl);
     prepare(&mut dry, old.as_ref())?;
-    dry.begin(usize::MAX);
-    let recorder = Recorder::new(counter.clone());
+    ctl.begin(usize::MAX);
+    let recorder = Recorder::new(&ctl);
     replace_atomically_with(&mut dry, &recorder, Path::new(DIR), "f", &new)
         .map_err(|e| format!("the dry run failed: {e}"))?;
-    let total = counter.get();
+    let total = ctl.count();
     let synced_at = recorder.ops_at("dir_synced");
     if recorder.names() != REPLACE_POINTS {
         return Err(format!("points hit: {:?}", recorder.names()));
@@ -94,12 +89,13 @@ fn crash_sweep(world: &mut World<()>) -> Result<(), String> {
     for k in 0..=total {
         for (i, policy) in POLICIES.into_iter().enumerate() {
             let at = format!("boundary {k} of {total}, policy {policy:?} #{i}");
+            let ctl = Ctl::new();
             let mut disk = Gate::new(
                 SimDisk::standalone(cfg.clone(), seed.fork(&format!("k{k}p{i}"))),
-                counter.clone(),
+                &ctl,
             );
             prepare(&mut disk, old.as_ref())?;
-            disk.begin(k);
+            ctl.begin(k);
             let result = replace_atomically(&mut disk, Path::new(DIR), "f", &new);
             let mut sim = disk.into_inner();
             sim.crash(policy);
@@ -148,17 +144,14 @@ fn failure_sweep(world: &mut World<()>) -> Result<(), String> {
     let seed = world.seed();
     let Scenario { cfg, old, new } = scenario(world);
 
-    let counter = Rc::new(Cell::new(0));
-    let mut dry = Gate::new(
-        SimDisk::standalone(cfg.clone(), seed.fork("dry")),
-        counter.clone(),
-    );
+    let ctl = Ctl::new();
+    let mut dry = Gate::new(SimDisk::standalone(cfg.clone(), seed.fork("dry")), &ctl);
     prepare(&mut dry, old.as_ref())?;
-    dry.begin(usize::MAX);
-    let recorder = Recorder::new(counter.clone());
+    ctl.begin(usize::MAX);
+    let recorder = Recorder::new(&ctl);
     replace_atomically_with(&mut dry, &recorder, Path::new(DIR), "f", &new)
         .map_err(|e| format!("the dry run failed: {e}"))?;
-    let total = counter.get();
+    let total = ctl.count();
     // From the rename on, a failure is uncertain: an I/O error from `rename` is not covered by the guarantee that a
     // failed rename leaves the destination alone.
     let rename_at = recorder.ops_at("renamed") - 1;
@@ -166,12 +159,13 @@ fn failure_sweep(world: &mut World<()>) -> Result<(), String> {
     for k in 0..total {
         for (i, policy) in POLICIES.into_iter().enumerate() {
             let at = format!("failing operation {k} of {total}, policy {policy:?} #{i}");
+            let ctl = Ctl::new();
             let mut disk = Gate::new(
                 SimDisk::standalone(cfg.clone(), seed.fork(&format!("f{k}p{i}"))),
-                counter.clone(),
+                &ctl,
             );
             prepare(&mut disk, old.as_ref())?;
-            disk.begin_failing(k);
+            ctl.begin_failing(k);
             let result = replace_atomically(&mut disk, Path::new(DIR), "f", &new);
             let mut sim = disk.into_inner();
             // Before any crash the process still sees the old content unless the rename happened.

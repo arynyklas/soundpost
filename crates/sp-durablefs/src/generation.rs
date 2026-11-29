@@ -9,6 +9,7 @@
 //! VERIFIED                 the verified-set record (controller ruling R-2, owner decision D15)
 //! LOCK                     the domain's lock file (`flock`): never written, only locked, by the one owner
 //! UNCERTAIN                the marker a latched domain leaves (best effort); refuses service until acknowledged
+//! BURNED-<n>               the record of a generation number whose stage failed; the number is never used again
 //! ```
 //!
 //! (`<n>` is the generation number in 20 decimal digits.) A generation is live only when `CURRENT` names it.
@@ -22,24 +23,38 @@
 //! verify on reopen. Appends never rewrite the root. The sealed files of a generation are the files staged in its own
 //! directory plus the files of the previous generation it keeps ([`Publication::keep`]).
 //!
-//! # Single owner, compare-and-swap, latch and recovery (controller rulings R-13, R-14, R-15)
+//! # One handle, single owner, compare-and-swap, latch and recovery (controller rulings R-13, R-14, R-15)
+//!
+//! **One handle by construction.** A domain is opened once with [`GenerationRoot::open`], which takes the disk by
+//! value and the owner lock, and returns the only object that can touch the domain. Every operation (`stage_file`,
+//! `commit`, `current`, `discard`, `acknowledge_uncertain` and the background pass) is a method of it with no disk or
+//! path parameter for the domain, so a call can never act on another disk or another domain, bypass the owner lock or
+//! bypass the latch below; the object cannot be cloned, and `into_disk` gives the disk back and releases the lock.
+//! `tests/api.rs` checks the shape of the public functions.
 //!
 //! **One owner (R-13).** A write domain is owned by exactly one object, hence one process, for its whole lifetime:
-//! the first [`GenerationRoot::current`] takes an exclusive, non-waiting `flock(2)` on `LOCK`
-//! ([`DurableDisk::lock_owner`]) and keeps it until the object is dropped (or the process dies). A second opener, in
-//! this process or another, fails at once with [`Error::Owned`]. So there is no competing writer: `commit(n,
-//! expected_current)` reads `CURRENT` and refuses unless it names `expected_current`, and nothing else can move it,
-//! trample the root, `CURRENT.tmp` or `VERIFIED.tmp`, or need to be told that a sync failed. In-process calls are
-//! serialized by `&mut self`; the owner lock is held across every one of them, and the latch and the marker are only
-//! looked at after it is held. Staging of one generation number belongs to the owner. (A process that forks keeps a
-//! copy of every open descriptor until it execs, so a spawn racing with the drop of an owner can keep the lock for a
-//! moment: the next open then fails with `Owned` and is simply retried.)
+//! `open` takes an exclusive, non-waiting `flock(2)` on `LOCK` ([`DurableDisk::lock_owner`]) and keeps it until the
+//! object is dropped (or the process dies). A second opener, in this process or another, fails at once with
+//! [`Error::Owned`]. So there is no competing writer: `commit(n, expected_current)` reads `CURRENT` and refuses unless
+//! it names `expected_current`, and nothing else can move it, trample the root, `CURRENT.tmp` or `VERIFIED.tmp`, or
+//! need to be told that a sync failed. In-process calls are serialized by `&mut self`. Staging of one generation
+//! number belongs to the owner. (A process that forks keeps a copy of every open descriptor until it execs, so a
+//! spawn racing with the drop of an owner can keep the lock for a moment: the next open then fails with `Owned` and
+//! is simply retried.)
 //!
 //! **Store-wide latch (R-14).** A failed sync, on any file of the domain (a staged file, the staged directories, the
 //! root, `CURRENT`'s temporary file, the verified-set record, whether in `commit`, `current` or a pass), or an
 //! uncertain publication, latches the whole domain: every later call of the object refuses ([`Error::Latched`],
-//! [`Error::Uncertain`]) and nothing is certified again by it. A failure before `CURRENT` is touched published
-//! nothing; one while it is replaced has an unknown outcome.
+//! [`Error::Uncertain`]), **staging included**, and nothing is certified again by it. A failure before `CURRENT` is
+//! touched published nothing; one while it is replaced has an unknown outcome.
+//!
+//! **Burned generations.** A failed stage (a sync failure while committing generation `n`, or a failed write while
+//! staging it) burns `n`: it is recorded in memory and, when the disk allows, durably (`BURNED-<n>`); the number is
+//! refused by `stage_file` and `commit` for every later handle. The latch marker also names every generation the
+//! object staged, and the acknowledgement abandons them: it removes the staged files and roots of every unpublished
+//! generation it can find (the object's own, the marker's, the burned ones and any `root-<n>`/`gen-<n>` newer than
+//! the current generation), so that nothing a failed run staged can be hashed from whatever bytes survived and
+//! published, even if the burn record itself was lost.
 //!
 //! **Failed fsync across a restart (R-15).** Linux may keep data whose write-back failed in the page cache, so a
 //! restarted process can read content that never reached the medium. A latch therefore writes and syncs, best effort,
@@ -101,6 +116,8 @@ const CHUNK: u64 = 256 * 1024;
 const MAX_NAME: usize = 4096;
 /// The lock file of a domain (see [`GenerationRoot`]).
 const LOCK_FILE: &str = "LOCK";
+/// The prefix of the file that records a burned generation number.
+const BURNED_PREFIX: &str = "BURNED-";
 
 /// The crash points of the `CURRENT` replacement: the generation's names for the rename and the directory sync.
 const CURRENT_POINTS: Points = Points {
@@ -131,6 +148,15 @@ fn gen_dir_name(n: u64) -> String {
 
 fn root_name(n: u64) -> String {
     format!("root-{n:020}")
+}
+
+fn burned_name(n: u64) -> String {
+    format!("{BURNED_PREFIX}{n:020}")
+}
+
+/// The generation number in a name of the form `<prefix><n>`.
+fn numbered(name: &str, prefix: &str) -> Option<u64> {
+    name.strip_prefix(prefix)?.parse().ok()
 }
 
 /// A sealed immutable file of a generation: its path relative to the domain directory (`gen-<n>/<file>`), its length
@@ -266,6 +292,10 @@ pub enum Error {
     /// The domain carries an `UNCERTAIN` marker (a sync failed, or a publication was uncertain, in an earlier run):
     /// it is not served until [`GenerationRoot::acknowledge_uncertain`] is called after a host reboot or cache drop.
     NeedsAcknowledgement,
+    /// The generation number was burned: a stage of it failed (a sync of its files, or a write while staging), here or
+    /// in an earlier attempt. Its files are in an unknown state and a later success would not certify them, so the
+    /// number can never be staged or committed again; use a higher one.
+    StagedSyncFailed { generation: u64 },
 }
 
 impl core::fmt::Display for Error {
@@ -287,6 +317,10 @@ impl core::fmt::Display for Error {
             Error::NeedsAcknowledgement => write!(
                 f,
                 "the domain is marked uncertain; acknowledge it after a reboot or cache drop"
+            ),
+            Error::StagedSyncFailed { generation } => write!(
+                f,
+                "a stage of generation {generation} failed: the number is burned, use a higher one"
             ),
         }
     }
@@ -615,6 +649,8 @@ enum State {
     /// [`GenerationRoot::current`] has not decided yet (or failed).
     Unopened,
     Open,
+    /// The domain carries an `UNCERTAIN` marker or is quarantined: only [`GenerationRoot::acknowledge_uncertain`] works.
+    NeedsAck,
     /// A publication of `CURRENT` has an unknown outcome.
     Uncertain,
     /// A sync failed on a file of the domain: nothing is certified any more.
@@ -635,8 +671,13 @@ enum Record {
     Unusable(FullReason),
 }
 
-/// The generation roots of one write domain.
-pub struct GenerationRoot<C: CrashPoints = NoCrash> {
+/// The generation roots of one write domain: opened once with [`GenerationRoot::open`], which takes the lifetime owner
+/// lock (R-13) and **owns the disk**. Every operation is a method of this object with no disk or path parameter for
+/// the domain, so it cannot act on another disk or domain, cannot bypass the owner lock and cannot bypass the
+/// store-wide latch (R-14): staging, commit, discard, the verified-set record, the background pass and the
+/// acknowledgement all go through `self`. [`GenerationRoot::into_disk`] gives the disk back and releases the lock.
+pub struct GenerationRoot<D: DurableDisk, C: CrashPoints = NoCrash> {
+    disk: D,
     dir: PathBuf,
     domain: String,
     crash: C,
@@ -644,9 +685,13 @@ pub struct GenerationRoot<C: CrashPoints = NoCrash> {
     held: Option<Held>,
     /// A full background pass completed since this object was opened.
     pass_done: bool,
-    /// The lifetime owner lock on the domain (`LOCK`): taken by the first `current` and released when this object is
-    /// dropped. No other object or process can open the domain meanwhile (ruling R-13).
-    owner: Option<Owner>,
+    /// The lifetime owner lock on the domain (`LOCK`), taken by [`GenerationRoot::open`] and released when this
+    /// object is dropped. No other object or process can open the domain meanwhile (ruling R-13).
+    owner: Owner,
+    /// Generation numbers whose staging failed in this process (also recorded durably when possible).
+    burned: BTreeSet<u64>,
+    /// Generation numbers this object staged files for.
+    staged: BTreeSet<u64>,
 }
 
 /// Domains of this process that were latched, by [`DurableDisk::domain_key`]: the fallback when the `UNCERTAIN` marker
@@ -696,60 +741,57 @@ struct RecordFailure {
     latch: bool,
 }
 
-impl GenerationRoot<NoCrash> {
-    /// The domain whose files live in `dir`; `domain` names it inside every record, so a record of another domain
-    /// is foreign. Nothing is read until [`GenerationRoot::current`].
-    pub fn new(dir: impl Into<PathBuf>, domain: &str) -> GenerationRoot<NoCrash> {
-        GenerationRoot::with_crash(dir, domain, NoCrash)
+impl<D: DurableDisk> GenerationRoot<D, NoCrash> {
+    /// Opens the write domain whose files live in `dir` of `disk` and takes ownership of both: the disk moves into
+    /// the object, and the exclusive, non-waiting lock on `LOCK` is held until the object is dropped or
+    /// [`GenerationRoot::into_disk`] is called (a second opener, in this process or another, gets [`Error::Owned`]).
+    /// `domain` names the domain inside every record, so a record of another domain is foreign. A domain that
+    /// carries an `UNCERTAIN` marker opens in a state where only [`GenerationRoot::acknowledge_uncertain`] works.
+    /// Nothing else is read until [`GenerationRoot::current`]. The disk comes back with
+    /// [`GenerationRoot::into_disk`].
+    pub fn open(disk: D, dir: impl Into<PathBuf>, domain: &str) -> Result<Self, Error> {
+        GenerationRoot::open_with_crash(disk, dir, domain, NoCrash)
     }
 }
 
-impl<C: CrashPoints> GenerationRoot<C> {
-    /// [`GenerationRoot::new`] with crash points ([`crate::GENERATION_POINTS`]).
-    pub fn with_crash(dir: impl Into<PathBuf>, domain: &str, crash: C) -> GenerationRoot<C> {
-        GenerationRoot {
-            dir: dir.into(),
+impl<D: DurableDisk, C: CrashPoints> GenerationRoot<D, C> {
+    /// [`GenerationRoot::open`] with crash points ([`crate::GENERATION_POINTS`]).
+    pub fn open_with_crash(
+        mut disk: D,
+        dir: impl Into<PathBuf>,
+        domain: &str,
+        crash: C,
+    ) -> Result<Self, Error> {
+        let dir = dir.into();
+        // Ownership first; the latch and the marker are looked at only under it.
+        let owner = disk
+            .lock_owner(&dir.join(LOCK_FILE))
+            .map_err(Error::Disk)?
+            .ok_or(Error::Owned)?;
+        let state = match check_uncertain(&mut disk, &dir) {
+            Ok(()) => State::Unopened,
+            Err(Error::NeedsAcknowledgement) => State::NeedsAck,
+            Err(e) => return Err(e),
+        };
+        Ok(GenerationRoot {
+            disk,
+            dir,
             domain: domain.to_owned(),
             crash,
-            state: State::Unopened,
+            state,
             held: None,
             pass_done: false,
-            owner: None,
-        }
+            owner,
+            burned: BTreeSet::new(),
+            staged: BTreeSet::new(),
+        })
     }
 
-    /// Takes the domain for the whole life of this object: an exclusive lock on `LOCK` that no other object or
-    /// process can take while this one lives, and that dying releases (ruling R-13: one owner per write domain, so a
-    /// compare-and-swap never has a competing writer and a failure never has to be told to another process). A
-    /// second opener fails at once with [`Error::Owned`]. Everything the object then decides is decided under it.
-    fn own<D: DurableDisk>(&mut self, disk: &mut D) -> Result<(), Error> {
-        if self.owner.is_some() {
-            return Ok(());
-        }
-        match disk
-            .lock_owner(&self.dir.join(LOCK_FILE))
-            .map_err(Error::Disk)?
-        {
-            Some(owner) => {
-                self.owner = Some(owner);
-                Ok(())
-            }
-            None => Err(Error::Owned),
-        }
-    }
-
-    /// Refuses a domain that an earlier run (or this process) latched, until the operator acknowledges it. Called
-    /// after the owner lock is held, so nobody can latch or acknowledge between the check and what follows.
-    fn check_uncertain<D: DurableDisk>(&self, disk: &mut D) -> Result<(), Error> {
-        check_quarantine(disk, &self.dir)?;
-        match disk.open(&self.dir.join(UNCERTAIN_FILE)) {
-            Ok(marker) => {
-                disk.close(marker);
-                Err(Error::NeedsAcknowledgement)
-            }
-            Err(DiskError::NotFound) => Ok(()),
-            Err(e) => Err(Error::Disk(e)),
-        }
+    /// Gives the disk back and releases the owner lock.
+    pub fn into_disk(self) -> D {
+        let GenerationRoot { disk, owner, .. } = self;
+        drop(owner);
+        disk
     }
 
     /// A sync failed (or a publication is uncertain): the whole domain is latched (ruling R-14). Every later call of
@@ -757,46 +799,111 @@ impl<C: CrashPoints> GenerationRoot<C> {
     /// open until the operator acknowledges. The marker is written and synced best effort: the disk is failing, and
     /// when it cannot be written the in-process quarantine is all that remains, which is why the supported
     /// procedure is a host reboot before anybody opens the domain again.
-    fn latch<D: DurableDisk>(&mut self, disk: &mut D) {
+    fn latch(&mut self, burn: Option<u64>) {
         if !matches!(self.state, State::Uncertain) {
             self.state = State::Latched;
         }
         self.held = None;
-        quarantine(disk, &self.dir);
+        quarantine(&self.disk, &self.dir);
+        if let Some(n) = burn {
+            self.burn(n);
+        }
+        // The marker names every generation this object staged: the acknowledgement abandons them.
+        let staged: String = self.staged.iter().map(|n| format!("{n}\n")).collect();
+        let content = format!(
+            "a sync failed or a publication was uncertain; acknowledge after a reboot\n{staged}"
+        );
         let _ = replace_atomically(
-            disk,
+            &mut self.disk,
             &self.dir,
             UNCERTAIN_FILE,
-            b"a sync failed or a publication was uncertain; acknowledge after a reboot\n",
+            content.as_bytes(),
         );
     }
 
-    /// The directory generation `n` is staged in: create its sealed files there (flat) and call
-    /// [`GenerationRoot::commit`]. Touches nothing.
-    pub fn stage(&self, n: u64) -> PathBuf {
+    /// Burns generation number `n`: its staged files are in an unknown state, so it can never be staged or committed
+    /// again, by this object or any later one. Recorded durably when the disk allows it (`BURNED-<n>`); the in-memory
+    /// set is the fallback, and the acknowledgement abandons the staged files either way.
+    fn burn(&mut self, n: u64) {
+        self.burned.insert(n);
+        let _ = replace_atomically(
+            &mut self.disk,
+            &self.dir,
+            &burned_name(n),
+            b"the stage of this generation failed; use a higher number\n",
+        );
+    }
+
+    fn is_burned(&mut self, n: u64) -> Result<bool, Error> {
+        if self.burned.contains(&n) {
+            return Ok(true);
+        }
+        match self.disk.open(&self.dir.join(burned_name(n))) {
+            Ok(file) => {
+                self.disk.close(file);
+                Ok(true)
+            }
+            Err(DiskError::NotFound) => Ok(false),
+            Err(e) => Err(Error::Disk(e)),
+        }
+    }
+
+    fn stage_dir(&self, n: u64) -> PathBuf {
         self.dir.join(gen_dir_name(n))
     }
 
-    /// Creates the sealed file `name` of generation `n` with `content`, without syncing: the way to stage. `name` is a
-    /// plain file name (not empty, not `.` or `..`, no `/`): generation directories are flat.
-    pub fn stage_file<D: DurableDisk>(
-        &self,
-        disk: &mut D,
-        n: u64,
-        name: &str,
-        content: &[u8],
-    ) -> Result<(), Error> {
+    /// Creates the sealed file `name` of generation `n` with `content`, without syncing: the way to stage. Staging is
+    /// refused unless the domain is open and not latched (R-14), for a generation that is not newer than the current
+    /// one, and for a burned number. `name` is a plain file name (not empty, not `.` or `..`, no `/`): generation
+    /// directories are flat. A failed stage burns `n`: a partial file may be left, and nothing may certify it later.
+    pub fn stage_file(&mut self, n: u64, name: &str, content: &[u8]) -> Result<(), Error> {
         if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\0']) {
             return Err(Error::Invalid(
                 "a staged file is named by a plain file name: generation directories are flat",
             ));
         }
-        let file = disk
-            .create(&self.stage(n).join(name))
-            .map_err(Error::Disk)?;
-        let written = disk.write_all_at(file, 0, content);
-        disk.close(file);
-        written.map_err(Error::Disk)
+        self.require_open()?;
+        self.check_new_number(n)?;
+        self.staged.insert(n);
+        let path = self.stage_dir(n).join(name);
+        let file = match self.disk.create(&path) {
+            Ok(file) => file,
+            // A file of this name exists already: the caller's mistake, nothing was written.
+            Err(DiskError::AlreadyExists) => return Err(Error::Disk(DiskError::AlreadyExists)),
+            Err(e) => {
+                self.burn(n);
+                return Err(Error::Disk(e));
+            }
+        };
+        let written = self.disk.write_all_at(file, 0, content);
+        self.disk.close(file);
+        if let Err(e) = written {
+            self.burn(n);
+            if is_sync_failure(&e) {
+                self.latch(Some(n));
+            }
+            return Err(Error::Disk(e));
+        }
+        Ok(())
+    }
+
+    /// `n` must be newer than the current generation and not burned.
+    fn check_new_number(&mut self, n: u64) -> Result<(), Error> {
+        if n == 0 {
+            return Err(Error::Invalid("generation numbers start at 1"));
+        }
+        if let Some(current) = self.held.as_ref().map(|h| h.generation.generation)
+            && n <= current
+        {
+            return Err(Error::NotNewer {
+                current,
+                requested: n,
+            });
+        }
+        if self.is_burned(n)? {
+            return Err(Error::StagedSyncFailed { generation: n });
+        }
+        Ok(())
     }
 
     /// Fails unless the object is open.
@@ -804,15 +911,17 @@ impl<C: CrashPoints> GenerationRoot<C> {
         match &self.state {
             State::Open => Ok(()),
             State::Unopened => Err(Error::NotOpened),
+            State::NeedsAck => Err(Error::NeedsAcknowledgement),
             State::Uncertain => Err(Error::Uncertain),
             State::Latched => Err(Error::Latched),
             State::Failed(c) => Err(Error::FailedClosed(c.clone())),
         }
     }
 
-    /// Fails if the object may not even try to (re)open.
+    /// Fails if the object may not even try to (re)read the domain.
     fn require_not_refused(&self) -> Result<(), Error> {
         match &self.state {
+            State::NeedsAck => Err(Error::NeedsAcknowledgement),
             State::Uncertain => Err(Error::Uncertain),
             State::Latched => Err(Error::Latched),
             State::Failed(c) => Err(Error::FailedClosed(c.clone())),
@@ -821,8 +930,8 @@ impl<C: CrashPoints> GenerationRoot<C> {
     }
 
     /// The generation and root digest `CURRENT` names; `None` when there is no `CURRENT`.
-    fn read_current<D: DurableDisk>(&self, disk: &mut D) -> Result<Option<(u64, [u8; 32])>, Error> {
-        let bytes = match read_file(disk, &self.dir.join(CURRENT_FILE)) {
+    fn read_current(&mut self) -> Result<Option<(u64, [u8; 32])>, Error> {
+        let bytes = match read_file(&mut self.disk, &self.dir.join(CURRENT_FILE)) {
             Ok(bytes) => bytes,
             Err(DiskError::NotFound) => return Ok(None),
             Err(e) => return Err(Error::Disk(e)),
@@ -845,14 +954,9 @@ impl<C: CrashPoints> GenerationRoot<C> {
         Ok(Some((generation, digest)))
     }
 
-    fn load_root<D: DurableDisk>(
-        &self,
-        disk: &mut D,
-        generation: u64,
-        digest: [u8; 32],
-    ) -> Result<Generation, Error> {
+    fn load_root(&mut self, generation: u64, digest: [u8; 32]) -> Result<Generation, Error> {
         let name = root_name(generation);
-        let bytes = match read_file(disk, &self.dir.join(&name)) {
+        let bytes = match read_file(&mut self.disk, &self.dir.join(&name)) {
             Ok(bytes) => bytes,
             Err(DiskError::NotFound) => {
                 return Err(Error::Corrupt(corrupt(
@@ -882,8 +986,8 @@ impl<C: CrashPoints> GenerationRoot<C> {
         })
     }
 
-    fn load_record<D: DurableDisk>(&self, disk: &mut D, generation: &Generation) -> Record {
-        let bytes = match read_file(disk, &self.dir.join(VERIFIED_FILE)) {
+    fn load_record(&mut self, generation: &Generation) -> Record {
+        let bytes = match read_file(&mut self.disk, &self.dir.join(VERIFIED_FILE)) {
             Ok(bytes) => bytes,
             Err(DiskError::NotFound) => return Record::Unusable(FullReason::Absent),
             Err(_) => return Record::Unusable(FullReason::Unreadable),
@@ -903,28 +1007,21 @@ impl<C: CrashPoints> GenerationRoot<C> {
     }
 
     /// Writes the record; a failed write leaves the old record or the new one (replace is atomic).
-    fn write_record<D: DurableDisk>(
-        &self,
-        disk: &mut D,
-        set: &VerifiedSet,
-    ) -> Result<(), RecordFailure> {
-        replace_atomically(disk, &self.dir, VERIFIED_FILE, &set.encode()).map_err(|e| match e {
-            ReplaceError::Unchanged(error) => RecordFailure {
-                latch: is_sync_failure(&error),
-                error,
-            },
-            ReplaceError::Uncertain(error) => RecordFailure { error, latch: true },
+    fn write_record(&mut self, set: &VerifiedSet) -> Result<(), RecordFailure> {
+        replace_atomically(&mut self.disk, &self.dir, VERIFIED_FILE, &set.encode()).map_err(|e| {
+            match e {
+                ReplaceError::Unchanged(error) => RecordFailure {
+                    latch: is_sync_failure(&error),
+                    error,
+                },
+                ReplaceError::Uncertain(error) => RecordFailure { error, latch: true },
+            }
         })
     }
 
     /// Checks the length of one sealed file and, if `read`, its content.
-    fn check_sealed<D: DurableDisk>(
-        &self,
-        disk: &mut D,
-        file: &SealedFile,
-        read: bool,
-    ) -> Result<(), Error> {
-        let handle = match disk.open(&self.dir.join(&file.path)) {
+    fn check_sealed(&mut self, file: &SealedFile, read: bool) -> Result<(), Error> {
+        let handle = match self.disk.open(&self.dir.join(&file.path)) {
             Ok(handle) => handle,
             Err(DiskError::NotFound) => {
                 return Err(Error::Corrupt(corrupt(
@@ -935,11 +1032,11 @@ impl<C: CrashPoints> GenerationRoot<C> {
             Err(e) => return Err(Error::Disk(e)),
         };
         let result = if read {
-            digest_open(disk, handle).map(|(len, digest)| (len, Some(digest)))
+            digest_open(&mut self.disk, handle).map(|(len, digest)| (len, Some(digest)))
         } else {
-            disk.len(handle).map(|len| (len, None))
+            self.disk.len(handle).map(|len| (len, None))
         };
-        disk.close(handle);
+        self.disk.close(handle);
         let (len, digest) = result.map_err(Error::Disk)?;
         if len != file.len {
             return Err(Error::Corrupt(corrupt(
@@ -960,29 +1057,21 @@ impl<C: CrashPoints> GenerationRoot<C> {
     }
 
     /// Reads and validates the live generation, verifies what the verified point does not cover and records the new
-    /// verified point. `Ok(None)` is a domain with no generation yet. This is the open of the domain and the decision
-    /// after an uncertain publication.
-    pub fn current<D: DurableDisk>(&mut self, disk: &mut D) -> Result<Option<Opened>, Error> {
-        self.require_not_refused()?;
-        // Ownership first; the latch and the marker are looked at only under it.
-        self.own(disk)?;
-        self.check_uncertain(disk)?;
-        self.current_locked(disk)
-    }
-
-    fn current_locked<D: DurableDisk>(&mut self, disk: &mut D) -> Result<Option<Opened>, Error> {
+    /// verified point. `Ok(None)` is a domain with no generation yet. This is the open of the domain and, after an
+    /// acknowledgement, the decision after an uncertain publication.
+    pub fn current(&mut self) -> Result<Option<Opened>, Error> {
         self.require_not_refused()?;
         // Until this call succeeds nothing is open: a commit on top of an unvalidated root is refused.
         self.state = State::Unopened;
         self.held = None;
         self.pass_done = false;
 
-        let Some((n, digest)) = self.read_current(disk)? else {
+        let Some((n, digest)) = self.read_current()? else {
             self.state = State::Open;
             return Ok(None);
         };
-        let generation = self.load_root(disk, n, digest)?;
-        let record = self.load_record(disk, &generation);
+        let generation = self.load_root(n, digest)?;
+        let record = self.load_record(&generation);
         let (trusted, verification): (Option<&VerifiedSet>, Verification) = match &record {
             Record::Usable(set) => (Some(set), Verification::Incremental),
             Record::Unusable(reason) => (None, Verification::Full(*reason)),
@@ -994,7 +1083,7 @@ impl<C: CrashPoints> GenerationRoot<C> {
         let mut verified = Vec::new();
         for file in &generation.sealed {
             let covered = known.get(file.path.as_str()).is_some_and(|k| *k == file);
-            self.check_sealed(disk, file, !covered)?;
+            self.check_sealed(file, !covered)?;
             if !covered {
                 verified.push(file.path.clone());
             }
@@ -1014,9 +1103,9 @@ impl<C: CrashPoints> GenerationRoot<C> {
                     full_pass_at_ms: trusted.map_or(0, |set| set.full_pass_at_ms),
                     files: generation.sealed.clone(),
                 };
-                if let Err(failure) = self.write_record(disk, &set) {
+                if let Err(failure) = self.write_record(&set) {
                     if failure.latch {
-                        self.latch(disk);
+                        self.latch(None);
                     }
                     return Err(Error::Disk(failure.error));
                 }
@@ -1037,18 +1126,17 @@ impl<C: CrashPoints> GenerationRoot<C> {
 
     /// Publishes generation `n`, a compare-and-swap against `expected_current` (the generation
     /// [`GenerationRoot::current`] or the last commit of this object saw): a stale expectation is refused and changes
-    /// nothing. The sealed files of the generation are the files directly in [`GenerationRoot::stage`]`(n)` plus
-    /// `publication.keep`.
-    pub fn commit<D: DurableDisk>(
+    /// nothing. The sealed files of the generation are the files this object staged for `n`
+    /// ([`GenerationRoot::stage_file`]) plus `publication.keep`.
+    pub fn commit(
         &mut self,
-        disk: &mut D,
         n: u64,
         expected_current: Option<u64>,
         publication: &Publication,
     ) -> Result<Committed, Error> {
         self.require_open()?;
-        // The swap is checked against the disk: another committer may have moved CURRENT since this object looked.
-        let on_disk = self.read_current(disk)?.map(|(generation, _)| generation);
+        // The swap is checked against the disk, under the owner lock.
+        let on_disk = self.read_current()?.map(|(generation, _)| generation);
         let held_generation = self.held.as_ref().map(|h| h.generation.generation);
         if on_disk != held_generation || on_disk != expected_current {
             return Err(Error::Stale { current: on_disk });
@@ -1065,25 +1153,34 @@ impl<C: CrashPoints> GenerationRoot<C> {
             });
         }
         let kept = self.validate(publication)?;
+        // A burned number is never committed: what was staged under it failed to sync, here or in an earlier run.
+        if self.is_burned(n)? {
+            return Err(Error::StagedSyncFailed { generation: n });
+        }
 
         // Phase 1: nothing is published yet; any failure leaves the previous generation live and is a plain error.
-        let staging = self.stage(n);
-        let names = disk.list(&staging).map_err(Error::Disk)?;
+        let staging = self.stage_dir(n);
+        let names = self.disk.list(&staging).map_err(Error::Disk)?;
         // Generation directories are flat. Anything else in one (a subdirectory, a link) would be neither synced nor
         // digested, so a successful commit would silently leave it out: it is refused instead.
-        if !disk.list_other(&staging).map_err(Error::Disk)?.is_empty() {
+        if !self
+            .disk
+            .list_other(&staging)
+            .map_err(Error::Disk)?
+            .is_empty()
+        {
             return Err(Error::Invalid(
                 "a staged generation directory holds something other than regular files: nested entries are not supported",
             ));
         }
         for name in &names {
-            let file = disk.open(&staging.join(name)).map_err(Error::Disk)?;
-            let synced = disk.sync_data(file);
-            disk.close(file);
+            let file = self.disk.open(&staging.join(name)).map_err(Error::Disk)?;
+            let synced = self.disk.sync_data(file);
+            self.disk.close(file);
             if let Err(e) = synced {
                 // The data of this file is in an unknown state, and a later success would certify nothing.
                 if is_sync_failure(&e) {
-                    self.latch(disk);
+                    self.latch(Some(n));
                 }
                 return Err(Error::Disk(e));
             }
@@ -1091,9 +1188,9 @@ impl<C: CrashPoints> GenerationRoot<C> {
         self.crash.hit("staged_files_synced");
         if !names.is_empty() {
             // The files' entries in their directory, that directory's entry, and so on up to the root.
-            if let Err(e) = sync_dir_chain(disk, &staging) {
+            if let Err(e) = sync_dir_chain(&mut self.disk, &staging) {
                 if is_sync_failure(&e) {
-                    self.latch(disk);
+                    self.latch(Some(n));
                 }
                 return Err(Error::Disk(e));
             }
@@ -1102,9 +1199,9 @@ impl<C: CrashPoints> GenerationRoot<C> {
 
         let mut sealed = Vec::with_capacity(names.len() + kept.len());
         for name in &names {
-            let file = disk.open(&staging.join(name)).map_err(Error::Disk)?;
-            let digested = digest_open(disk, file);
-            disk.close(file);
+            let file = self.disk.open(&staging.join(name)).map_err(Error::Disk)?;
+            let digested = digest_open(&mut self.disk, file);
+            self.disk.close(file);
             let (len, digest) = digested.map_err(Error::Disk)?;
             sealed.push(SealedFile {
                 path: sealed_path(n, name),
@@ -1128,26 +1225,27 @@ impl<C: CrashPoints> GenerationRoot<C> {
         let root_digest = sha(&root_bytes);
         let root_path = self.dir.join(root_name(n));
         // A root left by an earlier unpublished attempt at this generation is not reused.
-        match disk.remove(&root_path) {
+        match self.disk.remove(&root_path) {
             Ok(()) | Err(DiskError::NotFound) => {}
             Err(e) => return Err(Error::Disk(e)),
         }
-        let file = disk.create(&root_path).map_err(Error::Disk)?;
-        let written = disk
+        let file = self.disk.create(&root_path).map_err(Error::Disk)?;
+        let written = self
+            .disk
             .write_all_at(file, 0, &root_bytes)
-            .and_then(|()| disk.sync_data(file));
-        disk.close(file);
+            .and_then(|()| self.disk.sync_data(file));
+        self.disk.close(file);
         if let Err(e) = written {
             if is_sync_failure(&e) {
-                self.latch(disk);
+                self.latch(Some(n));
             }
             return Err(Error::Disk(e));
         }
         // The root's entry (and, on the first commit, the domain directory's own) must be durable before CURRENT can
         // name the root: a crash must never keep the rename of CURRENT and lose the create of the root.
-        if let Err(e) = sync_dir_chain(disk, &self.dir) {
+        if let Err(e) = sync_dir_chain(&mut self.disk, &self.dir) {
             if is_sync_failure(&e) {
-                self.latch(disk);
+                self.latch(Some(n));
             }
             return Err(Error::Disk(e));
         }
@@ -1156,7 +1254,7 @@ impl<C: CrashPoints> GenerationRoot<C> {
         // Phase 2: the switch. A failure from here on has an unknown outcome unless CURRENT was not touched.
         let current_bytes = encode_current(n, &root_digest, &self.domain);
         match replace_with_points(
-            disk,
+            &mut self.disk,
             &self.crash,
             &self.dir,
             CURRENT_FILE,
@@ -1166,13 +1264,13 @@ impl<C: CrashPoints> GenerationRoot<C> {
             Ok(()) => {}
             Err(ReplaceError::Unchanged(e)) => {
                 if is_sync_failure(&e) {
-                    self.latch(disk);
+                    self.latch(Some(n));
                 }
                 return Err(Error::Disk(e));
             }
             Err(ReplaceError::Uncertain(e)) => {
                 self.state = State::Uncertain;
-                self.latch(disk);
+                self.latch(Some(n));
                 return Err(Error::PublicationUncertain(e));
             }
         }
@@ -1186,12 +1284,12 @@ impl<C: CrashPoints> GenerationRoot<C> {
             root_digest,
             parent_root_digest: parent,
         };
-        let (record, failure) = self.advance_record(disk, &generation);
+        let (record, failure) = self.advance_record(&generation);
         self.held = Some(Held { generation, record });
         let mut record_error = None;
         if let Some(failure) = failure {
             if failure.latch {
-                self.latch(disk);
+                self.latch(None);
             }
             record_error = Some(failure.error);
         }
@@ -1236,9 +1334,8 @@ impl<C: CrashPoints> GenerationRoot<C> {
 
     /// After a publication: the record of the previous generation, carried over to the new root for the files that
     /// stay as they were. Written only if there was a record to carry; a failure is reported, not fatal.
-    fn advance_record<D: DurableDisk>(
-        &self,
-        disk: &mut D,
+    fn advance_record(
+        &mut self,
         generation: &Generation,
     ) -> (Option<VerifiedSet>, Option<RecordFailure>) {
         let Some(old) = self.held.as_ref().and_then(|h| h.record.as_ref()) else {
@@ -1257,7 +1354,7 @@ impl<C: CrashPoints> GenerationRoot<C> {
                 .cloned()
                 .collect(),
         };
-        match self.write_record(disk, &set) {
+        match self.write_record(&set) {
             Ok(()) => (Some(set), None),
             Err(failure) => (None, Some(failure)),
         }
@@ -1266,49 +1363,94 @@ impl<C: CrashPoints> GenerationRoot<C> {
     /// Removes what an unpublished attempt left for generation `n` (its staged files and its root). Refuses a
     /// generation that is not newer than the current one. The removals are not synced: a leftover that comes back
     /// after a crash is unpublished too, and is discarded again.
-    pub fn discard<D: DurableDisk>(&mut self, disk: &mut D, n: u64) -> Result<(), Error> {
+    pub fn discard(&mut self, n: u64) -> Result<(), Error> {
         self.require_open()?;
-        let on_disk = self.read_current(disk)?.map(|(generation, _)| generation);
+        let on_disk = self.read_current()?.map(|(generation, _)| generation);
         if n == 0 || on_disk.is_some_and(|current| n <= current) {
             return Err(Error::Invalid(
                 "only a generation newer than the current one can be discarded",
             ));
         }
-        let staging = self.stage(n);
-        for name in disk.list(&staging).map_err(Error::Disk)? {
-            match disk.remove(&staging.join(name)) {
+        let staging = self.stage_dir(n);
+        for name in self.disk.list(&staging).map_err(Error::Disk)? {
+            match self.disk.remove(&staging.join(name)) {
                 Ok(()) | Err(DiskError::NotFound) => {}
                 Err(e) => return Err(Error::Disk(e)),
             }
         }
-        match disk.remove(&self.dir.join(root_name(n))) {
+        match self.disk.remove(&self.dir.join(root_name(n))) {
             Ok(()) | Err(DiskError::NotFound) => Ok(()),
             Err(e) => Err(Error::Disk(e)),
         }
     }
 
     /// The operator's acknowledgement that the host was rebooted (or its page cache dropped) after the domain was
-    /// marked uncertain (ruling R-15): the supported recovery after a failed sync. Takes the domain, removes the
-    /// verified-set record (so the next open verifies every sealed file, R-2) and then the marker, and clears the
-    /// process-wide quarantine; the object is then ready for [`GenerationRoot::current`]. Acknowledging without the
-    /// reboot defeats the point: a process restart alone may read data the kernel kept in the page cache after its
-    /// write-back failed.
-    pub fn acknowledge_uncertain<D: DurableDisk>(&mut self, disk: &mut D) -> Result<(), Error> {
-        self.own(disk)?;
+    /// marked uncertain (ruling R-15): the supported recovery after a failed sync. Removes the verified-set record
+    /// (so the next open verifies every sealed file, R-2), abandons every unpublished generation's staged files and
+    /// root (see the module documentation), then removes the marker, and clears the process-wide
+    /// quarantine; the object is then ready for [`GenerationRoot::current`]. Acknowledging without the reboot defeats
+    /// the point: a process restart alone may read data the kernel kept in the page cache after its write-back failed.
+    pub fn acknowledge_uncertain(&mut self) -> Result<(), Error> {
         // The record first: if this is interrupted after it, the marker still refuses service, and if after the
         // marker, the record is already gone and the next open is a full verification.
         for name in [VERIFIED_FILE, UNCERTAIN_FILE] {
-            match disk.remove(&self.dir.join(name)) {
+            if name == UNCERTAIN_FILE {
+                // Before the marker goes: what the failed run staged is abandoned (the marker names it).
+                self.abandon_unpublished()?;
+            }
+            match self.disk.remove(&self.dir.join(name)) {
                 Ok(()) | Err(DiskError::NotFound) => {}
                 Err(e) => return Err(Error::Disk(e)),
             }
-            sync_dir_chain(disk, &self.dir).map_err(Error::Disk)?;
+            sync_dir_chain(&mut self.disk, &self.dir).map_err(Error::Disk)?;
         }
-        unquarantine(disk, &self.dir);
+        unquarantine(&self.disk, &self.dir);
         if !matches!(self.state, State::Failed(_)) {
             self.state = State::Unopened;
         }
         self.held = None;
+        Ok(())
+    }
+
+    /// Removes every unpublished generation's staged files and root: the stages of this object, the numbers the
+    /// `UNCERTAIN` marker names, the burned numbers and every `root-<n>`/`gen-<n>` newer than the current generation
+    /// that the disk can list. After an acknowledgement nothing a failed run staged survives to be hashed from
+    /// whatever bytes remained and published. The `BURNED-<n>` records stay.
+    fn abandon_unpublished(&mut self) -> Result<(), Error> {
+        let floor = match self.read_current() {
+            Ok(current) => current.map_or(0, |(generation, _)| generation),
+            // An unreadable CURRENT is reported by the next `current`; nothing can be judged unpublished here.
+            Err(Error::Corrupt(_)) => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        let mut numbers: BTreeSet<u64> = self.staged.union(&self.burned).copied().collect();
+        if let Ok(marker) = read_file(&mut self.disk, &self.dir.join(UNCERTAIN_FILE)) {
+            numbers.extend(
+                String::from_utf8_lossy(&marker)
+                    .lines()
+                    .filter_map(|line| line.trim().parse::<u64>().ok()),
+            );
+        }
+        for name in self.disk.list(&self.dir).map_err(Error::Disk)? {
+            numbers.extend(numbered(&name, "root-").or_else(|| numbered(&name, BURNED_PREFIX)));
+        }
+        for name in self.disk.list_other(&self.dir).map_err(Error::Disk)? {
+            numbers.extend(numbered(&name, "gen-"));
+        }
+        for n in numbers.into_iter().filter(|n| *n > floor) {
+            let staging = self.stage_dir(n);
+            for name in self.disk.list(&staging).map_err(Error::Disk)? {
+                match self.disk.remove(&staging.join(name)) {
+                    Ok(()) | Err(DiskError::NotFound) => {}
+                    Err(e) => return Err(Error::Disk(e)),
+                }
+            }
+            match self.disk.remove(&self.dir.join(root_name(n))) {
+                Ok(()) | Err(DiskError::NotFound) => {}
+                Err(e) => return Err(Error::Disk(e)),
+            }
+        }
+        self.staged.clear();
         Ok(())
     }
 
@@ -1339,23 +1481,23 @@ impl<C: CrashPoints> GenerationRoot<C> {
 
     /// Verifies the next file of `pass`; after the last one it advances the verified-set record. A file that does
     /// not match fails the object closed ([`Error::FailedClosed`] from then on).
-    pub fn pass_step<D: DurableDisk>(
+    pub fn pass_step(
         &mut self,
-        disk: &mut D,
         pass: &mut BackgroundPass,
         now_ms: u64,
     ) -> Result<PassProgress, Error> {
         self.require_open()?;
-        let held = self
+        let cut = self
             .held
             .as_ref()
             .filter(|held| held.generation.root_digest == pass.root_digest)
+            .map(|held| held.generation.cut)
             .ok_or(Error::Invalid("the pass belongs to another generation"))?;
         if pass.done {
             return Ok(PassProgress::Complete);
         }
         if let Some(file) = pass.files.get(pass.next) {
-            return match self.check_sealed(disk, file, true) {
+            return match self.check_sealed(file, true) {
                 Ok(()) => {
                     pass.next += 1;
                     Ok(PassProgress::Verified(file.path.clone()))
@@ -1370,13 +1512,13 @@ impl<C: CrashPoints> GenerationRoot<C> {
         let set = VerifiedSet {
             domain: self.domain.clone(),
             root_digest: pass.root_digest,
-            cut: held.generation.cut,
+            cut,
             full_pass_at_ms: now_ms,
             files: pass.files.clone(),
         };
-        if let Err(failure) = self.write_record(disk, &set) {
+        if let Err(failure) = self.write_record(&set) {
             if failure.latch {
-                self.latch(disk);
+                self.latch(None);
             }
             return Err(Error::Disk(failure.error));
         }
@@ -1386,5 +1528,18 @@ impl<C: CrashPoints> GenerationRoot<C> {
         self.pass_done = true;
         pass.done = true;
         Ok(PassProgress::Complete)
+    }
+}
+
+/// Refuses a domain that an earlier run (or this process) latched, until the operator acknowledges it.
+fn check_uncertain<D: DurableDisk>(disk: &mut D, dir: &Path) -> Result<(), Error> {
+    check_quarantine(disk, dir)?;
+    match disk.open(&dir.join(UNCERTAIN_FILE)) {
+        Ok(marker) => {
+            disk.close(marker);
+            Err(Error::NeedsAcknowledgement)
+        }
+        Err(DiskError::NotFound) => Ok(()),
+        Err(e) => Err(Error::Disk(e)),
     }
 }

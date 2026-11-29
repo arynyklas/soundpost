@@ -3,10 +3,10 @@
 use std::path::Path;
 
 use sp_durablefs::{
-    DurableDisk, GenerationRoot, HookCrash, LinuxDisk, MutableFile, Publication, child_scenario,
-    read_file, replace_atomically, replace_atomically_with, report_result, sealed_path,
+    GenerationRoot, HookCrash, LinuxDisk, MutableFile, Publication, child_scenario, read_file,
+    replace_atomically, replace_atomically_with, report_result, sealed_path,
 };
-use sp_sim::{Disk, DiskError};
+use sp_sim::DiskError;
 
 /// Deterministic content: the parent and the child agree on it without exchanging it.
 fn pattern(tag: u8, len: usize) -> Vec<u8> {
@@ -37,13 +37,6 @@ fn files_of(generation: u64) -> Option<Vec<(String, Vec<u8>)>> {
     }
 }
 
-fn write_staged(disk: &mut LinuxDisk, path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let file = disk.create(path).map_err(|e| e.to_string())?;
-    let result = disk.write_all_at(file, 0, bytes);
-    disk.close(file);
-    result.map_err(|e| e.to_string())
-}
-
 fn replace(root: &str, point: &str) -> Result<(), String> {
     let mut disk = LinuxDisk::new(root).map_err(|e| e.to_string())?;
     let dir = Path::new("d");
@@ -66,32 +59,29 @@ fn replace_check(root: &str) -> Result<String, String> {
 }
 
 fn generation(root: &str, point: &str) -> Result<(), String> {
-    let mut disk = LinuxDisk::new(root).map_err(|e| e.to_string())?;
-    let dir = Path::new("dom");
-    let mut first = GenerationRoot::new(dir, "dom");
-    if first
-        .current(&mut disk)
-        .map_err(|e| e.to_string())?
-        .is_some()
-    {
+    let disk = LinuxDisk::new(root).map_err(|e| e.to_string())?;
+    let mut first = GenerationRoot::open(disk, "dom", "dom").map_err(|e| e.to_string())?;
+    if first.current().map_err(|e| e.to_string())?.is_some() {
         return Err("the domain is not empty".to_owned());
     }
-    for (path, bytes) in files_of(1).ok_or("no files")? {
-        write_staged(&mut disk, &dir.join(path), &bytes)?;
-    }
     first
-        .commit(&mut disk, 1, None, &Publication::default())
+        .stage_file(1, "seg-1", &pattern(11, 3000))
         .map_err(|e| e.to_string())?;
-    drop(first); // one owner at a time
+    first
+        .stage_file(1, "snap", &pattern(12, 100))
+        .map_err(|e| e.to_string())?;
+    first
+        .commit(1, None, &Publication::default())
+        .map_err(|e| e.to_string())?;
+    let disk = first.into_disk(); // one owner at a time
 
     let hook = HookCrash::new(point, std::io::stdout());
-    let mut second = GenerationRoot::with_crash(dir, "dom", hook);
-    second.current(&mut disk).map_err(|e| e.to_string())?;
-    write_staged(
-        &mut disk,
-        &dir.join(sealed_path(2, "seg-2")),
-        &pattern(13, 9000),
-    )?;
+    let mut second =
+        GenerationRoot::open_with_crash(disk, "dom", "dom", hook).map_err(|e| e.to_string())?;
+    second.current().map_err(|e| e.to_string())?;
+    second
+        .stage_file(2, "seg-2", &pattern(13, 9000))
+        .map_err(|e| e.to_string())?;
     let publication = Publication {
         cut: 20,
         deny_generation: 1,
@@ -104,19 +94,20 @@ fn generation(root: &str, point: &str) -> Result<(), String> {
         keep: vec![sealed_path(1, "seg-1")],
     };
     second
-        .commit(&mut disk, 2, Some(1), &publication)
+        .commit(2, Some(1), &publication)
         .map_err(|e| e.to_string())?;
     Err(format!("the point {point:?} was never reached"))
 }
 
 fn generation_check(root: &str) -> Result<String, String> {
-    let mut disk = LinuxDisk::new(root).map_err(|e| e.to_string())?;
-    let mut domain = GenerationRoot::new("dom", "dom");
-    let opened = match domain.current(&mut disk) {
+    let disk = LinuxDisk::new(root).map_err(|e| e.to_string())?;
+    let mut domain = GenerationRoot::open(disk, "dom", "dom").map_err(|e| e.to_string())?;
+    let opened = match domain.current() {
         Ok(None) => return Ok("empty".to_owned()),
         Ok(Some(opened)) => opened,
         Err(e) => return Ok(format!("error: {e}")),
     };
+    let mut disk = domain.into_disk();
     let n = opened.generation.generation;
     let Some(expected) = files_of(n) else {
         return Ok(format!("error: unexpected generation {n}"));
@@ -149,9 +140,9 @@ fn generation_check(root: &str) -> Result<String, String> {
 /// must not be able to replace. Leaves `owner-open` when it owns the domain.
 fn own(root: &str) -> String {
     let run = || -> Result<String, String> {
-        let mut disk = LinuxDisk::new(root).map_err(|e| e.to_string())?;
-        let mut domain = GenerationRoot::new("dom", "dom");
-        domain.current(&mut disk).map_err(|e| e.to_string())?;
+        let disk = LinuxDisk::new(root).map_err(|e| e.to_string())?;
+        let mut domain = GenerationRoot::open(disk, "dom", "dom").map_err(|e| e.to_string())?;
+        domain.current().map_err(|e| e.to_string())?;
         let root = std::path::Path::new(root);
         std::fs::write(root.join("owner-open"), b"").map_err(|e| e.to_string())?;
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
@@ -169,9 +160,8 @@ fn own(root: &str) -> String {
 /// Tries to open the domain `dom`: answers `owned` when another owner holds it.
 fn open_domain(root: &str) -> String {
     let run = || -> Result<String, String> {
-        let mut disk = LinuxDisk::new(root).map_err(|e| e.to_string())?;
-        let mut domain = GenerationRoot::new("dom", "dom");
-        Ok(match domain.current(&mut disk) {
+        let disk = LinuxDisk::new(root).map_err(|e| e.to_string())?;
+        Ok(match GenerationRoot::open(disk, "dom", "dom") {
             Ok(_) => "opened".to_owned(),
             Err(sp_durablefs::Error::Owned) => "owned".to_owned(),
             Err(e) => format!("error: {e}"),
