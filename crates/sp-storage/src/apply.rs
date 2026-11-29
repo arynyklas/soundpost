@@ -71,6 +71,9 @@ pub struct Staged {
     /// The terminal outcome of every entry of the cohort, to store in the same transaction (empty when the entries were
     /// restored from outcomes the store already holds).
     pub outcomes: Vec<(u64, meta::Outcome)>,
+    /// The highest admission time of the batches of the cohort: the log's own clock, with which a cut judges which
+    /// receipts are past their dedup window for good.
+    pub admitted_ns: u64,
     series: Vec<(Vec<u8>, (u8, u64))>,
 }
 
@@ -176,9 +179,11 @@ impl ApplyState {
         let mut results = Vec::with_capacity(entries.len());
         let mut outcomes = Vec::with_capacity(entries.len());
         let mut rows = Vec::new();
+        let mut admitted_ns = 0u64;
         let mut receipts = Vec::new();
         for entry in entries {
             let batch = decode_batch(&entry.payload)?;
+            admitted_ns = admitted_ns.max(batch.admitted_ns);
             let frame = (
                 entry.locator.segment,
                 entry.locator.offset,
@@ -282,6 +287,7 @@ impl ApplyState {
             receipts,
             outcomes,
             series: staged_series.into_iter().collect(),
+            admitted_ns,
         })
     }
 
@@ -298,8 +304,10 @@ impl ApplyState {
         let mut staged_series: BTreeMap<Vec<u8>, (u8, u64)> = BTreeMap::new();
         let mut results = Vec::with_capacity(entries.len());
         let mut rows = Vec::new();
+        let mut admitted_ns = 0u64;
         for entry in entries {
             let batch = decode_batch(&entry.payload)?;
+            admitted_ns = admitted_ns.max(batch.admitted_ns);
             let Some(stored) = store.outcome(&self.group, entry.index)? else {
                 return Err(corrupt());
             };
@@ -379,6 +387,7 @@ impl ApplyState {
             receipts: Vec::new(),
             outcomes: Vec::new(),
             series: staged_series.into_iter().collect(),
+            admitted_ns,
         })
     }
 

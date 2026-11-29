@@ -57,6 +57,7 @@ fn no_public_function_of_the_meta_store_takes_a_disk_or_a_path_after_open() {
         "receipt",
         "put_receipt",
         "remove_receipt",
+        "prune_receipts",
         "tombstone",
         "put_tombstone",
         "remove_tombstone",

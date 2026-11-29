@@ -379,27 +379,37 @@ const TEN_COMMAND_CUT_BYTES: u64 = 24_576;
 // obligation: I-fs-20
 #[test]
 fn the_bytes_of_a_cut_of_ten_new_commands_do_not_grow_with_the_sealed_history_behind_it() {
-    let few = cut_after_generations(8);
-    let many = cut_after_generations(160);
-    eprintln!(
-        "bytes of a cut of 10 commands: after 8 sealed generations {}, after 160 {}",
-        few.bytes_written, many.bytes_written
-    );
-    assert_eq!(few.frames_read, 10);
-    assert_eq!(many.frames_read, 10);
-    let (lo, hi) = (few.bytes_written as f64, many.bytes_written as f64);
-    assert!(
-        hi / lo < 1.25,
-        "the bytes of a cut grew with the sealed history: {} versus {}",
-        few.bytes_written,
-        many.bytes_written
-    );
-    assert!(
-        few.bytes_written <= TEN_COMMAND_CUT_BYTES && many.bytes_written <= TEN_COMMAND_CUT_BYTES,
-        "a cut of ten commands wrote {} and {} bytes, above the figure of {TEN_COMMAND_CUT_BYTES}",
-        few.bytes_written,
-        many.bytes_written
-    );
+    let reports: Vec<(u64, sp_storage::cut::CutReport)> = [8u64, 160, 1_000]
+        .into_iter()
+        .map(|history| (history, cut_after_generations(history)))
+        .collect();
+    for (history, report) in &reports {
+        eprintln!(
+            "cut of 10 commands after {history} sealed generations: {} bytes, {} manifest segments, merge {:?} ({} bytes)",
+            report.bytes_written,
+            report.manifest_segments,
+            report.merge_generation,
+            report.merge_bytes_written
+        );
+        assert_eq!(report.frames_read, 10);
+        assert_eq!(report.merge_error, None, "{report:?}");
+        assert_eq!(report.record_error, None, "{report:?}");
+        // one fixed budget for every history, and the budget of a merge
+        assert!(
+            report.bytes_written <= TEN_COMMAND_CUT_BYTES,
+            "a cut of ten commands wrote {} bytes after {history} generations, above the figure of {TEN_COMMAND_CUT_BYTES}",
+            report.bytes_written
+        );
+        assert!(report.merge_bytes_written <= sp_durablefs::MERGE_BUDGET_ENTRIES * 128 + 16 * 1024);
+    }
+    let first = reports[0].1.bytes_written as f64;
+    for (history, report) in &reports[1..] {
+        assert!(
+            (report.bytes_written as f64) / first < 1.25,
+            "the bytes of a cut grew with the sealed history: {first} versus {} after {history}",
+            report.bytes_written
+        );
+    }
 }
 
 /// The limits of a test engine that cuts on its own every `every` commands.

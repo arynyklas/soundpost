@@ -1780,6 +1780,10 @@ fn commit_bytes_after(history: u64) -> (u64, usize) {
             );
         }
         live = merge_after(&mut root, live).0;
+        if i == 1 {
+            // establish the verified-set record
+            root.current().expect("open").expect("a generation");
+        }
     }
     unreachable!("the loop returns at the last commit")
 }
@@ -1787,25 +1791,29 @@ fn commit_bytes_after(history: u64) -> (u64, usize) {
 // obligation: I-fs-20
 #[test]
 fn the_bytes_of_a_commit_do_not_grow_with_the_number_of_sealed_files_behind_it() {
-    let (few, few_segments) = commit_bytes_after(8);
-    let (many, many_segments) = commit_bytes_after(160);
-    eprintln!(
-        "bytes of a commit of one new file: after 8 sealed files {few} ({few_segments} manifest segments), after 160 {many} ({many_segments})"
-    );
-    // The commit writes the file (300 bytes), its manifest segment, the root, CURRENT and (when a record exists) the
-    // record: a fixed part of about 620 bytes and, in the root, about 56 bytes for each manifest segment it
-    // references. The number of segments is bounded (merges), not of the number of files: a commit after 160 files
-    // costs what a commit after 8 files costs for the same number of segments.
-    for (bytes, segments) in [(few, few_segments), (many, many_segments)] {
+    // The commit writes the file (300 bytes), its manifest segment, the root, CURRENT and the record (established by
+    // the open after the first commit, so that the probe sees an O(history) rewrite of it): a fixed part of about 700
+    // bytes and about 56 (root) + 32 (record) bytes for each manifest segment the root references. The number of
+    // segments is bounded by the merges, not by the number of files.
+    let arms: Vec<(u64, u64, usize)> = [8u64, 160, 1_000]
+        .into_iter()
+        .map(|history| {
+            let (bytes, segments) = commit_bytes_after(history);
+            (history, bytes, segments)
+        })
+        .collect();
+    eprintln!("bytes of a commit of one new file (history, bytes, manifest segments): {arms:?}");
+    let fixed_budget = 800 + 100 * MAX_MANIFEST_SEGMENTS as u64;
+    for (history, bytes, segments) in arms {
         assert!(
-            bytes <= 700 + 60 * segments as u64,
-            "{bytes} bytes for a commit with {segments} manifest segments"
+            bytes <= 800 + 100 * segments as u64,
+            "{bytes} bytes for a commit with {segments} manifest segments after {history} files"
+        );
+        assert!(
+            segments <= MAX_MANIFEST_SEGMENTS && bytes <= fixed_budget,
+            "{bytes} bytes (one budget of {fixed_budget}) after {history} files"
         );
     }
-    assert!(
-        many_segments <= MAX_MANIFEST_SEGMENTS && many <= 700 + 60 * MAX_MANIFEST_SEGMENTS as u64,
-        "{many} bytes, {many_segments} segments"
-    );
 }
 
 // obligation: I-fs-24
@@ -1914,22 +1922,58 @@ fn the_merge_picker_takes_the_lowest_level_within_the_budget_and_never_mixes_ver
     // ... and with verified and unverified alternating nothing is alike
     let alternate = |digest: &[u8; 32]| digest[0].is_multiple_of(2);
     assert_eq!(pick_merge(&eight, &alternate), None);
-    // above the bound a merge ignores the budget and the level: the cheapest neighbours go
-    let mut over: Vec<ManifestSegment> = (0..=MAX_MANIFEST_SEGMENTS)
+    // above half the bound the root is merged pair by pair: the cheapest neighbours of one status within the budget
+    let mut over: Vec<ManifestSegment> = (0..=MAX_MANIFEST_SEGMENTS / 2)
         .map(|i| segment(i as u64 + 1, (i % 2) as u32, 1_000 + i as u32, i as u8))
         .collect();
     over[10].entries = 1;
     over[11].entries = 1;
-    over[12].entries = 1;
-    over[13].entries = 1;
-    assert_eq!(over.len(), MAX_MANIFEST_SEGMENTS + 1);
-    assert_eq!(pick_merge(&over, &none), Some(10..10 + MANIFEST_FANOUT));
+    assert_eq!(pick_merge(&over, &none), Some(10..12));
+    // segments too large for any pair stay as they are: the budget is a bound, not a preference
+    let huge: Vec<ManifestSegment> = (0..=MAX_MANIFEST_SEGMENTS / 2)
+        .map(|i| {
+            segment(
+                i as u64 + 1,
+                (i % 2) as u32,
+                MERGE_BUDGET_ENTRIES as u32,
+                i as u8,
+            )
+        })
+        .collect();
+    assert_eq!(pick_merge(&huge, &none), None);
+    // at half the bound nothing is merged pair by pair
     over.pop();
-    assert_eq!(
-        pick_merge(&over, &none),
-        None,
-        "at the bound nothing is forced"
-    );
+    assert_eq!(pick_merge(&over, &none), None);
+}
+
+// obligation: I-fs-24
+#[test]
+fn a_commit_that_needs_a_segment_above_the_bound_is_refused_and_a_merge_makes_room() {
+    let disk = sim_disk();
+    let mut root = open_root(disk.clone());
+    assert_eq!(root.current(), Ok(None));
+    let bound = MAX_MANIFEST_SEGMENTS as u64;
+    for g in 1..=bound {
+        commit_files(&mut root, g, &files(&[(&name_of(g), 10, g as u8)]), g);
+    }
+    let before = read_rel(&disk, "CURRENT");
+    let n = bound + 1;
+    let err = publish(&mut root, n, Some(bound), &files(&[("x", 10, 1)]), &plain())
+        .expect_err("the root is full");
+    assert_eq!(err, Error::ManifestFull);
+    assert_eq!(read_rel(&disk, "CURRENT"), before);
+    root.discard(n).expect("discard what the refusal left");
+    // a commit that adds and removes nothing needs no segment
+    root.commit(n, Some(bound), &Publication { cut: n, ..plain() })
+        .expect("no segment is needed");
+    // a merge makes room
+    let merged = root
+        .merge_manifest(n + 1, Some(n))
+        .expect("merge")
+        .expect("a merge is due");
+    assert!(merged.segments < MAX_MANIFEST_SEGMENTS, "{merged:?}");
+    drop(root);
+    assert_eq!(open_ok(disk).generation.manifest.len(), merged.segments);
 }
 
 /// A domain whose generations 1 to 4 were verified at open and 5 to 8 were not, merged as a store would: the first four
@@ -2022,7 +2066,9 @@ fn the_background_pass_reads_the_manifest_segments_too() {
     let failure = loop {
         match node.pass_step(&mut pass, NOW) {
             Ok(PassProgress::Verified(_)) => {}
-            Ok(PassProgress::Complete) => panic!("the pass renewed the record over a damaged manifest segment"),
+            Ok(PassProgress::Complete) => {
+                panic!("the pass renewed the record over a damaged manifest segment")
+            }
             Err(e) => break e,
         }
     };
@@ -2043,7 +2089,9 @@ fn a_merge_over_the_segment_bound_neither_mixes_verified_and_unverified_nor_exce
     let picked = pick_merge(&over, &verified).expect("a merge of neighbours of one status is due");
     let window = &over[picked.clone()];
     assert!(
-        window.iter().all(|s| verified(&s.digest) == verified(&window[0].digest)),
+        window
+            .iter()
+            .all(|s| verified(&s.digest) == verified(&window[0].digest)),
         "{picked:?} mixes verified and unverified segments"
     );
     assert!(

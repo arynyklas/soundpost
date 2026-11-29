@@ -96,6 +96,8 @@ struct CutReply {
 }
 
 impl CutReply {
+    // the answer of one cut travels once, on a channel that holds one message: its size is no cost
+    #[allow(clippy::result_large_err)]
     fn send(
         &self,
         answer: Result<Option<CutReport>, Fault>,

@@ -75,6 +75,10 @@ const TERM: u64 = 1;
 
 /// How many entries one metadata transaction of a replay applies.
 const REPLAY_COHORT: usize = 1024;
+/// A cut looks at this many receipts for those past their dedup window (the sweep covers the table over the cuts).
+const RECEIPT_SWEEP: usize = 1024;
+/// A receipt is removed this long after its `dedup_until` (a day), by the log's own clock.
+const RECEIPT_GRACE_NS: u64 = 24 * 3600 * 1_000_000_000;
 
 /// What a group is.
 #[derive(Clone, Debug)]
@@ -136,6 +140,15 @@ fn wal_fault(e: GroupError) -> Fault {
         GroupError::Read(ReadError::Io(DiskError::Latched)) => Cause::Latched,
         GroupError::Open(_) | GroupError::Read(_) => Cause::Corrupt,
         _ => Cause::Untyped,
+    })
+}
+
+/// The fault of a failed update of the verified-set record: a failed sync latched the domain.
+fn record_fault(e: &DiskError) -> Fault {
+    Fault::from(if matches!(e, DiskError::SyncFailed | DiskError::Latched) {
+        Cause::Latched
+    } else {
+        Cause::Untyped
     })
 }
 
@@ -352,6 +365,10 @@ where
     unsealed: Vec<Row>,
     generation: u64,
     applied: u64,
+    /// The highest admission time of the batches applied: the log's own clock.
+    admitted_high: u64,
+    /// Where the sweep over the receipts goes on at the next cut.
+    receipt_cursor: Option<[u8; meta::RECEIPT_KEY_LEN]>,
 }
 
 /// Everything an open hands to the driver.
@@ -565,6 +582,8 @@ impl GroupStore {
             unsealed: Vec::new(),
             generation,
             applied: meta_applied,
+            admitted_high: 0,
+            receipt_cursor: None,
         };
         let mut window = Window::empty();
         let mut replayed: Vec<(u64, EntryOutcome)> = Vec::new();
@@ -587,6 +606,7 @@ impl GroupStore {
             // served from the outcomes the transaction that applied them stored: nothing is decided again
             let staged = side.apply.restore(&snapshot, verify)?;
             side.apply.install(&staged);
+            side.admitted_high = side.admitted_high.max(staged.admitted_ns);
             report.replayed_verified = verify.len() as u64;
             replayed.extend(staged.results.iter().cloned());
             side.unsealed.extend(staged.rows.iter().cloned());
@@ -671,15 +691,26 @@ where
         self.apply.install(&staged);
         self.unsealed.extend(staged.rows.iter().cloned());
         self.applied = staged.cut;
+        self.admitted_high = self.admitted_high.max(staged.admitted_ns);
         Ok(staged)
     }
 
     /// Removes the outcomes of the entries up to `limit` (the entries a cut sealed: an open serves the entries above the
-    /// cut only) in a metadata transaction of their own, so that no ACK carries the removal.
+    /// cut only) in a metadata transaction of their own, so that no ACK carries the removal. The same transaction takes
+    /// one bounded step of the sweep that removes the receipts past their dedup window for good (a day after
+    /// `dedup_until`, by the log's own clock, the highest admission time applied), so a workload that makes no row cannot
+    /// make the receipt table grow without bound either.
     fn prune_outcomes(&mut self, limit: u64) -> Result<(), Fault> {
         let group = self.group;
-        self.store
-            .commit(|tx| tx.remove_outcomes_through(&group, limit))
+        let (cursor, expired_before) = (
+            self.receipt_cursor,
+            self.admitted_high.saturating_sub(RECEIPT_GRACE_NS),
+        );
+        self.receipt_cursor = self.store.commit(|tx| {
+            tx.remove_outcomes_through(&group, limit)?;
+            tx.prune_receipts(cursor, RECEIPT_SWEEP, expired_before)
+        })?;
+        Ok(())
     }
 
     /// Seals the entries up to `limit` into a new generation; `None` when every entry up to it is sealed already. The
@@ -694,7 +725,7 @@ where
         }
         let split = self.unsealed.partition_point(|row| row.index <= limit);
         let rows: Vec<Row> = self.unsealed[..split].to_vec();
-        let generation = self.generation + 1;
+        let generation = self.root.next_generation().map_err(root_fault)?;
         let before = Disk::bytes_submitted(&self.disk);
         let (mut frames_read, mut bytes_read) = (0u64, 0u64);
         let reader = &mut self.reader;
@@ -729,16 +760,23 @@ where
         // the merge is a generation of its own: the cut above is published and stands whatever happens to it
         let before_merge = Disk::bytes_submitted(&self.disk);
         let mut manifest_segments = committed.segments;
-        let (merge_generation, merge_error) =
-            match self.root.merge_manifest(generation + 1, Some(generation)) {
-                Ok(Some(merged)) => {
-                    self.generation = merged.generation;
-                    manifest_segments = merged.segments;
-                    (Some(merged.generation), None)
-                }
-                Ok(None) => (None, None),
-                Err(e) => (None, Some(root_fault(e))),
-            };
+        let mut record_error = committed.record_error.as_ref().map(record_fault);
+        // the merge takes the next number that is not burned; a fault of its own latches the domain (R-14), the cut above
+        // is published and stands
+        let merged = self
+            .root
+            .next_generation()
+            .and_then(|next| self.root.merge_manifest(next, Some(generation)));
+        let (merge_generation, merge_error) = match merged {
+            Ok(Some(merged)) => {
+                self.generation = merged.generation;
+                manifest_segments = merged.segments;
+                record_error = record_error.or(merged.record_error.as_ref().map(record_fault));
+                (Some(merged.generation), None)
+            }
+            Ok(None) => (None, None),
+            Err(e) => (None, Some(root_fault(e))),
+        };
         let report = CutReport {
             cut: limit,
             generation,
@@ -750,6 +788,7 @@ where
             merge_generation,
             merge_bytes_written: Disk::bytes_submitted(&self.disk) - before_merge,
             merge_error,
+            record_error,
         };
         Ok(Some(CutDone {
             report,

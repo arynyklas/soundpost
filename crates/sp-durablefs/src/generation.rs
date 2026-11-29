@@ -82,8 +82,10 @@
 //! commit, not of the history), the root, `CURRENT` and the verified-set record; a commit that adds and removes
 //! nothing writes no segment. [`GenerationRoot::merge_manifest`] keeps the number of segments bounded: it merges
 //! [`MANIFEST_FANOUT`] neighbours of one level into one of the next (a binary-counter tiering), reading and writing at
-//! most [`MERGE_BUDGET_ENTRIES`] entries, and is a generation of its own that stages no file; a root above
-//! [`MAX_MANIFEST_SEGMENTS`] pays one merge that ignores the budget. The segments are small, are all read at every open
+//! most [`MERGE_BUDGET_ENTRIES`] entries, and is a generation of its own that stages no file; above half of
+//! [`MAX_MANIFEST_SEGMENTS`] it also merges two neighbours of one verified status within the budget, and a commit that
+//! needs a segment above [`MAX_MANIFEST_SEGMENTS`] is refused ([`Error::ManifestFull`]): the bound is a capacity, never
+//! exceeded and never bought with an unbounded merge. The segments are small, are all read at every open
 //! (they are the manifest) and are checked there against the root; the sealed files they name are verified as below.
 //!
 //! # Verification (ruling R-2)
@@ -364,6 +366,9 @@ pub enum Error {
     /// in an earlier attempt. Its files are in an unknown state and a later success would not certify them, so the
     /// number can never be staged or committed again; use a higher one.
     StagedSyncFailed { generation: u64 },
+    /// The root references [`MAX_MANIFEST_SEGMENTS`] manifest segments and no merge within [`MERGE_BUDGET_ENTRIES`]
+    /// is possible: a commit that needs another segment is refused, nothing changed.
+    ManifestFull,
 }
 
 impl core::fmt::Display for Error {
@@ -393,6 +398,10 @@ impl core::fmt::Display for Error {
             Error::StagedSyncFailed { generation } => write!(
                 f,
                 "a stage of generation {generation} failed: the number is burned, use a higher one"
+            ),
+            Error::ManifestFull => write!(
+                f,
+                "the root references the most manifest segments it may and none can be merged within the budget"
             ),
         }
     }
@@ -781,6 +790,8 @@ fn digest_open<D: Disk>(disk: &mut D, file: D::File) -> DiskResult<(u64, [u8; 32
 pub struct BackgroundPass {
     root_digest: [u8; 32],
     files: Vec<SealedFile>,
+    segments: Vec<ManifestSegment>,
+    manifest_done: bool,
     next: usize,
     done: bool,
 }
@@ -858,25 +869,34 @@ pub fn pick_merge(
 ) -> Option<Range<usize>> {
     let entries =
         |window: &[ManifestSegment]| -> u64 { window.iter().map(|s| u64::from(s.entries)).sum() };
+    let alike = |window: &[ManifestSegment]| -> bool {
+        window
+            .iter()
+            .all(|s| verified(&s.digest) == verified(&window[0].digest))
+    };
     let mut best: Option<(u32, usize)> = None;
     for (start, window) in segments.windows(MANIFEST_FANOUT).enumerate() {
-        let (level, status) = (window[0].level, verified(&window[0].digest));
-        let alike = window
-            .iter()
-            .all(|s| s.level == level && verified(&s.digest) == status);
-        if alike && entries(window) <= MERGE_BUDGET_ENTRIES && best.is_none_or(|(l, _)| level < l) {
+        let level = window[0].level;
+        if window.iter().all(|s| s.level == level)
+            && alike(window)
+            && entries(window) <= MERGE_BUDGET_ENTRIES
+            && best.is_none_or(|(l, _)| level < l)
+        {
             best = Some((level, start));
         }
     }
     if let Some((_, start)) = best {
         return Some(start..start + MANIFEST_FANOUT);
     }
-    if segments.len() > MAX_MANIFEST_SEGMENTS {
+    // above half the bound the root is merged pair by pair, the cheapest neighbours of one verified status that fit the
+    // budget, whatever their levels: the work of every merge stays within the budget and the status is never mixed
+    if segments.len() > MAX_MANIFEST_SEGMENTS / 2 {
         return segments
-            .windows(MANIFEST_FANOUT)
+            .windows(2)
             .enumerate()
+            .filter(|(_, window)| alike(window) && entries(window) <= MERGE_BUDGET_ENTRIES)
             .min_by_key(|(_, window)| entries(window))
-            .map(|(start, _)| start..start + MANIFEST_FANOUT);
+            .map(|(start, _)| start..start + 2);
     }
     None
 }
@@ -1215,6 +1235,9 @@ impl<D: Member, C: CrashPoints> GenerationRoot<D, C> {
                 "lists a manifest segment twice, or one of a later generation",
             ));
         }
+        if body.segments.len() > MAX_MANIFEST_SEGMENTS {
+            return Err(bad("references more manifest segments than the bound"));
+        }
         Ok((body, root_digest))
     }
 
@@ -1395,15 +1418,18 @@ impl<D: Member, C: CrashPoints> GenerationRoot<D, C> {
     }
 
     /// Merges the manifest segments of the current generation, if a merge is due ([`MANIFEST_FANOUT`] neighbours of
-    /// one level and one verified status, within [`MERGE_BUDGET_ENTRIES`]; above [`MAX_MANIFEST_SEGMENTS`] the
-    /// cheapest neighbours whatever they are), as generation `n`: a generation of its own, with the cut, the deny
-    /// generation, the mutable files and the sealed files of the current one, whose root references one new
-    /// manifest segment instead of the ones it merges. The inputs are read back and checked against the digests the
-    /// root records, the merged segment is a sealed file like any other (synced, digested, verified at the next open
+    /// one level and one verified status, within [`MERGE_BUDGET_ENTRIES`]; above half of [`MAX_MANIFEST_SEGMENTS`] also
+    /// two neighbours of one status within the budget, whatever their levels), as generation `n`: a generation of its own,
+    /// with the cut, the deny generation, the mutable files and the sealed files of the current one, whose root references
+    /// one new manifest segment instead of the ones it merges. The inputs are read back and checked against the digests
+    /// the root records, the merged segment is a sealed file like any other (synced, digested, verified at the next open
     /// unless the record vouches for every input), and the verified-set record carries over for every segment that
-    /// stays and for the merged one when all its inputs were verified. At most one merge per call, reading and writing
-    /// at most the budget (a root above the segment bound pays one larger merge). `Ok(None)`: nothing is due, and
-    /// nothing was written.
+    /// stays and for the merged one when all its inputs were verified. At most one merge per call, reading and writing at
+    /// most the budget, never mixing verified and unverified segments: a root that cannot be merged within the budget
+    /// refuses a commit that needs one more segment above the bound ([`Error::ManifestFull`]). A failed merge is a fault
+    /// of the domain: a failed sync latches it (R-14), another failed disk call latches it too, and damage found in the
+    /// inputs fails the object closed; the burned number is skipped by [`GenerationRoot::next_generation`] after the
+    /// acknowledgement. `Ok(None)`: nothing is due, and nothing was written.
     pub fn merge_manifest(
         &mut self,
         n: u64,
@@ -1422,8 +1448,27 @@ impl<D: Member, C: CrashPoints> GenerationRoot<D, C> {
             },
             None => return Ok(None),
         };
-        self.publish(n, expected_current, &publication, Plan::Merge(run))
-            .map(Some)
+        let result = self.publish(n, expected_current, &publication, Plan::Merge(run));
+        // a merge is optional work, but a fault in it is a fault of the domain (R-14): a failed disk call that is not a
+        // sync latches it, and damage found in the inputs fails the object closed
+        match &result {
+            Err(Error::Disk(_)) if matches!(self.state, State::Open) => self.latch(Some(n)),
+            Err(Error::Corrupt(damage)) => self.state = State::Failed(damage.clone()),
+            _ => {}
+        }
+        result.map(Some)
+    }
+
+    /// The number the next generation takes: the one after the current generation, or above it when the numbers in
+    /// between are burned (a failed stage of a merge or a cut burns its number for good, and the acknowledgement keeps
+    /// the record, so the generation after it is never the burned one).
+    pub fn next_generation(&mut self) -> Result<u64, Error> {
+        self.require_open()?;
+        let mut n = self.held.as_ref().map_or(0, |h| h.generation) + 1;
+        while self.is_burned(n)? {
+            n += 1;
+        }
+        Ok(n)
     }
 
     /// The one publication: a commit (`Plan::Delta`) or a manifest merge (`Plan::Merge`).
@@ -1546,6 +1591,16 @@ impl<D: Member, C: CrashPoints> GenerationRoot<D, C> {
                 len: bytes.len() as u64,
                 digest: sha(bytes),
             });
+        // a commit that would need a segment above the bound is refused: the bound is a hard capacity, not a hope
+        if matches!(plan, Plan::Delta)
+            && segment.is_some()
+            && self
+                .held
+                .as_ref()
+                .is_some_and(|h| h.segments.len() >= MAX_MANIFEST_SEGMENTS)
+        {
+            return Err(Error::ManifestFull);
+        }
         if let Some((_, _, bytes)) = &manifest {
             let file = self
                 .disk
@@ -1916,6 +1971,8 @@ impl<D: Member, C: CrashPoints> GenerationRoot<D, C> {
         Ok(self.held.as_ref().map(|held| BackgroundPass {
             root_digest: held.root_digest,
             files: held.live.values().cloned().collect(),
+            segments: held.segments.clone(),
+            manifest_done: false,
             next: 0,
             done: false,
         }))
@@ -1940,6 +1997,21 @@ impl<D: Member, C: CrashPoints> GenerationRoot<D, C> {
         );
         if pass.done {
             return Ok(PassProgress::Complete);
+        }
+        // the manifest segments are read again, before the files they name: a rotten segment fails the object closed
+        // and no record is renewed over it
+        if !pass.manifest_done {
+            for segment in pass.segments.clone() {
+                match self.read_manifest(&segment) {
+                    Ok(_) => {}
+                    Err(Error::Corrupt(damage)) => {
+                        self.state = State::Failed(damage.clone());
+                        return Err(Error::FailedClosed(damage));
+                    }
+                    Err(other) => return Err(other),
+                }
+            }
+            pass.manifest_done = true;
         }
         if let Some(file) = pass.files.get(pass.next) {
             return match self.check_sealed(file, true) {

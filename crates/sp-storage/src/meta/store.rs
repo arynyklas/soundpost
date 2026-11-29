@@ -439,6 +439,9 @@ type TombstonesT<'a> = Table<'a, &'static [u8; TOMBSTONE_KEY_LEN], &'static [u8;
 type DenyT<'a> = Table<'a, &'static [u8; DENY_KEY_LEN], &'static [u8; DENY_LEN]>;
 type OutcomesT<'a> = Table<'a, &'static [u8; OUTCOME_KEY_LEN], &'static [u8; OUTCOME_LEN]>;
 
+/// The key of a receipt, where a sweep over the receipts goes on.
+pub type ReceiptCursor = [u8; RECEIPT_KEY_LEN];
+
 /// The tables of one write transaction, opened when first used. All writes of a commit are made through it and
 /// become visible together, or not at all.
 pub struct Tx<'a> {
@@ -559,6 +562,49 @@ impl<'a> Tx<'a> {
             Some(guard) => Ok(Some(Receipt::decode(guard.value())?)),
             None => Ok(None),
         }
+    }
+
+    /// Looks at the receipts that follow `after` (the start, if `None`), at most `limit` of them, and removes those whose
+    /// `dedup_until` is before `expired_before_ns`: a bounded step of a sweep that visits the whole table over the cuts.
+    /// Returns where the next step goes on (`None`: the end of the table was reached, the sweep starts again).
+    pub fn prune_receipts(
+        &mut self,
+        after: Option<ReceiptCursor>,
+        limit: usize,
+        expired_before_ns: u64,
+    ) -> Result<Option<ReceiptCursor>, Fault> {
+        let latch = self.latch;
+        let table = table!(self, receipts, RECEIPTS);
+        let start = after.unwrap_or([0u8; RECEIPT_KEY_LEN]);
+        let (mut expired, mut last, mut scanned) = (Vec::new(), None, 0usize);
+        {
+            let range = table
+                .range(&start..)
+                .map_err(|e| fault(latch, Stage::NotCommitted, e))?;
+            for item in range {
+                let (key, value) = item.map_err(|e| fault(latch, Stage::NotCommitted, e))?;
+                let key = *key.value();
+                if after == Some(key) {
+                    continue;
+                }
+                scanned += 1;
+                last = Some(key);
+                if Receipt::decode(value.value())
+                    .is_ok_and(|r| r.dedup_until_ns < expired_before_ns)
+                {
+                    expired.push(key);
+                }
+                if scanned >= limit {
+                    break;
+                }
+            }
+        }
+        for key in &expired {
+            table
+                .remove(key)
+                .map_err(|e| fault(latch, Stage::NotCommitted, e))?;
+        }
+        Ok(if scanned < limit { None } else { last })
     }
 
     /// The tombstone fence under `key`.

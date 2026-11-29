@@ -772,7 +772,8 @@ fn write_and_cut(
 
 // obligation: I-fs-25
 #[test]
-fn a_merge_whose_sync_fails_latches_the_domain_and_after_the_acknowledgement_the_next_cut_succeeds() {
+fn a_merge_whose_sync_fails_latches_the_domain_and_after_the_acknowledgement_the_next_cut_succeeds()
+{
     let env = Env::new(77);
     let mut world: World<SimEvent> = World::new(Seed(77), WorldConfig::default());
     let state = ProbeState::new();

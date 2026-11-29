@@ -46,6 +46,9 @@ pub struct CutReport {
     pub merge_bytes_written: u64,
     /// Why the merge failed (the cut is published all the same; the next cut tries again).
     pub merge_error: Option<Fault>,
+    /// Why the verified-set record could not be advanced by the cut or the merge (a failed sync latched the domain; the
+    /// generation is published all the same).
+    pub record_error: Option<Fault>,
 }
 
 /// What a cut hands to the owner: the report, and the new sealed segments to add to the view.
