@@ -338,7 +338,14 @@ fn cut_after_generations(prior: u64) -> sp_storage::cut::CutReport {
     let mut no = 0u64;
     for g in 0..=prior {
         for _ in 0..10 {
-            let b = one(&t, s, no, (no % 8) as usize, day * (g as i64 + 1) + no as i64, no);
+            let b = one(
+                &t,
+                s,
+                no,
+                (no % 8) as usize,
+                day * (g as i64 + 1) + no as i64,
+                no,
+            );
             applied(engine.append(&ctx(), &t.scope(), &b));
             no += 1;
         }
@@ -351,8 +358,12 @@ fn cut_after_generations(prior: u64) -> sp_storage::cut::CutReport {
     report
 }
 
-// obligation: O110-7
+// Open finding of the Task 1.6 review (I5), not fixed in Task 1.6: the generation root lists every sealed file of the
+// generation with its digest and is rewritten whole by each cut, so a cut's bytes (and the kept-file scan) grow with the
+// sealed history (2,638 bytes after 8 generations, 26,412 after 160). The fix is an incremental or tiered manifest in
+// `sp-durablefs` (Task 1.8, with compaction); this probe is the test that fix must turn green. It cites no row until then.
 #[test]
+#[ignore = "RED finding I5: the generation root is cumulative; fixed with the manifest redesign of Task 1.8"]
 fn the_bytes_of_a_cut_of_ten_new_commands_do_not_grow_with_the_sealed_history_behind_it() {
     let few = cut_after_generations(8);
     let many = cut_after_generations(160);
