@@ -629,4 +629,10 @@ Unreachable_RecoveryProofAfterFailedFrontierWrite ==
 Unreachable_RecoveryProofAfterFailedFrontierSync ==
     [][~(Reopen /\ st' = "up" /\ K1 > Len(Hist) /\ FailedFrontier("frontier_sync"))]_vars
 
+\* The live-certified last frame is damaged and recovery refuses: a frame certified by a successful live frontier sync
+\* (inside `lh`) is found failing at open, and the store answers Corrupt, never a truncated log.
+\* obligation: I-model-12
+Unreachable_LiveCertifiedFrameDamagedIsCorrupt ==
+    [][~(Reopen /\ st' = "corrupt" /\ \E i \in 1..Len(lh) : S[Wal(CurG, i)].b = Bad)]_vars
+
 =============================================================================

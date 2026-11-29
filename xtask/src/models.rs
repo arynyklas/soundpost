@@ -7,9 +7,9 @@
 //!   (`~/opt/jdk-<version>/bin/java`, `~/dist/tools/tla/tla2tools.jar`; `SP_TLA_JAVA` and `SP_TLA2TOOLS` name
 //!   other places), the jar's sha256 must equal the pinned one and the JDK's `release` file its pinned version. The
 //!   run is recorded in `target/models/result.json` (bounds, states, depth, time, the sha256 of the specification and
-//!   of every configuration, the build digest), and the violating runs leave their trace in
-//!   `target/models/<config>.trace.txt`. The phase gate (`obligations run`) consumes that file as `model` evidence
-//!   through [`judge`].
+//!   of every configuration, the build digest), and every run leaves its full TLC output in
+//!   `target/models/<config>.out.txt` (named in the record by its sha256). The phase gate (`obligations run`) uses
+//!   the record only as an index: it derives each verdict again from those outputs, through [`judge`].
 //! - `export <config>` turns the trace of a violating run into a schedule fixture: a versioned JSON file of the
 //!   exogenous events of the counterexample (`models/schedules/<config>.json`, format in `models/README.md`).
 
@@ -41,7 +41,7 @@ const SWITCHES: [&str; 4] = ["Record", "DamageFrames", "DamageSlots", "DamageRoo
 /// here, not in the files: a configuration that is missing, extra or expects something else is an error, so a green
 /// run cannot leave out a mutant or a witness. A `reach_*` witness expects the violation of its `Unreachable_*`
 /// property: the risky step is reachable in the unmutated model.
-const REQUIRED: [(&str, &str); 18] = [
+const REQUIRED: [(&str, &str); 19] = [
     ("correct", "pass"),
     ("early_ack", "violates NoReleaseBeforeSync"),
     ("apply_before_sync", "violates ReleasedIsDurable"),
@@ -99,9 +99,18 @@ const REQUIRED: [(&str, &str); 18] = [
         "reach_recovery_proof_after_failed_frontier_sync",
         "reaches Unreachable_RecoveryProofAfterFailedFrontierSync",
     ),
+    (
+        "reach_live_certify_then_damage",
+        "reaches Unreachable_LiveCertifiedFrameDamagedIsCorrupt",
+    ),
 ];
-/// The mutants whose counterexample is a committed schedule fixture: it must exist and be current.
-const REQUIRED_SCHEDULES: [&str; 2] = ["early_ack", "tail_as_torn"];
+/// The counterexamples (of a mutant) and witnesses (of a reachable step) that are committed schedule fixtures: each
+/// must exist and be current.
+const REQUIRED_SCHEDULES: [&str; 3] = [
+    "early_ack",
+    "tail_as_torn",
+    "reach_live_certify_then_damage",
+];
 /// What `correct` must check, and the least it must search: the invariants, the bounds that make the risky steps
 /// reachable (the witnesses prove they are) and an exhaustive search of at least this many distinct states.
 const CORRECT_INVARIANTS: [&str; 8] = [
@@ -686,19 +695,122 @@ impl Config {
     }
 }
 
+/// The words TLC's configuration lexer takes as keywords. Everything else in a file must be an argument of one.
+const CFG_KEYWORDS: [&str; 19] = [
+    "INIT",
+    "NEXT",
+    "SPECIFICATION",
+    "INVARIANT",
+    "INVARIANTS",
+    "PROPERTY",
+    "PROPERTIES",
+    "CONSTANT",
+    "CONSTANTS",
+    "CONSTRAINT",
+    "CONSTRAINTS",
+    "ACTION_CONSTRAINT",
+    "ACTION_CONSTRAINTS",
+    "SYMMETRY",
+    "VIEW",
+    "ALIAS",
+    "TERMINAL",
+    "POSTCONDITION",
+    "CHECK_DEADLOCK",
+];
+
+/// A configuration without its comments (`\* ...` to the end of the line, `(* ... *)`), as whitespace-separated
+/// words with `{`, `}`, `,` and `=` as words of their own: the tokens TLC reads, whatever the layout.
+fn cfg_tokens(source: &str) -> Vec<String> {
+    let mut clean = String::new();
+    let mut chars = source.chars().peekable();
+    while let Some(c) = chars.next() {
+        match (c, chars.peek()) {
+            ('\\', Some('*')) => {
+                for rest in chars.by_ref() {
+                    if rest == '\n' {
+                        clean.push('\n');
+                        break;
+                    }
+                }
+            }
+            ('(', Some('*')) => {
+                chars.next();
+                let mut previous = ' ';
+                for rest in chars.by_ref() {
+                    if previous == '*' && rest == ')' {
+                        break;
+                    }
+                    previous = rest;
+                }
+                clean.push(' ');
+            }
+            _ => clean.push(c),
+        }
+    }
+    let mut tokens = Vec::new();
+    let mut word = String::new();
+    for c in clean.chars() {
+        if c.is_whitespace() || matches!(c, '{' | '}' | ',' | '=') {
+            if !word.is_empty() {
+                tokens.push(std::mem::take(&mut word));
+            }
+            if !c.is_whitespace() {
+                tokens.push(c.to_string());
+            }
+        } else {
+            word.push(c);
+        }
+    }
+    if !word.is_empty() {
+        tokens.push(word);
+    }
+    tokens
+}
+
+fn is_cfg_word(token: &str) -> bool {
+    !CFG_KEYWORDS.contains(&token) && !matches!(token, "{" | "}" | "," | "=")
+}
+
+/// A constant's value: a word or a set of words (`{a, b}`), as written canonically (`{a, b}`).
+fn cfg_value(tokens: &[String], at: &mut usize, name: &str) -> Result<String, String> {
+    let token = tokens
+        .get(*at)
+        .ok_or_else(|| format!("constant {name} has no value"))?;
+    *at += 1;
+    if token != "{" {
+        return if is_cfg_word(token) {
+            Ok(token.clone())
+        } else {
+            Err(format!("constant {name}: `{token}` is not a value"))
+        };
+    }
+    let mut items: Vec<&str> = Vec::new();
+    loop {
+        let token = tokens
+            .get(*at)
+            .ok_or_else(|| format!("constant {name}: a set is not closed"))?;
+        *at += 1;
+        match token.as_str() {
+            "}" => break,
+            "," if !items.is_empty() => {}
+            t if is_cfg_word(t) => items.push(t),
+            t => return Err(format!("constant {name}: `{t}` does not belong in a set")),
+        }
+    }
+    Ok(format!("{{{}}}", items.join(", ")))
+}
+
+/// Parses a configuration by TLC's grammar: keywords with their arguments, in any layout. The word list of
+/// `INVARIANTS` and `PROPERTY`, the `Name = Value` pairs of `CONSTANTS`, and the arguments of every other keyword are
+/// read as tokens, so an indented keyword, a keyword on the line of another or one inside a list is a keyword and is
+/// seen (and refused by `validate_config`); a word that is not an argument of a keyword is an error.
 pub fn parse_config(name: &str, source: &str) -> Result<Config, String> {
+    let at = format!("{CONFIG_DIR}/{name}.cfg");
     let mut expect = None;
-    let mut section = "";
-    let mut invariants = Vec::new();
-    let mut properties = Vec::new();
-    let mut directives = Vec::new();
-    let mut constants = Vec::new();
-    for (n, line) in source.lines().enumerate() {
-        let at = format!("{CONFIG_DIR}/{name}.cfg:{}", n + 1);
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("\\* expect:") {
+    for line in source.lines() {
+        if let Some(rest) = line.trim().strip_prefix("\\* expect:") {
             let words: Vec<&str> = rest.split_whitespace().collect();
-            expect = Some(match words.as_slice() {
+            let parsed = match words.as_slice() {
                 ["pass"] => Expect::Pass,
                 ["violates", inv] => Expect::Violates((*inv).to_owned()),
                 ["reaches", prop] => Expect::Reaches((*prop).to_owned()),
@@ -707,47 +819,63 @@ pub fn parse_config(name: &str, source: &str) -> Result<Config, String> {
                         "{at}: `\\* expect:` is `pass`, `violates <Invariant>` or `reaches <Property>`"
                     ));
                 }
-            });
-        } else if trimmed.is_empty() || trimmed.starts_with("\\*") {
-            continue;
-        } else if !line.starts_with(' ') {
-            let (key, value) = trimmed
-                .split_once(char::is_whitespace)
-                .unwrap_or((trimmed, ""));
-            let value = value.trim();
-            section = match key {
-                "CONSTANTS" => "constants",
-                "INVARIANTS" => "invariants",
-                "PROPERTY" | "PROPERTIES" => "properties",
-                _ => {
-                    directives.push((key.to_owned(), value.to_owned()));
-                    ""
-                }
             };
-            if !value.is_empty() {
-                match section {
-                    "invariants" => invariants.push(value.to_owned()),
-                    "properties" => properties.push(value.to_owned()),
-                    _ if !section.is_empty() => {
-                        return Err(format!("{at}: put the constants on their own lines"));
-                    }
-                    _ => {}
-                }
+            if expect.replace(parsed).is_some() {
+                return Err(format!("{at}: two `\\* expect:` lines"));
             }
-        } else if section == "invariants" {
-            invariants.push(trimmed.to_owned());
-        } else if section == "properties" {
-            properties.push(trimmed.to_owned());
-        } else if section == "constants" {
-            let (key, value) = trimmed
-                .split_once('=')
-                .ok_or_else(|| format!("{at}: a constant is `Name = Value`"))?;
-            constants.push((key.trim().to_owned(), value.trim().to_owned()));
         }
     }
     let expect = expect.ok_or_else(|| {
-        format!("{CONFIG_DIR}/{name}.cfg: no `\\* expect:` line (`pass`, `violates <Invariant>` or `reaches <Property>`)")
+        format!(
+            "{at}: no `\\* expect:` line (`pass`, `violates <Invariant>` or `reaches <Property>`)"
+        )
     })?;
+
+    let tokens = cfg_tokens(source);
+    let (mut invariants, mut properties) = (Vec::new(), Vec::new());
+    let (mut directives, mut constants) = (Vec::new(), Vec::new());
+    let mut i = 0;
+    while i < tokens.len() {
+        let key = tokens[i].as_str();
+        if !CFG_KEYWORDS.contains(&key) {
+            return Err(format!(
+                "{at}: `{key}` is not a configuration keyword and not an argument of one"
+            ));
+        }
+        i += 1;
+        match key {
+            "CONSTANT" | "CONSTANTS" => {
+                while i < tokens.len() && !CFG_KEYWORDS.contains(&tokens[i].as_str()) {
+                    let constant = tokens[i].clone();
+                    if !is_cfg_word(&constant) || tokens.get(i + 1).map(String::as_str) != Some("=")
+                    {
+                        return Err(format!(
+                            "{at}: a constant is `Name = Value` (replacements with `<-` are not allowed), got `{constant}`"
+                        ));
+                    }
+                    i += 2;
+                    let value =
+                        cfg_value(&tokens, &mut i, &constant).map_err(|e| format!("{at}: {e}"))?;
+                    constants.push((constant, value));
+                }
+            }
+            _ => {
+                let mut args = Vec::new();
+                while i < tokens.len() && !CFG_KEYWORDS.contains(&tokens[i].as_str()) {
+                    if !is_cfg_word(&tokens[i]) {
+                        return Err(format!("{at}: `{}` does not belong after {key}", tokens[i]));
+                    }
+                    args.push(tokens[i].clone());
+                    i += 1;
+                }
+                match key {
+                    "INVARIANT" | "INVARIANTS" => invariants.extend(args),
+                    "PROPERTY" | "PROPERTIES" => properties.extend(args),
+                    _ => directives.push((key.to_owned(), args.join(" "))),
+                }
+            }
+        }
+    }
     Ok(Config {
         name: name.to_owned(),
         expect,
@@ -1304,25 +1432,23 @@ fn check(root: &Path, args: &[String]) -> Result<String, String> {
     let mut lines = Vec::new();
     let mut failures = Vec::new();
     for config in selected {
-        // A violation trace is only comparable run to run with one worker; a passing run uses them all.
-        let workers = args.workers.clone().unwrap_or_else(|| {
-            if config.expect == Expect::Pass {
-                "auto".to_owned()
-            } else {
-                "1".to_owned()
-            }
-        });
+        // The shortest counterexample of a breadth-first search is only the same trace run to run with one worker
+        // (several workers return any of the equally short ones), and the committed schedules are compared with it:
+        // a mutant or a witness always runs with one worker, whatever `--workers` says. Only `correct` (a pass,
+        // nothing to compare) uses the workers asked for, `auto` by default.
+        let workers = if config.expect == Expect::Pass {
+            args.workers.clone().unwrap_or_else(|| "auto".to_owned())
+        } else {
+            "1".to_owned()
+        };
         let run = run_tlc(&tools, root, config, &workers)?;
         let tlc = parse_tlc(&run.output);
-        let trace_path = out_dir.join(format!("{}.trace.txt", config.name));
-        let _ = fs::remove_file(&trace_path);
+        let out_path = out_dir.join(format!("{}.out.txt", config.name));
+        fs::write(&out_path, &run.output)
+            .map_err(|e| format!("cannot write {}: {e}", out_path.display()))?;
         let (outcome, violated) = match &tlc.verdict {
             Verdict::Pass => ("pass".to_owned(), None),
-            Verdict::Violation(inv) => {
-                fs::write(&trace_path, &run.output)
-                    .map_err(|e| format!("cannot write {}: {e}", trace_path.display()))?;
-                ("violation".to_owned(), Some(inv.clone()))
-            }
+            Verdict::Violation(inv) => ("violation".to_owned(), Some(inv.clone())),
             Verdict::Failed(why) => (format!("error: {why}"), None),
         };
         let verdict_ok = judge_run(config, &run, &tlc);
@@ -1383,6 +1509,10 @@ fn check(root: &Path, args: &[String]) -> Result<String, String> {
                 Value::Str(sha256_hex(
                     read(root, &format!("{CONFIG_DIR}/{}.cfg", config.name))?.as_bytes(),
                 )),
+            ),
+            (
+                "output_sha256",
+                Value::Str(sha256_hex(run.output.as_bytes())),
             ),
             ("expect", text(&config.expect.describe())),
             (
@@ -1452,7 +1582,9 @@ fn check(root: &Path, args: &[String]) -> Result<String, String> {
 #[derive(Debug)]
 pub struct Schedule {
     pub name: String,
+    /// The invariant a mutant violates, or the property a witness reaches.
     pub violates: String,
+    pub reaches: bool,
     pub events: Vec<Value>,
 }
 
@@ -1547,7 +1679,12 @@ pub fn validate_schedule(source: &str) -> Result<Schedule, String> {
             .map(str::to_owned)
             .ok_or_else(|| format!("`{key}` must be a string"))
     };
-    let (name, config, violates) = (string("name")?, string("config")?, string("violates")?);
+    let (name, config) = (string("name")?, string("config")?);
+    let (violates, reaches) = match (doc.get("violates"), doc.get("reaches")) {
+        (Some(Value::Str(v)), None) => (v.clone(), false),
+        (None, Some(Value::Str(r))) => (r.clone(), true),
+        _ => return Err("exactly one of `violates` and `reaches` must be a string".to_owned()),
+    };
     if string("model")? != SPEC {
         return Err(format!("`model` must be {SPEC}"));
     }
@@ -1578,6 +1715,7 @@ pub fn validate_schedule(source: &str) -> Result<Schedule, String> {
     Ok(Schedule {
         name,
         violates,
+        reaches,
         events: events.clone(),
     })
 }
@@ -1609,19 +1747,24 @@ fn last_sched(trace: &str) -> Result<Value, String> {
     )
 }
 
-/// The schedule fixture of a violating run: the exogenous events of its counterexample.
+/// The schedule fixture of a counterexample (a mutant's violation) or of a witness (a reached step): the exogenous
+/// events of the trace TLC printed.
 pub fn schedule_from_trace(config: &Config, trace: &str) -> Result<String, String> {
-    let Expect::Violates(want) = &config.expect else {
-        return Err(format!(
-            "{} expects no violation: nothing to export",
-            config.name
-        ));
+    let (want, reaches) = match &config.expect {
+        Expect::Violates(want) => (want, false),
+        Expect::Reaches(want) => (want, true),
+        Expect::Pass => {
+            return Err(format!(
+                "{} expects no violation: nothing to export",
+                config.name
+            ));
+        }
     };
     match parse_tlc(trace).verdict {
         Verdict::Violation(got) if &got == want => {}
         other => {
             return Err(format!(
-                "the trace of {} does not show a violation of {want} ({other:?})",
+                "the trace of {} does not show {want} violated ({other:?})",
                 config.name
             ));
         }
@@ -1651,10 +1794,11 @@ pub fn schedule_from_trace(config: &Config, trace: &str) -> Result<String, Strin
         ("SegSize", number_of("SegSize")?),
     ]);
     let mut out = format!(
-        "{{\n  \"version\": {FORMAT_VERSION},\n  \"name\": {},\n  \"model\": {},\n  \"config\": {},\n  \"violates\": {},\n  \"constants\": {},\n  \"events\": [\n",
+        "{{\n  \"version\": {FORMAT_VERSION},\n  \"name\": {},\n  \"model\": {},\n  \"config\": {},\n  \"{}\": {},\n  \"constants\": {},\n  \"events\": [\n",
         json_string(&config.name),
         json_string(SPEC),
         json_string(&config.name),
+        if reaches { "reaches" } else { "violates" },
         json_string(want),
         emit(&constants)
     );
@@ -1667,6 +1811,7 @@ pub fn schedule_from_trace(config: &Config, trace: &str) -> Result<String, Strin
     let schedule = validate_schedule(&out)?;
     if schedule.name != config.name
         || &schedule.violates != want
+        || schedule.reaches != reaches
         || schedule.events.len() != events.len()
     {
         return Err("the exported schedule does not read back as the trace".to_owned());
@@ -1694,13 +1839,13 @@ fn export(root: &Path, args: &[String]) -> Result<String, String> {
         .into_iter()
         .find(|c| c.name == name)
         .ok_or_else(|| format!("no configuration {name} in {CONFIG_DIR}"))?;
-    if !matches!(config.expect, Expect::Violates(_)) {
+    if matches!(config.expect, Expect::Pass) {
         return Err(format!(
             "{name} expects `{}` and has no counterexample: nothing to export",
             config.expect.describe()
         ));
     }
-    let trace = read(root, &format!("{RESULT_DIR}/{name}.trace.txt"))
+    let trace = read(root, &format!("{RESULT_DIR}/{name}.out.txt"))
         .map_err(|e| format!("{e}: run `cargo xtask models check --only {name}` first"))?;
     let json = schedule_from_trace(&config, &trace)?;
     let path = out
@@ -1717,10 +1862,13 @@ fn export(root: &Path, args: &[String]) -> Result<String, String> {
 // ---------------------------------------------------------------------------------------------------------------
 // The phase gate's view of a result
 
-/// Whether the recorded model run is evidence for `invariant` of `spec_file` under build digest `digest`: the run
-/// is complete, bound to the digest, made of the specification and configurations as they are now, matched every
-/// expectation, and its `correct` configuration checked the invariant. `Err((result, detail))` is the gate's
-/// outcome (`not run` when there is no usable record).
+/// Whether the recorded model run is evidence for `invariant` of `spec_file` under build digest `digest`. The record
+/// is only an index: the run must be complete, bound to the digest and made of the specification and
+/// configurations as they are now (exactly the pinned matrix), and the verdict of every configuration is derived
+/// again here, from the TLC output the record names (its sha256 must match) and the recorded exit status, with the
+/// same judgement `check` applies; a recorded `ok` or `outcome` is never consulted. Then the `correct`
+/// configuration must list the invariant (a cited `Unreachable_*` witness is credited by the `reach_*` configuration
+/// that violated it). `Err((result, detail))` is the gate's outcome (`not run` when there is no usable record).
 pub fn judge(
     root: &Path,
     spec_file: &str,
@@ -1768,68 +1916,66 @@ pub fn judge(
             "{spec_file} changed since the model run: {rerun}"
         )));
     }
-    let Some(Value::Seq(configs)) = result.get("configs") else {
+    let spec_text = fs::read_to_string(root.join(spec_file))
+        .map_err(|e| stale(format!("cannot read {spec_file}: {e}")))?;
+    let configs = load_configs(root, &spec_text).map_err(|e| stale(format!("{e}: {rerun}")))?;
+    let Some(Value::Seq(records)) = result.get("configs") else {
         return Err(stale("the model result has no configurations".to_owned()));
     };
-    let mut names = Vec::new();
-    for entry in configs {
-        let name = entry
-            .get("name")
-            .and_then(Value::as_str)
-            .ok_or_else(|| stale("a configuration record has no name".to_owned()))?;
+    for config in &configs {
+        let name = &config.name;
+        let mut mine = records
+            .iter()
+            .filter(|r| r.get("name").and_then(Value::as_str) == Some(name.as_str()));
+        let (Some(entry), None) = (mine.next(), mine.next()) else {
+            return Err(fail(format!(
+                "configuration {name} has no record, or more than one, in the model result"
+            )));
+        };
         let file = format!("{CONFIG_DIR}/{name}.cfg");
         if entry.get("cfg_sha256").and_then(Value::as_str) != Some(current(&file)?.as_str()) {
             return Err(stale(format!(
                 "{file} changed since the model run: {rerun}"
             )));
         }
-        let pinned = REQUIRED.iter().find(|(n, _)| *n == name).map(|(_, e)| *e);
-        if pinned.is_none() || entry.get("expect").and_then(Value::as_str) != pinned {
-            return Err(fail(format!(
-                "configuration {name} is not in the pinned matrix, or records another expectation than `{}`",
-                pinned.unwrap_or("-")
+        let out_file = format!("{RESULT_DIR}/{name}.out.txt");
+        let output = fs::read_to_string(root.join(&out_file))
+            .map_err(|e| stale(format!("cannot read {out_file}: {e}: {rerun}")))?;
+        if entry.get("output_sha256").and_then(Value::as_str)
+            != Some(sha256_hex(output.as_bytes()).as_str())
+        {
+            return Err(stale(format!(
+                "{out_file} changed since the model run: {rerun}"
             )));
         }
-        if names.iter().any(|n| n == name) {
-            return Err(fail(format!(
-                "configuration {name} is recorded twice in the model result"
-            )));
+        let code = match entry.get("exit_code").and_then(Value::as_int) {
+            Some(c) if c >= 0 => i32::try_from(c).ok(),
+            _ => None,
+        };
+        let tlc = parse_tlc(&output);
+        let run = Run {
+            output,
+            millis: 0,
+            code,
+        };
+        judge_run(config, &run, &tlc).map_err(|why| fail(format!("{name}: {why}")))?;
+        if REQUIRED_SCHEDULES.contains(&name.as_str()) {
+            let committed =
+                fs::read_to_string(root.join(SCHEDULE_DIR).join(format!("{name}.json")))
+                    .map_err(|e| stale(format!("cannot read {SCHEDULE_DIR}/{name}.json: {e}")))?;
+            if schedule_from_trace(config, &run.output).ok().as_deref() != Some(committed.as_str())
+            {
+                return Err(fail(format!(
+                    "{SCHEDULE_DIR}/{name}.json is not the schedule of the recorded counterexample of {name}"
+                )));
+            }
         }
-        if entry.get("ok") != Some(&Value::Bool(true)) {
-            return Err(fail(format!(
-                "configuration {name} did not meet its expectation ({}): outcome {}",
-                entry.get("expect").and_then(Value::as_str).unwrap_or("?"),
-                entry.get("outcome").and_then(Value::as_str).unwrap_or("?")
-            )));
-        }
-        names.push(name.to_owned());
-    }
-    for (name, _) in REQUIRED {
-        if !names.iter().any(|n| n == name) {
-            return Err(fail(format!(
-                "required configuration {name} has no record in the model result"
-            )));
-        }
-    }
-    let on_disk = fs::read_dir(root.join(CONFIG_DIR))
-        .map_err(|e| stale(format!("cannot read {CONFIG_DIR}: {e}")))?
-        .filter_map(Result::ok)
-        .filter_map(|e| e.file_name().to_str().map(str::to_owned))
-        .filter(|n| n.ends_with(".cfg"))
-        .count();
-    if on_disk != names.len() {
-        return Err(stale(format!(
-            "{CONFIG_DIR} has {on_disk} configurations, the model run {}: {rerun}",
-            names.len()
-        )));
     }
     if invariant.starts_with("Unreachable_") {
-        let wanted = format!("reaches {invariant}");
-        let hit = configs.iter().any(|c| {
-            c.get("expect").and_then(Value::as_str) == Some(wanted.as_str())
-                && c.get("ok") == Some(&Value::Bool(true))
-        });
-        return if hit {
+        let reached = configs
+            .iter()
+            .any(|c| c.expect == Expect::Reaches(invariant.to_owned()));
+        return if reached {
             Ok(())
         } else {
             Err(fail(format!(
@@ -1839,24 +1985,11 @@ pub fn judge(
     }
     let correct = configs
         .iter()
-        .find(|c| c.get("name").and_then(Value::as_str) == Some("correct"))
-        .ok_or_else(|| fail("the model result has no `correct` configuration".to_owned()))?;
-    let checked = matches!(
-        correct.get("invariants"),
-        Some(Value::Seq(list)) if list.iter().any(|i| i.as_str() == Some(invariant))
-    );
-    if !checked {
+        .find(|c| c.name == "correct")
+        .ok_or_else(|| fail("there is no `correct` configuration".to_owned()))?;
+    if !correct.invariants.iter().any(|i| i == invariant) {
         return Err(fail(format!(
             "the `correct` configuration does not check invariant {invariant}"
-        )));
-    }
-    let distinct = correct
-        .get("distinct_states")
-        .and_then(Value::as_int)
-        .unwrap_or(0);
-    if distinct < i64::try_from(CORRECT_MIN_DISTINCT).unwrap_or(i64::MAX) {
-        return Err(fail(format!(
-            "the `correct` configuration searched {distinct} distinct states, fewer than the {CORRECT_MIN_DISTINCT} required"
         )));
     }
     Ok(())
@@ -2225,6 +2358,77 @@ mod tests {
         assert!(validate_config(&parse_config("x", &enabled).expect("parses"), &spec).is_err());
     }
 
+    // obligation: I-model-7
+    #[test]
+    fn a_directive_cannot_hide_in_indentation_or_a_continuation() {
+        let spec = spec();
+        let correct = fs::read_to_string(repo().join("models/wal/correct.cfg")).expect("cfg");
+        for (from, to, why) in [
+            (
+                "CHECK_DEADLOCK FALSE\n",
+                "CHECK_DEADLOCK FALSE\n    CONSTRAINT Quiescent\n",
+                "a constraint indented after a scalar directive",
+            ),
+            (
+                "CHECK_DEADLOCK FALSE\n",
+                "CHECK_DEADLOCK FALSE\n\tINIT Init\n",
+                "a tab-indented init",
+            ),
+            (
+                "CHECK_DEADLOCK FALSE\n",
+                "CHECK_DEADLOCK FALSE CONSTRAINT Quiescent\n",
+                "a constraint on the same line",
+            ),
+            (
+                "CHECK_DEADLOCK FALSE\n",
+                "CHECK_DEADLOCK FALSE\n  ACTION_CONSTRAINT Quiescent\n",
+                "an action constraint",
+            ),
+            (
+                "SPECIFICATION Spec\n",
+                "SPECIFICATION Spec\n    Other\n",
+                "a continuation of a scalar directive",
+            ),
+            (
+                "SYMMETRY BatchSymmetry\n",
+                "SYMMETRY BatchSymmetry\n    VIEW hist\n",
+                "a view after the symmetry",
+            ),
+            (
+                "    Zero = Zero\n",
+                "    Zero = Zero\n    CONSTRAINT Quiescent\n",
+                "a constraint inside the constants",
+            ),
+            (
+                "CHECK_DEADLOCK FALSE\n",
+                "CHECK_DEADLOCK FALSE\n    SOMETHING Else\n",
+                "an unknown word",
+            ),
+            (
+                "CHECK_DEADLOCK FALSE\n",
+                "CHECK_DEADLOCK FALSE\n    NEXT Next\n",
+                "a next of its own",
+            ),
+            (
+                "    Zero = Zero\n",
+                "    Zero = Zero\n    Extra <- Other\n",
+                "a replacement constant",
+            ),
+        ] {
+            let text = correct.replace(from, to);
+            assert_ne!(text, correct, "{why}: the edit applies");
+            let result = parse_config("correct", &text).and_then(|c| validate_config(&c, &spec));
+            assert!(result.is_err(), "{why} is refused");
+        }
+        // Comments and layout that change nothing stay legal.
+        let tidy = correct.replace(
+            "CHECK_DEADLOCK FALSE\n",
+            "CHECK_DEADLOCK   FALSE   \\* no deadlock check\n\n",
+        );
+        let parsed = parse_config("correct", &tidy).expect("parses");
+        validate_config(&parsed, &spec).expect("a comment and blank lines are harmless");
+    }
+
     fn copy_models(name: &str) -> PathBuf {
         let root = std::env::temp_dir().join(format!("xtask-models-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
@@ -2411,12 +2615,19 @@ mod tests {
                 "frontier_write",
                 "",
             ),
+            (
+                "reach_live_certify_then_damage",
+                "Unreachable_LiveCertifiedFrameDamagedIsCorrupt",
+                "frontier_sync",
+                "",
+            ),
         ] {
             let source = fs::read_to_string(repo().join(format!("{SCHEDULE_DIR}/{name}.json")))
                 .unwrap_or_else(|e| panic!("{name}.json: {e}"));
             let schedule = validate_schedule(&source).expect("valid");
             assert_eq!(schedule.name, name);
             assert_eq!(schedule.violates, invariant);
+            assert_eq!(schedule.reaches, name.starts_with("reach_"));
             let kinds: Vec<&str> = schedule
                 .events
                 .iter()
@@ -2435,20 +2646,26 @@ mod tests {
                 );
             }
         }
-        let torn = fs::read_to_string(repo().join(format!("{SCHEDULE_DIR}/tail_as_torn.json")))
-            .expect("tail_as_torn.json");
-        let kinds: Vec<String> = validate_schedule(&torn)
-            .expect("valid")
-            .events
-            .iter()
-            .filter_map(|e| e.get("ev").and_then(Value::as_str).map(str::to_owned))
-            .collect();
-        let at = |k: &str| kinds.iter().position(|x| x == k);
-        assert!(
-            at("frontier_write") < at("crash")
-                && at("crash") < at("damage")
-                && at("damage") < at("reopen")
-        );
+        for (name, first) in [
+            ("tail_as_torn", "frontier_write"),
+            ("reach_live_certify_then_damage", "frontier_sync"),
+        ] {
+            let source = fs::read_to_string(repo().join(format!("{SCHEDULE_DIR}/{name}.json")))
+                .unwrap_or_else(|e| panic!("{name}.json: {e}"));
+            let kinds: Vec<String> = validate_schedule(&source)
+                .expect("valid")
+                .events
+                .iter()
+                .filter_map(|e| e.get("ev").and_then(Value::as_str).map(str::to_owned))
+                .collect();
+            let at = |k: &str| kinds.iter().position(|x| x == k);
+            assert!(
+                at(first) < at("crash")
+                    && at("crash") < at("damage")
+                    && at("damage") < at("reopen"),
+                "{name}: {kinds:?}"
+            );
+        }
     }
 
     // obligation: I-model-8

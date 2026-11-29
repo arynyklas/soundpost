@@ -1578,7 +1578,7 @@ mod gate {
     }
 
     /// The matrix `xtask/src/models.rs` pins (`REQUIRED`), restated: configuration, expectation.
-    const MATRIX: [(&str, &str); 18] = [
+    const MATRIX: [(&str, &str); 19] = [
         ("correct", "pass"),
         ("early_ack", "violates NoReleaseBeforeSync"),
         ("apply_before_sync", "violates ReleasedIsDurable"),
@@ -1636,6 +1636,10 @@ mod gate {
             "reach_recovery_proof_after_failed_frontier_sync",
             "reaches Unreachable_RecoveryProofAfterFailedFrontierSync",
         ),
+        (
+            "reach_live_certify_then_damage",
+            "reaches Unreachable_LiveCertifiedFrameDamagedIsCorrupt",
+        ),
     ];
     const MUTANT_FLAGS: [(&str, &str); 7] = [
         ("early_ack", "EarlyAck"),
@@ -1663,8 +1667,10 @@ mod gate {
 cfg=
 while [ $# -gt 0 ]; do
   if [ "$1" = -config ]; then cfg=$(basename "$2" .cfg); fi
+  if [ "$1" = -workers ]; then workers=$2; fi
   shift
 done
+echo "$cfg $workers" >> "$0.d/calls"
 cat "$0.d/$cfg.out"
 exit "$(cat "$0.d/$cfg.code")"
 "##;
@@ -1721,7 +1727,11 @@ exit "$(cat "$0.d/$cfg.code")"
         }
         c.push_str(&format!(
             "    Record = {}\n    Zero = Zero\n    Bad = Bad\n",
-            if flag.is_some() { "TRUE" } else { "FALSE" }
+            if flag.is_some() || name == "reach_live_certify_then_damage" {
+                "TRUE"
+            } else {
+                "FALSE"
+            }
         ));
         let words: Vec<&str> = expect.split_whitespace().collect();
         match words.as_slice() {
@@ -1846,7 +1856,11 @@ exit "$(cat "$0.d/$cfg.code")"
         fn model_check(&self, digest: &str) {
             let (ok, text) = self.models("ok", &["check", "--build-digest", digest]);
             assert!(!ok && text.contains("the required schedule"), "{text}");
-            for name in ["early_ack", "tail_as_torn"] {
+            for name in [
+                "early_ack",
+                "tail_as_torn",
+                "reach_live_certify_then_damage",
+            ] {
                 let (ok, text) = self.models("ok", &["export", name]);
                 assert!(ok, "{text}");
             }
@@ -1926,7 +1940,7 @@ exit "$(cat "$0.d/$cfg.code")"
         );
         refused(
             &gate,
-            "configuration apply_before_sync did not meet its expectation",
+            "apply_before_sync: expected violates ReleasedIsDurable, TLC reported no violation",
         );
 
         // `correct` no longer checks `ScheduleExogenousOnly` (not a pinned invariant): the record is complete and
@@ -1974,15 +1988,15 @@ exit "$(cat "$0.d/$cfg.code")"
         assert!(
             gate.tree
                 .dir
-                .join("target/models/early_ack.trace.txt")
+                .join("target/models/early_ack.out.txt")
                 .is_file()
         );
         assert!(
-            !gate
-                .tree
+            gate.tree
                 .dir
-                .join("target/models/correct.trace.txt")
-                .exists()
+                .join("target/models/correct.out.txt")
+                .is_file(),
+            "every run leaves its output, the gate derives the verdict from it"
         );
 
         for (mode, expected) in [
@@ -2149,9 +2163,78 @@ exit "$(cat "$0.d/$cfg.code")"
         ] {
             assert!(json.contains(part), "{part} missing from {json}");
         }
-        for name in ["correct", "reach_slot_reuse"] {
-            let (ok, text) = gate.models("ok", &["export", name]);
-            assert!(!ok && text.contains("nothing to export"), "{name}: {text}");
+        let (ok, text) = gate.models("ok", &["export", "correct"]);
+        assert!(!ok && text.contains("nothing to export"), "correct: {text}");
+    }
+
+    // obligation: I-model-10
+    #[test]
+    fn the_gate_rederives_each_verdict_from_the_recorded_output_not_from_a_flag() {
+        let gate = Gate::new("gate-rederive", "0.2, 0.7", 0);
+        gate.model_fixture();
+        gate.model_check(DIGEST);
+        let (ok, text) = gate.run(&["--phase", "0"]);
+        assert!(ok, "{text}");
+
+        // A mutant whose TLC run showed no violation; the record then says `ok: false`. Flip every flag to true.
+        let (ok, text) = gate.models("mutant-passes", &["check", "--build-digest", DIGEST]);
+        assert!(!ok, "{text}");
+        let path = gate.tree.dir.join("target/models/result.json");
+        let record = fs::read_to_string(&path).expect("record");
+        assert!(record.contains("\"ok\": false"), "{record}");
+        fs::write(&path, record.replace("\"ok\": false", "\"ok\": true")).expect("tamper");
+        let (ok, text) = gate.run(&["--phase", "0"]);
+        assert!(!ok, "a flipped flag is no evidence: {text}");
+        assert!(
+            text.contains(
+                "apply_before_sync: expected violates ReleasedIsDurable, TLC reported no violation"
+            ),
+            "the gate re-derives the verdict: {text}"
+        );
+
+        // An output file that is not the one the record names.
+        let (ok, text) = gate.models("ok", &["check", "--build-digest", DIGEST]);
+        assert!(ok, "{text}");
+        let out = gate
+            .tree
+            .dir
+            .join("target/models/apply_before_sync.out.txt");
+        let kept = fs::read_to_string(&out).expect("output");
+        fs::write(&out, format!("{kept}\n")).expect("tamper");
+        let (ok, text) = gate.run(&["--phase", "0"]);
+        assert!(
+            !ok && text.contains("apply_before_sync.out.txt changed since the model run"),
+            "{text}"
+        );
+        fs::write(&out, kept).expect("restore");
+        let (ok, text) = gate.run(&["--phase", "0"]);
+        assert!(ok, "{text}");
+    }
+
+    // obligation: I-model-7
+    #[test]
+    fn counterexample_runs_use_one_worker_whatever_workers_says() {
+        let gate = Gate::new("models-workers", "0.2, 0.7", 0);
+        gate.model_fixture();
+        gate.model_check(DIGEST);
+        let calls = gate.tree.dir.join("tools/jdk/bin/java.d/calls");
+        for workers in ["1", "14"] {
+            let _ = fs::remove_file(&calls);
+            let (ok, text) = gate.models(
+                "ok",
+                &["check", "--workers", workers, "--build-digest", DIGEST],
+            );
+            assert!(
+                ok,
+                "--workers {workers}: the committed schedules stay current: {text}"
+            );
+            let log = fs::read_to_string(&calls).expect("calls");
+            assert_eq!(log.lines().count(), MATRIX.len(), "{log}");
+            for line in log.lines() {
+                let (config, used) = line.split_once(' ').expect("config and workers");
+                let want = if config == "correct" { workers } else { "1" };
+                assert_eq!(used, want, "{config} with --workers {workers}: {log}");
+            }
         }
     }
 
