@@ -6,11 +6,21 @@
 //! grant that names that project and that action, and organization membership alone grants no project data.
 //!
 //! ```compile_fail
+//! use sp_auth::testing::issue_scope;
 //! use sp_auth::{PolicyEpoch, Scope};
 //! use sp_model::Id;
-//! // the fields are private: a struct literal cannot name them
+//! // every field is named with a value of its type, so the only thing wrong with the literal is that the fields are
+//! // private to the crate
 //! let id = Id::from_bytes([1; 16]).unwrap();
-//! let _ = Scope { org: id, principal: id, policy_epoch: PolicyEpoch::new(1) };
+//! let held = issue_scope(id, id, PolicyEpoch::new(1), &[], &[]);
+//! let _ = Scope {
+//!     org: held.org(),
+//!     principal: held.principal(),
+//!     policy_epoch: held.policy_epoch(),
+//!     fingerprint: held.fingerprint(),
+//!     grants: Default::default(),
+//!     sources: Default::default(),
+//! };
 //! ```
 //!
 //! ```compile_fail,E0624
