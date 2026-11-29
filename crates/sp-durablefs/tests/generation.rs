@@ -2008,6 +2008,50 @@ fn a_merge_keeps_the_verified_set_of_verified_inputs_and_leaves_the_others_to_be
     assert!(open_ok(log).verified.is_empty());
 }
 
+// obligation: I-fs-26
+#[test]
+fn the_background_pass_reads_the_manifest_segments_too() {
+    let sim = sim_disk();
+    let log = ReadLog::new(sim.clone());
+    merged_domain(&log);
+    let mut node = open_root(log.clone());
+    node.current().expect("ready").expect("a generation");
+    // a manifest segment rots after the node is ready: every sealed file is intact
+    flip(&sim, &format!("dom/{}", sealed(9, MANIFEST_FILE)), 12, 3);
+    let mut pass = node.background_pass().expect("pass").expect("a generation");
+    let failure = loop {
+        match node.pass_step(&mut pass, NOW) {
+            Ok(PassProgress::Verified(_)) => {}
+            Ok(PassProgress::Complete) => panic!("the pass renewed the record over a damaged manifest segment"),
+            Err(e) => break e,
+        }
+    };
+    match failure {
+        Error::FailedClosed(c) => assert_eq!(c.kind, CorruptKind::Manifest),
+        other => panic!("expected the root to fail closed, got {other:?}"),
+    }
+}
+
+// obligation: I-fs-24
+#[test]
+fn a_merge_over_the_segment_bound_neither_mixes_verified_and_unverified_nor_exceeds_the_budget() {
+    // two verified, two unverified, ... at alternating levels: no four are alike, many pairs are
+    let over: Vec<ManifestSegment> = (0..=MAX_MANIFEST_SEGMENTS)
+        .map(|i| segment(i as u64 + 1, (i % 2) as u32, 300, i as u8))
+        .collect();
+    let verified = |digest: &[u8; 32]| (digest[0] / 2).is_multiple_of(2);
+    let picked = pick_merge(&over, &verified).expect("a merge of neighbours of one status is due");
+    let window = &over[picked.clone()];
+    assert!(
+        window.iter().all(|s| verified(&s.digest) == verified(&window[0].digest)),
+        "{picked:?} mixes verified and unverified segments"
+    );
+    assert!(
+        window.iter().map(|s| u64::from(s.entries)).sum::<u64>() <= MERGE_BUDGET_ENTRIES,
+        "{picked:?} exceeds the merge budget"
+    );
+}
+
 // obligation: I-fs-22
 #[test]
 fn bit_rot_behind_a_merged_segment_is_found_by_the_pass_when_verified_and_at_open_when_not() {

@@ -425,6 +425,7 @@ pub struct SimDisk {
     epoch: u64,
     lost: bool,
     next_inode: u64,
+    fail_sync_on_create: BTreeSet<String>,
     inodes: BTreeMap<u64, Inode>,
     names: BTreeMap<String, u64>,
     durable_names: BTreeMap<String, u64>,
@@ -476,6 +477,7 @@ impl SimDisk {
             epoch: 0,
             lost: false,
             next_inode: 1,
+            fail_sync_on_create: BTreeSet::new(),
             inodes: BTreeMap::new(),
             names: BTreeMap::new(),
             durable_names: BTreeMap::new(),
@@ -613,6 +615,13 @@ impl SimDisk {
         Ok(())
     }
 
+    /// The first `sync_data` of the next file created at `path` fails (and latches the file): the failure of a file
+    /// that does not exist yet, such as one a later publication stages.
+    pub fn fail_sync_of_next_create(&mut self, path: &Path) -> DiskResult<()> {
+        self.fail_sync_on_create.insert(file_key(path)?);
+        Ok(())
+    }
+
     /// The next read of `path` fails.
     pub fn fail_next_read(&mut self, path: &Path) -> DiskResult<()> {
         let id = self.named(path)?;
@@ -671,6 +680,11 @@ impl Disk for SimDisk {
             },
         );
         self.names.insert(key.clone(), inode);
+        if self.fail_sync_on_create.remove(&key)
+            && let Some(node) = self.inodes.get_mut(&inode)
+        {
+            node.fail_sync = true;
+        }
         let dir = parent_of(&key);
         self.trace
             .event("disk", format_args!("create {key} inode={inode}"));

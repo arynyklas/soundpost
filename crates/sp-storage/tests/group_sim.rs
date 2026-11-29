@@ -750,6 +750,96 @@ fn a_group_that_cuts_ten_times_and_merges_its_manifest_survives_a_crash_at_any_o
     sim::evidence(&suite, 0..8);
 }
 
+/// One write (batch `no`, a row of its own) and a cut of it.
+fn write_and_cut(
+    env: &Env,
+    world: &mut World<SimEvent>,
+    group: &mut SimGroup,
+    no: u64,
+) -> Result<sp_storage::cut::CutReport, String> {
+    group.propose(
+        world,
+        no,
+        env.meta(group),
+        sp_storage::entry::encode_batch(&env.batch(no, (no % 3) as u32, no)),
+    );
+    group.run(world);
+    group
+        .cut_now(world)
+        .map_err(|e| format!("cut {no}: {e}"))?
+        .ok_or_else(|| format!("cut {no}: nothing sealed"))
+}
+
+// obligation: I-fs-25
+#[test]
+fn a_merge_whose_sync_fails_latches_the_domain_and_after_the_acknowledgement_the_next_cut_succeeds() {
+    let env = Env::new(77);
+    let mut world: World<SimEvent> = World::new(Seed(77), WorldConfig::default());
+    let state = ProbeState::new();
+    let mut group = env.open(&world, &state, false).expect("open");
+    // generation 1 is the creation, the cuts are 2, 3, 4 and 5, and the merge of their four segments is generation 6
+    for no in 1..=3 {
+        let report = write_and_cut(&env, &mut world, &mut group, no).expect("a cut");
+        assert_eq!(report.merge_error, None);
+    }
+    env.disk
+        .with(|d| {
+            d.fail_sync_of_next_create(std::path::Path::new(&format!(
+                "{DIR}/gen-{:020}/MANIFEST",
+                6
+            )))
+        })
+        .expect("arm the merge's manifest sync");
+    let report = write_and_cut(&env, &mut world, &mut group, 4).expect("the cut is published");
+    assert_eq!(report.generation, 5);
+    assert!(report.merge_error.is_some(), "{report:?}");
+
+    // the host reboots, the operator acknowledges, the group opens again
+    drop(group);
+    env.disk.with(|d| d.crash(CrashPolicy::Lose));
+    world.crash(CrashPolicy::Lose);
+    let mut group = env
+        .open(&world, &ProbeState::new(), true)
+        .expect("open after the acknowledgement");
+    // generation 6 is burned: the next cut takes a number above it and goes through
+    let report =
+        write_and_cut(&env, &mut world, &mut group, 5).expect("a cut after the acknowledgement");
+    assert!(report.generation > 6, "{report:?}");
+    assert_eq!(report.merge_error, None, "{report:?}");
+}
+
+// obligation: I-meta-20
+#[test]
+fn the_receipts_of_batches_past_their_dedup_window_leave_the_table_with_the_cuts() {
+    use sp_storage::receipt::identity;
+    let env = Env::new(78);
+    let mut world: World<SimEvent> = World::new(Seed(78), WorldConfig::default());
+    let state = ProbeState::new();
+    let mut group = env.open(&world, &state, false).expect("open");
+    let first = env.batch(1, 1, 7);
+    write_and_cut(&env, &mut world, &mut group, 1).expect("a cut");
+    let key = identity(&first).expect("an identity");
+    assert!(group.lookup(&key).expect("a read").is_some());
+    // batches admitted long after the dedup window of the first: its receipt is expired for good
+    for no in 2..=4u64 {
+        let mut b = env.batch(no, (no % 3) as u32, no);
+        b.admitted_ns = ADMITTED + DEDUP + 3 * 86_400_000_000_000 + no;
+        b.dedup_until_ns = b.admitted_ns + DEDUP;
+        group.propose(
+            &mut world,
+            no,
+            env.meta(&group),
+            sp_storage::entry::encode_batch(&b),
+        );
+        group.run(&mut world);
+        group.cut_now(&mut world).expect("a cut");
+    }
+    assert!(
+        group.lookup(&key).expect("a read").is_none(),
+        "the receipt of a batch admitted four days past its dedup window is still held"
+    );
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // Milestone order on every trace
 
