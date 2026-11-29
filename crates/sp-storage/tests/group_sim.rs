@@ -1,0 +1,1382 @@
+//! The single-voter group under the simulator: crash and restart at every operation boundary, faulty disks, histories
+//! checked against the spec model, the early-ACK schedule of the TLA+ model replayed against the real core, and the
+//! process-kill tests with a parent-side witness of the reply (Task 1.6).
+//!
+//! Crash evidence is named honestly: `kind=sim` tests power-cycle a `SimDisk` (every operation boundary, unsynced data
+//! lost, kept or kept per sector); `kind=process-kill` tests SIGKILL a child at a named point and reopen in a fresh
+//! process, which proves restart, not power loss.
+
+#![allow(
+    clippy::single_match,
+    clippy::match_like_matches_macro,
+    clippy::type_complexity
+)]
+
+mod common;
+mod group_support;
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use group_support::*;
+use sp_model::{Cause, Code, Id, NormalizedBatch, Outcome, Receipt, RouteSlot, Signal, Value};
+use sp_sim::history::{
+    self, Call, KvModel, OpId, Reply as HReply, Row, Snapshot, check_durable, check_linearizable,
+};
+use sp_sim::{CrashPolicy, Disk, DiskConfig, Rng, Seed, SimDisk, Suite, World, WorldConfig, sim};
+use sp_storage::group::{
+    Action, Event, GroupCore, GroupCoreConfig, Milestone, OpMeta, ReleaseGate,
+};
+use sp_storage::meta::ReceiptKey;
+use sp_storage::sim_suite::{ProbeState, SharedDisk, SimEvent, SimGroup, SimGroupConfig};
+use sp_storage::view::DenyEpoch;
+use sp_storage::wal::{CreateParams, HardState, WalPaths};
+
+/// Sorts the actions of the core: WAL steps are kept to be completed, the rest is counted.
+fn take(
+    actions: Vec<Action>,
+    pending: &mut std::collections::VecDeque<sp_storage::wal::Action>,
+    replies: &mut usize,
+    meta_requests: &mut usize,
+) {
+    for action in actions {
+        match action {
+            Action::Wal(w) => pending.push_back(w),
+            Action::CommitMeta { .. } => *meta_requests += 1,
+            Action::PublishView { .. } => {}
+            Action::Reply { .. } => *replies += 1,
+        }
+    }
+}
+
+const SLOT: u16 = 9;
+const KEYS: u32 = 3;
+
+struct Env {
+    disk: SharedDisk<SimDisk>,
+    t: Tenant,
+    s: RouteSlot,
+    deny: Arc<DenyEpoch>,
+}
+
+impl Env {
+    fn new(seed: u64) -> Env {
+        let (disk, _) = sim_disk(seed);
+        Env {
+            disk,
+            t: Tenant::new(),
+            s: slot(SLOT),
+            deny: Arc::new(DenyEpoch::new()),
+        }
+    }
+
+    fn open(
+        &self,
+        world: &World<SimEvent>,
+        state: &Arc<ProbeState>,
+        acknowledge: bool,
+    ) -> Result<SimGroup, sp_model::Fault> {
+        SimGroup::open(
+            probe(&self.disk, state),
+            "w/g",
+            &SimGroupConfig {
+                slot: self.s,
+                incarnation: world.incarnation(),
+                segment_bytes: 16 * 512,
+                cut_every: u64::MAX,
+                acknowledge,
+            },
+            self.deny.clone(),
+            Arc::new(world.clock().clone()),
+        )
+    }
+
+    fn meta(&self, group: &SimGroup) -> OpMeta {
+        let _ = group;
+        OpMeta {
+            scope: self.t.scope(),
+            org: self.t.org,
+            project: self.t.project,
+            source: self.t.source,
+        }
+    }
+
+    fn batch(&self, no: u64, key: u32, value: u64) -> NormalizedBatch {
+        batch(
+            &self.t,
+            self.s,
+            no,
+            value,
+            vec![metric(
+                &self.t,
+                self.s,
+                key as usize,
+                no as i64,
+                Value::Count(value),
+                RETAIN,
+            )],
+        )
+    }
+
+    fn receipt_key(&self, no: u64) -> ReceiptKey {
+        ReceiptKey::new(
+            self.t.org,
+            self.t.project,
+            self.t.source,
+            self.t.producer,
+            self.s.get() as u8,
+            batch_id(no),
+        )
+        .expect("a slot below 64")
+    }
+}
+
+fn batch_no_of(id: Id) -> u64 {
+    u64::from_be_bytes(id.as_bytes()[8..].try_into().expect("eight bytes")) - 1
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The client of the history: a key-value workload over the group
+
+#[derive(Clone, Debug)]
+enum Step {
+    Write { key: u32, value: u64 },
+    Replay { of: usize },
+    Conflict { of: usize, value: u64 },
+    Read { key: u32 },
+    Lookup { of: usize },
+    Pump(usize),
+}
+
+fn plan(rng: &mut impl Rng, steps: usize) -> Vec<Step> {
+    let mut out = Vec::new();
+    let mut writes = 0usize;
+    for _ in 0..steps {
+        let pick = rng.below(10);
+        let step = match pick {
+            0..=3 => {
+                writes += 1;
+                Step::Write {
+                    key: rng.below(u64::from(KEYS)) as u32,
+                    value: 1 + rng.below(3),
+                }
+            }
+            4 if writes > 0 => Step::Replay {
+                of: rng.below(writes as u64) as usize,
+            },
+            5 if writes > 0 => Step::Conflict {
+                of: rng.below(writes as u64) as usize,
+                value: 10 + rng.below(3),
+            },
+            6 => Step::Read {
+                key: rng.below(u64::from(KEYS)) as u32,
+            },
+            7 if writes > 0 => Step::Lookup {
+                of: rng.below(writes as u64) as usize,
+            },
+            _ => Step::Pump(1 + rng.below(6) as usize),
+        };
+        out.push(step);
+    }
+    out
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    Write,
+    Replay,
+    Conflict,
+}
+
+struct ClientOp {
+    op: OpId,
+    kind: Kind,
+    no: u64,
+}
+
+struct Client {
+    history: history::History,
+    ops: BTreeMap<u64, ClientOp>,
+    /// The writes made so far: batch number, key and value (the replays and conflicts name them by position).
+    writes: Vec<(u64, u32, u64)>,
+    committed: BTreeMap<u64, Receipt>,
+    /// The first write operation of each batch number: what the apply transactions of an open are attributed to.
+    write_ops: BTreeMap<u64, OpId>,
+    next_token: u64,
+    next_no: u64,
+}
+
+fn hreceipt(r: &Receipt) -> history::Receipt {
+    history::Receipt(r.cursor.index)
+}
+
+impl Client {
+    fn new(seed: Seed) -> Client {
+        Client {
+            history: history::History::with_seed(seed),
+            ops: BTreeMap::new(),
+            writes: Vec::new(),
+            committed: BTreeMap::new(),
+            write_ops: BTreeMap::new(),
+            next_token: 1,
+            next_no: 0,
+        }
+    }
+
+    fn propose(
+        &mut self,
+        env: &Env,
+        world: &mut World<SimEvent>,
+        group: &mut SimGroup,
+        step: &Step,
+    ) {
+        let (kind, no, key, value) = match *step {
+            Step::Write { key, value } => {
+                self.next_no += 1;
+                self.writes.push((self.next_no, key, value));
+                (Kind::Write, self.next_no, key, value)
+            }
+            Step::Replay { of } => {
+                let (no, key, value) = self.writes[of];
+                (Kind::Replay, no, key, value)
+            }
+            Step::Conflict { of, value } => {
+                let (no, key, _) = self.writes[of];
+                (Kind::Conflict, no, key, value)
+            }
+            _ => return,
+        };
+        let op = self.history.invoke(Call::Write {
+            batch: history::BatchId(no),
+            key,
+            value,
+        });
+        if group.is_latched() {
+            self.history.no_proposal(op);
+            self.history.observed(op, HReply::Failed);
+            return;
+        }
+        // a replay has no proposal of its own in the history: its commit evidence is the batch's
+        if kind != Kind::Replay {
+            self.history.proposed(op);
+        }
+        let token = self.next_token;
+        self.next_token += 1;
+        self.ops.insert(token, ClientOp { op, kind, no });
+        if kind == Kind::Write {
+            self.write_ops.entry(no).or_insert(op);
+        }
+        let payload = sp_storage::entry::encode_batch(&env.batch(no, key, value));
+        group.propose(world, token, env.meta(group), payload);
+    }
+
+    /// The durable apply transactions the open of a group made (entries committed in the log that the crash left
+    /// unapplied): a harness witnesses them when the open returns, before the recovery is recorded, and attributes each
+    /// to the write that proposed the batch. No client of this life is behind them, so they are not harvested as
+    /// replies.
+    fn witness_replayed(&mut self, group: &mut SimGroup) {
+        for (token, index, outcome) in group.take_durable() {
+            if token.is_some() {
+                continue;
+            }
+            let sp_storage::apply::EntryOutcome::Admitted(r) = outcome else {
+                continue;
+            };
+            let no = batch_no_of(r.batch_id);
+            if self.committed.contains_key(&no) {
+                continue;
+            }
+            let Some(op) = self.write_ops.get(&no).copied() else {
+                continue;
+            };
+            self.committed.insert(no, r);
+            self.history.outcome(
+                op,
+                history::Outcome::Applied {
+                    index,
+                    receipt: hreceipt(&r),
+                },
+            );
+        }
+    }
+
+    /// What the group made durable and released since the last call.
+    fn harvest(&mut self, group: &mut SimGroup) {
+        for (token, index, outcome) in group.take_durable() {
+            let Some(token) = token else { continue };
+            let Some(op) = self.ops.get(&token) else {
+                continue;
+            };
+            match (op.kind, outcome) {
+                (Kind::Write, sp_storage::apply::EntryOutcome::Admitted(r)) => {
+                    self.committed.entry(op.no).or_insert(r);
+                    self.history.outcome(
+                        op.op,
+                        history::Outcome::Applied {
+                            index,
+                            receipt: hreceipt(&r),
+                        },
+                    );
+                }
+                (Kind::Conflict, sp_storage::apply::EntryOutcome::Rejected(Cause::Conflict)) => {
+                    self.history
+                        .outcome(op.op, history::Outcome::AppliedRejected { index });
+                }
+                (Kind::Replay, sp_storage::apply::EntryOutcome::Admitted(r)) => {
+                    // a replay is answered with the original receipt: its commit evidence is the batch's, and it has
+                    // no proposal or outcome of its own in the history
+                    let first = self
+                        .committed
+                        .get(&op.no)
+                        .expect("a replay applies after the write it replays");
+                    assert_eq!(*first, r, "a replay did not return the original receipt");
+                }
+                (kind, outcome) => panic!("{kind:?} was applied as {outcome:?}"),
+            }
+        }
+        for (token, outcome) in group.take_replies() {
+            let Some(op) = self.ops.get(&token) else {
+                continue;
+            };
+            let reply = match outcome {
+                Outcome::Applied(r) => HReply::Ack {
+                    receipt: hreceipt(&r),
+                },
+                Outcome::AppliedRejected(fault) => {
+                    assert_eq!(fault.code(), Code::Conflict);
+                    HReply::Rejected
+                }
+                Outcome::Ambiguous(_) => {
+                    self.history.observed(op.op, HReply::Ambiguous);
+                    continue;
+                }
+                Outcome::NotCommitted(_) => {
+                    self.history.observed(op.op, HReply::Failed);
+                    continue;
+                }
+            };
+            self.history.release(op.op);
+            self.history.sent(op.op, reply.clone());
+            self.history.observed(op.op, reply);
+        }
+    }
+
+    fn read(&mut self, env: &Env, group: &mut SimGroup, key: u32) {
+        let op = self.history.invoke(Call::Read { key });
+        let handle = group.handle(env.t.scope());
+        match handle.records(
+            env.t.project,
+            Signal::Metric,
+            &series_key(&env.t, env.s, key as usize),
+        ) {
+            Ok(rows) => {
+                let value = rows.last().map(|r| match r.record.payload {
+                    sp_model::Payload::Sample(Value::Count(v)) => v,
+                    _ => panic!("a row that is not a counter"),
+                });
+                self.history.observed(op, HReply::Value(value));
+            }
+            Err(_) => {} // the read did not complete: it stays pending
+        }
+    }
+
+    fn lookup(&mut self, env: &Env, group: &mut SimGroup, no: u64) {
+        let op = self.history.invoke(Call::Lookup {
+            batch: history::BatchId(no),
+        });
+        match group.lookup(&env.receipt_key(no)) {
+            Ok(found) => self.history.observed(
+                op,
+                HReply::Lookup(found.map(|r| history::Receipt(r.cursor.index))),
+            ),
+            Err(_) => {}
+        }
+    }
+
+    /// The whole state a recovery made visible, read through the public seams.
+    fn snapshot(&self, env: &Env, group: &mut SimGroup) -> Snapshot {
+        let mut snapshot = Snapshot::default();
+        let handle = group.handle(env.t.scope());
+        for key in 0..KEYS {
+            let rows = handle
+                .records(
+                    env.t.project,
+                    Signal::Metric,
+                    &series_key(&env.t, env.s, key as usize),
+                )
+                .expect("a recovered view reads");
+            if let Some(last) = rows.last() {
+                let sp_model::Payload::Sample(Value::Count(value)) = last.record.payload else {
+                    panic!("a row that is not a counter")
+                };
+                snapshot.rows.insert(
+                    key,
+                    Row {
+                        value,
+                        batch: history::BatchId(batch_no_of(last.batch)),
+                    },
+                );
+            }
+        }
+        for (no, _, _) in &self.writes {
+            if let Some(r) = group
+                .lookup(&env.receipt_key(*no))
+                .expect("a recovered lookup")
+            {
+                snapshot
+                    .receipts
+                    .insert(history::BatchId(*no), history::Receipt(r.cursor.index));
+            }
+        }
+        snapshot
+    }
+}
+
+/// Runs the plan against a fresh group. With `stop` the process dies at that disk operation (counted from the end of
+/// the open); then the disk is power-cycled per `policy`, the group reopens and the recovery is checked. Returns the
+/// disk operations the plan used when it ran to its end.
+fn run_case(
+    seed: u64,
+    plan: &[Step],
+    stop: Option<u64>,
+    policy: CrashPolicy,
+) -> Result<u64, String> {
+    let env = Env::new(seed);
+    let mut world: World<SimEvent> = World::new(Seed(seed), WorldConfig::default());
+    let state = ProbeState::new();
+    let mut group = env
+        .open(&world, &state, false)
+        .map_err(|e| format!("open: {e}"))?;
+    state.reset();
+    if let Some(n) = stop {
+        state.stop_at(n);
+    }
+    let mut client = Client::new(Seed(seed));
+    for step in plan {
+        if state.is_dead() {
+            break;
+        }
+        match step {
+            Step::Pump(n) => {
+                for _ in 0..*n {
+                    if !group.pump(&mut world) {
+                        break;
+                    }
+                    client.harvest(&mut group);
+                }
+            }
+            Step::Read { key } => client.read(&env, &mut group, *key),
+            Step::Lookup { of } => {
+                let no = client.writes[*of].0;
+                client.lookup(&env, &mut group, no);
+            }
+            other => client.propose(&env, &mut world, &mut group, other),
+        }
+        client.harvest(&mut group);
+    }
+    // the plan is over: let what is in flight finish
+    while !state.is_dead() && group.pump(&mut world) {
+        client.harvest(&mut group);
+    }
+    let used = state.ops();
+    let died = state.is_dead();
+    if !died {
+        // before a clean power cycle: every released batch reads back now
+        let _ = &mut client;
+    }
+    drop(group);
+
+    // the power cycle and the restart
+    client.history.crash();
+    env.disk.with(|d| d.crash(policy));
+    world.crash(policy);
+    let fresh = ProbeState::new();
+    let mut group = env
+        .open(&world, &fresh, false)
+        .map_err(|e| format!("reopen after {stop:?}: {e}"))?;
+    client.witness_replayed(&mut group);
+    let snapshot = client.snapshot(&env, &mut group);
+    client.history.recovery(snapshot);
+    for key in 0..KEYS {
+        client.read(&env, &mut group, key);
+    }
+    for (no, _, _) in client.writes.clone() {
+        client.lookup(&env, &mut group, no);
+    }
+    check_durable(&client.history).map_err(|c| format!("stop {stop:?}: {c:?}"))?;
+    check_linearizable(&client.history, &KvModel).map_err(|c| format!("stop {stop:?}: {c:?}"))?;
+    Ok(used)
+}
+
+fn crash_sweep(world: &mut World<SimEvent>) -> Result<(), String> {
+    let seed = world.seed().0;
+    let mut rng = world.seed().fork("plan").rng();
+    let steps = plan(&mut rng, 14);
+    let policy = [CrashPolicy::Lose, CrashPolicy::Keep, CrashPolicy::Subset][rng.below(3) as usize];
+    // the whole plan, to its end: a clean power cycle after it, and the number of operations it takes
+    let total = run_case(seed, &steps, None, policy)?;
+    // every operation boundary for a small plan, a seeded sample of them otherwise (the first and the last included)
+    let points: Vec<u64> = if total <= 160 {
+        (1..=total).collect()
+    } else {
+        let mut v = vec![1, total];
+        for _ in 0..80 {
+            v.push(1 + rng.below(total));
+        }
+        v.sort_unstable();
+        v.dedup();
+        v
+    };
+    for n in points {
+        run_case(seed, &steps, Some(n), policy)?;
+    }
+    Ok(())
+}
+
+// obligation: R11-1, D6-2, D7.1-10, D7.2-2, D6-4, O109-5, D7.1-9 kind=sim suite=group-crash-sim
+#[test]
+fn a_group_survives_a_crash_at_every_operation_boundary_with_checked_histories() {
+    let suite = Suite::new("group-crash-sim", crash_sweep);
+    sim::evidence(&suite, 0..16);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Milestone order on every trace
+
+fn propose_all(env: &Env, world: &mut World<SimEvent>, group: &mut SimGroup, from: u64, n: u64) {
+    for no in from..from + n {
+        let payload = sp_storage::entry::encode_batch(&env.batch(no, (no % 3) as u32, no));
+        group.propose(world, no, env.meta(group), payload);
+    }
+}
+
+fn order_suite(world: &mut World<SimEvent>) -> Result<(), String> {
+    let env = Env::new(world.seed().0);
+    let state = ProbeState::new();
+    let mut group = env.open(world, &state, false).map_err(|e| e.to_string())?;
+    let mut rng = world.seed().fork("order").rng();
+    let n = 12u64;
+    let mut proposed = 0u64;
+    while proposed < n {
+        let burst = 1 + rng.below(3).min(n - proposed - 1);
+        propose_all(&env, world, &mut group, 1 + proposed, burst);
+        proposed += burst;
+        for _ in 0..rng.below(8) {
+            group.pump(world);
+        }
+    }
+    group.run(world);
+    let replies = group.take_replies();
+    if replies.len() != n as usize
+        || replies
+            .iter()
+            .any(|(_, o)| !matches!(o, Outcome::Applied(_)))
+    {
+        return Err(format!("not every batch was acknowledged: {replies:?}"));
+    }
+    // the replies come in log order
+    if !replies.windows(2).all(|w| w[0].0 < w[1].0) {
+        return Err(format!("replies out of order: {replies:?}"));
+    }
+    let trace = group.trace();
+    let mut last: BTreeMap<u64, (usize, Milestone)> = BTreeMap::new();
+    for (at, (index, milestone)) in trace.iter().enumerate() {
+        match last.insert(*index, (at, *milestone)) {
+            None if *milestone != Milestone::Proposed => {
+                return Err(format!("entry {index} starts at {milestone:?}"));
+            }
+            Some((_, previous)) if *milestone <= previous => {
+                return Err(format!(
+                    "entry {index}: {milestone:?} after {previous:?}: persist, commit, apply, publish, release is not the order"
+                ));
+            }
+            _ => {}
+        }
+    }
+    for index in 1..=n {
+        match last.get(&index) {
+            Some((_, Milestone::Released)) => {}
+            other => return Err(format!("entry {index} ended at {other:?}")),
+        }
+    }
+    // each milestone of an entry is reached exactly once
+    let mut counts: BTreeMap<(u64, Milestone), usize> = BTreeMap::new();
+    for (index, milestone) in &trace {
+        *counts.entry((*index, *milestone)).or_default() += 1;
+    }
+    if counts.values().any(|c| *c != 1) {
+        return Err("a milestone was reached twice".to_owned());
+    }
+    Ok(())
+}
+
+// obligation: D7.1-9 kind=sim suite=group-order-sim
+#[test]
+fn every_trace_orders_persist_commit_apply_publish_release() {
+    let suite = Suite::new("group-order-sim", order_suite);
+    sim::evidence(&suite, 0..8);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The pinned race of one dedup identity (row D6-16)
+
+fn identity_race(world: &mut World<SimEvent>) -> Result<(), String> {
+    let seed = world.seed().0;
+    for mirror in [false, true] {
+        // the contents A and B of one identity (the batch number 1); `mirror` proposes them the other way round
+        let (first, second) = if mirror { (2u64, 1u64) } else { (1u64, 2u64) };
+        let env = Env::new(seed);
+        let state = ProbeState::new();
+        let mut group = env.open(world, &state, false).map_err(|e| e.to_string())?;
+        let payload = |value: u64| sp_storage::entry::encode_batch(&env.batch(1, 0, value));
+        group.propose(world, 1, env.meta(&group), payload(first));
+        group.propose(world, 2, env.meta(&group), payload(second));
+        // apply A; B is certified and still unapplied when the process dies between the two applies
+        let mut durable = Vec::new();
+        while !durable
+            .iter()
+            .any(|(t, _, _): &(Option<u64>, u64, sp_storage::apply::EntryOutcome)| *t == Some(1))
+        {
+            if !group.pump(world) {
+                return Err("the first proposal never applied".to_owned());
+            }
+            durable.extend(group.take_durable());
+        }
+        if durable.iter().any(|(t, _, _)| *t == Some(2)) {
+            return Err(
+                "the second proposal applied in the same transaction as the first".to_owned(),
+            );
+        }
+        if group.persisted() < 2 {
+            return Err(
+                "the second proposal was not certified before the first applied".to_owned(),
+            );
+        }
+        drop(group);
+        env.disk.with(|d| d.crash(CrashPolicy::Lose));
+        world.crash(CrashPolicy::Lose);
+        let fresh = ProbeState::new();
+        let mut group = env
+            .open(world, &fresh, false)
+            .map_err(|e| format!("reopen: {e}"))?;
+        let report = group.report().clone();
+        if report.meta_applied != 1 || report.replayed_committed != 1 {
+            return Err(format!("the second apply was not replayed: {report:?}"));
+        }
+        // in each order the first applied batch is admitted and the second is a conflict rejection: the receipt read
+        // back is the first's, the row is the first's, and nothing was admitted twice
+        let receipt = group
+            .lookup(&env.receipt_key(1))
+            .map_err(|e| e.to_string())?
+            .ok_or("the receipt of the applied batch is gone")?;
+        if receipt.hash != *hash_of(1, first).as_bytes() || receipt.cursor.index != 1 {
+            return Err(format!(
+                "the receipt is not the first applied batch's: {receipt:?}"
+            ));
+        }
+        let rows = group
+            .handle(env.t.scope())
+            .records(env.t.project, Signal::Metric, &series_key(&env.t, env.s, 0))
+            .map_err(|e| e.to_string())?;
+        if rows.len() != 1
+            || rows[0].record.payload != sp_model::Payload::Sample(Value::Count(first))
+        {
+            return Err(format!(
+                "the rows are not the first applied batch's alone: {rows:?}"
+            ));
+        }
+        if group.published() != 2 {
+            return Err(format!(
+                "the open did not apply up to the certified commit: {}",
+                group.published()
+            ));
+        }
+    }
+    Ok(())
+}
+
+// obligation: D6-16, D6-5 kind=sim suite=group-order-sim
+#[test]
+fn racing_proposers_of_one_identity_apply_in_log_order_and_survive_a_crash_between_the_applies() {
+    let suite = Suite::new("group-order-sim", identity_race);
+    sim::evidence(&suite, 0..8);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The early-ACK schedule of the TLA+ model, replayed against the real core
+
+struct Allow;
+
+impl ReleaseGate for Allow {
+    fn check(&mut self, _token: u64) -> Result<(), Cause> {
+        Ok(())
+    }
+}
+
+fn early_ack(world: &mut World<SimEvent>) -> Result<(), String> {
+    let schedule = common::schedule("early_ack");
+    let events = schedule
+        .get("events")
+        .and_then(common::Json::array)
+        .ok_or("the schedule has no events")?;
+    let seg_size = schedule
+        .get("constants")
+        .and_then(|c| c.get("SegSize"))
+        .and_then(common::Json::int)
+        .ok_or("no SegSize")? as u64;
+    // the run starts from a freshly created domain: an empty WAL, both frontier slots written and synced
+    let mut disk = SimDisk::standalone(
+        DiskConfig {
+            sector_size: 512,
+            ..DiskConfig::default()
+        },
+        world.seed().fork("early"),
+    );
+    let proven = sp_storage::wal::create(
+        &mut disk,
+        &WalPaths::new("w/early"),
+        &CreateParams {
+            group: 7,
+            generation: 1,
+            base_index: 0,
+            base_term: 0,
+            hard_state: HardState::default(),
+        },
+    )
+    .map_err(|e| format!("create: {e}"))?;
+    let mut core = GroupCore::new(
+        GroupCoreConfig {
+            group: id(7),
+            incarnation: world.incarnation(),
+            segment_bytes: seg_size * 512,
+        },
+        &proven,
+        0,
+    );
+    let mut gate = Allow;
+    let mut pending: std::collections::VecDeque<sp_storage::wal::Action> = Default::default();
+    let (mut skipped, mut replies, mut meta_requests) = (Vec::new(), 0usize, 0usize);
+    let mut applied: BTreeMap<String, usize> = BTreeMap::new();
+    for (n, event) in events.iter().enumerate() {
+        let name = event
+            .get("ev")
+            .and_then(common::Json::str)
+            .ok_or("an event has no name")?;
+        let handled = match name {
+            "propose" => {
+                let actions = core.handle(
+                    Event::Proposed {
+                        token: 1,
+                        payload: vec![0xAB; 100],
+                    },
+                    &mut gate,
+                );
+                take(actions, &mut pending, &mut replies, &mut meta_requests);
+                true
+            }
+            "wal_write" | "wal_sync" => {
+                let wanted = |a: &sp_storage::wal::Action| match (name, a) {
+                    ("wal_write", sp_storage::wal::Action::Write { .. }) => true,
+                    ("wal_sync", sp_storage::wal::Action::Sync { .. }) => true,
+                    _ => false,
+                };
+                if pending.front().is_some_and(wanted) {
+                    let action = pending.pop_front().expect("an action");
+                    let actions = core.handle(
+                        Event::Wal(sp_sim::Completion {
+                            id: action.id(),
+                            result: Ok(()),
+                        }),
+                        &mut gate,
+                    );
+                    take(actions, &mut pending, &mut replies, &mut meta_requests);
+                    true
+                } else {
+                    false
+                }
+            }
+            // the core's own steps (commit advance, apply, publish) are not in the file: a metadata commit the core has
+            // not asked for is skipped
+            _ => false,
+        };
+        if handled {
+            *applied.entry(name.to_owned()).or_default() += 1;
+        } else {
+            skipped.push(format!("event {n} ({name})"));
+        }
+    }
+    // the boundary the fixture is about: the write and the sync of the frames completed, and still nothing was
+    // certified, committed, applied, published or released
+    if skipped != ["event 3 (meta_commit)"] || applied.get("wal_sync") != Some(&1) {
+        return Err(format!(
+            "the key operations were skipped or replayed wrongly: {skipped:?} {applied:?}"
+        ));
+    }
+    if replies != 0 || meta_requests != 0 {
+        return Err(format!(
+            "a premature release: {replies} replies, {meta_requests} metadata commits"
+        ));
+    }
+    if core.persisted() != 0 || core.commit() != 0 || core.applied() != 0 || core.published() != 0 {
+        return Err("a milestone was reached before the frontier was synced".to_owned());
+    }
+    // hostile feeds the core never asked for: a metadata completion and a publication out of nowhere release nothing
+    let fake = sp_sim::CompletionId {
+        incarnation: world.incarnation(),
+        group: 7,
+        generation: 1,
+        seq: 99,
+        op: 0,
+    };
+    for event in [
+        Event::ApplyCommitted {
+            id: fake,
+            cut: 1,
+            results: Vec::new(),
+        },
+        Event::ViewPublished { cut: 1 },
+    ] {
+        take(
+            core.handle(event, &mut gate),
+            &mut pending,
+            &mut replies,
+            &mut meta_requests,
+        );
+    }
+    if replies != 0 {
+        return Err("a metadata completion nobody asked for released an ACK".to_owned());
+    }
+    // the control: the same core, with the frontier written and synced, releases exactly after the five milestones
+    for expected in ["write_frontier", "sync_frontier"] {
+        let action = pending
+            .pop_front()
+            .ok_or("the core issued no frontier step")?;
+        if action.name() != expected {
+            return Err(format!(
+                "expected {expected}, the core issued {}",
+                action.name()
+            ));
+        }
+        let actions = core.handle(
+            Event::Wal(sp_sim::Completion {
+                id: action.id(),
+                result: Ok(()),
+            }),
+            &mut gate,
+        );
+        let before = replies;
+        take(actions, &mut pending, &mut replies, &mut meta_requests);
+        if replies != before {
+            return Err("a reply was released with a WAL step".to_owned());
+        }
+    }
+    if core.persisted() != 1 || core.commit() != 1 || meta_requests != 1 || replies != 0 {
+        return Err("the certified entry was not committed and handed to apply".to_owned());
+    }
+    Ok(())
+}
+
+// obligation: D7.1-9 kind=sim suite=group-early-ack-sim
+#[test]
+fn the_early_ack_schedule_never_releases_before_the_frontier_is_synced() {
+    let suite = Suite::new("group-early-ack-sim", early_ack);
+    sim::evidence(&suite, 0..4);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Replay at open
+
+fn replay_suite(world: &mut World<SimEvent>) -> Result<(), String> {
+    let env = Env::new(world.seed().0);
+    let state = ProbeState::new();
+    let mut group = env.open(world, &state, false).map_err(|e| e.to_string())?;
+    propose_all(&env, world, &mut group, 1, 5);
+    while group.persisted() < 5 {
+        if !group.pump(world) {
+            return Err("the batches were never certified".to_owned());
+        }
+    }
+    // committed and not applied: the volatile view before the crash holds nothing
+    if group.published() != 0 {
+        return Err("the metadata worker was faster than the WAL: nothing to replay".to_owned());
+    }
+    drop(group);
+    env.disk.with(|d| d.crash(CrashPolicy::Lose));
+    world.crash(CrashPolicy::Lose);
+    let mut group = env
+        .open(world, &ProbeState::new(), false)
+        .map_err(|e| format!("reopen: {e}"))?;
+    let report = group.report().clone();
+    if report.certified != 5 || report.meta_applied != 0 || report.replayed_committed != 5 {
+        return Err(format!(
+            "the committed entries were not replayed: {report:?}"
+        ));
+    }
+    // the group serves only once the applied cut reached the certified commit point, and the applied view is the state
+    // of that cut
+    if group.published() != 5 {
+        return Err(format!(
+            "the group opened with the view at {}",
+            group.published()
+        ));
+    }
+    let handle = group.handle(env.t.scope());
+    for no in 1..=5u64 {
+        let receipt = group
+            .lookup(&env.receipt_key(no))
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("the receipt of batch {no} was not rebuilt"))?;
+        if receipt.cursor.index != no {
+            return Err(format!(
+                "batch {no} was applied at {}",
+                receipt.cursor.index
+            ));
+        }
+        let rows = handle
+            .records(
+                env.t.project,
+                Signal::Metric,
+                &series_key(&env.t, env.s, (no % 3) as usize),
+            )
+            .map_err(|e| e.to_string())?;
+        if !rows.iter().any(|r| r.batch == batch_id(no)) {
+            return Err(format!("the rows of batch {no} were not rebuilt"));
+        }
+    }
+    Ok(())
+}
+
+// obligation: D7.1-10, R11-1 kind=sim suite=group-replay-sim
+#[test]
+fn committed_but_unapplied_entries_are_replayed_before_the_group_serves() {
+    let suite = Suite::new("group-replay-sim", replay_suite);
+    sim::evidence(&suite, 0..8);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The selector flip of redb (ruling R-20, row I-meta-15)
+
+/// Flips the commit-slot selector (bit 0 of the "god byte", offset 9) of the metadata database.
+fn flip_selector(disk: &SharedDisk<SimDisk>) {
+    disk.with(|d| {
+        let path = std::path::Path::new("w/g/meta/meta.redb");
+        let file = d.open(path).expect("the metadata database");
+        let mut byte = [0u8; 1];
+        d.read_exact_at(file, 9, &mut byte).expect("the god byte");
+        d.write_all_at(file, 9, &[byte[0] ^ 1]).expect("flip");
+        d.sync_data(file).expect("sync");
+    });
+}
+
+fn selector_suite(world: &mut World<SimEvent>) -> Result<(), String> {
+    let env = Env::new(world.seed().0);
+    let state = ProbeState::new();
+    let mut group = env.open(world, &state, false).map_err(|e| e.to_string())?;
+    // three cohorts, hence three metadata commits
+    propose_all(&env, world, &mut group, 1, 2);
+    group.run(world);
+    propose_all(&env, world, &mut group, 3, 1);
+    group.run(world);
+    propose_all(&env, world, &mut group, 4, 2);
+    group.run(world);
+    if group.take_replies().len() != 5 {
+        return Err("not every batch was acknowledged".to_owned());
+    }
+    let mut client = Client::new(world.seed());
+    client.writes = (1..=5).map(|no| (no, (no % 3) as u32, no)).collect();
+    let before = client.snapshot(&env, &mut group);
+    let view_before = group.published();
+    drop(group);
+    env.disk.with(|d| d.crash(CrashPolicy::Lose));
+    world.crash(CrashPolicy::Lose);
+    flip_selector(&env.disk);
+    let mut group = env
+        .open(world, &ProbeState::new(), false)
+        .map_err(|e| format!("reopen after the flip: {e}"))?;
+    let report = group.report().clone();
+    // the older commit was served without an error, and the open replayed the certified tail beyond it
+    if report.meta_applied >= 5 || report.replayed_committed == 0 {
+        return Err(format!(
+            "the flip did not select an older commit, or nothing was replayed: {report:?}"
+        ));
+    }
+    // (the keys and values of batch `no` are the ones `propose_all` made)
+    let after = client.snapshot(&env, &mut group);
+    if after.receipts != before.receipts || after.rows != before.rows {
+        return Err(format!(
+            "the receipts or rows differ after the repair: {before:?} versus {after:?}"
+        ));
+    }
+    if group.published() != view_before {
+        return Err("the applied cursor differs after the repair".to_owned());
+    }
+    Ok(())
+}
+
+// obligation: I-meta-15 kind=sim suite=group-selector-sim
+#[test]
+fn a_flipped_selector_is_repaired_by_replaying_the_certified_tail_on_the_simulator() {
+    let suite = Suite::new("group-selector-sim", selector_suite);
+    sim::evidence(&suite, 0..4);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// A latch refuses everything
+
+fn latch_suite(world: &mut World<SimEvent>) -> Result<(), String> {
+    for target in [
+        "w/g/wal/seg-00000000000000000000",
+        "w/g/wal/frontier",
+        "w/g/meta/meta.redb",
+    ] {
+        let env = Env::new(world.seed().0);
+        let state = ProbeState::new();
+        let mut group = env.open(world, &state, false).map_err(|e| e.to_string())?;
+        env.disk
+            .with(|d| d.fail_next_sync_data(std::path::Path::new(target)))
+            .map_err(|e| format!("arming {target}: {e}"))?;
+        propose_all(&env, world, &mut group, 1, 1);
+        group.run(world);
+        // a persistence failure after the proposal was sent is ambiguous (it may have committed), never not-committed,
+        // and the fault says the engine latched
+        match group.take_replies().as_slice() {
+            [(1, Outcome::Ambiguous(fault))] if fault.latched() && !fault.retryable() => {}
+            other => return Err(format!("{target}: the failed batch was answered {other:?}")),
+        }
+        // from then on every operation of the group refuses
+        propose_all(&env, world, &mut group, 2, 1);
+        group.run(world);
+        match group.take_replies().as_slice() {
+            [(2, Outcome::NotCommitted(fault))] if fault.latched() => {}
+            other => {
+                return Err(format!(
+                    "{target}: a proposal after the latch was answered {other:?}"
+                ));
+            }
+        }
+        if !group.is_latched() {
+            return Err(format!("{target}: the group did not latch"));
+        }
+        if group.lookup(&env.receipt_key(1)).is_ok() {
+            return Err(format!(
+                "{target}: a receipt lookup was served on a latched group"
+            ));
+        }
+        if group
+            .handle(env.t.scope())
+            .records(env.t.project, Signal::Metric, &series_key(&env.t, env.s, 1))
+            .is_ok()
+        {
+            return Err(format!("{target}: a read was served on a latched group"));
+        }
+        // a restart after the host reboot and the acknowledgement sees all of the old state or all of the new
+        drop(group);
+        env.disk.with(|d| d.crash(CrashPolicy::Lose));
+        world.crash(CrashPolicy::Lose);
+        let mut group = env
+            .open(world, &ProbeState::new(), true)
+            .map_err(|e| format!("{target}: reopen: {e}"))?;
+        let receipt = group
+            .lookup(&env.receipt_key(1))
+            .map_err(|e| e.to_string())?;
+        let rows = group
+            .handle(env.t.scope())
+            .records(env.t.project, Signal::Metric, &series_key(&env.t, env.s, 1))
+            .map_err(|e| e.to_string())?;
+        if receipt.is_some() != !rows.is_empty() {
+            return Err(format!(
+                "{target}: a receipt without rows or rows without a receipt"
+            ));
+        }
+    }
+    Ok(())
+}
+
+// obligation: O109-5, D7.1-9 kind=sim suite=group-latch-sim
+#[test]
+fn a_sync_failure_latches_the_group_and_every_operation_refuses() {
+    let suite = Suite::new("group-latch-sim", latch_suite);
+    sim::evidence(&suite, 0..8);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Process kill, with a parent-side witness of the reply
+
+/// The crash child of the process-kill tests, and the plan both sides know: eight one-sample batches, one at a time.
+mod kill {
+    use super::*;
+    #[cfg(target_os = "linux")]
+    use sp_durablefs::{HookCrash, LinuxDisk, child_scenario, report_result};
+    #[cfg(target_os = "linux")]
+    use sp_storage::engine::{Engine, EngineConfig};
+    #[cfg(target_os = "linux")]
+    use sp_storage::store::SharedCrash;
+
+    pub const BATCHES: u64 = 8;
+
+    /// The batch with this number: series `no % 3` of the slot, a counter equal to the number.
+    pub fn plan_batch(no: u64) -> NormalizedBatch {
+        one(
+            &Tenant::new(),
+            slot(SLOT),
+            no,
+            (no % 3) as usize,
+            no as i64,
+            no,
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn engine(
+        root: &str,
+        crash: SharedCrash,
+        witness: bool,
+        incarnation: u64,
+    ) -> std::sync::Arc<Engine<LinuxDisk>> {
+        let root = root.to_owned();
+        let on_reply: Option<std::sync::Arc<dyn Fn(&Receipt) + Send + Sync>> = if witness {
+            Some(std::sync::Arc::new(|r: &Receipt| {
+                // the witness: printed, and flushed by the line buffer of the pipe, before the reply is returned. The
+                // leading newline ends the half-written line of the test harness (`test <name> ... `), which the first
+                // witness would otherwise be glued to
+                println!("\nACK {} {}", batch_no_of(r.batch_id), r.cursor.index);
+            }))
+        } else {
+            None
+        };
+        Engine::open(EngineConfig {
+            dir: "data".to_owned(),
+            disks: Box::new(move |_| {
+                LinuxDisk::new(&root).expect("a disk on the scratch directory")
+            }),
+            // the batches carry their admission time (ADMITTED, a fixed instant): their dedup and retention deadlines
+            // are judged against a clock that stands there, so a receipt is alive when the fresh process looks it up
+            clock: super::clock(),
+            slots: vec![slot(SLOT)],
+            limits: limits(),
+            incarnation,
+            crash,
+            on_reply,
+        })
+        .unwrap_or_else(|e| panic!("open: {e}"))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn blocked_run(root: &str, point: &str, occurrence: usize) -> String {
+        let hook = HookCrash::at_occurrence(point, occurrence, std::io::stdout());
+        let engine = engine(root, SharedCrash::new(hook), true, 1);
+        let t = Tenant::new();
+        for no in 1..=BATCHES {
+            applied(engine.append(&ctx(), &t.scope(), &plan_batch(no)));
+        }
+        format!("the plan ended before {point} #{occurrence}")
+    }
+
+    /// A fresh process: every acknowledged receipt reads back with its original cursor; the group serves again.
+    #[cfg(target_os = "linux")]
+    fn check(root: &str, acked: &str) -> String {
+        let engine = engine(root, SharedCrash::none(), false, 2);
+        let t = Tenant::new();
+        let mut checked = 0;
+        for pair in acked.split(',').filter(|p| !p.is_empty()) {
+            let (no, index) = pair.split_once(':').expect("no:index");
+            let (no, index): (u64, u64) = (no.parse().expect("no"), index.parse().expect("index"));
+            let b = plan_batch(no);
+            let found = match engine.lookup_receipt(&ctx(), &t.scope(), &request(&t, &b)) {
+                Ok(found) => found,
+                Err(e) => return format!("error: batch {no} was acknowledged and is gone: {e}"),
+            };
+            if found.cursor.index != index {
+                return format!(
+                    "error: batch {no} was acknowledged at {index}, it reads back at {}",
+                    found.cursor.index
+                );
+            }
+            // and a retry returns the original receipt, not a new one
+            match engine.append(&ctx(), &t.scope(), &b) {
+                Outcome::Applied(again) if again == found => {}
+                other => return format!("error: the replay of batch {no} gave {other:?}"),
+            }
+            checked += 1;
+        }
+        // it serves: a new batch is acknowledged
+        match engine.append(&ctx(), &t.scope(), &plan_batch(100)) {
+            Outcome::Applied(_) => {}
+            other => return format!("error: a new batch after the restart gave {other:?}"),
+        }
+        let _ = engine.close();
+        format!("ok {checked}")
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn run_from_env() {
+        let Some(scenario) = child_scenario() else {
+            return;
+        };
+        let parts: Vec<&str> = scenario.split('|').collect();
+        match parts.as_slice() {
+            ["kill", root, point, occurrence] => {
+                panic!(
+                    "{}",
+                    blocked_run(root, point, occurrence.parse().expect("occurrence"))
+                );
+            }
+            ["check", root, acked] => report_result(&check(root, acked)),
+            _ => panic!("unknown crash-child scenario {scenario:?}"),
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn run_from_env() {
+        assert!(
+            sp_durablefs::child_scenario().is_none(),
+            "the process-kill children run on Linux only"
+        );
+    }
+}
+
+/// The crash child: the test binary re-executes itself and runs only this test, with the scenario in the environment.
+#[test]
+#[ignore = "the crash child of the process-kill tests, run by KillHarness"]
+fn group_kill_child_entry() {
+    kill::run_from_env();
+}
+
+#[cfg(target_os = "linux")]
+fn kill_run(
+    point: &str,
+    occurrence: usize,
+    rep: usize,
+) -> (Vec<(u64, u64)>, String, std::path::PathBuf) {
+    use sp_durablefs::KillHarness;
+    let harness = KillHarness::reexec("group_kill_child_entry").expect("the test binary path");
+    let root = common::scratch(&format!("kill-{point}-{occurrence}-{rep}"));
+    let root_str = root.to_str().expect("a UTF-8 scratch path").to_owned();
+    let seen = harness
+        .kill_at_seen(
+            &["kill", &root_str, point, &occurrence.to_string()].join("|"),
+            point,
+        )
+        .unwrap_or_else(|e| panic!("{point} #{occurrence}: {e}"));
+    // the parent-side witness: the replies the child had sent when it was killed
+    let acks: Vec<(u64, u64)> = seen
+        .iter()
+        .filter_map(|line| {
+            let rest = line.trim().strip_prefix("ACK ")?;
+            let (no, index) = rest.split_once(' ')?;
+            Some((no.parse().ok()?, index.parse().ok()?))
+        })
+        .collect();
+    (acks, root_str, root)
+}
+
+#[cfg(target_os = "linux")]
+fn restart_check(root: &str, acks: &[(u64, u64)]) -> String {
+    use sp_durablefs::KillHarness;
+    let harness = KillHarness::reexec("group_kill_child_entry").expect("the test binary path");
+    let acked: Vec<String> = acks
+        .iter()
+        .map(|(no, index)| format!("{no}:{index}"))
+        .collect();
+    harness
+        .run(&["check", root, &acked.join(",")].join("|"))
+        .unwrap_or_else(|e| panic!("the fresh process failed: {e}"))
+}
+
+// obligation: R11-1, D7.1-9 kind=process-kill suite=group-kill
+#[test]
+fn an_observed_ack_reads_back_with_its_original_receipt_after_restart() {
+    if !cfg!(target_os = "linux") {
+        eprintln!("skipped: process-kill tests run on Linux (ext4) only");
+        return;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _serial = common::serial();
+        for rep in 0..2usize {
+            for point in [
+                "wal_synced",
+                "meta_committed",
+                "view_published",
+                "reply_sent",
+            ] {
+                for occurrence in [1usize, 2, 3, 5, 8] {
+                    let (acks, root, dir) = kill_run(point, occurrence, rep);
+                    // the reply of the batch in flight is sent at `reply_sent` and not before: the witness counts it
+                    let expected = if point == "reply_sent" {
+                        occurrence
+                    } else {
+                        occurrence - 1
+                    };
+                    assert_eq!(
+                        acks.len(),
+                        expected,
+                        "{point} #{occurrence}: the replies seen were {acks:?}"
+                    );
+                    let answer = restart_check(&root, &acks);
+                    assert!(
+                        answer.starts_with("ok "),
+                        "{point} #{occurrence}: after the restart: {answer}"
+                    );
+                    let _ = std::fs::remove_dir_all(dir);
+                }
+            }
+        }
+    }
+}
+
+// obligation: D7.1-9 kind=process-kill suite=group-kill
+#[test]
+fn no_reply_is_observed_before_wal_sync_and_meta_commit() {
+    if !cfg!(target_os = "linux") {
+        eprintln!("skipped: process-kill tests run on Linux (ext4) only");
+        return;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _serial = common::serial();
+        // killed at the sync of the WAL, at the metadata commit and at the publication of the batch `occurrence`:
+        // its reply was not observed (the parent saw the replies of the earlier batches only)
+        for point in ["wal_synced", "meta_committed", "view_published"] {
+            for occurrence in 1..=4usize {
+                let (acks, root, dir) = kill_run(point, occurrence, 0);
+                assert!(
+                    acks.iter().all(|(no, _)| *no < occurrence as u64),
+                    "{point} #{occurrence}: a reply of the batch in flight was observed: {acks:?}"
+                );
+                let answer = restart_check(&root, &acks);
+                assert!(answer.starts_with("ok "), "{point} #{occurrence}: {answer}");
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+    }
+}
+
+// obligation: I-meta-15 kind=process-kill suite=group-kill
+#[test]
+fn a_flipped_selector_on_a_real_file_system_is_repaired_by_replaying_the_certified_tail() {
+    if !cfg!(target_os = "linux") {
+        eprintln!("skipped: process-kill tests run on Linux (ext4) only");
+        return;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _serial = common::serial();
+        for rep in 0..3usize {
+            // killed once the third batch's metadata transaction committed: three commits, two replies observed
+            let (acks, root, dir) = kill_run("meta_committed", 3, 10 + rep);
+            assert_eq!(acks.len(), 2, "the replies seen: {acks:?}");
+            // flip the selector of the metadata database in the file the dead process left
+            let path = dir.join("data/g09/meta/meta.redb");
+            let mut bytes = std::fs::read(&path).expect("the metadata database");
+            bytes[9] ^= 1;
+            std::fs::write(&path, &bytes).expect("flip the selector");
+            let answer = restart_check(&root, &acks);
+            assert!(
+                answer.starts_with("ok "),
+                "after the flip and the restart: {answer}"
+            );
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}

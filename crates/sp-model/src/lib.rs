@@ -13,7 +13,10 @@
 //!   bytes and the batch hash".
 //! * [`Label`], [`Labels`] and [`LabelSet`]: sorted unique-name label lists, and the storage-level distinction between
 //!   missing and empty.
+//! * [`NormalizedBatch`], [`Record`], [`Receipt`], [`RouteSlot`] and [`Signal`]: the batch the storage seam appends
+//!   (contract C03), the receipt it answers with, the 64 fixed route slots and the kinds of signal.
 
+mod batch;
 mod ctx;
 mod cursor;
 mod fault;
@@ -22,7 +25,12 @@ mod json;
 mod labels;
 mod outcome;
 mod sha256;
+mod signal;
 
+pub use batch::{
+    MAX_BODY, MAX_OWNER_KEY, MAX_RECORDS, NormalizedBatch, Payload, QuotaToken, RECEIPT_VERSION,
+    ROUTE_SLOTS, Receipt, Record, RouteSlot, Value,
+};
 pub use ctx::{CancelToken, Ctx};
 pub use cursor::Cursor;
 pub use fault::{Cause, Code, Fault, FaultEnvelope, InvalidReason, Refusal, Stage};
@@ -31,3 +39,4 @@ pub use json::{BatchHash, canonicalize, hash_canonical, validate};
 pub use labels::{Label, LabelSet, Labels};
 pub use outcome::{Outcome, Rejected, Uncommitted, Unresolved};
 pub use sha256::sha256;
+pub use signal::{SIGNALS, Signal};

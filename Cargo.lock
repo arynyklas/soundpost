@@ -182,6 +182,7 @@ name = "sp-storage"
 version = "0.0.0"
 dependencies = [
  "redb",
+ "sp-auth",
  "sp-durablefs",
  "sp-model",
  "sp-sim",

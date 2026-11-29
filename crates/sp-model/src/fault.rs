@@ -113,6 +113,11 @@ pub enum InvalidReason {
     SpanId,
     /// A label list that is not sorted with unique names, or a stored one that is malformed.
     Labels,
+    /// A normalized batch that breaks the shape the store requires (no records, too many, a payload that does not
+    /// match its kind, a number the encoding cannot hold).
+    Batch,
+    /// A record whose owner key does not hash to the batch's route slot, or a route slot outside the 64 fixed ones.
+    Route,
 }
 
 impl InvalidReason {
@@ -126,6 +131,8 @@ impl InvalidReason {
             InvalidReason::Id => "id",
             InvalidReason::SpanId => "span_id",
             InvalidReason::Labels => "labels",
+            InvalidReason::Batch => "batch",
+            InvalidReason::Route => "route",
         }
     }
 }

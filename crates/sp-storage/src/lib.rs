@@ -2,11 +2,35 @@
 //!
 //! This crate is a core (`cargo xtask lint-seams`): it never reads the clock, draws ambient randomness, touches files
 //! or sockets. Its state machines consume events and emit actions; the disk it talks to is the [`sp_sim::Disk`] trait
-//! (the simulator in tests, `sp_durablefs::LinuxDisk` in production).
+//! (the simulator in tests, `sp_durablefs::LinuxDisk` in production). The two driver files, `engine.rs` and `pool.rs`,
+//! own threads and the clock and are the exempt host-side part (`xtask/src/lint_seams.rs`).
 //!
 //! * [`wal`]: the per-group write-ahead log, its two-slot frontier file and the proven-boundary recovery rule.
 //! * [`meta`]: the small typed metadata database of a write domain (applied cursors, receipts, tombstone and deny
 //!   fences) on `redb`, behind a storage backend over the same disk seam.
+//! * [`group`]: the five durability milestones of a single-voter group as a sans-IO core ([`group::GroupCore`]) and the
+//!   owner step that releases a reply ([`group::GroupRt`]).
+//! * [`entry`], [`apply`], [`window`], [`segment`], [`view`], [`cut`], [`receipt`]: what a committed batch becomes:
+//!   the WAL entry payload, its deterministic apply, the window of rows that reference WAL frames by locator, the
+//!   sealed segments a cut writes into a new generation, the immutable applied views readers hold, and the receipts.
+//! * [`store`]: a group's files and how they are opened (created, or recovered with the committed-but-unapplied
+//!   entries replayed).
+//! * [`engine`] and [`pool`]: the production driver: 64 groups on a bounded set of event loops, bounded worker pools
+//!   for the WAL, the metadata and the reads.
+//! * `sim_suite` (feature `testing`): the same owner step driven by the simulator, and a disk probe.
 
+pub mod apply;
+pub mod cut;
+pub mod engine;
+pub mod entry;
+pub mod group;
 pub mod meta;
+pub mod pool;
+pub mod receipt;
+pub mod segment;
+#[cfg(feature = "testing")]
+pub mod sim_suite;
+pub mod store;
+pub mod view;
 pub mod wal;
+pub mod window;

@@ -1,0 +1,703 @@
+//! The single-voter group: the five durability milestones as events of a sans-IO core, and the owner step that releases
+//! a reply (plan, Global Constraints, "Durability"; Task 1.6).
+//!
+//! # The milestones
+//!
+//! An ACK is released only after five distinct milestones, each with its own event, in this order for every entry:
+//!
+//! 1. `Proposed`: the entry was handed to the WAL ([`Event::Proposed`]).
+//! 2. `LocalPersisted{upto}`: the WAL certified it: its frames are synced **and** a frontier naming them is synced
+//!    ([`Event::Wal`] carrying the completion that certified).
+//! 3. `CommitAdvanced{term, cursor}`: a single voter derives the commit from certified persistence; Phase 2 replaces
+//!    the source of this event.
+//! 4. `ApplyCommitted{cut}`: the metadata transaction holding the applied cut, the terminal outcome and the receipt
+//!    with its original deadlines committed ([`Event::ApplyCommitted`]).
+//! 5. `ViewPublished{cut}`: the applied view covering it was published ([`Event::ViewPublished`]).
+//!
+//! and then `Released{op}`: the release check (scope and published deny epoch) and the reply are **one step** of the
+//! owner, so the check and the handoff are one event in the owner's order. A fault before proposal, or a latch, replies
+//! at once with `NotCommitted` or `Ambiguous`; after a latch nothing is released.
+//!
+//! # Sans-IO
+//!
+//! [`GroupCore`] never touches a disk: it consumes [`Event`]s and emits [`Action`]s (`WriteWal`, `SyncWal`, ... as the
+//! WAL core's own actions, `CommitMeta`, `PublishView`, `Reply`). The driver executes them: the simulator inline with
+//! injected faults, production on bounded worker pools, and feeds each completion back as an event carrying a
+//! completion identity; a stale or duplicate one is dropped.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::Arc;
+
+use sp_auth::{Permission, Scope};
+use sp_model::{Cause, Fault, Id, Outcome, Receipt};
+use sp_sim::{Completion, CompletionId};
+
+use crate::apply::{EntryOutcome, EntryRef, Staged};
+use crate::cut::CutDone;
+use crate::segment::SegmentSet;
+use crate::view::{DenyEpoch, View, ViewCell};
+use crate::wal::core::{Action as WalAction, AppendError, CoreConfig, Input, IoResult, WalCore};
+use crate::wal::{Locator, MAX_PAYLOAD, Proven, WalEvent};
+use crate::window::{Row, Window};
+
+/// The milestones of an entry, in their order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Milestone {
+    Proposed,
+    LocalPersisted,
+    CommitAdvanced,
+    ApplyCommitted,
+    ViewPublished,
+    Released,
+}
+
+/// What a driver feeds the core.
+#[derive(Debug)]
+pub enum Event {
+    /// A client operation proposes `payload` (an encoded batch); `token` names it in the replies.
+    Proposed { token: u64, payload: Vec<u8> },
+    /// The completion of a WAL action.
+    Wal(Completion<IoResult>),
+    /// The metadata transaction of cohort `id` committed: every entry up to `cut` is applied with these outcomes.
+    ApplyCommitted {
+        id: CompletionId,
+        cut: u64,
+        results: Vec<(u64, EntryOutcome)>,
+    },
+    /// The metadata transaction of cohort `id` failed: its outcome is unknown and the group latches.
+    ApplyFailed { id: CompletionId },
+    /// The applied view covering every entry up to `cut` was published.
+    ViewPublished { cut: u64 },
+}
+
+/// What the core asks a driver to do.
+#[derive(Debug)]
+pub enum Action {
+    /// A step of the WAL: write, sync, write the frontier, sync the frontier, rotate.
+    Wal(WalAction),
+    /// Apply these committed entries and commit the metadata transaction (applied cut, outcomes, receipts).
+    CommitMeta {
+        id: CompletionId,
+        entries: Vec<EntryRef>,
+    },
+    /// Publish the applied view covering every entry up to `cut`.
+    PublishView { cut: u64 },
+    /// Answer the client operation `token`.
+    Reply {
+        token: u64,
+        outcome: Outcome<Receipt>,
+    },
+}
+
+/// The release check of the owner step: whether the reply of an operation may be released now.
+pub trait ReleaseGate {
+    /// `Ok` when the operation `token` may be released; the cause when it may not (its scope lost the grant, or the
+    /// published deny epoch denies it).
+    fn check(&mut self, token: u64) -> Result<(), Cause>;
+}
+
+/// What a core is made of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GroupCoreConfig {
+    pub group: Id,
+    /// The life of the owner; a completion of another is dropped.
+    pub incarnation: u64,
+    /// See `wal::core::CoreConfig::segment_bytes`.
+    pub segment_bytes: u64,
+}
+
+/// An entry the core has not finished with.
+struct Entry {
+    /// The client operation behind it (`None` for an entry no client of this life proposed).
+    token: Option<u64>,
+    payload: Arc<Vec<u8>>,
+    locator: Option<Locator>,
+    result: Option<EntryOutcome>,
+}
+
+/// The term of a single voter's log: there is one voter and never an election.
+const TERM: u64 = 1;
+
+/// The sans-IO core of a single-voter group.
+pub struct GroupCore {
+    config: GroupCoreConfig,
+    wal: WalCore,
+    wal_group: u64,
+    generation: u64,
+    next_index: u64,
+    entries: BTreeMap<u64, Entry>,
+    persisted: u64,
+    commit: u64,
+    applied: u64,
+    published: u64,
+    meta_inflight: Option<(CompletionId, u64)>,
+    meta_seq: u64,
+    latched: bool,
+    trace: Vec<(u64, Milestone)>,
+    dropped: u64,
+}
+
+impl GroupCore {
+    /// A core over the WAL whose proven prefix is `proven`, with every entry up to `applied` already applied (an open
+    /// replays the committed unapplied ones before it builds the core, so `applied` is the certified last index).
+    pub fn new(config: GroupCoreConfig, proven: &Proven, applied: u64) -> GroupCore {
+        debug_assert_eq!(
+            applied, proven.last_index,
+            "an open replays every committed entry before the core starts"
+        );
+        GroupCore {
+            wal: WalCore::new(
+                CoreConfig {
+                    incarnation: config.incarnation,
+                    segment_bytes: config.segment_bytes,
+                },
+                proven,
+            ),
+            wal_group: proven.group,
+            generation: proven.generation,
+            config,
+            next_index: proven.last_index + 1,
+            entries: BTreeMap::new(),
+            persisted: proven.last_index,
+            commit: proven.last_index,
+            applied,
+            published: applied,
+            meta_inflight: None,
+            meta_seq: 1,
+            latched: false,
+            trace: Vec::new(),
+            dropped: 0,
+        }
+    }
+
+    /// Consumes one event and returns the actions it causes, in order. `gate` is asked, in this same call, for every
+    /// entry the event releases.
+    pub fn handle(&mut self, event: Event, gate: &mut dyn ReleaseGate) -> Vec<Action> {
+        let mut out = Vec::new();
+        match event {
+            Event::Proposed { token, payload } => self.propose(token, payload, &mut out),
+            Event::Wal(completion) => self.on_wal(completion, &mut out),
+            Event::ApplyCommitted { id, cut, results } => {
+                self.on_applied(id, cut, results, &mut out);
+            }
+            Event::ApplyFailed { id } => {
+                if self.latched || self.meta_inflight.map(|(i, _)| i) != Some(id) {
+                    self.dropped += 1;
+                } else {
+                    self.latch(&mut out);
+                }
+            }
+            Event::ViewPublished { cut } => self.on_published(cut, gate, &mut out),
+        }
+        out
+    }
+
+    fn mark(&mut self, index: u64, milestone: Milestone) {
+        self.trace.push((index, milestone));
+    }
+
+    fn propose(&mut self, token: u64, payload: Vec<u8>, out: &mut Vec<Action>) {
+        let refuse = |cause: Cause, out: &mut Vec<Action>| {
+            out.push(Action::Reply {
+                token,
+                outcome: Outcome::not_committed(cause),
+            });
+        };
+        if self.latched {
+            return refuse(Cause::Latched, out);
+        }
+        if payload.len() > MAX_PAYLOAD as usize {
+            return refuse(Cause::TooLarge, out);
+        }
+        let index = self.next_index;
+        let shared = Arc::new(payload);
+        let input = Input::Entry {
+            index,
+            term: TERM,
+            payload: shared.as_ref().clone(),
+        };
+        match self.wal.append(vec![input]) {
+            Ok((_, actions)) => {
+                self.next_index += 1;
+                self.entries.insert(
+                    index,
+                    Entry {
+                        token: Some(token),
+                        payload: shared,
+                        locator: None,
+                        result: None,
+                    },
+                );
+                self.mark(index, Milestone::Proposed);
+                out.extend(actions.actions.into_iter().map(Action::Wal));
+            }
+            Err(AppendError::Latched(_)) => refuse(Cause::Latched, out),
+            Err(AppendError::TooLarge { .. }) => refuse(Cause::TooLarge, out),
+            Err(_) => refuse(Cause::Untyped, out),
+        }
+    }
+
+    fn on_wal(&mut self, completion: Completion<IoResult>, out: &mut Vec<Action>) {
+        if self.latched {
+            self.dropped += 1;
+            return;
+        }
+        let actions = self.wal.on_completion(completion);
+        out.extend(actions.actions.into_iter().map(Action::Wal));
+        for event in actions.events {
+            match event {
+                WalEvent::Latched(_) => {
+                    self.latch(out);
+                    return;
+                }
+                WalEvent::Certified { frames, .. } => {
+                    for frame in frames {
+                        if frame.kind != crate::wal::Kind::Entry {
+                            continue;
+                        }
+                        if let Some(entry) = self.entries.get_mut(&frame.locator.index) {
+                            entry.locator = Some(frame.locator);
+                        }
+                        // the entries are certified in log order: each milestone, then the next
+                        let index = frame.locator.index;
+                        if index > self.persisted {
+                            self.persisted = index;
+                            self.mark(index, Milestone::LocalPersisted);
+                            // a single voter derives the commit from certified persistence
+                            self.commit = index;
+                            self.mark(index, Milestone::CommitAdvanced);
+                        }
+                    }
+                }
+            }
+        }
+        self.start_apply(out);
+    }
+
+    /// Hands the committed, unapplied entries to apply, one cohort at a time: the cohort is whatever is committed when
+    /// the previous transaction has completed, so a transaction commits once per cohort, not per entry.
+    fn start_apply(&mut self, out: &mut Vec<Action>) {
+        if self.latched || self.meta_inflight.is_some() || self.commit <= self.applied {
+            return;
+        }
+        let mut cohort = Vec::new();
+        for index in self.applied + 1..=self.commit {
+            let Some(entry) = self.entries.get(&index) else {
+                // An entry that is committed but unknown to the owner: nothing can apply it.
+                self.latch(out);
+                return;
+            };
+            let Some(locator) = entry.locator else {
+                self.latch(out);
+                return;
+            };
+            cohort.push(EntryRef {
+                index,
+                term: TERM,
+                locator,
+                payload: entry.payload.clone(),
+            });
+        }
+        let id = CompletionId {
+            incarnation: self.config.incarnation,
+            group: self.wal_group,
+            generation: self.generation,
+            seq: self.meta_seq,
+            op: 1,
+        };
+        self.meta_seq += 1;
+        self.meta_inflight = Some((id, self.commit));
+        out.push(Action::CommitMeta {
+            id,
+            entries: cohort,
+        });
+    }
+
+    fn on_applied(
+        &mut self,
+        id: CompletionId,
+        cut: u64,
+        results: Vec<(u64, EntryOutcome)>,
+        out: &mut Vec<Action>,
+    ) {
+        let expected = self.meta_inflight;
+        if self.latched || expected.map(|(i, _)| i) != Some(id) {
+            self.dropped += 1;
+            return;
+        }
+        if expected.map(|(_, to)| to) != Some(cut) {
+            // The transaction applied another range than the one asked for: nothing can be trusted.
+            self.latch(out);
+            return;
+        }
+        self.meta_inflight = None;
+        let before = self.applied;
+        self.applied = cut;
+        for (index, outcome) in results {
+            if let Some(entry) = self.entries.get_mut(&index) {
+                entry.result = Some(outcome);
+            }
+        }
+        for index in before + 1..=cut {
+            self.mark(index, Milestone::ApplyCommitted);
+        }
+        out.push(Action::PublishView { cut });
+        self.start_apply(out);
+    }
+
+    fn on_published(&mut self, cut: u64, gate: &mut dyn ReleaseGate, out: &mut Vec<Action>) {
+        if self.latched || cut > self.applied || cut <= self.published {
+            self.dropped += 1;
+            return;
+        }
+        let before = self.published;
+        self.published = cut;
+        for index in before + 1..=cut {
+            self.mark(index, Milestone::ViewPublished);
+            let Some(entry) = self.entries.remove(&index) else {
+                continue;
+            };
+            let Some(token) = entry.token else { continue };
+            // the release check and the handoff of the reply are one step
+            let outcome = match (gate.check(token), entry.result) {
+                (Ok(()), Some(EntryOutcome::Admitted(receipt))) => Outcome::Applied(receipt),
+                (Ok(()), Some(EntryOutcome::Rejected(cause))) => Outcome::applied_rejected(cause),
+                // a result the apply did not record cannot be released
+                (Ok(()), None) => Outcome::ambiguous(Cause::Untyped),
+                // committed and applied, but the scope may not have it any more: the caller learns nothing it may not
+                (Err(cause), _) => Outcome::ambiguous(cause),
+            };
+            self.mark(index, Milestone::Released);
+            out.push(Action::Reply { token, outcome });
+        }
+    }
+
+    /// The group latched: nothing is proposed, applied or released any more. Every operation that has not been answered
+    /// is answered `Ambiguous`, with the latch: it may have committed, and the caller must not retry it as new.
+    fn latch(&mut self, out: &mut Vec<Action>) {
+        if self.latched {
+            return;
+        }
+        self.latched = true;
+        self.meta_inflight = None;
+        for (_, entry) in std::mem::take(&mut self.entries) {
+            if let Some(token) = entry.token {
+                out.push(Action::Reply {
+                    token,
+                    outcome: Outcome::ambiguous(Cause::Latched),
+                });
+            }
+        }
+    }
+
+    /// The milestones reached so far, as `(entry index, milestone)` in the order they were reached.
+    pub fn trace(&self) -> &[(u64, Milestone)] {
+        &self.trace
+    }
+
+    /// The last entry the WAL certified.
+    pub fn persisted(&self) -> u64 {
+        self.persisted
+    }
+
+    /// The commit index (a single voter: what is certified is committed).
+    pub fn commit(&self) -> u64 {
+        self.commit
+    }
+
+    /// The last entry whose metadata transaction committed.
+    pub fn applied(&self) -> u64 {
+        self.applied
+    }
+
+    /// The last entry the published view covers.
+    pub fn published(&self) -> u64 {
+        self.published
+    }
+
+    /// Whether the group latched: nothing is proposed, applied or released any more.
+    pub fn is_latched(&self) -> bool {
+        self.latched
+    }
+
+    /// The client operation behind the entry `index`, while the entry is not released yet.
+    pub fn token_of(&self, index: u64) -> Option<u64> {
+        self.entries.get(&index).and_then(|entry| entry.token)
+    }
+
+    /// How many completions the core dropped as stale, duplicate or unexpected.
+    pub fn dropped_completions(&self) -> u64 {
+        self.dropped + self.wal.dropped_completions()
+    }
+}
+
+/// What the owner step knows of a client operation to check its release.
+#[derive(Clone, Debug)]
+pub struct OpMeta {
+    pub scope: Scope,
+    pub org: Id,
+    pub project: Id,
+    pub source: Id,
+}
+
+/// The effects the owner step has outside itself; the driver implements them (the simulator inline, production by
+/// handing work to its pools).
+pub trait Dispatch {
+    /// Executes a WAL action; its completion is fed back with [`GroupRt::on_wal`].
+    fn wal(&mut self, action: WalAction);
+    /// Applies and commits a cohort; its result is fed back with [`GroupRt::on_applied`].
+    fn meta(&mut self, id: CompletionId, entries: Vec<EntryRef>);
+    /// Seals the rows of the entries up to `limit` into a new generation; its result is fed back with
+    /// [`GroupRt::on_cut`].
+    fn cut(&mut self, limit: u64);
+    /// Delivers the answer of an operation.
+    fn reply(&mut self, token: u64, outcome: Outcome<Receipt>);
+    /// Reports a crash point (`wal_synced`, `view_published`).
+    fn point(&mut self, name: &'static str);
+}
+
+/// How often a group seals its window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CutSchedule {
+    /// The cut of the live generation: every entry up to it is sealed.
+    pub sealed_cut: u64,
+    /// A cut is due when the applied index reaches this; the next is `every` entries after that cut. `u64::MAX`: never.
+    pub next: u64,
+    pub every: u64,
+}
+
+impl CutSchedule {
+    /// The schedule of the group of `slot`: a cut every `every` entries (`u64::MAX`: never on its own), the first one
+    /// staggered by the slot, so the 64 groups do not cut at the same moment: slot `s` is first due `every * s / 64`
+    /// entries earlier than slot 0 is, and never less than one entry after `sealed_cut`.
+    pub fn staggered(slot: sp_model::RouteSlot, sealed_cut: u64, every: u64) -> CutSchedule {
+        let next = if every == u64::MAX {
+            u64::MAX
+        } else {
+            let early = u64::try_from(u128::from(every) * u128::from(slot.get()) / 64).unwrap_or(0);
+            sealed_cut.saturating_add(every.saturating_sub(early).max(1))
+        };
+        CutSchedule {
+            sealed_cut,
+            next,
+            every,
+        }
+    }
+}
+
+/// The release check of the owner step: the scope of the operation and the published deny epoch.
+struct RtGate<'a> {
+    ops: &'a BTreeMap<u64, OpMeta>,
+    deny: &'a DenyEpoch,
+}
+
+impl ReleaseGate for RtGate<'_> {
+    fn check(&mut self, token: u64) -> Result<(), Cause> {
+        let Some(op) = self.ops.get(&token) else {
+            return Err(Cause::Untyped);
+        };
+        let scope = &op.scope;
+        if scope.org() != op.org
+            || scope.principal() != op.source
+            || !scope.allows(op.project, Permission::TelemetryIngest)
+            || self.deny.denies(op.org, op.project)
+        {
+            return Err(Cause::Forbidden);
+        }
+        Ok(())
+    }
+}
+
+/// The owner of one group on its event loop: the core, the published view, the table of operations and the cut
+/// schedule. Every method is one owner step: it feeds the core, executes the actions it returns through the
+/// [`Dispatch`], and does the release check and the handoff of a reply in the same step.
+pub struct GroupRt {
+    core: GroupCore,
+    group: Id,
+    cell: Arc<ViewCell>,
+    window: Window,
+    segments: Arc<SegmentSet>,
+    ops: BTreeMap<u64, OpMeta>,
+    /// The rows of applied cohorts whose view is not published yet, by the cut of the cohort.
+    stash: BTreeMap<u64, Vec<Row>>,
+    deny: Arc<DenyEpoch>,
+    schedule: CutSchedule,
+    cut_inflight: bool,
+    cut_limit: u64,
+}
+
+impl GroupRt {
+    /// The owner of a group whose view the open already published into `cell` (`window` and `segments` are that
+    /// view's).
+    pub fn new(
+        core: GroupCore,
+        cell: Arc<ViewCell>,
+        window: Window,
+        segments: Arc<SegmentSet>,
+        deny: Arc<DenyEpoch>,
+        schedule: CutSchedule,
+    ) -> GroupRt {
+        GroupRt {
+            group: core.config.group,
+            core,
+            cell,
+            window,
+            segments,
+            ops: BTreeMap::new(),
+            stash: BTreeMap::new(),
+            deny,
+            schedule,
+            cut_inflight: false,
+            cut_limit: 0,
+        }
+    }
+
+    /// A client operation proposes a batch (already validated and encoded).
+    pub fn propose(&mut self, d: &mut dyn Dispatch, token: u64, meta: OpMeta, payload: Vec<u8>) {
+        self.ops.insert(token, meta);
+        let mut gate = RtGate {
+            ops: &self.ops,
+            deny: &self.deny,
+        };
+        let actions = self
+            .core
+            .handle(Event::Proposed { token, payload }, &mut gate);
+        self.run(d, actions);
+    }
+
+    /// The completion of a WAL action.
+    pub fn on_wal(&mut self, d: &mut dyn Dispatch, completion: Completion<IoResult>) {
+        let before = self.core.persisted();
+        let mut gate = RtGate {
+            ops: &self.ops,
+            deny: &self.deny,
+        };
+        let actions = self.core.handle(Event::Wal(completion), &mut gate);
+        if self.core.persisted() > before {
+            // the frames and the frontier are synced: the milestone the kill tests stop at
+            d.point("wal_synced");
+        }
+        self.run(d, actions);
+    }
+
+    /// The result of a cohort the metadata worker applied.
+    pub fn on_applied(
+        &mut self,
+        d: &mut dyn Dispatch,
+        id: CompletionId,
+        result: Result<Staged, Fault>,
+    ) {
+        let event = match result {
+            Ok(staged) => {
+                self.stash.insert(staged.cut, staged.rows);
+                Event::ApplyCommitted {
+                    id,
+                    cut: staged.cut,
+                    results: staged.results,
+                }
+            }
+            Err(_) => Event::ApplyFailed { id },
+        };
+        let mut gate = RtGate {
+            ops: &self.ops,
+            deny: &self.deny,
+        };
+        let actions = self.core.handle(event, &mut gate);
+        self.run(d, actions);
+    }
+
+    /// The result of a cut: the new view moves readers to the sealed segments atomically. `None`: there was nothing to
+    /// seal up to the limit; an error leaves the old generation live and the next attempt `every` entries later.
+    pub fn on_cut(&mut self, d: &mut dyn Dispatch, result: Result<Option<CutDone>, Fault>) {
+        self.cut_inflight = false;
+        let done = match result {
+            Ok(Some(done)) => done,
+            Ok(None) | Err(_) => {
+                self.schedule.next = self.cut_limit.saturating_add(self.schedule.every);
+                return;
+            }
+        };
+        self.segments = Arc::new(self.segments.with(&done.segments));
+        self.window = self.window.after(done.report.cut);
+        self.schedule.sealed_cut = done.report.cut;
+        self.schedule.next = done.report.cut.saturating_add(self.schedule.every);
+        self.publish(self.core.published());
+        self.maybe_cut(d);
+    }
+
+    /// Asks for a cut now, if none is running and something is applied beyond the last one. `false` when no cut was
+    /// started.
+    pub fn request_cut(&mut self, d: &mut dyn Dispatch) -> bool {
+        if self.cut_inflight
+            || self.core.is_latched()
+            || self.core.published() <= self.schedule.sealed_cut
+        {
+            return false;
+        }
+        self.cut_inflight = true;
+        self.cut_limit = self.core.published();
+        d.cut(self.cut_limit);
+        true
+    }
+
+    fn maybe_cut(&mut self, d: &mut dyn Dispatch) {
+        if self.core.published() >= self.schedule.next {
+            self.request_cut(d);
+        }
+    }
+
+    /// Publishes the view of the current window and segments at `cut`.
+    fn publish(&self, cut: u64) {
+        self.cell.publish(View {
+            group: self.group,
+            cut,
+            window: self.window.clone(),
+            segments: self.segments.clone(),
+        });
+    }
+
+    /// Executes the actions of the core, and the ones its answers cause, in order.
+    fn run(&mut self, d: &mut dyn Dispatch, actions: Vec<Action>) {
+        let mut queue: VecDeque<Action> = actions.into();
+        while let Some(action) = queue.pop_front() {
+            match action {
+                Action::Wal(w) => d.wal(w),
+                Action::CommitMeta { id, entries } => d.meta(id, entries),
+                Action::PublishView { cut } => {
+                    let mut rows = Vec::new();
+                    let ready: Vec<u64> = self.stash.range(..=cut).map(|(k, _)| *k).collect();
+                    for key in ready {
+                        if let Some(mut chunk) = self.stash.remove(&key) {
+                            rows.append(&mut chunk);
+                        }
+                    }
+                    // rows a cut has sealed meanwhile are not window rows any more
+                    let sealed = self.schedule.sealed_cut;
+                    rows.retain(|row| row.index > sealed);
+                    self.window = self.window.push(rows);
+                    self.publish(cut);
+                    d.point("view_published");
+                    let mut gate = RtGate {
+                        ops: &self.ops,
+                        deny: &self.deny,
+                    };
+                    queue.extend(self.core.handle(Event::ViewPublished { cut }, &mut gate));
+                    self.maybe_cut(d);
+                }
+                Action::Reply { token, outcome } => {
+                    self.ops.remove(&token);
+                    d.reply(token, outcome);
+                }
+            }
+        }
+    }
+
+    pub fn core(&self) -> &GroupCore {
+        &self.core
+    }
+
+    /// Whether a cut is running.
+    pub fn cut_inflight(&self) -> bool {
+        self.cut_inflight
+    }
+}

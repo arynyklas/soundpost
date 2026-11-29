@@ -125,9 +125,13 @@ fn a_second_opener_of_a_store_fails_at_once_and_a_child_name_is_one_validated_le
         ),
         "a WAL opened in the directory of a store"
     );
-    // Another child is another owner.
-    let other = Store::open(dom.disk(), "other").expect("another child opens");
-    drop(other);
+    // Another child is another owner of its directory, but a write domain holds one metadata database (row I-meta-12):
+    // a second store in the same domain is refused whatever its child name.
+    assert_eq!(
+        Store::open(dom.disk(), "other").map(|_| ()),
+        Err(MetaError::Owned),
+        "a second metadata database in one write domain"
+    );
     for bad in [
         "",
         "a/b",
@@ -179,8 +183,21 @@ fn a_failed_backend_call_latches_the_whole_domain_before_it_is_returned_and_the_
     for k in 0..total {
         let (dom, ctl) = domain_on(sim_disk(4096, 9));
         let mut store = Store::open(dom.disk(), CHILD).expect("open");
-        // A sibling member of the same domain.
-        let sibling = Store::open(dom.disk(), "sibling").expect("the sibling opens");
+        // A sibling member of the same domain: a WAL (a write domain holds one metadata database, row I-meta-12).
+        let mut sibling = GroupWal::open(
+            dom.disk(),
+            "sibling",
+            GroupConfig {
+                group: 8,
+                generation: 1,
+                incarnation: 1,
+                segment_bytes: 16 * 4096,
+            },
+        )
+        .expect("the sibling opens");
+        sibling
+            .create(0, 0, sp_storage::wal::HardState::default())
+            .expect("the sibling's WAL is created");
         commit_writes(&mut store, &plan[0]).expect("first commit");
         ctl.begin_failing(k);
         let fault = commit_writes(&mut store, &plan[1]).expect_err(&format!(
@@ -192,14 +209,12 @@ fn a_failed_backend_call_latches_the_whole_domain_before_it_is_returned_and_the_
         );
         // The moment the error is returned the domain is latched: another member refuses at once.
         assert!(dom.is_latched(), "operation {k}: the domain is not latched");
-        assert!(
-            sibling.is_latched(),
-            "operation {k}: the sibling does not know"
-        );
         let after = ctl.count();
-        let refused = sibling.snapshot().err();
         assert!(
-            refused.is_some_and(|f| f.latched()),
+            matches!(
+                sibling.status(),
+                Err(GroupError::DomainLatched | GroupError::Latched(_))
+            ),
             "operation {k}: the sibling served after the failure"
         );
         let committed = commit_writes(&mut store, &plan[0]);

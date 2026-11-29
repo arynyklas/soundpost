@@ -17,6 +17,7 @@
 //!   error that says whether the old state is certain ([`ReplaceError`], [`Error::PublicationUncertain`]).
 
 use std::path::Path;
+use std::sync::Arc;
 
 use sp_sim::{Disk, DiskError, DiskResult, SimDisk, SimFile};
 
@@ -31,7 +32,8 @@ pub use crashpoints::{
     RESULT_PREFIX, Running, child_scenario, report_result,
 };
 pub use domain::{
-    ChildNameError, Domain, DomainDisk, LatchPolicy, Member, MemberGate, child_dir, validate_child,
+    ChildNameError, Domain, DomainDisk, FileReader, LatchPolicy, Member, MemberGate,
+    ReadableMember, child_dir, validate_child,
 };
 pub use generation::{
     BackgroundPass, CURRENT_FILE, Committed, CorruptKind, Corruption, Error, FULL_PASS_INTERVAL_MS,
@@ -55,6 +57,18 @@ impl Owner {
     }
 }
 
+/// Positional reads on an open file that need no `&mut` access to the disk: what a lock-free reader of a write domain
+/// is made of (ruling R-21). Implementations are `Send + Sync`; a read does not change the file.
+pub trait PositionalRead: Send + Sync {
+    /// Reads exactly `buf.len()` bytes at `offset`.
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> DiskResult<()>;
+    /// The current length of the file.
+    fn size(&self) -> DiskResult<u64>;
+}
+
+/// A shared positional reader.
+pub type ReadHandle = Arc<dyn PositionalRead>;
+
 /// A [`Disk`] with what this crate needs beyond the simulator's primitives: releasing handles, the lifetime lock of a
 /// write domain, and two questions about a directory.
 ///
@@ -64,6 +78,14 @@ impl Owner {
 pub trait DurableDisk: Disk {
     /// Releases `file`. A stale or already released handle is ignored.
     fn close(&mut self, file: Self::File);
+
+    /// A positional reader on the open file `file`, with a handle of its own that stays valid after `file` is closed
+    /// and does not touch this disk again (ruling R-21: a read by locator must not wait behind an `fsync` of the same
+    /// domain). `None` when the disk cannot give one: the reads then go through the disk, under the domain's mutex.
+    fn reader(&mut self, file: Self::File) -> DiskResult<Option<ReadHandle>> {
+        let _ = file;
+        Ok(None)
+    }
 
     /// Takes the lifetime owner lock of a write domain on the file at `path` (created if missing) without waiting:
     /// `Some` is the lock, held until the [`Owner`] is dropped, `None` means another holder has it (ruling R-13: a

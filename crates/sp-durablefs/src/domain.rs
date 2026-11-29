@@ -23,6 +23,7 @@
 
 use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use sp_sim::{Disk, DiskError, DiskResult};
@@ -51,8 +52,14 @@ pub trait Member: DurableDisk + sealed::Sealed {
     /// The domain's root, a relative path of normal components.
     fn root(&self) -> PathBuf;
 
-    /// The state of the domain as this handle sees it, read under the disk mutex.
+    /// The state of the domain as this handle sees it, read under the disk mutex: what an owner's final certification
+    /// gate reads (rulings R-14 and R-16), so it is ordered after every failure that held the mutex.
     fn gate(&self) -> MemberGate;
+
+    /// [`Member::gate`] without the disk mutex (ruling R-21): the latch and the epoch are written only under it and
+    /// read here as atomics, so a reader never waits behind an `fsync` that holds the mutex. For reads; an owner's
+    /// writes use [`Member::gate`].
+    fn gate_unlocked(&self) -> MemberGate;
 
     /// Tightens which failed calls of this handle latch the domain ([`LatchPolicy`]); the default of a handle is
     /// [`LatchPolicy::SyncOnly`]. The policy is **monotonic**: a weaker policy than the one the handle has is ignored,
@@ -77,6 +84,9 @@ pub trait Member: DurableDisk + sealed::Sealed {
     /// plain file name. `false` when it could not be written.
     fn replace_in_root(&mut self, name: &str, content: &[u8]) -> bool;
 }
+
+mod reader;
+pub use reader::{FileReader, ReadableMember};
 
 /// Why a child name is refused.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -141,10 +151,28 @@ fn validate_root(dir: &Path) -> DiskResult<PathBuf> {
     Ok(root)
 }
 
+/// The latch and the owner epoch of a domain. They are **written only under the disk mutex** (a latch in the same
+/// acquisition as the failure that caused it, the epoch by the acknowledgement: rulings R-14 and R-15) and **readable
+/// without it**, so a read by locator can check them without waiting behind an `fsync` that holds the mutex (ruling
+/// R-21).
+struct State {
+    latched: AtomicBool,
+    epoch: AtomicU64,
+}
+
+impl State {
+    fn latched(&self) -> bool {
+        self.latched.load(Ordering::SeqCst)
+    }
+
+    fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::SeqCst)
+    }
+}
+
 struct Core<D: DurableDisk> {
     disk: D,
-    latched: bool,
-    epoch: u64,
+    state: Arc<State>,
 }
 
 /// The roots of the live domains of this process, by [`DurableDisk::domain_key`]: a domain nested in or around
@@ -153,6 +181,7 @@ static LIVE_ROOTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 struct Inner<D: DurableDisk> {
     core: Mutex<Core<D>>,
+    state: Arc<State>,
     root: PathBuf,
     key: Option<String>,
     /// The names of the owners opened on the domain (in-process locks).
@@ -259,9 +288,19 @@ impl<D: DurableDisk> Member for DomainDisk<D> {
 
     fn gate(&self) -> MemberGate {
         let core = self.inner.core();
-        if core.epoch != self.epoch {
+        if core.state.epoch() != self.epoch {
             MemberGate::Stale
-        } else if core.latched {
+        } else if core.state.latched() {
+            MemberGate::Latched
+        } else {
+            MemberGate::Ready
+        }
+    }
+
+    fn gate_unlocked(&self) -> MemberGate {
+        if self.inner.state.epoch() != self.epoch {
+            MemberGate::Stale
+        } else if self.inner.state.latched() {
             MemberGate::Latched
         } else {
             MemberGate::Ready
@@ -278,7 +317,7 @@ impl<D: DurableDisk> Member for DomainDisk<D> {
             return false;
         }
         let mut core = self.inner.core();
-        if core.epoch != self.epoch {
+        if core.state.epoch() != self.epoch {
             return false;
         }
         replace_atomically(&mut core.disk, &self.inner.root, name, content).is_ok()
@@ -295,7 +334,7 @@ fn validate_plain(name: &str) -> Result<(), ChildNameError> {
 
 /// Sets the latch and records `note` in the marker. Called with the disk mutex held.
 fn latch_locked<D: DurableDisk>(core: &mut Core<D>, root: &Path, note: &str) {
-    core.latched = true;
+    core.state.latched.store(true, Ordering::SeqCst);
     quarantine(&core.disk, root);
     let marker = root.join(UNCERTAIN_FILE);
     let mut content = crate::read_file(&mut core.disk, &marker).unwrap_or_default();
@@ -352,14 +391,18 @@ impl<D: DurableDisk> Domain<D> {
                 return Err(e);
             }
         };
+        let state = Arc::new(State {
+            latched: AtomicBool::new(latched),
+            epoch: AtomicU64::new(0),
+        });
         Ok(Domain {
             handle: DomainDisk {
                 inner: Arc::new(Inner {
                     core: Mutex::new(Core {
                         disk,
-                        latched,
-                        epoch: 0,
+                        state: state.clone(),
                     }),
+                    state,
                     root,
                     _live: LiveRoot(key.clone()),
                     key,
@@ -374,7 +417,7 @@ impl<D: DurableDisk> Domain<D> {
 
     /// A handle for an owner to be opened on: `GenerationRoot::open(domain.disk(), ..)`, the WAL of a group.
     pub fn disk(&self) -> DomainDisk<D> {
-        let epoch = self.handle.inner.core().epoch;
+        let epoch = self.handle.inner.state.epoch();
         DomainDisk {
             inner: self.handle.inner.clone(),
             epoch,
@@ -388,7 +431,7 @@ impl<D: DurableDisk> Domain<D> {
 
     /// Whether the domain is latched and was not acknowledged.
     pub fn is_latched(&self) -> bool {
-        self.handle.inner.core().latched
+        self.handle.inner.state.latched()
     }
 
     /// The operator's acknowledgement that the host was rebooted (or its page cache dropped) after the domain was
@@ -405,8 +448,8 @@ impl<D: DurableDisk> Domain<D> {
         let mut core = self.handle.inner.core();
         match acknowledge_locked(&mut core.disk, root) {
             Ok(()) => {
-                core.latched = false;
-                core.epoch += 1;
+                core.state.latched.store(false, Ordering::SeqCst);
+                core.state.epoch.fetch_add(1, Ordering::SeqCst);
                 Ok(())
             }
             Err(e) => {
@@ -589,7 +632,7 @@ impl<D: DurableDisk> DomainDisk<D> {
             self.check_path(path, sync)?;
         }
         let mut core = self.inner.core();
-        if core.epoch != self.epoch || core.latched {
+        if core.state.epoch() != self.epoch || core.state.latched() {
             return Err(DiskError::Latched);
         }
         // No link in the path (ruling R-19): a member path never reaches another directory through an alias. A
@@ -705,7 +748,7 @@ impl<D: DurableDisk> DurableDisk for DomainDisk<D> {
             if let Err(e) = core.disk.confined(path) {
                 if self.policy == LatchPolicy::AnyError
                     && !matches!(e, DiskError::InvalidPath)
-                    && !core.latched
+                    && !core.state.latched()
                 {
                     let note = format!(
                         "a path check of a member failed ({e}); acknowledge after a reboot"

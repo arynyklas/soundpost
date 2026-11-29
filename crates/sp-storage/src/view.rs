@@ -1,0 +1,239 @@
+//! Applied views: the immutable state readers see (plan, Review Focus 5: "readers get immutable applied views, never a
+//! lock guard").
+//!
+//! A [`View`] is the window and the sealed segments as of one applied cut. The owner publishes a new one into the
+//! [`ViewCell`] after every apply cohort (`ViewPublished`) and after every cut; a reader takes an `Arc` of the current
+//! one and keeps it as long as it likes, so a publish never waits for a reader and a reader never sees half of a
+//! cohort. A [`ViewHandle`] is a view with the scope of its reader: it returns only what the scope may read, and it
+//! fetches records through a [`RecordSource`] (the owner's worker pool, never the owner loop).
+
+use core::time::Duration;
+use std::collections::BTreeMap;
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+
+use sp_auth::{Permission, Scope};
+use sp_model::{Cause, Cursor, Fault, Id, NormalizedBatch, Record, Signal};
+use sp_sim::Clock;
+
+use crate::entry::decode_batch;
+use crate::segment::{SegmentSet, decode_row, index_key};
+use crate::wal::Locator;
+use crate::window::Window;
+
+/// The applied state of one group at one cut.
+#[derive(Clone, Debug)]
+pub struct View {
+    pub group: Id,
+    /// The index of the last entry the view covers.
+    pub cut: u64,
+    pub window: Window,
+    pub segments: Arc<SegmentSet>,
+}
+
+/// The published view of a group.
+pub struct ViewCell {
+    current: Mutex<Arc<View>>,
+    changed: Condvar,
+}
+
+impl ViewCell {
+    pub fn new(view: View) -> ViewCell {
+        ViewCell {
+            current: Mutex::new(Arc::new(view)),
+            changed: Condvar::new(),
+        }
+    }
+
+    /// Publishes `view`: readers that ask from now on see it.
+    pub fn publish(&self, view: View) {
+        *self.current.lock().unwrap_or_else(PoisonError::into_inner) = Arc::new(view);
+        self.changed.notify_all();
+    }
+
+    /// The published view.
+    pub fn current(&self) -> Arc<View> {
+        self.current
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// The published view once it covers entry `min`, waiting up to `timeout`; `None` if it never did in time.
+    pub fn wait_for(&self, min: u64, timeout: Duration) -> Option<Arc<View>> {
+        let guard = self.current.lock().unwrap_or_else(PoisonError::into_inner);
+        let (guard, _) = self
+            .changed
+            .wait_timeout_while(guard, timeout, |view| view.cut < min)
+            .unwrap_or_else(PoisonError::into_inner);
+        (guard.cut >= min).then(|| guard.clone())
+    }
+}
+
+/// Where the bytes behind a row come from: the frame of a WAL by locator, or a row of a sealed segment file. An
+/// implementation reads off the owner loop (a worker pool) and verifies what it reads.
+pub trait RecordSource: Send + Sync {
+    /// `Ok` while the domain the records live in serves: not latched, not acknowledged since the source was opened.
+    /// Read without the domain's disk mutex (ruling R-21).
+    fn gate(&self) -> Result<(), Fault>;
+    /// The payload of the WAL frame `at` names.
+    fn frame(&self, at: &Locator) -> Result<Vec<u8>, Fault>;
+    /// `len` bytes at `offset` of the sealed segment file `path`.
+    fn segment_bytes(&self, path: &str, offset: u64, len: u32) -> Result<Vec<u8>, Fault>;
+}
+
+/// A record as a read returns it, with the cursor of the entry it was applied at.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredRecord {
+    pub cursor: Cursor,
+    pub batch: Id,
+    pub record: Record,
+}
+
+/// A view with the scope of its reader.
+pub struct ViewHandle {
+    view: Arc<View>,
+    scope: Scope,
+    source: Arc<dyn RecordSource>,
+    clock: Arc<dyn Clock + Send + Sync>,
+}
+
+impl ViewHandle {
+    pub fn new(
+        view: Arc<View>,
+        scope: Scope,
+        source: Arc<dyn RecordSource>,
+        clock: Arc<dyn Clock + Send + Sync>,
+    ) -> ViewHandle {
+        ViewHandle {
+            view,
+            scope,
+            source,
+            clock,
+        }
+    }
+
+    /// The immutable view this handle holds: its window and its sealed segments, as of its cut.
+    pub fn view(&self) -> &View {
+        &self.view
+    }
+
+    /// The cursor the view covers: every entry up to it is applied and published.
+    pub fn cut(&self) -> Cursor {
+        Cursor {
+            group: self.view.group,
+            index: self.view.cut,
+        }
+    }
+
+    /// The records of one series of `project` (of the scope's org) of `kind`, oldest entry first. A project the scope
+    /// may not read as telemetry is not there: the answer is empty, as for a project that holds nothing. A record past
+    /// its retention deadline is not returned (row `D12-11`: the deadline is checked when the response is released).
+    pub fn records(
+        &self,
+        project: Id,
+        kind: Signal,
+        owner_key: &[u8],
+    ) -> Result<Vec<StoredRecord>, Fault> {
+        // ruling R-21: the latch and the epoch are checked before the positional reads, which run outside the domain's
+        // mutex, and again before anything is returned: a read whose domain latched meanwhile returns nothing
+        self.source.gate()?;
+        let org = self.scope.org();
+        if !self.scope.allows(project, Permission::TelemetryRead) {
+            return Ok(Vec::new());
+        }
+        let group = self.view.group;
+        let mut out: Vec<StoredRecord> = Vec::new();
+
+        // The sealed segments: every key of their index begins with the org and the project.
+        let wanted = index_key(&org, &project, kind, owner_key, 0);
+        let prefix = &wanted[..wanted.len() - 8];
+        for segment in &self.view.segments.segments {
+            if segment.header.org != org
+                || segment.header.project != project
+                || segment.header.kind != kind
+            {
+                continue;
+            }
+            for entry in &segment.index {
+                if entry.key.len() != prefix.len() + 8 || !entry.key.starts_with(prefix) {
+                    continue;
+                }
+                let bytes = self
+                    .source
+                    .segment_bytes(&segment.path, entry.offset, entry.len)?;
+                let row = decode_row(&bytes)?;
+                out.push(StoredRecord {
+                    cursor: Cursor {
+                        group,
+                        index: row.index,
+                    },
+                    batch: row.batch,
+                    record: row.record,
+                });
+            }
+        }
+
+        // The window: rows reference WAL frames by locator, read here and not on the owner loop.
+        let mut frames: BTreeMap<Locator, NormalizedBatch> = BTreeMap::new();
+        for row in self.view.window.rows() {
+            if row.org != org
+                || row.project != project
+                || row.kind != kind
+                || *row.owner_key != *owner_key
+            {
+                continue;
+            }
+            if let std::collections::btree_map::Entry::Vacant(slot) = frames.entry(row.locator) {
+                let payload = self.source.frame(&row.locator)?;
+                slot.insert(decode_batch(&payload)?);
+            }
+            let batch = &frames[&row.locator];
+            let record = batch
+                .records
+                .get(usize::from(row.record))
+                .ok_or_else(|| Fault::from(Cause::Corrupt))?;
+            out.push(StoredRecord {
+                cursor: Cursor {
+                    group,
+                    index: row.index,
+                },
+                batch: row.batch,
+                record: record.clone(),
+            });
+        }
+
+        // oldest entry first (a stable sort keeps the order of the records of one entry)
+        out.sort_by_key(|r| r.cursor.index);
+        // the retention deadline is checked as the response is released
+        let now = self.clock.now_wall().as_nanos();
+        out.retain(|r| r.record.retain_until_ns > now);
+        self.source.gate()?;
+        Ok(out)
+    }
+}
+
+/// The published deny epoch (plan, "Review Focus", and Task 1.7): an immutable set of denied `(org, project)` scopes,
+/// atomically swapped, that every release and every page handoff checks at the moment of the handoff.
+#[derive(Default)]
+pub struct DenyEpoch {
+    current: Mutex<Arc<BTreeMap<(Id, Id), u64>>>,
+}
+
+impl DenyEpoch {
+    pub fn new() -> DenyEpoch {
+        DenyEpoch::default()
+    }
+
+    /// Publishes the denied scopes (each with the deny generation that denied it): the epoch readers see from now on.
+    pub fn publish(&self, denied: BTreeMap<(Id, Id), u64>) {
+        *self.current.lock().unwrap_or_else(PoisonError::into_inner) = Arc::new(denied);
+    }
+
+    /// Whether the scope `(org, project)` is denied by the published epoch.
+    pub fn denies(&self, org: Id, project: Id) -> bool {
+        self.current
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains_key(&(org, project))
+    }
+}

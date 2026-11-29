@@ -60,6 +60,10 @@ const TEMP_FILE: &str = "meta.redb.new";
 /// The in-process lock of the child directory (a virtual lock of the domain: no file is created).
 const LOCK_FILE: &str = "LOCK";
 
+/// The name of the domain-wide lock that makes the database a singleton of its write domain: a second child of the same
+/// domain cannot open (or create) a second database (row `I-meta-12`). A virtual lock, no file is created.
+const DOMAIN_SINGLETON: &str = "META-DATABASE";
+
 /// The page cache of one database. The metadata is small and its working set is a few paths of its trees.
 const CACHE_BYTES: usize = 16 << 20;
 
@@ -181,6 +185,7 @@ where
     dir: PathBuf,
     crash: C,
     _owner: Owner,
+    _domain_owner: Owner,
 }
 
 impl<M> MetaStore<M, NoCrash>
@@ -217,6 +222,13 @@ where
         // directory, so a second owner of the same child fails at once. No file is created for it.
         let owner = disk
             .lock_owner(&dir.join(LOCK_FILE))
+            .map_err(MetaError::Disk)?
+            .ok_or(MetaError::Owned)?;
+        // One metadata database per write domain: the domain-wide name is taken as well, so two children cannot each
+        // create a database.
+        let singleton = disk.root().join(DOMAIN_SINGLETON);
+        let domain_owner = disk
+            .lock_owner(&singleton)
             .map_err(MetaError::Disk)?
             .ok_or(MetaError::Owned)?;
         match disk.gate() {
@@ -258,6 +270,7 @@ where
             dir,
             crash,
             _owner: owner,
+            _domain_owner: domain_owner,
         })
     }
 

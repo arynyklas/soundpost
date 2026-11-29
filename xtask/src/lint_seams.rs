@@ -20,7 +20,8 @@
 //! The pure value type `core::time::Duration` is not a clock and is allowed; so are a core's `tests` and `benches`
 //! targets and every crate that is not listed here (drivers and adapters own the production I/O). A core may name
 //! host-side files, which are exempt and not part of its simulated paths: `sp-sim`'s `harness.rs` writes the
-//! campaign evidence records the phase gate reads.
+//! campaign evidence records the phase gate reads, and `sp-storage`'s `engine.rs` and `pool.rs` are the production
+//! driver (threads, queues and the system clock), whose cores (`group.rs`, `wal`, ...) stay scanned.
 //!
 //! Each core task adds its crate to [`CORES`]. `sp-sim` is listed from the start: its simulated paths are its `src`
 //! tree; its seeded stand-ins (`SimClock`, `SimRng`, `SimDisk`, `SimNet`) are what cores run against.
@@ -34,7 +35,7 @@ const CORES: [(&str, &[&str]); 4] = [
     ("sp-sim", &["harness.rs"]),
     ("sp-model", &[]),
     ("sp-auth", &[]),
-    ("sp-storage", &[]),
+    ("sp-storage", &["engine.rs", "pool.rs"]),
 ];
 
 const USAGE: &str = "usage: cargo xtask lint-seams [--root DIR]";

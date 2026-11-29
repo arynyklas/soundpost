@@ -43,6 +43,12 @@ impl BatchHash {
     pub const fn as_bytes(&self) -> &[u8; 32] {
         &self.0
     }
+
+    /// A hash read back from storage or off the wire. A hash is **made** only by [`hash_canonical`], from the received
+    /// document (ruling R-12); this reads the 32 bytes of one that was already made.
+    pub const fn from_stored(bytes: [u8; 32]) -> BatchHash {
+        BatchHash(bytes)
+    }
 }
 
 impl core::fmt::Display for BatchHash {

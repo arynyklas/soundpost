@@ -14,10 +14,11 @@ use std::fs::{self, File, OpenOptions};
 use std::io::ErrorKind;
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
 use sp_sim::{Disk, DiskError, DiskResult};
 
-use crate::{DurableDisk, Owner};
+use crate::{DurableDisk, Owner, PositionalRead, ReadHandle};
 
 /// A handle on an open file of a [`LinuxDisk`]. A handle is valid until it is closed; its slot may then be reused,
 /// and the old handle is stale.
@@ -199,6 +200,24 @@ impl LinuxDisk {
     }
 }
 
+/// A duplicated descriptor of an open file, read with `pread(2)`: it does not touch the disk's tables, and it stays
+/// valid after the disk's own handle is closed (ruling R-21).
+struct LinuxReader(File);
+
+impl PositionalRead for LinuxReader {
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> DiskResult<()> {
+        FileExt::read_exact_at(&self.0, buf, offset).map_err(|e| match e.kind() {
+            // a read that cannot be completed is a failed read, as in the simulator
+            ErrorKind::UnexpectedEof => DiskError::UnexpectedEof,
+            _ => DiskError::ReadFailed,
+        })
+    }
+
+    fn size(&self) -> DiskResult<u64> {
+        self.0.metadata().map(|m| m.len()).map_err(|e| map_io(&e))
+    }
+}
+
 impl DurableDisk for LinuxDisk {
     fn close(&mut self, file: LinuxFile) {
         if self.slot(file).is_err() {
@@ -208,6 +227,11 @@ impl DurableDisk for LinuxDisk {
         entry.file = None;
         entry.serial = entry.serial.wrapping_add(1);
         self.free.push(file.slot);
+    }
+
+    fn reader(&mut self, file: LinuxFile) -> DiskResult<Option<ReadHandle>> {
+        let duplicate = self.file(file)?.try_clone().map_err(|e| map_io(&e))?;
+        Ok(Some(Arc::new(LinuxReader(duplicate))))
     }
 
     fn lock_owner(&mut self, path: &Path) -> DiskResult<Option<Owner>> {

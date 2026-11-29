@@ -167,6 +167,12 @@ impl KillHarness {
     /// while it is blocked and reaps it. Fails if the child exits before reporting the point, or does not reach it
     /// within 60 seconds.
     pub fn kill_at(&self, scenario: &str, point: &str) -> std::io::Result<()> {
+        self.kill_at_seen(scenario, point).map(|_| ())
+    }
+
+    /// [`KillHarness::kill_at`], returning every line the child printed before it reported `point`, in order: a
+    /// parent-side witness of what the child had done (a reply it sent, for instance) when it was killed.
+    pub fn kill_at_seen(&self, scenario: &str, point: &str) -> std::io::Result<Vec<String>> {
         let mut child = self
             .command(scenario)
             .stdout(Stdio::piped())
@@ -220,7 +226,7 @@ impl KillHarness {
                         )));
                     }
                 }
-                Ok(())
+                Ok(seen)
             }
         }
     }

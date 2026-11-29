@@ -1,0 +1,903 @@
+//! The production driver of the single-voter storage engine (host-side: this file owns threads, queues and the clock,
+//! which a core never does).
+//!
+//! The engine is 64 fixed groups, one per route slot ([`sp_model::RouteSlot`]), each a write domain of its own with
+//! one logical owner. The owners ([`crate::group::GroupRt`]) run on a bounded set of event loops (a slot is always on
+//! the same loop); the loops execute no I/O. The disk work goes to bounded pools:
+//!
+//! * the **WAL pool**: the actions of each group's WAL core (write, sync, frontier). The core keeps at most one in
+//!   flight per group, so the pool holds at most one job per group;
+//! * the **metadata pool**: one ordered logical worker per write domain (apply cohorts, cuts, receipt lookups), on a
+//!   bounded set of threads whose number is independent of the WAL's (row `I-meta-12`);
+//! * the **read pool**: reads by locator ([`crate::store::StoreSource`]), so a read never runs on an owner loop, and
+//!   never waits for the disk mutex of its domain behind an `fsync` (ruling R-21).
+//!
+//! Every queue is bounded by count and by bytes: an append that would exceed the bound of operations in flight, or of
+//! the bytes they hold, is refused at once with a retryable refusal, and so is a read or a lookup the queues cannot
+//! take. An operation's reply is released by its owner in the step that checks its scope and the published deny epoch
+//! ([`crate::group::GroupRt`]).
+
+use core::time::Duration;
+use std::collections::HashMap;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
+use std::thread::JoinHandle;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+use sp_auth::{Permission, Scope};
+use sp_durablefs::{CrashPoints, Domain, DomainDisk, DurableDisk};
+use sp_model::{
+    Cause, Ctx, Cursor, Fault, Id, InvalidReason, NormalizedBatch, Outcome, ROUTE_SLOTS, Receipt,
+    Refusal, RouteSlot,
+};
+use sp_sim::{Clock, Completion, CompletionId, DiskError, Mono, Wall};
+
+use crate::apply::{EntryRef, Staged};
+use crate::cut::{CutDone, CutReport};
+use crate::entry::encode_batch;
+use crate::group::{CutSchedule, Dispatch, GroupCore, GroupCoreConfig, GroupRt, OpMeta};
+use crate::pool::{OrderedPool, Pool};
+use crate::receipt::{self, ReceiptRequest};
+use crate::store::{GroupStore, MetaSide, Opened, SharedCrash, StoreConfig, StoreSource};
+use crate::view::{DenyEpoch, RecordSource, ViewCell, ViewHandle};
+use crate::wal::WalIo;
+use crate::wal::core::{Action as WalAction, IoResult};
+
+/// How often a thread that waits on a reply, a lookup or a view looks at its context.
+const POLL: Duration = Duration::from_millis(5);
+
+/// The bounds of the engine's threads and queues.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Limits {
+    /// Event loops (slots are spread over them).
+    pub loops: usize,
+    pub wal_workers: usize,
+    pub meta_workers: usize,
+    pub read_workers: usize,
+    /// Operations in flight (proposed, not yet released) and the payload bytes they hold.
+    pub max_ops: usize,
+    pub max_bytes: u64,
+    /// Reads and lookups queued.
+    pub max_reads: usize,
+    /// The WAL segment size.
+    pub segment_bytes: u64,
+    /// Commands between cuts of a group (`u64::MAX`: never cut on its own). The first cut of slot `s` comes `s / 64` of
+    /// the way earlier, so the cuts of the 64 groups are staggered.
+    pub cut_commands: u64,
+}
+
+impl Default for Limits {
+    fn default() -> Limits {
+        Limits {
+            loops: 2,
+            wal_workers: 4,
+            meta_workers: 4,
+            read_workers: 4,
+            max_ops: 4096,
+            max_bytes: 64 << 20,
+            max_reads: 1024,
+            segment_bytes: 64 << 20,
+            cut_commands: 4096,
+        }
+    }
+}
+
+/// What a test sees of every reply (the process-kill witness): the receipt, on the caller's thread.
+#[cfg(feature = "testing")]
+pub type ReplyWitness = Arc<dyn Fn(&Receipt) + Send + Sync>;
+
+/// Where the answer of a cut goes.
+type CutReply = mpsc::Sender<Result<Option<CutReport>, Fault>>;
+
+/// What an engine is opened with.
+pub struct EngineConfig<X: DurableDisk + Send + 'static>
+where
+    X::File: Send + Sync + 'static,
+{
+    /// The directory (relative to the disk's root) of the groups' write domains: slot `s` lives in `<dir>/g<ss>`.
+    pub dir: String,
+    /// The disk of a slot's write domain (each domain owns its disk: the lifetime lock and the latch are the domain's).
+    pub disks: Box<dyn FnMut(RouteSlot) -> X + Send>,
+    pub clock: Arc<dyn Clock + Send + Sync>,
+    /// The slots to open: production opens all 64.
+    pub slots: Vec<RouteSlot>,
+    pub limits: Limits,
+    /// The life of this open (a completion of another is dropped).
+    pub incarnation: u64,
+    pub crash: SharedCrash,
+    /// Called with every receipt on the caller's thread just before `append` returns it: the witness of the
+    /// process-kill tests.
+    #[cfg(feature = "testing")]
+    pub on_reply: Option<ReplyWitness>,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The answer of one operation, handed from the owner's loop to the thread that waits for it.
+struct Waiter {
+    answer: Mutex<Option<Outcome<Receipt>>>,
+    ready: Condvar,
+    /// What the operation holds of the in-flight bounds.
+    bytes: u64,
+}
+
+impl Waiter {
+    fn fill(&self, outcome: Outcome<Receipt>) {
+        *lock(&self.answer) = Some(outcome);
+        self.ready.notify_all();
+    }
+
+    /// Waits for the answer, looking at `ctx` every [`POLL`]. `Err`: the context ended first.
+    fn wait(&self, ctx: &Ctx, clock: &dyn Clock) -> Result<Outcome<Receipt>, Fault> {
+        let mut answer = lock(&self.answer);
+        loop {
+            if let Some(outcome) = answer.take() {
+                return Ok(outcome);
+            }
+            ctx.check(clock)?;
+            answer = self
+                .ready
+                .wait_timeout(answer, POLL)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+    }
+}
+
+/// What the loops are told.
+enum LoopMsg {
+    Propose {
+        slot: usize,
+        token: u64,
+        meta: OpMeta,
+        payload: Vec<u8>,
+        waiter: Arc<Waiter>,
+    },
+    Wal {
+        slot: usize,
+        completion: Completion<IoResult>,
+    },
+    Applied {
+        slot: usize,
+        id: CompletionId,
+        result: Result<Staged, Fault>,
+    },
+    Cut {
+        slot: usize,
+        result: Result<Option<CutDone>, Fault>,
+    },
+    CutNow {
+        slot: usize,
+        reply: CutReply,
+    },
+    Stop,
+}
+
+/// What the threads that are not the owner use of a group.
+struct SlotShared<X: DurableDisk + Send + 'static>
+where
+    X::File: Send + Sync + 'static,
+{
+    slot: RouteSlot,
+    group: Id,
+    loop_ix: usize,
+    cell: Arc<ViewCell>,
+    source: Arc<StoreSource<X>>,
+    wal: Mutex<Option<WalIo<DomainDisk<X>, SharedCrash>>>,
+    meta: Mutex<Option<MetaSide<X>>>,
+    /// Held for its lifetime lock until the engine is closed.
+    domain: Mutex<Option<Domain<X>>>,
+}
+
+struct Counts {
+    ops: usize,
+    bytes: u64,
+}
+
+struct Shared<X: DurableDisk + Send + 'static>
+where
+    X::File: Send + Sync + 'static,
+{
+    slots: Vec<Option<Arc<SlotShared<X>>>>,
+    loops: Vec<mpsc::Sender<LoopMsg>>,
+    wal_pool: Pool,
+    meta_pool: OrderedPool,
+    read_pool: Arc<Pool>,
+    clock: Arc<dyn Clock + Send + Sync>,
+    crash: SharedCrash,
+    deny: Arc<DenyEpoch>,
+    limits: Limits,
+    counts: Mutex<Counts>,
+    idle: Condvar,
+    next_token: AtomicU64,
+    closing: AtomicBool,
+    cuts: Mutex<Vec<(RouteSlot, CutReport)>>,
+    #[cfg(feature = "testing")]
+    on_reply: Option<ReplyWitness>,
+}
+
+impl<X: DurableDisk + Send + 'static> Shared<X>
+where
+    X::File: Send + Sync + 'static,
+{
+    fn slot(&self, slot: RouteSlot) -> Option<&Arc<SlotShared<X>>> {
+        self.slots.get(usize::from(slot.get()))?.as_ref()
+    }
+
+    /// Takes room for one operation of `bytes` among the operations in flight, or refuses.
+    fn reserve(&self, bytes: u64) -> bool {
+        let mut counts = lock(&self.counts);
+        if counts.ops >= self.limits.max_ops
+            || counts.bytes.saturating_add(bytes) > self.limits.max_bytes
+        {
+            return false;
+        }
+        counts.ops += 1;
+        counts.bytes += bytes;
+        true
+    }
+
+    fn release(&self, bytes: u64) {
+        let mut counts = lock(&self.counts);
+        counts.ops = counts.ops.saturating_sub(1);
+        counts.bytes = counts.bytes.saturating_sub(bytes);
+        if counts.ops == 0 {
+            self.idle.notify_all();
+        }
+    }
+}
+
+/// The effects of one owner step in production: WAL actions and metadata jobs go to their pools, whose completions come
+/// back to the loop as messages, and replies go to the threads that wait for them.
+struct Effects<'a, X: DurableDisk + Send + 'static>
+where
+    X::File: Send + Sync + 'static,
+{
+    shared: &'a Arc<Shared<X>>,
+    slot: Arc<SlotShared<X>>,
+    waiters: &'a mut HashMap<u64, Arc<Waiter>>,
+    ix: usize,
+}
+
+impl<X: DurableDisk + Send + 'static> Dispatch for Effects<'_, X>
+where
+    X::File: Send + Sync + 'static,
+{
+    fn wal(&mut self, action: WalAction) {
+        let (slot, tx, ix) = (
+            self.slot.clone(),
+            self.shared.loops[self.slot.loop_ix].clone(),
+            self.ix,
+        );
+        self.shared.wal_pool.submit_internal(Box::new(move || {
+            let completion = match lock(&slot.wal).as_mut() {
+                Some(wal) => wal.execute(&action).ok(),
+                None => None,
+            }
+            .unwrap_or(Completion {
+                id: action.id(),
+                result: Err(DiskError::Latched),
+            });
+            let _ = tx.send(LoopMsg::Wal {
+                slot: ix,
+                completion,
+            });
+        }));
+    }
+
+    fn meta(&mut self, id: CompletionId, entries: Vec<EntryRef>) {
+        let (slot, tx, ix) = (
+            self.slot.clone(),
+            self.shared.loops[self.slot.loop_ix].clone(),
+            self.ix,
+        );
+        self.shared.meta_pool.submit_internal(
+            u16::try_from(ix).unwrap_or(u16::MAX),
+            Box::new(move || {
+                let result = match lock(&slot.meta).as_mut() {
+                    Some(meta) => meta.apply(&entries),
+                    None => Err(Fault::from(Cause::Closing)),
+                };
+                let _ = tx.send(LoopMsg::Applied {
+                    slot: ix,
+                    id,
+                    result,
+                });
+            }),
+        );
+    }
+
+    fn cut(&mut self, limit: u64) {
+        let (slot, tx, ix) = (
+            self.slot.clone(),
+            self.shared.loops[self.slot.loop_ix].clone(),
+            self.ix,
+        );
+        self.shared.meta_pool.submit_internal(
+            u16::try_from(ix).unwrap_or(u16::MAX),
+            Box::new(move || {
+                let result = match lock(&slot.meta).as_mut() {
+                    Some(meta) => meta.cut(limit),
+                    None => Err(Fault::from(Cause::Closing)),
+                };
+                let _ = tx.send(LoopMsg::Cut { slot: ix, result });
+            }),
+        );
+    }
+
+    fn reply(&mut self, token: u64, outcome: Outcome<Receipt>) {
+        if let Some(waiter) = self.waiters.remove(&token) {
+            self.shared.release(waiter.bytes);
+            waiter.fill(outcome);
+        }
+    }
+
+    fn point(&mut self, name: &'static str) {
+        self.shared.crash.hit(name);
+    }
+}
+
+/// One event loop: the owners of its slots and the table of the operations they have in flight.
+fn run_loop<X: DurableDisk + Send + 'static>(
+    shared: Arc<Shared<X>>,
+    rx: mpsc::Receiver<LoopMsg>,
+    mut owners: HashMap<usize, GroupRt>,
+) where
+    X::File: Send + Sync + 'static,
+{
+    let mut waiters: HashMap<u64, Arc<Waiter>> = HashMap::new();
+    let mut cut_waiters: HashMap<usize, Vec<CutReply>> = HashMap::new();
+    while let Ok(message) = rx.recv() {
+        let ix = match &message {
+            LoopMsg::Propose { slot, .. }
+            | LoopMsg::Wal { slot, .. }
+            | LoopMsg::Applied { slot, .. }
+            | LoopMsg::Cut { slot, .. }
+            | LoopMsg::CutNow { slot, .. } => *slot,
+            LoopMsg::Stop => break,
+        };
+        let (Some(rt), Some(slot)) = (
+            owners.get_mut(&ix),
+            shared.slots.get(ix).and_then(Option::as_ref).cloned(),
+        ) else {
+            continue;
+        };
+        match message {
+            LoopMsg::Propose {
+                token,
+                meta,
+                payload,
+                waiter,
+                ..
+            } => {
+                waiters.insert(token, waiter);
+                let mut fx = Effects {
+                    shared: &shared,
+                    slot,
+                    waiters: &mut waiters,
+                    ix,
+                };
+                rt.propose(&mut fx, token, meta, payload);
+            }
+            LoopMsg::Wal { completion, .. } => {
+                let mut fx = Effects {
+                    shared: &shared,
+                    slot,
+                    waiters: &mut waiters,
+                    ix,
+                };
+                rt.on_wal(&mut fx, completion);
+            }
+            LoopMsg::Applied { id, result, .. } => {
+                let mut fx = Effects {
+                    shared: &shared,
+                    slot,
+                    waiters: &mut waiters,
+                    ix,
+                };
+                rt.on_applied(&mut fx, id, result);
+            }
+            LoopMsg::Cut { result, .. } => {
+                let report = match &result {
+                    Ok(Some(done)) => Ok(Some(done.report.clone())),
+                    Ok(None) => Ok(None),
+                    Err(e) => Err(*e),
+                };
+                if let Ok(Some(report)) = &report {
+                    lock(&shared.cuts).push((slot.slot, report.clone()));
+                }
+                for waiter in cut_waiters.remove(&ix).unwrap_or_default() {
+                    let _ = waiter.send(report.clone());
+                }
+                let mut fx = Effects {
+                    shared: &shared,
+                    slot,
+                    waiters: &mut waiters,
+                    ix,
+                };
+                rt.on_cut(&mut fx, result);
+            }
+            LoopMsg::CutNow { reply, .. } => {
+                if rt.cut_inflight() {
+                    // the cut that is running is the one this caller gets the answer of
+                    cut_waiters.entry(ix).or_default().push(reply);
+                    continue;
+                }
+                let mut fx = Effects {
+                    shared: &shared,
+                    slot,
+                    waiters: &mut waiters,
+                    ix,
+                };
+                if rt.request_cut(&mut fx) {
+                    cut_waiters.entry(ix).or_default().push(reply);
+                } else {
+                    let _ = reply.send(if rt.core().is_latched() {
+                        Err(Fault::from(Cause::Latched))
+                    } else {
+                        Ok(None)
+                    });
+                }
+            }
+            LoopMsg::Stop => break,
+        }
+    }
+    for (_, waiter) in waiters {
+        waiter.fill(Outcome::ambiguous(Cause::Closing));
+    }
+}
+
+/// The engine.
+pub struct Engine<X: DurableDisk + Send + 'static>
+where
+    X::File: Send + Sync + 'static,
+{
+    shared: Arc<Shared<X>>,
+    threads: Mutex<Vec<JoinHandle<()>>>,
+}
+
+fn refusal(cause: Cause) -> Fault {
+    Fault::from(cause)
+}
+
+fn overloaded() -> Fault {
+    refusal(Cause::RetryableRefusal(Refusal::Overloaded))
+}
+
+/// What a context that ended says: cancelled, or past its deadline.
+fn ctx_cause(fault: &Fault) -> Cause {
+    match fault.code() {
+        sp_model::Code::Cancelled => Cause::Cancelled,
+        _ => Cause::DeadlineExceeded,
+    }
+}
+
+impl<X: DurableDisk + Send + 'static> Engine<X>
+where
+    X::File: Send + Sync + 'static,
+{
+    /// Opens every configured group (creating or recovering each) and starts the loops and pools. The engine is not
+    /// returned until every group's applied cut has reached its certified commit point.
+    pub fn open(config: EngineConfig<X>) -> Result<Arc<Engine<X>>, Fault> {
+        let EngineConfig {
+            dir,
+            mut disks,
+            clock,
+            slots,
+            limits,
+            incarnation,
+            crash,
+            #[cfg(feature = "testing")]
+            on_reply,
+        } = config;
+        let loops = limits.loops.max(1);
+        let read_pool = Arc::new(Pool::new(
+            "sp-read",
+            limits.read_workers,
+            limits.max_reads,
+            (limits.max_reads as u64).saturating_mul(64 * 1024),
+        ));
+        let deny = Arc::new(DenyEpoch::new());
+
+        // open every group: the owners are collected per loop, the rest is shared
+        let mut shared_slots: Vec<Option<Arc<SlotShared<X>>>> =
+            (0..ROUTE_SLOTS).map(|_| None).collect();
+        let mut owners: Vec<HashMap<usize, GroupRt>> = (0..loops).map(|_| HashMap::new()).collect();
+        for slot in slots {
+            let ix = usize::from(slot.get());
+            if shared_slots.get(ix).is_none_or(Option::is_some) {
+                return Err(refusal(Cause::Invalid(InvalidReason::Route)));
+            }
+            let path = format!("{dir}/g{ix:02}");
+            let domain =
+                Domain::open((disks)(slot), &path).map_err(|_| Fault::from(Cause::Untyped))?;
+            let group = crate::store::group_id(slot);
+            let store_config = StoreConfig {
+                slot,
+                group,
+                incarnation,
+                segment_bytes: limits.segment_bytes,
+                domain: path,
+            };
+            let Opened {
+                wal,
+                meta,
+                proven,
+                source,
+                view,
+                applied,
+                report,
+                ..
+            } = GroupStore::open(
+                domain.disk(),
+                &store_config,
+                crash.clone(),
+                Some(read_pool.clone()),
+            )?;
+            let cell = Arc::new(ViewCell::new(view.clone()));
+            let core = GroupCore::new(
+                GroupCoreConfig {
+                    group,
+                    incarnation,
+                    segment_bytes: limits.segment_bytes,
+                },
+                &proven,
+                applied,
+            );
+            let schedule = CutSchedule::staggered(slot, report.sealed_cut, limits.cut_commands);
+            let rt = GroupRt::new(
+                core,
+                cell.clone(),
+                view.window.clone(),
+                view.segments.clone(),
+                deny.clone(),
+                schedule,
+            );
+            let loop_ix = ix % loops;
+            owners[loop_ix].insert(ix, rt);
+            shared_slots[ix] = Some(Arc::new(SlotShared {
+                slot,
+                group,
+                loop_ix,
+                cell,
+                source,
+                wal: Mutex::new(Some(wal)),
+                meta: Mutex::new(Some(meta)),
+                domain: Mutex::new(Some(domain)),
+            }));
+        }
+
+        let mut senders = Vec::with_capacity(loops);
+        let mut receivers = Vec::with_capacity(loops);
+        for _ in 0..loops {
+            let (tx, rx) = mpsc::channel();
+            senders.push(tx);
+            receivers.push(rx);
+        }
+        let shared = Arc::new(Shared {
+            slots: shared_slots,
+            loops: senders,
+            wal_pool: Pool::new(
+                "sp-wal",
+                limits.wal_workers,
+                ROUTE_SLOTS as usize * 2,
+                u64::MAX,
+            ),
+            meta_pool: OrderedPool::new(
+                "sp-meta",
+                limits.meta_workers,
+                limits.max_reads.max(16),
+                (limits.max_reads as u64).saturating_mul(64 * 1024),
+            ),
+            read_pool,
+            clock,
+            crash,
+            deny,
+            limits,
+            counts: Mutex::new(Counts { ops: 0, bytes: 0 }),
+            idle: Condvar::new(),
+            next_token: AtomicU64::new(1),
+            closing: AtomicBool::new(false),
+            cuts: Mutex::new(Vec::new()),
+            #[cfg(feature = "testing")]
+            on_reply,
+        });
+        let mut threads = Vec::with_capacity(loops);
+        for (n, (rx, owned)) in receivers.into_iter().zip(owners).enumerate() {
+            let shared = shared.clone();
+            threads.push(
+                std::thread::Builder::new()
+                    .name(format!("sp-loop-{n}"))
+                    .spawn(move || {
+                        if catch_unwind(AssertUnwindSafe(|| run_loop(shared, rx, owned))).is_err() {
+                            eprintln!("a storage event loop panicked: stopping the process");
+                            std::process::abort();
+                        }
+                    })
+                    .map_err(|_| Fault::from(Cause::Untyped))?,
+            );
+        }
+        Ok(Arc::new(Engine {
+            shared,
+            threads: Mutex::new(threads),
+        }))
+    }
+
+    /// The group identity of a slot (the group of the cursors it issues).
+    pub fn group_of(slot: RouteSlot) -> Id {
+        crate::store::group_id(slot)
+    }
+
+    /// The published deny epoch every release checks (Task 1.7 publishes into it).
+    pub fn deny_epoch(&self) -> &Arc<DenyEpoch> {
+        &self.shared.deny
+    }
+
+    /// The operations proposed and not yet answered (what the bound `max_ops` limits).
+    pub fn in_flight(&self) -> usize {
+        lock(&self.shared.counts).ops
+    }
+
+    /// Appends a batch: the reply is released only after the batch is durable in the WAL, applied (its receipt and the
+    /// applied cut committed), published in the applied view and checked against the scope and the published deny
+    /// epoch.
+    pub fn append(&self, ctx: &Ctx, scope: &Scope, batch: &NormalizedBatch) -> Outcome<Receipt> {
+        let shared = &self.shared;
+        if shared.closing.load(Ordering::SeqCst) {
+            return Outcome::not_committed(Cause::Closing);
+        }
+        if let Err(fault) = ctx.check(&*shared.clock) {
+            return Outcome::not_committed(ctx_cause(&fault));
+        }
+        let Some(slot) = shared.slot(batch.slot) else {
+            return Outcome::not_committed(Cause::Invalid(InvalidReason::Route));
+        };
+        if let Err(reason) = batch.check() {
+            return Outcome::not_committed(Cause::Invalid(reason));
+        }
+        let allowed = scope.org() == batch.org
+            && scope.principal() == batch.source
+            && scope.allows(batch.project, Permission::TelemetryIngest)
+            && !shared.deny.denies(batch.org, batch.project);
+        if !allowed {
+            return Outcome::not_committed(Cause::Forbidden);
+        }
+        let payload = encode_batch(batch);
+        let bytes = payload.len() as u64;
+        if !shared.reserve(bytes) {
+            return Outcome::not_committed(Cause::RetryableRefusal(Refusal::Overloaded));
+        }
+        let waiter = Arc::new(Waiter {
+            answer: Mutex::new(None),
+            ready: Condvar::new(),
+            bytes,
+        });
+        let token = shared.next_token.fetch_add(1, Ordering::SeqCst);
+        let meta = OpMeta {
+            scope: scope.clone(),
+            org: batch.org,
+            project: batch.project,
+            source: batch.source,
+        };
+        let sent = shared.loops[slot.loop_ix].send(LoopMsg::Propose {
+            slot: usize::from(batch.slot.get()),
+            token,
+            meta,
+            payload,
+            waiter: waiter.clone(),
+        });
+        if sent.is_err() {
+            shared.release(bytes);
+            return Outcome::not_committed(Cause::Closing);
+        }
+        let outcome = match waiter.wait(ctx, &*shared.clock) {
+            Ok(outcome) => outcome,
+            // the operation is in flight and may commit: the caller must not retry it as a new one
+            Err(fault) => Outcome::ambiguous(ctx_cause(&fault)),
+        };
+        #[cfg(feature = "testing")]
+        if let (Outcome::Applied(receipt), Some(hook)) = (&outcome, &shared.on_reply) {
+            hook(receipt);
+        }
+        if matches!(outcome, Outcome::Applied(_)) {
+            shared.crash.hit("reply_sent");
+        }
+        outcome
+    }
+
+    /// The original receipt of a batch, by its identity and original hash: no normalization, no reservation, no append.
+    pub fn lookup_receipt(
+        &self,
+        ctx: &Ctx,
+        scope: &Scope,
+        request: &ReceiptRequest,
+    ) -> Result<Receipt, Fault> {
+        let shared = &self.shared;
+        if shared.closing.load(Ordering::SeqCst) {
+            return Err(refusal(Cause::Closing));
+        }
+        ctx.check(&*shared.clock)?;
+        let Some(slot) = shared.slot(request.slot) else {
+            return Err(refusal(Cause::Invalid(InvalidReason::Route)));
+        };
+        let org = scope.org();
+        // the policy epoch is not part of the check: a restrictive change that keeps the grant keeps the receipt
+        if scope.principal() != request.source
+            || !scope.allows(request.project, Permission::TelemetryIngest)
+            || shared.deny.denies(org, request.project)
+        {
+            return Err(refusal(Cause::Forbidden));
+        }
+        let key = receipt::identity_of(org, request)?;
+        let (tx, rx) = mpsc::sync_channel(1);
+        let job_slot = slot.clone();
+        shared
+            .meta_pool
+            .submit(
+                request.slot.get(),
+                128,
+                Box::new(move || {
+                    let found = match lock(&job_slot.meta).as_mut() {
+                        Some(meta) => meta.lookup(&key),
+                        None => Err(Fault::from(Cause::Closing)),
+                    };
+                    let _ = tx.send(found);
+                }),
+            )
+            .map_err(|_| overloaded())?;
+        let found = loop {
+            match rx.recv_timeout(POLL) {
+                Ok(found) => break found,
+                Err(RecvTimeoutError::Timeout) => ctx.check(&*shared.clock)?,
+                Err(RecvTimeoutError::Disconnected) => return Err(refusal(Cause::Closing)),
+            }
+        }?;
+        let Some(stored) = found else {
+            return Err(refusal(Cause::NotFound));
+        };
+        if stored.hash != *request.original_hash.as_bytes() {
+            return Err(refusal(Cause::Conflict));
+        }
+        if !receipt::is_live(stored.dedup_until_ns, shared.clock.now_wall().as_nanos()) {
+            return Err(refusal(Cause::NotFound));
+        }
+        Ok(receipt::from_stored(request.batch, &stored))
+    }
+
+    /// The applied view once it covers `min` (read-your-ACK), or the `stale` fault when it does not in time.
+    pub fn read_at_least(
+        &self,
+        ctx: &Ctx,
+        scope: &Scope,
+        min: Cursor,
+    ) -> Result<ViewHandle, Fault> {
+        let shared = &self.shared;
+        let Some(slot) = shared
+            .slots
+            .iter()
+            .flatten()
+            .find(|slot| slot.group == min.group)
+        else {
+            return Err(refusal(Cause::Invalid(InvalidReason::Route)));
+        };
+        loop {
+            RecordSource::gate(&*slot.source)?;
+            if let Some(view) = slot.cell.wait_for(min.index, POLL) {
+                return Ok(ViewHandle::new(
+                    view,
+                    scope.clone(),
+                    slot.source.clone(),
+                    shared.clock.clone(),
+                ));
+            }
+            // not applied yet: wait until the context ends, then say so (never an empty answer)
+            if let Err(fault) = ctx.check(&*shared.clock) {
+                return Err(match fault.code() {
+                    sp_model::Code::Cancelled => fault,
+                    _ => refusal(Cause::ReadBehind),
+                });
+            }
+        }
+    }
+
+    /// Seals the window of `slot` now (a cut), returning what it did.
+    pub fn cut_now(&self, ctx: &Ctx, slot: RouteSlot) -> Result<Option<CutReport>, Fault> {
+        let shared = &self.shared;
+        let Some(group) = shared.slot(slot) else {
+            return Err(refusal(Cause::Invalid(InvalidReason::Route)));
+        };
+        let (reply, rx) = mpsc::channel();
+        shared.loops[group.loop_ix]
+            .send(LoopMsg::CutNow {
+                slot: usize::from(slot.get()),
+                reply,
+            })
+            .map_err(|_| refusal(Cause::Closing))?;
+        loop {
+            match rx.recv_timeout(POLL) {
+                Ok(report) => return report,
+                Err(RecvTimeoutError::Timeout) => ctx.check(&*shared.clock)?,
+                Err(RecvTimeoutError::Disconnected) => return Err(refusal(Cause::Closing)),
+            }
+        }
+    }
+
+    /// Every cut the engine made so far, in order, with its slot.
+    pub fn cuts(&self) -> Vec<(RouteSlot, CutReport)> {
+        lock(&self.shared.cuts).clone()
+    }
+
+    /// Waits until no operation is in flight.
+    pub fn flush(&self, ctx: &Ctx) -> Result<(), Fault> {
+        let shared = &self.shared;
+        let mut counts = lock(&shared.counts);
+        while counts.ops > 0 {
+            ctx.check(&*shared.clock)?;
+            counts = shared
+                .idle
+                .wait_timeout(counts, POLL)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        Ok(())
+    }
+
+    /// Refuses new operations, waits for the ones in flight, stops the loops and the pools and closes every group.
+    pub fn close(&self) -> Result<(), Fault> {
+        let shared = &self.shared;
+        shared.closing.store(true, Ordering::SeqCst);
+        {
+            let mut counts = lock(&shared.counts);
+            while counts.ops > 0 {
+                counts = shared
+                    .idle
+                    .wait_timeout(counts, POLL)
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .0;
+            }
+        }
+        for tx in &shared.loops {
+            let _ = tx.send(LoopMsg::Stop);
+        }
+        for handle in std::mem::take(&mut *lock(&self.threads)) {
+            let _ = handle.join();
+        }
+        shared.wal_pool.close();
+        shared.meta_pool.close();
+        shared.read_pool.close();
+        let mut result = Ok(());
+        for slot in shared.slots.iter().flatten() {
+            drop(lock(&slot.wal).take());
+            if let Some(meta) = lock(&slot.meta).take()
+                && let Err(fault) = meta.close()
+            {
+                result = Err(fault);
+            }
+            drop(lock(&slot.domain).take());
+        }
+        result
+    }
+}
+
+/// The system clock: the engine's production [`Clock`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SystemClock;
+
+impl Clock for SystemClock {
+    fn now_mono(&self) -> Mono {
+        static START: LazyLock<Instant> = LazyLock::new(Instant::now);
+        let start = *START;
+        Mono::from_nanos(u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX))
+    }
+
+    fn now_wall(&self) -> Wall {
+        let since = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX));
+        Wall::from_nanos(since)
+    }
+}

@@ -109,6 +109,24 @@ pub(crate) fn read_frame_at<D: Disk>(
     at: Position,
     unit: u32,
 ) -> Result<Frame, FrameFault> {
+    read_frame_with(
+        &mut |offset, buf| disk.read_exact_at(file, offset, buf),
+        file_len,
+        at,
+        unit,
+    )
+}
+
+/// A positional read: `(offset, buffer)`, the disk's or a lock-free reader's.
+type ReadAt<'a> = dyn FnMut(u64, &mut [u8]) -> Result<(), DiskError> + 'a;
+
+/// [`read_frame_at`] over any positional read.
+pub(crate) fn read_frame_with(
+    read: &mut ReadAt<'_>,
+    file_len: u64,
+    at: Position,
+    unit: u32,
+) -> Result<Frame, FrameFault> {
     let short = || {
         FrameFault::Corrupt(Corruption::SegmentShort {
             segment: at.segment,
@@ -120,8 +138,7 @@ pub(crate) fn read_frame_at<D: Disk>(
         return Err(short());
     }
     let mut header = [0u8; HEADER_LEN];
-    disk.read_exact_at(file, at.offset, &mut header)
-        .map_err(FrameFault::Io)?;
+    read(at.offset, &mut header).map_err(FrameFault::Io)?;
     let parsed = decode_header(&header).map_err(|e| match e {
         FrameError::TooLarge { length } => FrameFault::Corrupt(Corruption::FrameTooLarge {
             segment: at.segment,
@@ -145,8 +162,7 @@ pub(crate) fn read_frame_at<D: Disk>(
     let total = usize::try_from(total).map_err(|_| short())?;
     let mut buf = vec![0u8; total];
     buf[..HEADER_LEN].copy_from_slice(&header);
-    disk.read_exact_at(file, at.offset + HEADER_LEN as u64, &mut buf[HEADER_LEN..])
-        .map_err(FrameFault::Io)?;
+    read(at.offset + HEADER_LEN as u64, &mut buf[HEADER_LEN..]).map_err(FrameFault::Io)?;
     decode(&buf, at, unit).map_err(|e| {
         FrameFault::Corrupt(match e {
             FrameError::Position { .. } => Corruption::FramePosition {
@@ -162,6 +178,38 @@ pub(crate) fn read_frame_at<D: Disk>(
     })
 }
 
+/// [`read_frame`] on a lock-free reader of the segment file that holds the frame (ruling R-21): the reader checks the
+/// domain's latch and epoch before and after every positional read, so a read that raced a latch returns nothing.
+pub(crate) fn read_frame_via(
+    reader: &sp_durablefs::FileReader,
+    unit: u32,
+    at: &Locator,
+) -> Result<Frame, ReadError> {
+    if !valid_unit(unit) || !at.offset.is_multiple_of(u64::from(unit)) {
+        return Err(ReadError::WrongFrame);
+    }
+    let len = reader.size().map_err(ReadError::Io)?;
+    let position = Position {
+        group: at.group,
+        generation: at.generation,
+        segment: at.segment,
+        offset: at.offset,
+    };
+    let frame = read_frame_with(
+        &mut |offset, buf| reader.read_exact_at(offset, buf),
+        len,
+        position,
+        unit,
+    )
+    .map_err(|fault| match fault {
+        FrameFault::Io(e) => ReadError::Io(e),
+        FrameFault::Corrupt(c) => ReadError::Corrupt(c),
+    })?;
+    if frame.index != at.index || frame.term != at.term {
+        return Err(ReadError::WrongFrame);
+    }
+    Ok(frame)
+}
 /// Reads the frame a locator names, off the owner loop: the segment file is opened for the read and closed again, so
 /// a reader needs no state of the writer. The frame is verified (checksum, zero padding, and that it was written at
 /// exactly this group, generation, segment and offset) and must carry the locator's index and term. `unit` is the
@@ -202,6 +250,86 @@ pub fn read_frame<D: DurableDisk>(
         return Err(ReadError::WrongFrame);
     }
     Ok(frame)
+}
+
+/// Reads, in log order, every entry frame with an index above `after` and up to `upto` (inclusive), each with its
+/// locator, with the same verification as [`read_frame`]: the way an open finds the committed entries it has to apply
+/// (design section 7.1: "replay committed unapplied entries"). It starts at the first frame of the log and skips what
+/// is not wanted, because a frame's position is not known from its index; the log it walks is the proven prefix (an
+/// open truncated everything beyond it), so a log that ends before `upto` is corruption.
+pub(crate) fn scan_entries<D: DurableDisk>(
+    disk: &mut D,
+    paths: &WalPaths,
+    unit: u32,
+    identity: (u64, u64),
+    after: u64,
+    upto: u64,
+) -> Result<Vec<(Locator, Frame)>, ReadError> {
+    let mut out = Vec::new();
+    if upto <= after {
+        return Ok(out);
+    }
+    let (group, generation) = identity;
+    let (mut segment, mut offset) = (0u64, 0u64);
+    loop {
+        let file = match disk.open(&paths.segment(segment)) {
+            Ok(file) => file,
+            Err(DiskError::NotFound) => {
+                return Err(ReadError::Corrupt(Corruption::SegmentMissing { segment }));
+            }
+            Err(e) => return Err(ReadError::Io(e)),
+        };
+        let len = match disk.len(file) {
+            Ok(len) => len,
+            Err(e) => {
+                disk.close(file);
+                return Err(ReadError::Io(e));
+            }
+        };
+        while offset < len {
+            let position = Position {
+                group,
+                generation,
+                segment,
+                offset,
+            };
+            let frame = match read_frame_at(disk, file, len, position, unit) {
+                Ok(frame) => frame,
+                Err(fault) => {
+                    disk.close(file);
+                    return Err(match fault {
+                        FrameFault::Io(e) => ReadError::Io(e),
+                        FrameFault::Corrupt(c) => ReadError::Corrupt(c),
+                    });
+                }
+            };
+            let size = frame_len(u32::try_from(frame.payload.len()).unwrap_or(u32::MAX), unit);
+            if frame.kind == super::frame::Kind::Entry {
+                let (index, term) = (frame.index, frame.term);
+                if index > after {
+                    out.push((
+                        Locator {
+                            group,
+                            generation,
+                            segment,
+                            offset,
+                            index,
+                            term,
+                        },
+                        frame,
+                    ));
+                }
+                if index >= upto {
+                    disk.close(file);
+                    return Ok(out);
+                }
+            }
+            offset += size;
+        }
+        disk.close(file);
+        segment += 1;
+        offset = 0;
+    }
 }
 
 /// What a new WAL starts from.

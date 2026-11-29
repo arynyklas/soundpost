@@ -13,24 +13,27 @@
 //!   frontier slot or a failing frame inside the prefix is [`Corruption`], never a torn tail.
 //! * [`read_frame`] reads a frame by [`Locator`], off the owner loop, with its own file handle.
 //!
-//! * [`GroupWal`] is the owner object of a group's WAL (the driver side, built like `sp_durablefs::GenerationRoot`): it
-//!   takes the disk and the owner lock once, serves every operation as a method, and latches the whole group on a failed
-//!   write or sync (rulings R-13 to R-15).
+//! * [`WalIo`] is the I/O side of a group's WAL (the disk handle, the owner lock, the latch and the driver), and
+//!   [`WalReader`] reads frames by locator from any thread. [`GroupWal`] pairs a [`WalIo`] with a [`WalCore`] and runs
+//!   them inline (the owner object of the tests and of single-threaded drivers); a production owner keeps the core on
+//!   its event loop and calls [`WalIo::execute`] on a worker pool (rulings R-13 to R-16).
 //!
 //! The format, and the assumption the frontier rests on (a device writes one atomic write unit atomically), are in
 //! `docs/storage/format-v1.md`.
 
-mod core;
-mod driver;
-mod frame;
+pub(crate) mod core;
+pub(crate) mod driver;
+pub(crate) mod frame;
 mod frontier;
 mod group;
-mod recover;
-mod segment;
+mod io;
+pub(crate) mod recover;
+pub(crate) mod segment;
 
 pub use self::core::{AppendError, CertifiedFrame, Input, Latch, Status, WalEvent};
 pub use frame::{Frame, FrameError, HARD_STATE_LEN, HEADER_LEN, HardState, Kind, MAX_PAYLOAD};
 pub use group::{GroupConfig, GroupError, GroupWal};
+pub use io::{WalIo, WalReader};
 pub use recover::{Corruption, FrameRef, OpenError, Proven, Recovered, Truncated};
 pub use segment::{CreateError, Locator, ReadError};
 
