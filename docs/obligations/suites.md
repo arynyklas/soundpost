@@ -25,6 +25,7 @@ Registration is bound to execution: a `sim` test runs its suite through `sp_sim:
 | wal-barrier-kill | process-kill | sp-storage | — |
 | meta-crash-sim | sim | sp-storage | 16 |
 | meta-sync-sim | sim | sp-storage | 16 |
+| meta-sync-persist-sim | sim | sp-storage | 16 |
 | meta-create-sim | sim | sp-storage | 16 |
 | meta-kill | process-kill | sp-storage | — |
 
@@ -44,3 +45,4 @@ Registration is bound to execution: a `sim` test runs its suite through `sp_sim:
 | meta-sync-sim | crates/sp-storage/tests/meta_bounds.rs::a_backend_sync_error_latches_the_store_and_a_fresh_reopen_sees_all_old_or_all_new |
 | meta-create-sim | crates/sp-storage/tests/meta.rs::a_crash_while_the_database_is_created_leaves_no_store_or_a_complete_one |
 | meta-kill | crates/sp-storage/tests/meta_bounds.rs::a_process_killed_at_the_metadata_commit_point_reopens_all_new_or_all_old |
+| meta-sync-persist-sim | crates/sp-storage/tests/meta_bounds.rs::a_sync_that_persists_and_then_reports_failure_latches_and_is_never_reported_as_success |

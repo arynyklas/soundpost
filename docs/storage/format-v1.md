@@ -247,10 +247,13 @@ selected slot, `redb` instead refuses (`Corrupted`: "Primary is corrupted despit
 commit slot's checksum or any page of the selected tree fails; the store reports it as `MetaError::Corrupt` and serves
 nothing. A crash before the selector is written leaves the previous commit selected and valid, and a crash after it
 leaves the new one valid (the first sync made its pages durable), so a fresh open sees all of the old state or all of the
-new state of the last commit, and the commits that returned. This is not authentication of the selector: damage that
-flips the selector and the two-phase flag consistently to point at a valid older slot is outside the fault model (a
-torn 512-byte sector is covered by the assumption below); it would need independent durable evidence, such as the
-applied cursor against the WAL, which Task 1.6 holds.
+new state of the last commit, and the commits that returned. **Not covered (controller ruling R-20):** `redb` does not
+detect a single-bit flip of the selector itself (the primary bit of the god byte, which no checksum covers): with A then
+B returned, flipping only that bit selects the older, valid slot A and `redb` serves it without an error, and the
+two-phase flag stays set. The ruling accepts this because the metadata file is not the authority for the certified
+history: Task 1.6's open replays the certified WAL tail beyond the metadata's applied cut, and apply is deterministic,
+so receipts, applied cursors and every other row are restored identically. Task 1.6 must test exactly that (row
+`I-meta-15`: flip the selector after a committed cut, reopen, assert identical receipts and cursors).
 
 **Assumption (the same kind as the frontier's).** The slot switch is a write inside the first 512-byte sector of the
 file, and it relies on such a write being atomic (a device with 4 KiB sectors writes it as a whole block). The
@@ -274,18 +277,21 @@ can leave its newest commit only in the page cache. One extra sync per start, no
 
 **A failure latches.** Every call that `redb` makes on its storage backend goes through the domain's disk mutex
 (`DomainDisk`: the latch and the owner epoch are checked and the operation performed in one step). The store's handle
-has the latch policy `LatchPolicy::AnyError` (`AnyErrorExceptNotFound` for the one probe for a missing database and the
-removal of a stale temporary file): an error of any call (a failed write, resize, sync, read, length query, open or
-creation step) latches the whole domain **inside the critical section of the failing call, under the same acquisition
-of the domain's mutex**, and writes the `UNCERTAIN` marker (best effort) before the error is returned, so no other
-member can run between a failure and its latch; the adapter latches itself and `redb` marks its database failed. The
-commit that was running reports an ambiguous, latched fault (never retryable); it is not retried to certify the old
-write. From then on every call of the store and of every other member refuses, and the adapter refuses every disk
-operation `redb` still attempts, including the writes and syncs of its shutdown, so a dropped or closed store writes
-nothing. The way on is `Domain::acknowledge_uncertain` after a host reboot and a new open (the epoch changes, so the old
-store refuses for good). A commit or a read reports its result only after it has read the shared latch and the owner
-epoch once more under the domain's mutex. (A confinement refusal of `lock_owner`, a bad path, is an answer and does not
-latch.)
+takes the latch policy `LatchPolicy::AnyError` before its first call (the owner lock included); a policy can only be
+tightened, never weakened, so nobody who holds the handle can opt out. An error of any call (a failed write, resize,
+sync, read, length query, open or creation step) and a failed path (confinement) check, of a call or of the owner lock,
+latches the whole domain **inside the critical section of the failing call, under the same acquisition of the
+domain's mutex**, and writes the `UNCERTAIN` marker (best effort) before the error is returned, so no other member can
+run between a failure and its latch; the adapter latches itself and `redb` marks its database failed. A missing
+database file or stale temporary file is an answer only for the two probes (`open_if_exists`, `remove_if_exists`), which
+latch on any other failure; a refused path (a link, a path outside the domain) is validation, not I/O, and does not
+latch. The commit that was running reports an ambiguous, latched fault (never retryable); it is not retried to certify
+the old write, and a sync that took effect on the medium and then reported failure is reported as a failure, never as
+success (`I-meta-14`). From then on every call of the store and of every other member refuses, and the adapter refuses
+every disk operation `redb` still attempts, including the writes and syncs of its shutdown, so a dropped or closed
+store writes nothing. The way on is `Domain::acknowledge_uncertain` after a host reboot and a new open (the epoch
+changes, so the old store refuses for good). A commit or a read reports its result only after it has read the shared
+latch and the owner epoch once more under the domain's mutex.
 
 **One thread.** `redb`'s `StorageBackend` is `Send + Sync`, and the disk sits behind the adapter's mutex (taken before
 the domain's, never the other way round). In production each write domain has one ordered logical metadata worker on a

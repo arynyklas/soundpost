@@ -54,9 +54,19 @@ pub trait Member: DurableDisk + sealed::Sealed {
     /// The state of the domain as this handle sees it, read under the disk mutex.
     fn gate(&self) -> MemberGate;
 
-    /// Chooses which failed calls of this handle latch the domain ([`LatchPolicy`]); the default of a handle is
-    /// [`LatchPolicy::SyncOnly`]. The choice is the handle's own (a clone made later copies it).
+    /// Tightens which failed calls of this handle latch the domain ([`LatchPolicy`]); the default of a handle is
+    /// [`LatchPolicy::SyncOnly`]. The policy is **monotonic**: a weaker policy than the one the handle has is ignored,
+    /// so a strict handle (the metadata store's) cannot be downgraded by anyone who holds it. The choice is the
+    /// handle's own (a clone made later copies it).
     fn set_latch_policy(&mut self, policy: LatchPolicy);
+
+    /// Opens the file `path` if it exists: `Ok(None)` when it is missing, an answer and not a failure. Any other
+    /// failure of the call (or of its path check) latches the domain inside the call's own critical section, whatever
+    /// the handle's policy.
+    fn open_if_exists(&mut self, path: &Path) -> DiskResult<Option<Self::File>>;
+
+    /// Removes the file `path`; a missing file is `Ok`. Any other failure latches, as for [`Member::open_if_exists`].
+    fn remove_if_exists(&mut self, path: &Path) -> DiskResult<()>;
 
     /// An owner latches the domain for a reason of its own (an uncertain publication, a failed write): sets the
     /// shared latch under the disk mutex and appends `note` to the `UNCERTAIN` marker at the domain root, best effort.
@@ -176,20 +186,20 @@ impl<D: DurableDisk> Inner<D> {
 
 /// Which failed calls of one [`DomainDisk`] handle latch the domain. The latch is set **inside** the critical section
 /// of the failing call, under the same acquisition of the domain's mutex, before the error is returned: no other
-/// member can run between a failure and its latch (rulings R-14 and R-16).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// member can run between a failure and its latch (rulings R-14 and R-16). The policies are ordered and a handle's
+/// policy can only be tightened ([`Member::set_latch_policy`]), never weakened.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub enum LatchPolicy {
     /// A failed `sync_data` or `sync_dir` latches (and a refusal of a file that an earlier failed sync latched); every
     /// other failure is the owner's to judge, through [`Member::latch_domain`]. The default: the WAL and the
     /// generation root decide for themselves.
     #[default]
     SyncOnly,
-    /// Every failed call latches: an I/O error of any kind is an unknown outcome for the owner of this handle (the
-    /// metadata store).
+    /// Every failed call latches, and so does a failed path (confinement) check of a call or of an owner lock: an I/O
+    /// error of any kind is an unknown outcome for the owner of this handle (the metadata store). A refused path (a
+    /// link, a path outside the domain) is validation, not I/O, and does not latch. A missing file is an answer only
+    /// for the probes [`Member::open_if_exists`] and [`Member::remove_if_exists`].
     AnyError,
-    /// As [`LatchPolicy::AnyError`], except that a missing file is an answer, not a failure (probing for a file that
-    /// may not exist yet).
-    AnyErrorExceptNotFound,
 }
 
 impl LatchPolicy {
@@ -199,7 +209,6 @@ impl LatchPolicy {
                 sync && matches!(error, DiskError::SyncFailed | DiskError::Latched)
             }
             LatchPolicy::AnyError => true,
-            LatchPolicy::AnyErrorExceptNotFound => !matches!(error, DiskError::NotFound),
         }
     }
 }
@@ -229,7 +238,23 @@ impl<D: DurableDisk> Member for DomainDisk<D> {
     }
 
     fn set_latch_policy(&mut self, policy: LatchPolicy) {
-        self.policy = policy;
+        // Monotonic: a handle's policy can be tightened, never weakened (a clone made earlier keeps its own).
+        self.policy = self.policy.max(policy);
+    }
+
+    fn open_if_exists(&mut self, path: &Path) -> DiskResult<Option<D::File>> {
+        match self.gated_with(Some(path), false, true, |disk| disk.open(path)) {
+            Ok(file) => Ok(Some(file)),
+            Err(DiskError::NotFound) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn remove_if_exists(&mut self, path: &Path) -> DiskResult<()> {
+        match self.gated_with(Some(path), false, true, |disk| disk.remove(path)) {
+            Ok(()) | Err(DiskError::NotFound) => Ok(()),
+            Err(e) => Err(e),
+        }
     }
 
     fn gate(&self) -> MemberGate {
@@ -548,6 +573,18 @@ impl<D: DurableDisk> DomainDisk<D> {
         sync: bool,
         f: impl FnOnce(&mut D) -> DiskResult<R>,
     ) -> DiskResult<R> {
+        self.gated_with(path, sync, false, f)
+    }
+
+    /// [`DomainDisk::gated`]; with `probe` a missing file (`NotFound`) is an answer and every other failure latches,
+    /// whatever the handle's policy.
+    fn gated_with<R>(
+        &self,
+        path: Option<&Path>,
+        sync: bool,
+        probe: bool,
+        f: impl FnOnce(&mut D) -> DiskResult<R>,
+    ) -> DiskResult<R> {
         if let Some(path) = path {
             self.check_path(path, sync)?;
         }
@@ -555,21 +592,35 @@ impl<D: DurableDisk> DomainDisk<D> {
         if core.epoch != self.epoch || core.latched {
             return Err(DiskError::Latched);
         }
-        // No link in the path (ruling R-19): a member path never reaches another directory through an alias.
-        if let Some(path) = path {
-            core.disk.confined(path)?;
+        // No link in the path (ruling R-19): a member path never reaches another directory through an alias. A
+        // refused path is validation; a failure of the check itself is I/O and is judged like the call's own.
+        if let Some(path) = path
+            && let Err(e) = core.disk.confined(path)
+        {
+            if (probe || self.policy == LatchPolicy::AnyError)
+                && !matches!(e, DiskError::InvalidPath)
+            {
+                let note =
+                    format!("a path check of a member failed ({e}); acknowledge after a reboot");
+                latch_locked(&mut core, &self.inner.root, &note);
+            }
+            return Err(e);
         }
         let result = f(&mut core.disk);
-        if let Err(e) = &result
-            && self.policy.latches(e, sync)
-        {
-            let note = match self.policy {
-                LatchPolicy::SyncOnly => format!("a sync failed ({e}); acknowledge after a reboot"),
-                LatchPolicy::AnyError | LatchPolicy::AnyErrorExceptNotFound => {
-                    format!("a call of a member failed ({e}); acknowledge after a reboot")
-                }
+        if let Err(e) = &result {
+            let latches = if probe {
+                !matches!(e, DiskError::NotFound)
+            } else {
+                self.policy.latches(e, sync)
             };
-            latch_locked(&mut core, &self.inner.root, &note);
+            if latches {
+                let note = if probe || self.policy == LatchPolicy::AnyError {
+                    format!("a call of a member failed ({e}); acknowledge after a reboot")
+                } else {
+                    format!("a sync failed ({e}); acknowledge after a reboot")
+                };
+                latch_locked(&mut core, &self.inner.root, &note);
+            }
         }
         result
     }
@@ -647,8 +698,23 @@ impl<D: DurableDisk> DurableDisk for DomainDisk<D> {
     /// under the domain root.
     fn lock_owner(&mut self, path: &Path) -> DiskResult<Option<Owner>> {
         self.check_path(path, false)?;
-        // No link anywhere in the path: two names cannot alias one directory (ruling R-19).
-        self.inner.core().disk.confined(path)?;
+        // No link anywhere in the path: two names cannot alias one directory (ruling R-19). The check is I/O: under
+        // a strict policy its failure latches the domain inside this same acquisition of the mutex.
+        {
+            let mut core = self.inner.core();
+            if let Err(e) = core.disk.confined(path) {
+                if self.policy == LatchPolicy::AnyError
+                    && !matches!(e, DiskError::InvalidPath)
+                    && !core.latched
+                {
+                    let note = format!(
+                        "a path check of a member failed ({e}); acknowledge after a reboot"
+                    );
+                    latch_locked(&mut core, &self.inner.root, &note);
+                }
+                return Err(e);
+            }
+        }
         let mut held = self
             .inner
             .locks

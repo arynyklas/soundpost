@@ -36,6 +36,7 @@ pub enum ReadSide {
     Open = 1,
     Len = 2,
     Read = 3,
+    Confined = 4,
 }
 
 struct CtlState {
@@ -43,6 +44,7 @@ struct CtlState {
     counter: AtomicUsize,
     limit: AtomicUsize,
     fail: AtomicUsize,
+    persist_fail: AtomicUsize,
     log: Mutex<Vec<String>>,
 }
 
@@ -62,6 +64,7 @@ impl Default for Ctl {
             counter: AtomicUsize::new(0),
             limit: AtomicUsize::new(usize::MAX),
             fail: AtomicUsize::new(usize::MAX),
+            persist_fail: AtomicUsize::new(usize::MAX),
             log: Mutex::new(Vec::new()),
         }))
     }
@@ -80,6 +83,7 @@ impl Ctl {
         self.0.counter.store(0, Ordering::SeqCst);
         self.0.limit.store(limit, Ordering::SeqCst);
         self.0.fail.store(usize::MAX, Ordering::SeqCst);
+        self.0.persist_fail.store(usize::MAX, Ordering::SeqCst);
         self.log_lines().clear();
     }
 
@@ -87,7 +91,14 @@ impl Ctl {
         self.0.counter.store(0, Ordering::SeqCst);
         self.0.limit.store(usize::MAX, Ordering::SeqCst);
         self.0.fail.store(fail, Ordering::SeqCst);
+        self.0.persist_fail.store(usize::MAX, Ordering::SeqCst);
         self.log_lines().clear();
+    }
+
+    /// Operation `k` (a sync) takes effect on the medium and then reports `SyncFailed`.
+    pub fn begin_persisting_failure(&self, k: usize) {
+        self.begin(usize::MAX);
+        self.0.persist_fail.store(k, Ordering::SeqCst);
     }
 
     /// The process dies here: every later operation is refused, without effect.
@@ -123,6 +134,11 @@ impl Ctl {
     }
 
     fn gate(&self, op: Op, what: String) -> DiskResult<()> {
+        self.gate_persisting(op, what).map(|_| ())
+    }
+
+    /// As `gate`; `true` means this operation is the one whose effect must happen and whose error must be reported.
+    fn gate_persisting(&self, op: Op, what: String) -> DiskResult<bool> {
         let index = self.0.counter.fetch_add(1, Ordering::SeqCst);
         if index >= self.0.limit.load(Ordering::SeqCst) {
             return Err(DiskError::DiskLost);
@@ -135,8 +151,13 @@ impl Ctl {
                 Op::Create | Op::SetLen | Op::Rename | Op::Remove => DiskError::DiskLost,
             });
         }
-        self.log_lines().push(what);
-        Ok(())
+        let persists = self.0.persist_fail.load(Ordering::SeqCst) == index;
+        self.log_lines().push(if persists {
+            format!("{what} (then fails)")
+        } else {
+            what
+        });
+        Ok(persists)
     }
 }
 
@@ -216,13 +237,24 @@ impl<D: Disk> Disk for Gate<D> {
     }
     fn sync_data(&mut self, file: Self::File) -> DiskResult<()> {
         let what = format!("sync_data {}", self.name(file));
-        self.ctl.gate(Op::SyncData, what)?;
-        self.inner.sync_data(file.inner)
+        let persists = self.ctl.gate_persisting(Op::SyncData, what)?;
+        self.inner.sync_data(file.inner)?;
+        if persists {
+            // The sync reached the medium and still reports a failure: the one case a refusal before the effect
+            // cannot model.
+            return Err(DiskError::SyncFailed);
+        }
+        Ok(())
     }
     fn sync_dir(&mut self, dir: &Path) -> DiskResult<()> {
-        self.ctl
-            .gate(Op::SyncDir, format!("sync_dir {}", dir.display()))?;
-        self.inner.sync_dir(dir)
+        let persists = self
+            .ctl
+            .gate_persisting(Op::SyncDir, format!("sync_dir {}", dir.display()))?;
+        self.inner.sync_dir(dir)?;
+        if persists {
+            return Err(DiskError::SyncFailed);
+        }
+        Ok(())
     }
     fn rename(&mut self, from: &Path, to: &Path) -> DiskResult<()> {
         self.ctl.gate(
@@ -263,6 +295,11 @@ impl<D: DurableDisk> DurableDisk for Gate<D> {
 
     fn logical_block_size(&self, dir: &Path) -> DiskResult<Option<u32>> {
         self.inner.logical_block_size(dir)
+    }
+
+    fn confined(&self, path: &Path) -> DiskResult<()> {
+        self.ctl.read_side(ReadSide::Confined)?;
+        self.inner.confined(path)
     }
 }
 

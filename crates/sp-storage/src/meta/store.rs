@@ -209,6 +209,10 @@ where
         crash: C,
     ) -> Result<MetaStore<M, C>, MetaError> {
         let dir = child_dir(&disk.root(), child).map_err(MetaError::ChildName)?;
+        // The strict policy is chosen before the first call of the open (the owner lock included) and can never be
+        // weakened: every failed call of this handle, a path check among them, latches the whole domain inside the
+        // failing call's own critical section.
+        disk.set_latch_policy(LatchPolicy::AnyError);
         // The domain's file lock is held by the `Domain`; here the owner takes the in-process lock on this
         // directory, so a second owner of the same child fails at once. No file is created for it.
         let owner = disk
@@ -221,13 +225,10 @@ where
             MemberGate::Stale => return Err(MetaError::Revoked),
         }
         let path = dir.join(DB_FILE);
-        // A missing database is the answer of this one probe; every other failure of a call latches the domain.
-        disk.set_latch_policy(LatchPolicy::AnyErrorExceptNotFound);
-        let probe = disk.open(&path);
-        disk.set_latch_policy(LatchPolicy::AnyError);
-        let file = match probe {
-            Ok(file) => file,
-            Err(DiskError::NotFound) => {
+        // A missing database is the answer of this one probe; every other failure of it latches the domain.
+        let file = match disk.open_if_exists(&path) {
+            Ok(Some(file)) => file,
+            Ok(None) => {
                 disk = create_database(disk, &dir, &crash)?;
                 disk.open(&path).map_err(|e| failed(&mut disk, "open", e))?
             }
@@ -377,14 +378,9 @@ where
     let temp = dir.join(TEMP_FILE);
     // A temporary file that an earlier crash left behind is removed, never reused: its content and its sync state
     // are unknown.
-    // A missing file is the answer here; every other failure of a call latches.
-    disk.set_latch_policy(LatchPolicy::AnyErrorExceptNotFound);
-    let removed = disk.remove(&temp);
-    disk.set_latch_policy(LatchPolicy::AnyError);
-    match removed {
-        Ok(()) | Err(DiskError::NotFound) => {}
-        Err(e) => return Err(failed(&mut disk, "creation", e)),
-    }
+    // A missing file is the answer of this probe; every other failure of it latches the domain.
+    disk.remove_if_exists(&temp)
+        .map_err(|e| failed(&mut disk, "creation", e))?;
     let file = disk
         .create(&temp)
         .map_err(|e| failed(&mut disk, "creation", e))?;

@@ -779,16 +779,6 @@ fn a_failed_non_sync_call_through_a_latching_handle_latches_the_domain_before_it
         "the marker was not written in the same step: {:#?}",
         ctl.log()
     );
-
-    // `AnyErrorExceptNotFound`: a missing file is an answer, not a failure.
-    let (dom, _ctl) = domain_on(sim_disk(4096, 33));
-    let mut handle = dom.disk();
-    handle.set_latch_policy(LatchPolicy::AnyErrorExceptNotFound);
-    assert_eq!(
-        handle.open(Path::new("w/missing")).err(),
-        Some(DiskError::NotFound)
-    );
-    assert!(!dom.is_latched(), "a missing file latched the domain");
 }
 
 // obligation: I-meta-11
@@ -810,4 +800,106 @@ fn a_failed_open_length_or_read_of_the_database_latches_the_domain() {
             "a failed {side:?} did not latch the domain"
         );
     }
+}
+
+// obligation: I-meta-13
+#[test]
+fn a_latch_policy_can_only_be_tightened_never_downgraded() {
+    let probe = Path::new("w/probe");
+    // A handle that asked for `AnyError` stays on it.
+    let (dom, ctl) = domain_on(sim_disk(4096, 35));
+    let mut handle = dom.disk();
+    handle.set_latch_policy(LatchPolicy::AnyError);
+    handle.set_latch_policy(LatchPolicy::SyncOnly);
+    let file = handle.create(probe).expect("create");
+    ctl.begin_failing(0);
+    assert!(handle.write_all_at(file, 0, b"x").is_err());
+    assert!(
+        dom.is_latched(),
+        "a weaker policy was accepted after a stricter one"
+    );
+
+    // The handle of a metadata store, given back by the store, cannot be weakened either.
+    let (dom, ctl) = domain_on(sim_disk(4096, 35));
+    let store = Store::open(dom.disk(), CHILD).expect("open");
+    let mut handle = store.into_disk();
+    handle.set_latch_policy(LatchPolicy::SyncOnly);
+    let file = handle.create(probe).expect("create");
+    ctl.begin_failing(0);
+    assert!(handle.write_all_at(file, 0, b"x").is_err());
+    assert!(
+        dom.is_latched(),
+        "the policy of a metadata store's handle was downgraded"
+    );
+}
+
+// obligation: I-meta-11
+#[test]
+fn a_missing_file_probe_is_an_answer_but_any_other_failure_of_it_latches() {
+    let (dom, ctl) = domain_on(sim_disk(4096, 36));
+    let mut handle = dom.disk();
+    // A missing file is the answer, whatever the handle's policy, and latches nothing.
+    assert!(
+        handle
+            .open_if_exists(Path::new("w/missing"))
+            .expect("a probe")
+            .is_none()
+    );
+    assert_eq!(handle.remove_if_exists(Path::new("w/missing")), Ok(()));
+    assert!(!dom.is_latched(), "a missing file latched the domain");
+    // Any other failure of the probe latches under the same acquisition of the mutex, even on a default handle.
+    handle.create(Path::new("w/exists")).expect("create");
+    ctl.fail_next(ReadSide::Open);
+    assert_eq!(
+        handle.open_if_exists(Path::new("w/exists")).err(),
+        Some(DiskError::ReadFailed)
+    );
+    assert!(dom.is_latched(), "a failed probe did not latch the domain");
+}
+
+// obligation: I-meta-11
+#[test]
+fn a_failed_confinement_check_latches_the_domain_in_the_same_step() {
+    // The owner acquisition of an open: the policy is chosen before it, and its confinement I/O is covered.
+    let (dom, ctl) = domain_on(sim_disk(4096, 37));
+    ctl.fail_next(ReadSide::Confined);
+    let opened = Store::open(dom.disk(), CHILD);
+    assert!(
+        matches!(opened, Err(MetaError::Disk(DiskError::ReadFailed))),
+        "{:?}",
+        opened.map(|_| ())
+    );
+    assert!(
+        dom.is_latched(),
+        "a failed confinement check of the owner lock did not latch"
+    );
+
+    // A gated call of a strict handle: the confinement check before the operation.
+    let (dom, ctl) = domain_on(sim_disk(4096, 37));
+    let mut handle = dom.disk();
+    handle.set_latch_policy(LatchPolicy::AnyError);
+    ctl.fail_next(ReadSide::Confined);
+    assert_eq!(
+        handle.create(Path::new("w/x")).err(),
+        Some(DiskError::ReadFailed)
+    );
+    assert!(
+        dom.is_latched(),
+        "a failed confinement check of a call did not latch"
+    );
+
+    // A default handle is unchanged, and a refused path is validation, not I/O: neither latches.
+    let (dom, ctl) = domain_on(sim_disk(4096, 37));
+    let mut handle = dom.disk();
+    ctl.fail_next(ReadSide::Confined);
+    assert!(handle.create(Path::new("w/x")).is_err());
+    assert!(!dom.is_latched(), "a default handle latched on confinement");
+    let (dom, _ctl) = domain_on(sim_disk(4096, 37));
+    let mut strict = dom.disk();
+    strict.set_latch_policy(LatchPolicy::AnyError);
+    assert_eq!(
+        strict.create(Path::new("elsewhere/x")).err(),
+        Some(DiskError::InvalidPath)
+    );
+    assert!(!dom.is_latched(), "a refused path latched the domain");
 }

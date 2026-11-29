@@ -386,6 +386,10 @@ fn a_crash_between_any_two_backend_calls_reopens_all_old_or_all_new() {
 // A backend sync error
 
 fn sync_sweep(world: &mut World<()>) -> Result<(), String> {
+    sync_sweep_with(world, false)
+}
+
+fn sync_sweep_with(world: &mut World<()>, persists: bool) -> Result<(), String> {
     let seed = world.seed();
     let mut rng = seed.fork("scenario").rng();
     let sector = if rng.below(2) == 0 { 512 } else { 4096 };
@@ -401,19 +405,39 @@ fn sync_sweep(world: &mut World<()>) -> Result<(), String> {
         return Err(format!("the dry run ended at {run:?}"));
     }
     let total = ctl.count();
+    // The operations to fail: every one, or (a sync that takes effect and then reports an error) every sync.
+    let operations: Vec<usize> = if persists {
+        ctl.log()
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| line.starts_with("sync_"))
+            .map(|(i, _)| i)
+            .collect()
+    } else {
+        (0..total).collect()
+    };
     drop(dom);
 
-    for k in 0..total {
+    for k in operations {
         for (i, policy) in POLICIES.into_iter().enumerate() {
             let at = format!(
-                "operation {k} of {total} fails, policy {policy:?} #{i}, sector {sector}, tear {tear}"
+                "operation {k} of {total} {}, policy {policy:?} #{i}, sector {sector}, tear {tear}",
+                if persists {
+                    "persists and then fails"
+                } else {
+                    "fails"
+                }
             );
             let (dom, ctl) = domain_on(sim_disk_torn(
                 sector,
                 tear,
                 seed.fork(&format!("k{k}p{i}")).0,
             ));
-            ctl.begin_failing(k);
+            if persists {
+                ctl.begin_persisting_failure(k);
+            } else {
+                ctl.begin_failing(k);
+            }
 
             // The scenario, keeping the store alive when a commit fails.
             let mut run = Run {
@@ -427,7 +451,16 @@ fn sync_sweep(world: &mut World<()>) -> Result<(), String> {
                 run.opened = true;
                 for writes in &plan {
                     match commit_writes(&mut store, writes) {
-                        Ok(()) => run.returned += 1,
+                        Ok(()) => {
+                            // A failed operation latched the domain: no commit may be reported durable after it.
+                            if dom.is_latched() {
+                                return Err(format!(
+                                    "{at}: commit {} returned Ok on a latched domain",
+                                    run.returned
+                                ));
+                            }
+                            run.returned += 1;
+                        }
                         Err(fault) => {
                             if !fault.latched() || fault.retryable() {
                                 return Err(format!(
@@ -504,6 +537,17 @@ fn sync_sweep(world: &mut World<()>) -> Result<(), String> {
 #[test]
 fn a_backend_sync_error_latches_the_store_and_a_fresh_reopen_sees_all_old_or_all_new() {
     let suite = Suite::new("meta-sync-sim", sync_sweep);
+    sim::evidence(&suite, 0..16);
+}
+
+fn persisted_sync_sweep(world: &mut World<()>) -> Result<(), String> {
+    sync_sweep_with(world, true)
+}
+
+// obligation: I-meta-14 kind=sim suite=meta-sync-persist-sim
+#[test]
+fn a_sync_that_persists_and_then_reports_failure_latches_and_is_never_reported_as_success() {
+    let suite = Suite::new("meta-sync-persist-sim", persisted_sync_sweep);
     sim::evidence(&suite, 0..16);
 }
 
