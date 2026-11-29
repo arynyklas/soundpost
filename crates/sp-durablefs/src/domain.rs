@@ -144,7 +144,9 @@ struct Inner<D: DurableDisk> {
     /// The names of the owners opened on the domain (in-process locks).
     locks: Arc<Mutex<BTreeSet<PathBuf>>>,
     /// The lifetime lock of the directory.
-    _owner: Owner,
+    /// Never read: it is held for its drop. A `Mutex` makes the field `Sync` (an [`Owner`] is only `Send`), so the
+    /// handle of a domain can sit behind a `Send + Sync` storage backend (`sp-storage`'s metadata store).
+    _owner: Mutex<Owner>,
     _live: LiveRoot,
 }
 
@@ -297,7 +299,7 @@ impl<D: DurableDisk> Domain<D> {
                     _live: LiveRoot(key.clone()),
                     key,
                     locks: Arc::new(Mutex::new(BTreeSet::new())),
-                    _owner: owner,
+                    _owner: Mutex::new(owner),
                 }),
                 epoch: 0,
             },
