@@ -10,6 +10,8 @@ mod read_support;
 
 use std::thread;
 use std::time::Duration;
+use std::collections::BTreeSet;
+use std::sync::Mutex;
 
 use erase_support::*;
 use group_support::*;
@@ -22,6 +24,7 @@ use sp_storage::engine::Engine;
 use sp_storage::erase::{CLEANUP_TARGET_NS, NOT_GUARANTEED};
 use sp_storage::erase_guard::{EraseGuard, NoGuard};
 use sp_storage::residual::{FileClass, HeldReason};
+use sp_storage::scan::ReadLimits;
 
 const S: u16 = 30;
 
@@ -517,6 +520,127 @@ fn a_pinned_reader_delays_reclamation_and_is_reported_held() {
     assert!(after.complete, "{after:?}");
     assert!(scan(&data(&rig), DEAD).nowhere());
     assert!(engine.residual().is_clean());
+    engine.close().ok();
+}
+
+// obligation: D7.1-11, O110-4 kind=production
+#[test]
+fn a_pinned_scan_is_stale_after_an_erasure_and_never_reads_the_replaced_files() {
+    let rig = Rig::new(912);
+    let t = Tenant::new();
+    let dead = project_tenant(&t, project_id(7));
+    let mut limits_of_reads = ReadLimits::default();
+    limits_of_reads.page_rows = 1;
+    let engine = open_reads(&rig, &[S], limits_of_reads, 1);
+    put_log(&engine, &t, 1, KEEP, 10);
+    put_log(&engine, &t, 2, KEEP, 20);
+    put_log(&engine, &t, 3, KEEP, 30);
+    put_log(&engine, &dead, 4, DEAD, 40);
+    engine
+        .cut_now(&ctx(), slot(S))
+        .expect("a cut")
+        .expect("something to seal");
+    // a scan pins the view of file generation 1 and takes its first page; two more pages are behind it
+    let mut scan = engine
+        .scan(
+            &ctx(),
+            &t.scope(),
+            request_of(vec![t.project], Signal::Log, i64::MIN, i64::MAX),
+        )
+        .expect("a scan");
+    let first = scan
+        .next_page(&ctx())
+        .expect("the first page")
+        .expect("a page");
+    assert_eq!(first.len(), 1);
+    deny(&engine, &t, &[retire(&dead)]);
+    let report = engine
+        .erase(&ctx(), &admin(&t, 1), &NoGuard)
+        .expect("erased");
+    assert!(report.complete, "{report:?}");
+    // the pinned scan reads through a view of replaced files: the era check answers the retryable `stale`, on every
+    // page after, and never serves rows from a file the erasure replaced or removed
+    for _ in 0..2 {
+        match scan.next_page(&ctx()) {
+            Err(fault) => {
+                assert_eq!(fault.code(), Code::Stale, "{fault:?}");
+                assert!(fault.retryable(), "{fault:?}");
+            }
+            Ok(page) => panic!("a pinned scan read through the replaced generation: {:?}", page.map(|p| p.len())),
+        }
+    }
+    // a new scan reads the new generation
+    let bodies = read_bodies(&engine, &t, i64::MIN, i64::MAX).expect("the retained rows");
+    assert_eq!(bodies.len(), 3, "{bodies:?}");
+    engine.close().ok();
+}
+
+/// A guard that records what it is asked about, and vetoes all of it.
+struct HoldAll(Mutex<Vec<(String, FileClass)>>);
+
+impl EraseGuard for HoldAll {
+    fn veto(&self, path: &str, class: FileClass) -> Option<String> {
+        self.0
+            .lock()
+            .expect("the record")
+            .push((path.to_owned(), class));
+        Some("hold".to_owned())
+    }
+}
+
+// The guard governs the physical removal of superseded files (decision D110, row O110-4: "a guard veto keeps the bytes
+// and reports held"): staging a generation only creates files and removes nothing, so there is nothing to ask about
+// before it, and a veto never stops the logical erasure (the new generation is live whatever is held).
+// obligation: O110-4 kind=production
+#[test]
+fn the_guard_is_asked_about_every_superseded_file_and_only_those_and_a_veto_of_all_still_erases_logically() {
+    let rig = Rig::new(913);
+    let t = Tenant::new();
+    let dead = project_tenant(&t, project_id(7));
+    let engine = rig.open(&[S], limits(), 1);
+    put_log(&engine, &dead, 1, DEAD, 10);
+    put_log(&engine, &t, 2, KEEP, 20);
+    engine
+        .cut_now(&ctx(), slot(S))
+        .expect("a cut")
+        .expect("something to seal");
+    put_log(&engine, &dead, 3, DEAD, 30);
+    deny(&engine, &t, &[retire(&dead)]);
+    let guard = HoldAll(Mutex::new(Vec::new()));
+    let report = engine
+        .erase(&ctx(), &admin(&t, 1), &guard)
+        .expect("the erasure stands whatever the guard says");
+    assert!(!report.complete && report.files_removed == 0, "{report:?}");
+    let asked = guard.0.lock().expect("the record").clone();
+    let residual = engine.residual();
+    let superseded: BTreeSet<String> = residual.superseded().map(|f| f.path.clone()).collect();
+    let live: BTreeSet<String> = residual.files.iter().filter(|f| f.live).map(|f| f.path.clone()).collect();
+    assert!(!asked.is_empty());
+    for (path, _) in &asked {
+        assert!(
+            superseded.contains(path) && !live.contains(path),
+            "the guard was asked about {path}, which is not a superseded file"
+        );
+    }
+    let asked_paths: BTreeSet<&String> = asked.iter().map(|(p, _)| p).collect();
+    for file in residual.superseded() {
+        assert!(asked_paths.contains(&file.path), "{} was never put to the guard", file.path);
+    }
+    assert!(
+        asked.iter().any(|(_, c)| *c == FileClass::Wal) && asked.iter().any(|(_, c)| *c == FileClass::Segment),
+        "the payload-bearing classes are asked about: {asked:?}"
+    );
+    // every vetoed file is still on the disk with its bytes; the live generation serves
+    let files = data(&rig);
+    for path in &superseded {
+        assert!(files.iter().any(|(p, _)| p.ends_with(path.as_str())), "{path} was removed against a veto");
+    }
+    assert!(scan(&files, DEAD).wal_records > 0);
+    assert_eq!(read_bodies(&engine, &t, i64::MIN, i64::MAX).expect("rows").len(), 1);
+    // the hold ends: the next reclamation removes everything
+    let after = engine.reclaim(&ctx(), &NoGuard).expect("reclaimed");
+    assert!(after.complete && after.files_removed > 0, "{after:?}");
+    assert!(scan(&data(&rig), DEAD).nowhere());
     engine.close().ok();
 }
 
