@@ -15,6 +15,8 @@ pub struct Lexed {
     pub path_attribute: bool,
     /// Whether each line starts inside a block comment, a string or a raw string, where `//` is not a comment.
     pub literal_start: Vec<bool>,
+    /// Every function marked `#[test]` with the inline modules around it (cfg is not evaluated).
+    pub test_functions: Vec<(Vec<String>, String)>,
 }
 
 pub fn lex(text: &str) -> Lexed {
@@ -142,11 +144,79 @@ pub fn lex(text: &str) -> Lexed {
             i += 1;
         }
     }
+    let lines: Vec<&str> = text.lines().collect();
+    let test_functions = find_tests(&lines, &chains, &literal_start);
     Lexed {
         chains,
         declarations,
         inline_modules,
         path_attribute,
         literal_start,
+        test_functions,
     }
+}
+
+fn is_test_attribute(attr: &str) -> bool {
+    let inner = attr.trim_start_matches("#[").trim_end_matches(']');
+    let name = inner.split('(').next().unwrap_or("").trim();
+    name == "test" || name.ends_with("::test")
+}
+
+/// The name a line declares as a function, if it does.
+fn fn_name(line: &str) -> Option<&str> {
+    let mut s = line.trim_start();
+    while let Some(rest) = [
+        "pub(crate) ",
+        "pub(super) ",
+        "pub ",
+        "async ",
+        "const ",
+        "unsafe ",
+    ]
+    .iter()
+    .find_map(|p| s.strip_prefix(p))
+    {
+        s = rest.trim_start();
+    }
+    let rest = s.strip_prefix("fn ")?.trim_start();
+    let end = rest
+        .find(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .unwrap_or(rest.len());
+    (end > 0).then(|| &rest[..end])
+}
+
+/// Every function a `#[test]` attribute marks, with the inline modules around it. Attributes (also over several
+/// lines) and comments may sit between the attribute and the function. `#[cfg(..)]` is not evaluated, so a
+/// cfg-disabled test is listed like an active one.
+fn find_tests(
+    lines: &[&str],
+    chains: &[Vec<String>],
+    literal_start: &[bool],
+) -> Vec<(Vec<String>, String)> {
+    let mut out = Vec::new();
+    let mut pending = false;
+    let mut i = 0;
+    while i < lines.len() {
+        let t = lines[i].trim();
+        if literal_start[i] || t.is_empty() || t.starts_with("//") {
+            i += 1;
+            continue;
+        }
+        if t.starts_with("#[") {
+            if is_test_attribute(t) {
+                pending = true;
+            }
+            while i < lines.len() && !lines[i].trim_end().ends_with(']') {
+                i += 1;
+            }
+            i += 1;
+            continue;
+        }
+        if pending && let Some(name) = fn_name(t) {
+            out.push((chains[i].clone(), name.to_owned()));
+        }
+        pending = false;
+        i += 1;
+    }
+    out
 }

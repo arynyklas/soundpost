@@ -652,6 +652,42 @@ fn a_module_declared_both_inline_and_as_a_file_is_ambiguous() {
 
 // obligation: I-oblig-13
 #[test]
+fn two_test_declarations_with_one_full_path_in_a_target_are_refused() {
+    let tree = Tree::new("duplicate-tests", "0.2, 0.7", 0);
+    tree.ledger(&[row(
+        "I-x-1",
+        "production test",
+        "0.2",
+        &format!("{T}::probe"),
+    )]);
+    // One active test and a cfg-disabled one of the same name: `-- --list` shows `probe` either way, so it could
+    // credit the other declaration than the one that is cited.
+    tree.write(
+        "crates/x/tests/t.rs",
+        "#[cfg(any())]\n#[test]\nfn probe() {}\n// obligation: I-x-1\n#[test]\nfn probe() {}\n",
+    );
+    assert_fails(
+        tree.check(),
+        "two #[test] functions resolve to `probe` in x (in crates/x/tests/t.rs and crates/x/tests/t.rs)",
+    );
+    // Cited or not, and inside an inline module as well.
+    tree.ledger(&[]);
+    tree.write(
+        "crates/x/tests/t.rs",
+        "mod m {\n    #[test]\n    #[ignore = \"slow\"]\n    fn p() {}\n    #[cfg(any())]\n    #[test]\n    fn p() {}\n}\n",
+    );
+    assert_fails(tree.check(), "two #[test] functions resolve to `m::p` in x");
+    // The same name in another module, another file's module path or another target is a different test.
+    tree.write(
+        "crates/x/tests/t.rs",
+        "mod m {\n    #[test]\n    fn p() {}\n}\nmod n {\n    #[test]\n    fn p() {}\n}\n#[test]\nfn p() {}\n",
+    );
+    tree.write("crates/x/tests/u.rs", "#[test]\nfn p() {}\n");
+    assert_passes(tree.check());
+}
+
+// obligation: I-oblig-13
+#[test]
 fn a_cfg_disabled_module_is_not_credited_by_the_real_test_listing() {
     let tree = Tree::new("real-list", "0.2, 0.7", 0);
     tree.ledger(&[

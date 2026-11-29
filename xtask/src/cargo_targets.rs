@@ -254,6 +254,8 @@ struct Walk<'a> {
     package: &'a str,
     select: &'a Select,
     seen: BTreeSet<String>,
+    /// Every `#[test]` function found in the target by its full lexical path, with the file it was found in.
+    tests: BTreeMap<String, String>,
     out: &'a mut BTreeMap<String, Vec<Resolved>>,
     errors: &'a mut Vec<String>,
 }
@@ -297,6 +299,20 @@ impl Walk<'_> {
         } else {
             parent.join(path.file_stem().unwrap_or_default())
         };
+        // Two `#[test]` declarations with one full path (one in a cfg-disabled item, one active) would let the
+        // compiled-test listing credit a different declaration than the one cited, so the target is refused.
+        for (chain, name) in &lexed.test_functions {
+            let mut full = modules.clone();
+            full.extend(chain.iter().cloned());
+            full.push(name.clone());
+            let full = full.join("::");
+            if let Some(first) = self.tests.insert(full.clone(), rel.to_owned()) {
+                self.errors.push(format!(
+                    "two #[test] functions resolve to `{full}` in {} (in {first} and {rel}); cfg is not evaluated, so the ledger cannot tell which one is compiled",
+                    self.package
+                ));
+            }
+        }
         // `#[cfg(..)] mod x;` beside an inline `mod x { .. }` (or two declarations of one name) is legal Rust when the
         // cfgs are exclusive, but the lexer does not evaluate cfg: refuse rather than guess which one is compiled.
         let mut declared: BTreeSet<(Vec<String>, String)> = BTreeSet::new();
@@ -421,6 +437,7 @@ pub fn load(root: &Path, cargo: &OsStr) -> Result<Targets, String> {
                 package: name,
                 select: &select,
                 seen: BTreeSet::new(),
+                tests: BTreeMap::new(),
                 out: &mut targets.by_file,
                 errors: &mut targets.errors,
             };
