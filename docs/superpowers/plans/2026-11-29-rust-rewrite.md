@@ -139,7 +139,7 @@ Phases 4–6 depend only on Phase 1 (scan API) and Phase 3 (wiring), so they can
 
 ## Phase 0: freeze, workspace, toolchain and the verification base
 
-Execution order: 0.1, 0.2, 0.3, 0.4, 0.7, 0.8, 0.9, 0.10, 0.5, 0.6. Task numbers are identities, not sequence. Every task that adds a crate adds its `Cargo.toml` and workspace membership first; every task that adds a dependency adds its ledger row, re-runs `cargo vendor`, `cargo deny check` and `cargo xtask deps check`, and commits the updated `Cargo.lock` and `vendor/`. Every obligation row names its owning task; `xtask obligations check` (per commit) covers rows of landed tasks; `xtask obligations run --phase N` (phase gate) executes the cited tests and fails on any failure.
+Execution order: 0.1, 0.2, 0.3, 0.4, 0.7, 0.8, 0.9, 0.10, 0.5, 0.6. Task numbers are identities, not sequence. Every task that adds a crate adds its `Cargo.toml` and workspace membership first; every task that adds a dependency adds its ledger row, re-runs `cargo vendor vendor-rust`, `cargo deny check` and `cargo xtask deps check`, and commits the updated `Cargo.lock` and `vendor-rust/` (not `vendor/`: that name puts the in-tree Go build into vendor mode). Every obligation row names its owning task; `xtask obligations check` (per commit) covers rows of landed tasks; `xtask obligations run --phase N` (phase gate) executes the cited tests and fails on any failure.
 
 ### Task 0.1: Freeze the Go reference (DONE 2026-11-29: `b0db3cb`, tag `go-reference-2026-11-29`, merge `f2660ab`, doc `2840cff`)
 
@@ -190,7 +190,7 @@ Execution order: 0.1, 0.2, 0.3, 0.4, 0.7, 0.8, 0.9, 0.10, 0.5, 0.6. Task numbers
 ### Task 0.4: Dependency ledger, vendoring and `cargo deny`
 
 **Files:**
-- Create: `docs/support/rust-dependencies.md`, `deny.toml` (allow MIT, Apache-2.0, BSD-2/3-Clause, ISC, Unicode-3.0, Zlib; deny GPL, AGPL, LGPL, unknown), `vendor/` (from `cargo vendor`), `.cargo/config.toml` source replacement, `xtask/src/deps.rs`, `xtask/tests/fixtures/deps/{two-package.lock,one-row-ledger.md}`
+- Create: `docs/support/rust-dependencies.md`, `deny.toml` (allow MIT, Apache-2.0, BSD-2/3-Clause, ISC, Unicode-3.0, Zlib; deny GPL, AGPL, LGPL, unknown), `vendor-rust/` (from `cargo vendor`; moved from `vendor/` in Task 0.6), `.cargo/config.toml` source replacement, `xtask/src/deps.rs`, `xtask/tests/fixtures/deps/{two-package.lock,one-row-ledger.md}`
 - Modify: `THIRD_PARTY_NOTICES`
 
 **Interfaces:**
