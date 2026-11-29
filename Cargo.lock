@@ -141,6 +141,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "sp-auth"
+version = "0.0.0"
+dependencies = [
+ "sp-auth",
+ "sp-model",
+]
+
+[[package]]
 name = "sp-model"
 version = "0.0.0"
 dependencies = [

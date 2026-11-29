@@ -1,0 +1,21 @@
+[package]
+name = "sp-auth"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+# Test-only issuance (`sp_auth::testing`). A dev-dependency edge may enable it; `cargo xtask deps check` fails when
+# any non-dev edge, forwarded or default feature does. It is never a default feature.
+testing = []
+
+[dependencies]
+sp-model = { version = "0.0.0", path = "../sp-model" }
+
+[dev-dependencies]
+# The integration tests and the doctests reach `sp_auth::testing` through this dev-only edge.
+sp-auth = { path = ".", features = ["testing"] }

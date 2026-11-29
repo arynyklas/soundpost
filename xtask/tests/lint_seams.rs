@@ -10,13 +10,15 @@ struct Tree {
 }
 
 impl Tree {
-    /// A repository whose core crate `sp-sim` has the given `src/lib.rs` (and whose other core, `sp-model`, is clean).
+    /// A repository whose core crate `sp-sim` has the given `src/lib.rs` (and whose other cores, `sp-model` and
+    /// `sp-auth`, are clean).
     fn new(name: &str, lib: &str) -> Tree {
         let dir = std::env::temp_dir().join(format!("xtask-seams-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let tree = Tree { dir };
         tree.write("crates/sp-sim/src/lib.rs", lib);
         tree.write("crates/sp-model/src/lib.rs", "pub fn model() {}\n");
+        tree.write("crates/sp-auth/src/lib.rs", "pub fn auth() {}\n");
         tree
     }
 
@@ -537,4 +539,27 @@ fn a_self_import_or_an_alias_inside_a_group_of_std_is_rejected() {
     // Plain `self` and a renamed non-seam module are fine.
     let tree = Tree::new("group-ok", "use std::{self, io as stdio};\n");
     assert_passes(tree.lint());
+}
+
+// obligation: I-lint-1
+#[test]
+fn sp_auth_is_a_core_whose_scope_seam_does_no_io() {
+    let tree = Tree::new("auth-core", "");
+    assert_passes(tree.lint());
+    for (name, code, needle) in [
+        (
+            "fs",
+            "pub fn read() { let _ = std::fs::read(\"x\"); }\n",
+            "crates/sp-auth/src/lib.rs:1: std::fs in core crate sp-auth",
+        ),
+        (
+            "time",
+            "pub fn now() { let _ = std::time::Instant::now(); }\n",
+            "crates/sp-auth/src/lib.rs:1: std::time in core crate sp-auth",
+        ),
+    ] {
+        let tree = Tree::new(&format!("auth-{name}"), "");
+        tree.write("crates/sp-auth/src/lib.rs", code);
+        assert_fails(tree.lint(), needle);
+    }
 }
