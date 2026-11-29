@@ -15,7 +15,7 @@
 mod common;
 mod group_support;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use group_support::*;
@@ -24,11 +24,14 @@ use sp_sim::history::{
     self, Call, KvModel, OpId, Reply as HReply, Row, Snapshot, check_durable, check_linearizable,
 };
 use sp_sim::{CrashPolicy, Disk, DiskConfig, Rng, Seed, SimDisk, Suite, World, WorldConfig, sim};
+use sp_storage::apply::EntryOutcome;
+use sp_storage::engine::{Engine, EngineConfig};
 use sp_storage::group::{
     Action, Event, GroupCore, GroupCoreConfig, Milestone, OpMeta, ReleaseGate,
 };
 use sp_storage::meta::ReceiptKey;
 use sp_storage::sim_suite::{ProbeState, SharedDisk, SimEvent, SimGroup, SimGroupConfig};
+use sp_storage::store::SharedCrash;
 use sp_storage::view::DenyEpoch;
 use sp_storage::wal::{CreateParams, HardState, WalPaths};
 
@@ -51,6 +54,9 @@ fn take(
 
 const SLOT: u16 = 9;
 const KEYS: u32 = 3;
+/// The domain of the group in the simulated disk: where an engine of the directory `ENGINE_DIR` opens slot `SLOT`.
+const ENGINE_DIR: &str = "w";
+const DIR: &str = "w/g09";
 
 struct Env {
     disk: SharedDisk<SimDisk>,
@@ -78,7 +84,7 @@ impl Env {
     ) -> Result<SimGroup, sp_model::Fault> {
         SimGroup::open(
             probe(&self.disk, state),
-            "w/g",
+            DIR,
             &SimGroupConfig {
                 slot: self.s,
                 incarnation: world.incarnation(),
@@ -140,11 +146,25 @@ fn batch_no_of(id: Id) -> u64 {
 
 #[derive(Clone, Debug)]
 enum Step {
-    Write { key: u32, value: u64 },
-    Replay { of: usize },
-    Conflict { of: usize, value: u64 },
-    Read { key: u32 },
-    Lookup { of: usize },
+    Write {
+        key: u32,
+        value: u64,
+    },
+    Replay {
+        of: usize,
+    },
+    Conflict {
+        of: usize,
+        value: u64,
+        other_key: bool,
+    },
+    Read {
+        key: u32,
+    },
+    Lookup {
+        of: usize,
+    },
+    Cut,
     Pump(usize),
 }
 
@@ -167,6 +187,7 @@ fn plan(rng: &mut impl Rng, steps: usize) -> Vec<Step> {
             5 if writes > 0 => Step::Conflict {
                 of: rng.below(writes as u64) as usize,
                 value: 10 + rng.below(3),
+                other_key: rng.below(2) == 1,
             },
             6 => Step::Read {
                 key: rng.below(u64::from(KEYS)) as u32,
@@ -174,6 +195,7 @@ fn plan(rng: &mut impl Rng, steps: usize) -> Vec<Step> {
             7 if writes > 0 => Step::Lookup {
                 of: rng.below(writes as u64) as usize,
             },
+            8 => Step::Cut,
             _ => Step::Pump(1 + rng.below(6) as usize),
         };
         out.push(step);
@@ -202,6 +224,13 @@ struct Client {
     committed: BTreeMap<u64, Receipt>,
     /// The first write operation of each batch number: what the apply transactions of an open are attributed to.
     write_ops: BTreeMap<u64, OpId>,
+    /// The client operation behind each entry of the log, by the entry index the core gave the proposal: how the
+    /// durable outcomes an open witnesses are attributed to operations (a proposal has its index from the proposal on).
+    index_ops: BTreeMap<u64, (OpId, Kind, u64)>,
+    /// What the apply transactions of the life before the crash decided, by entry index.
+    decided: BTreeMap<u64, EntryOutcome>,
+    /// The entries whose durable outcome is in the history.
+    recorded: BTreeSet<u64>,
     next_token: u64,
     next_no: u64,
 }
@@ -218,6 +247,9 @@ impl Client {
             writes: Vec::new(),
             committed: BTreeMap::new(),
             write_ops: BTreeMap::new(),
+            index_ops: BTreeMap::new(),
+            decided: BTreeMap::new(),
+            recorded: BTreeSet::new(),
             next_token: 1,
             next_no: 0,
         }
@@ -240,8 +272,15 @@ impl Client {
                 let (no, key, value) = self.writes[of];
                 (Kind::Replay, no, key, value)
             }
-            Step::Conflict { of, value } => {
+            Step::Conflict {
+                of,
+                value,
+                other_key,
+            } => {
                 let (no, key, _) = self.writes[of];
+                // the same identity with other content: another value, and sometimes another series, so that the
+                // identity alone (not the equal-time rule of a series) is what rejects it
+                let key = if other_key { (key + 1) % KEYS } else { key };
                 (Kind::Conflict, no, key, value)
             }
             _ => return,
@@ -267,48 +306,87 @@ impl Client {
             self.write_ops.entry(no).or_insert(op);
         }
         let payload = sp_storage::entry::encode_batch(&env.batch(no, key, value));
+        let before = group.trace().len();
         group.propose(world, token, env.meta(group), payload);
+        // the core gives a proposal its place in the log when it takes it: the index every later witness of this
+        // entry (a durable outcome of this life, or of the open after a crash) is attributed by
+        if let Some((index, Milestone::Proposed)) = group.trace().get(before).copied() {
+            self.index_ops.insert(index, (op, kind, no));
+        }
     }
 
-    /// The durable apply transactions the open of a group made (entries committed in the log that the crash left
-    /// unapplied): a harness witnesses them when the open returns, before the recovery is recorded, and attributes each
-    /// to the write that proposed the batch. No client of this life is behind them, so they are not harvested as
-    /// replies.
-    fn witness_replayed(&mut self, group: &mut SimGroup) {
+    /// The durable apply transactions the open of a group made: its replay of the entries the metadata had applied
+    /// (their outcomes are read back) and of the entries committed in the log that the crash left unapplied (decided
+    /// now). A harness witnesses them when the open returns, before the recovery is recorded, and attributes each by
+    /// its entry index to the operation that proposed it. An entry decided before the crash must be served with that
+    /// very outcome (an admitted entry's receipt included, a replay's original receipt, a rejection's cause). No
+    /// client of this life is behind them, so they are not harvested as replies.
+    fn witness_replayed(&mut self, group: &mut SimGroup) -> Result<(), String> {
         for (token, index, outcome) in group.take_durable() {
             if token.is_some() {
                 continue;
             }
-            let sp_storage::apply::EntryOutcome::Admitted(r) = outcome else {
-                continue;
-            };
-            let no = batch_no_of(r.batch_id);
-            if self.committed.contains_key(&no) {
-                continue;
+            if let Some(live) = self.decided.get(&index)
+                && *live != outcome
+            {
+                return Err(format!(
+                    "entry {index} was decided {live:?} before the crash and is served {outcome:?} after it"
+                ));
             }
-            let Some(op) = self.write_ops.get(&no).copied() else {
-                continue;
+            let Some((op, kind, no)) = self.index_ops.get(&index).copied() else {
+                return Err(format!(
+                    "entry {index} is in the recovered log and no client of the life before proposed it"
+                ));
             };
-            self.committed.insert(no, r);
-            self.history.outcome(
-                op,
-                history::Outcome::Applied {
-                    index,
-                    receipt: hreceipt(&r),
-                },
-            );
+            match (kind, outcome) {
+                (Kind::Write, EntryOutcome::Admitted(r)) => {
+                    if self.recorded.insert(index) {
+                        self.committed.entry(no).or_insert(r);
+                        self.history.outcome(
+                            op,
+                            history::Outcome::Applied {
+                                index,
+                                receipt: hreceipt(&r),
+                            },
+                        );
+                    }
+                }
+                (Kind::Replay, EntryOutcome::Admitted(r)) => {
+                    if let Some(first) = self.committed.get(&no)
+                        && *first != r
+                    {
+                        return Err(format!(
+                            "the replay at entry {index} was served {r:?}, not the original receipt {first:?}"
+                        ));
+                    }
+                }
+                (Kind::Conflict, EntryOutcome::Rejected(Cause::Conflict)) => {
+                    if self.recorded.insert(index) {
+                        self.history
+                            .outcome(op, history::Outcome::AppliedRejected { index });
+                    }
+                }
+                (kind, outcome) => {
+                    return Err(format!(
+                        "entry {index} ({kind:?}, batch {no}) is served {outcome:?} after the recovery"
+                    ));
+                }
+            }
         }
+        Ok(())
     }
 
     /// What the group made durable and released since the last call.
     fn harvest(&mut self, group: &mut SimGroup) {
         for (token, index, outcome) in group.take_durable() {
+            self.decided.insert(index, outcome.clone());
             let Some(token) = token else { continue };
             let Some(op) = self.ops.get(&token) else {
                 continue;
             };
             match (op.kind, outcome) {
-                (Kind::Write, sp_storage::apply::EntryOutcome::Admitted(r)) => {
+                (Kind::Write, EntryOutcome::Admitted(r)) => {
+                    self.recorded.insert(index);
                     self.committed.entry(op.no).or_insert(r);
                     self.history.outcome(
                         op.op,
@@ -318,11 +396,12 @@ impl Client {
                         },
                     );
                 }
-                (Kind::Conflict, sp_storage::apply::EntryOutcome::Rejected(Cause::Conflict)) => {
+                (Kind::Conflict, EntryOutcome::Rejected(Cause::Conflict)) => {
+                    self.recorded.insert(index);
                     self.history
                         .outcome(op.op, history::Outcome::AppliedRejected { index });
                 }
-                (Kind::Replay, sp_storage::apply::EntryOutcome::Admitted(r)) => {
+                (Kind::Replay, EntryOutcome::Admitted(r)) => {
                     // a replay is answered with the original receipt: its commit evidence is the batch's, and it has
                     // no proposal or outcome of its own in the history
                     let first = self
@@ -432,6 +511,72 @@ impl Client {
     }
 }
 
+/// The recovery as a client of the public engine sees it: an engine of the production driver opens the very files the
+/// simulated group recovered (`group` is dropped first, it holds the domain), and every batch whose outcome the
+/// history witnessed is looked up through `Engine::lookup_receipt` (the production authorization, hash check and
+/// liveness) and read through `Engine::read_at_least` at its receipt's cursor: the receipt must be identical in every
+/// field to the one the apply transaction decided, and its rows must be there.
+fn engine_seam(
+    env: &Env,
+    world: &World<SimEvent>,
+    client: &Client,
+    group: SimGroup,
+) -> Result<(), String> {
+    drop(group);
+    let disk = env.disk.clone();
+    let state = ProbeState::new();
+    let engine = Engine::open(EngineConfig {
+        dir: ENGINE_DIR.to_owned(),
+        disks: Box::new(move |_| probe(&disk, &state)),
+        clock: Arc::new(world.clock().clone()),
+        slots: vec![env.s],
+        limits: sp_storage::engine::Limits {
+            segment_bytes: 16 * 512,
+            ..limits()
+        },
+        incarnation: world.incarnation() + 1,
+        crash: SharedCrash::none(),
+        on_reply: None,
+    })
+    .map_err(|e| format!("the engine did not open the recovered group: {e}"))?;
+    let scope = env.t.scope();
+    for (no, key, value) in &client.writes {
+        let Some(want) = client.committed.get(no) else {
+            continue;
+        };
+        let found = engine
+            .lookup_receipt(
+                &ctx(),
+                &scope,
+                &request(&env.t, &env.batch(*no, *key, *value)),
+            )
+            .map_err(|e| format!("batch {no} was decided {want:?} and its lookup failed: {e}"))?;
+        if found != *want {
+            return Err(format!(
+                "batch {no} was decided {want:?} and the engine returns {found:?}"
+            ));
+        }
+        let view = engine
+            .read_at_least(&ctx(), &scope, want.cursor)
+            .map_err(|e| format!("batch {no}: a read at its cursor failed: {e}"))?;
+        let rows = view
+            .records(
+                env.t.project,
+                Signal::Metric,
+                &series_key(&env.t, env.s, *key as usize),
+            )
+            .map_err(|e| format!("batch {no}: the rows of its series: {e}"))?;
+        if !rows.iter().any(|row| row.batch == batch_id(*no)) {
+            return Err(format!(
+                "batch {no} was decided {want:?} and its row is not served"
+            ));
+        }
+    }
+    engine
+        .close()
+        .map_err(|e| format!("the engine did not close: {e}"))
+}
+
 /// Runs the plan against a fresh group. With `stop` the process dies at that disk operation (counted from the end of
 /// the open); then the disk is power-cycled per `policy`, the group reopens and the recovery is checked. Returns the
 /// disk operations the plan used when it ran to its end.
@@ -470,6 +615,11 @@ fn run_case(
                 let no = client.writes[*of].0;
                 client.lookup(&env, &mut group, no);
             }
+            Step::Cut => {
+                // seals what is applied (the window of the entries since the last cut); it may find nothing to seal, or
+                // the group latched, which a later step of the plan meets
+                let _ = group.cut_now(&mut world);
+            }
             other => client.propose(&env, &mut world, &mut group, other),
         }
         client.harvest(&mut group);
@@ -494,7 +644,9 @@ fn run_case(
     let mut group = env
         .open(&world, &fresh, false)
         .map_err(|e| format!("reopen after {stop:?}: {e}"))?;
-    client.witness_replayed(&mut group);
+    client
+        .witness_replayed(&mut group)
+        .map_err(|e| format!("stop {stop:?}: {e}"))?;
     let snapshot = client.snapshot(&env, &mut group);
     client.history.recovery(snapshot);
     for key in 0..KEYS {
@@ -505,6 +657,7 @@ fn run_case(
     }
     check_durable(&client.history).map_err(|c| format!("stop {stop:?}: {c:?}"))?;
     check_linearizable(&client.history, &KvModel).map_err(|c| format!("stop {stop:?}: {c:?}"))?;
+    engine_seam(&env, &world, &client, group).map_err(|e| format!("stop {stop:?}: {e}"))?;
     Ok(used)
 }
 
@@ -959,7 +1112,7 @@ fn committed_but_unapplied_entries_are_replayed_before_the_group_serves() {
 /// Flips the commit-slot selector (bit 0 of the "god byte", offset 9) of the metadata database.
 fn flip_selector(disk: &SharedDisk<SimDisk>) {
     disk.with(|d| {
-        let path = std::path::Path::new("w/g/meta/meta.redb");
+        let path = std::path::Path::new("w/g09/meta/meta.redb");
         let file = d.open(path).expect("the metadata database");
         let mut byte = [0u8; 1];
         d.read_exact_at(file, 9, &mut byte).expect("the god byte");
@@ -1025,9 +1178,9 @@ fn a_flipped_selector_is_repaired_by_replaying_the_certified_tail_on_the_simulat
 
 fn latch_suite(world: &mut World<SimEvent>) -> Result<(), String> {
     for target in [
-        "w/g/wal/seg-00000000000000000000",
-        "w/g/wal/frontier",
-        "w/g/meta/meta.redb",
+        "w/g09/wal/seg-00000000000000000000",
+        "w/g09/wal/frontier",
+        "w/g09/meta/meta.redb",
     ] {
         let env = Env::new(world.seed().0);
         let state = ProbeState::new();
@@ -1197,6 +1350,168 @@ fn a_reused_batch_identity_after_its_dedup_window_is_replayed_by_the_open_agains
     sim::evidence(&suite, 0..8);
 }
 
+/// The identity of a batch reused after its dedup window, as `reuse_suite` makes it.
+fn reused(env: &Env) -> NormalizedBatch {
+    let mut reuse = env.batch(1, 1, 9);
+    reuse.records[0].time_ns += 1;
+    let late = group_support::ADMITTED + group_support::DEDUP + 24 * 3600 * 1_000_000_000;
+    reuse.admitted_ns = late;
+    reuse.dedup_until_ns = late + group_support::DEDUP;
+    for r in &mut reuse.records {
+        r.admitted_ns = late;
+        r.retain_until_ns = late + group_support::DEDUP;
+    }
+    reuse
+}
+
+/// The apply transaction that commits a cut also holds the terminal outcome of every entry in it, so a reopen serves
+/// each entry with the outcome that transaction made durable and decides nothing again. The entries are decided in a
+/// state later commands change: the first batch is sealed by a cut, the second entry is a replay of it (the original
+/// receipt) or the same identity with other content in another series (an ordered rejection), and the third reuses the
+/// identity after its dedup window. Judged by the receipt the third entry leaves behind, the second would be a fresh
+/// admission: only what the first life stored says what it was. The crash comes right after the commit of the entries,
+/// or while they are certified and not yet applied.
+fn outcome_suite(world: &mut World<SimEvent>) -> Result<(), String> {
+    let seed = world.seed().0;
+    let replay = seed.is_multiple_of(2);
+    let applied_before = (seed / 2).is_multiple_of(2);
+    let env = Env::new(seed);
+    let state = ProbeState::new();
+    let mut group = env.open(world, &state, false).map_err(|e| e.to_string())?;
+    let first = env.batch(1, 1, 7);
+    let second = if replay {
+        first.clone()
+    } else {
+        env.batch(1, 2, 8)
+    };
+    let reuse = reused(&env);
+    group.propose(
+        world,
+        1,
+        env.meta(&group),
+        sp_storage::entry::encode_batch(&first),
+    );
+    group.run(world);
+    if group.cut_now(world).map_err(|e| e.to_string())?.is_none() {
+        return Err("the first batch was not sealed".to_owned());
+    }
+    for (token, b) in [(2u64, &second), (3, &reuse)] {
+        group.propose(
+            world,
+            token,
+            env.meta(&group),
+            sp_storage::entry::encode_batch(b),
+        );
+    }
+    if applied_before {
+        group.run(world);
+    } else {
+        while group.persisted() < 3 {
+            if !group.pump(world) {
+                return Err("the entries were never certified".to_owned());
+            }
+        }
+    }
+    let live: BTreeMap<u64, EntryOutcome> = group
+        .take_durable()
+        .into_iter()
+        .map(|(_, index, outcome)| (index, outcome))
+        .collect();
+    let Some(EntryOutcome::Admitted(original)) = live.get(&1).cloned() else {
+        return Err(format!("the first batch was not admitted: {live:?}"));
+    };
+    // what the spec says each entry is: a replay answers the original receipt, a changed content is a conflict, the
+    // reuse is a new admission of the identity
+    let want = |index: u64| -> Option<EntryOutcome> {
+        match index {
+            2 if replay => Some(EntryOutcome::Admitted(original)),
+            2 => Some(EntryOutcome::Rejected(Cause::Conflict)),
+            _ => None,
+        }
+    };
+    if applied_before && live.get(&2) != want(2).as_ref() {
+        return Err(format!(
+            "the second entry was decided {:?} in the first life",
+            live.get(&2)
+        ));
+    }
+    drop(group);
+    env.disk.with(|d| d.crash(CrashPolicy::Lose));
+    world.crash(CrashPolicy::Lose);
+    let mut group = env
+        .open(world, &ProbeState::new(), false)
+        .map_err(|e| format!("reopen: {e}"))?;
+    if group.report().sealed_cut != 1 {
+        return Err(format!("the cut was lost: {:?}", group.report()));
+    }
+    let served: BTreeMap<u64, EntryOutcome> = group
+        .take_durable()
+        .into_iter()
+        .map(|(_, index, outcome)| (index, outcome))
+        .collect();
+    if served.keys().copied().collect::<Vec<_>>() != [2, 3] {
+        return Err(format!(
+            "the open served the entries above the cut, not these: {served:?}"
+        ));
+    }
+    if served.get(&2) != want(2).as_ref() {
+        return Err(format!(
+            "the second entry is served {:?} after the crash, not {:?}",
+            served.get(&2),
+            want(2)
+        ));
+    }
+    match served.get(&3) {
+        Some(EntryOutcome::Admitted(r))
+            if r.cursor.index == 3
+                && r.hash == reuse.hash
+                && r.dedup_until_ns == reuse.dedup_until_ns => {}
+        other => return Err(format!("the reuse is served {other:?}")),
+    }
+    let durable_above_cut: BTreeMap<u64, EntryOutcome> =
+        live.into_iter().filter(|(index, _)| *index > 1).collect();
+    if applied_before && served != durable_above_cut {
+        return Err("the open served other outcomes than the transaction made durable".to_owned());
+    }
+    // the state those outcomes leave: the receipt is the reuse's, and a rejected batch left no row
+    let receipt = group
+        .lookup(&env.receipt_key(1))
+        .map_err(|e| e.to_string())?
+        .ok_or("the receipt of the identity is gone")?;
+    if receipt.cursor.index != 3 || receipt.hash != *reuse.hash.as_bytes() {
+        return Err(format!("the receipt is not the reuse's: {receipt:?}"));
+    }
+    let handle = group.handle(env.t.scope());
+    let rows = |key: usize| {
+        handle
+            .records(
+                env.t.project,
+                Signal::Metric,
+                &series_key(&env.t, env.s, key),
+            )
+            .map_err(|e| e.to_string())
+    };
+    let first_series = rows(1)?;
+    if first_series.len() != 2 {
+        return Err(format!(
+            "the first and the reused batch must be readable, found {} rows",
+            first_series.len()
+        ));
+    }
+    if !replay && !rows(2)?.is_empty() {
+        return Err("a rejected batch has a row in its series after the recovery".to_owned());
+    }
+    Ok(())
+}
+
+// obligation: D7.1-10, D6-16 kind=sim suite=group-replay-sim
+#[test]
+fn an_entry_decided_before_a_crash_is_served_with_its_own_outcome_after_a_cut_and_a_reuse_of_its_identity()
+ {
+    let suite = Suite::new("group-replay-sim", outcome_suite);
+    sim::evidence(&suite, 0..8);
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // Process kill, with a parent-side witness of the reply
 
@@ -1206,9 +1521,7 @@ mod kill {
     #[cfg(target_os = "linux")]
     use sp_durablefs::{HookCrash, LinuxDisk, child_scenario, report_result};
     #[cfg(target_os = "linux")]
-    use sp_storage::engine::{Engine, EngineConfig};
-    #[cfg(target_os = "linux")]
-    use sp_storage::store::SharedCrash;
+    use sp_storage::store::{GroupStore, OpenReport, Opened, StoreConfig, group_id};
 
     pub const BATCHES: u64 = 8;
 
@@ -1224,6 +1537,34 @@ mod kill {
         )
     }
 
+    /// A receipt as one token of a witness line: every field of it (the hex of its `Debug` text), so that a restart is
+    /// compared to the whole receipt the parent saw, not to its cursor.
+    pub fn wire(r: &Receipt) -> String {
+        format!("{r:?}")
+            .bytes()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+
+    /// The entries of the recovery plan: the batch, a cut, the same identity with changed content (an ordered
+    /// rejection, entry 2), the identity reused after its dedup window (entry 3), and three more batches.
+    pub const REC_ENTRIES: u64 = 6;
+
+    /// The identity of `plan_batch(1)` with changed content in another series.
+    pub fn conflict_batch() -> NormalizedBatch {
+        one(&Tenant::new(), slot(SLOT), 1, 2, 7, 77)
+    }
+
+    /// The batch of entry `index` of the recovery plan.
+    pub fn rec_batch(index: u64) -> NormalizedBatch {
+        match index {
+            1 => plan_batch(1),
+            2 => conflict_batch(),
+            3 => reuse_batch(),
+            n => plan_batch(n - 2),
+        }
+    }
+
     #[cfg(target_os = "linux")]
     pub fn engine(
         root: &str,
@@ -1237,7 +1578,12 @@ mod kill {
                 // the witness: printed, and flushed by the line buffer of the pipe, before the reply is returned. The
                 // leading newline ends the half-written line of the test harness (`test <name> ... `), which the first
                 // witness would otherwise be glued to
-                println!("\nACK {} {}", batch_no_of(r.batch_id), r.cursor.index);
+                println!(
+                    "\nACK {} {} {}",
+                    batch_no_of(r.batch_id),
+                    r.cursor.index,
+                    wire(r)
+                );
             }))
         } else {
             None
@@ -1322,18 +1668,22 @@ mod kill {
         let engine = engine(root, SharedCrash::none(), false, 2);
         let t = Tenant::new();
         let mut checked = 0;
-        for pair in acked.split(',').filter(|p| !p.is_empty()) {
-            let (no, index) = pair.split_once(':').expect("no:index");
+        for triple in acked.split(',').filter(|p| !p.is_empty()) {
+            let mut fields = triple.split(':');
+            let (no, index, text) = (
+                fields.next().expect("no"),
+                fields.next().expect("index"),
+                fields.next().expect("receipt"),
+            );
             let (no, index): (u64, u64) = (no.parse().expect("no"), index.parse().expect("index"));
             let b = plan_batch(no);
             let found = match engine.lookup_receipt(&ctx(), &t.scope(), &request(&t, &b)) {
                 Ok(found) => found,
                 Err(e) => return format!("error: batch {no} was acknowledged and is gone: {e}"),
             };
-            if found.cursor.index != index {
+            if found.cursor.index != index || wire(&found) != text {
                 return format!(
-                    "error: batch {no} was acknowledged at {index}, it reads back at {}",
-                    found.cursor.index
+                    "error: batch {no} was acknowledged at {index} as {text}, it reads back as {found:?}"
                 );
             }
             // and a retry returns the original receipt, not a new one
@@ -1345,6 +1695,150 @@ mod kill {
         }
         // it serves: a new batch is acknowledged
         match engine.append(&ctx(), &t.scope(), &plan_batch(100)) {
+            Outcome::Applied(_) => {}
+            other => return format!("error: a new batch after the restart gave {other:?}"),
+        }
+        let _ = engine.close();
+        format!("ok {checked}")
+    }
+
+    /// The plan of the recovery witnesses: batch 1, a cut, the rejected change of its content (printed `REJ 2` when its
+    /// reply came back), the reuse of the identity, and more batches; killed at `point`.
+    #[cfg(target_os = "linux")]
+    fn blocked_rec_run(root: &str, point: &str, occurrence: usize) -> String {
+        let hook = HookCrash::at_occurrence(point, occurrence, std::io::stdout());
+        let engine = engine(root, SharedCrash::new(hook), true, 1);
+        let t = Tenant::new();
+        applied(engine.append(&ctx(), &t.scope(), &rec_batch(1)));
+        // the cut seals entry 1: what the later entries are decided against is no longer in the window
+        if let Err(e) = engine.cut_now(&ctx(), slot(SLOT)) {
+            panic!("the cut failed: {e}");
+        }
+        match engine.append(&ctx(), &t.scope(), &rec_batch(2)) {
+            Outcome::AppliedRejected(fault) if fault.code() == Code::Conflict => {
+                println!("\nREJ 2");
+            }
+            other => panic!("the changed content was answered {other:?}"),
+        }
+        for index in 3..=REC_ENTRIES {
+            applied(engine.append(&ctx(), &t.scope(), &rec_batch(index)));
+        }
+        format!("the plan ended before {point} #{occurrence}")
+    }
+
+    /// Opens the group of the dead process in this one, the way the engine does, and returns what the open did and the
+    /// terminal outcomes it served: the entries above the cut of the live generation.
+    #[cfg(target_os = "linux")]
+    fn recovered(root: &str) -> Result<(OpenReport, Vec<(u64, EntryOutcome)>), String> {
+        let disk =
+            LinuxDisk::new(root).map_err(|e| format!("a disk on the scratch directory: {e:?}"))?;
+        let path = "data/g09";
+        let domain = sp_durablefs::Domain::open(disk, path)
+            .map_err(|_| "the domain did not open".to_owned())?;
+        let config = StoreConfig {
+            slot: slot(SLOT),
+            group: group_id(slot(SLOT)),
+            incarnation: 2,
+            segment_bytes: limits().segment_bytes,
+            domain: path.to_owned(),
+        };
+        let answer = {
+            let Opened {
+                meta,
+                report,
+                replayed,
+                wal: _wal,
+                source: _source,
+                ..
+            } = GroupStore::open(domain.disk(), &config, SharedCrash::none(), None)
+                .map_err(|e| format!("the group did not open: {e}"))?;
+            meta.close().map_err(|e| format!("the close: {e}"))?;
+            (report, replayed)
+        };
+        drop(domain);
+        Ok(answer)
+    }
+
+    /// A fresh process after the kill of the recovery plan: the open serves every entry the parent saw decided (a reply
+    /// received, a rejection received) with the very outcome, receipt included, and the public engine returns the
+    /// receipts as acknowledged, answers the changed content with the same rejection and serves again.
+    #[cfg(target_os = "linux")]
+    fn check_rec(root: &str, acked: &str, rejected: &str) -> String {
+        let (report, replayed) = match recovered(root) {
+            Ok(answer) => answer,
+            Err(e) => return format!("error: {e}"),
+        };
+        let served: BTreeMap<u64, EntryOutcome> = replayed.into_iter().collect();
+        let pairs: Vec<(u64, &str)> = acked
+            .split(',')
+            .filter(|p| !p.is_empty())
+            .map(|p| {
+                let (index, text) = p.split_once(':').expect("index:receipt");
+                (index.parse().expect("index"), text)
+            })
+            .collect();
+        for (index, text) in &pairs {
+            if *index <= report.sealed_cut {
+                continue;
+            }
+            match served.get(index) {
+                Some(EntryOutcome::Admitted(r)) if wire(r) == *text => {}
+                other => {
+                    return format!(
+                        "error: entry {index} was acknowledged as {text} and the open serves {other:?}"
+                    );
+                }
+            }
+        }
+        let rejected: Vec<u64> = rejected
+            .split(',')
+            .filter(|p| !p.is_empty())
+            .map(|p| p.parse().expect("index"))
+            .collect();
+        for index in &rejected {
+            if *index > report.sealed_cut
+                && served.get(index) != Some(&EntryOutcome::Rejected(Cause::Conflict))
+            {
+                return format!(
+                    "error: entry {index} was rejected as a conflict and the open serves {:?}",
+                    served.get(index)
+                );
+            }
+        }
+        let engine = engine(root, SharedCrash::none(), false, 3);
+        let t = Tenant::new();
+        // the identity's receipt is the reuse's once the reuse is in the log, acknowledged or not: the open applied it
+        let reused = report.certified >= 3;
+        let mut checked = 0;
+        for (index, text) in &pairs {
+            // the original receipt of the first batch is replaced by the reuse of its identity (a legal replacement)
+            if *index == 1 && reused {
+                continue;
+            }
+            let b = rec_batch(*index);
+            let found = match engine.lookup_receipt(&ctx(), &t.scope(), &request(&t, &b)) {
+                Ok(found) => found,
+                Err(e) => return format!("error: entry {index} was acknowledged and is gone: {e}"),
+            };
+            if found.cursor.index != *index || wire(&found) != *text {
+                return format!(
+                    "error: entry {index} was acknowledged as {text}, it reads back as {found:?}"
+                );
+            }
+            match engine.append(&ctx(), &t.scope(), &b) {
+                Outcome::Applied(again) if again == found => {}
+                other => return format!("error: the replay of entry {index} gave {other:?}"),
+            }
+            checked += 1;
+        }
+        if !rejected.is_empty() {
+            match engine.append(&ctx(), &t.scope(), &conflict_batch()) {
+                Outcome::AppliedRejected(fault) if fault.code() == Code::Conflict => {}
+                other => return format!("error: the changed content was answered {other:?}"),
+            }
+        }
+        // (not batch 100: its series and time are the reuse's, with another value)
+        match engine.append(&ctx(), &t.scope(), &plan_batch(101)) {
             Outcome::Applied(_) => {}
             other => return format!("error: a new batch after the restart gave {other:?}"),
         }
@@ -1372,6 +1866,13 @@ mod kill {
                 );
             }
             ["checkreuse", root, cursor] => report_result(&check_reuse(root, cursor)),
+            ["killrec", root, point, occurrence] => {
+                panic!(
+                    "{}",
+                    blocked_rec_run(root, point, occurrence.parse().expect("occurrence"))
+                );
+            }
+            ["checkrec", root, acked, rejected] => report_result(&check_rec(root, acked, rejected)),
             ["check", root, acked] => report_result(&check(root, acked)),
             _ => panic!("unknown crash-child scenario {scenario:?}"),
         }
@@ -1398,7 +1899,7 @@ fn kill_run(
     point: &str,
     occurrence: usize,
     rep: usize,
-) -> (Vec<(u64, u64)>, String, std::path::PathBuf) {
+) -> (Vec<(u64, u64, String)>, String, std::path::PathBuf) {
     use sp_durablefs::KillHarness;
     let harness = KillHarness::reexec("group_kill_child_entry").expect("the test binary path");
     let root = common::scratch(&format!("kill-{point}-{occurrence}-{rep}"));
@@ -1410,24 +1911,25 @@ fn kill_run(
         )
         .unwrap_or_else(|e| panic!("{point} #{occurrence}: {e}"));
     // the parent-side witness: the replies the child had sent when it was killed
-    let acks: Vec<(u64, u64)> = seen
+    let acks: Vec<(u64, u64, String)> = seen
         .iter()
         .filter_map(|line| {
             let rest = line.trim().strip_prefix("ACK ")?;
-            let (no, index) = rest.split_once(' ')?;
-            Some((no.parse().ok()?, index.parse().ok()?))
+            let mut fields = rest.split(' ');
+            let (no, index, text) = (fields.next()?, fields.next()?, fields.next()?);
+            Some((no.parse().ok()?, index.parse().ok()?, text.to_owned()))
         })
         .collect();
     (acks, root_str, root)
 }
 
 #[cfg(target_os = "linux")]
-fn restart_check(root: &str, acks: &[(u64, u64)]) -> String {
+fn restart_check(root: &str, acks: &[(u64, u64, String)]) -> String {
     use sp_durablefs::KillHarness;
     let harness = KillHarness::reexec("group_kill_child_entry").expect("the test binary path");
     let acked: Vec<String> = acks
         .iter()
-        .map(|(no, index)| format!("{no}:{index}"))
+        .map(|(no, index, text)| format!("{no}:{index}:{text}"))
         .collect();
     harness
         .run(&["check", root, &acked.join(",")].join("|"))
@@ -1492,7 +1994,7 @@ fn no_reply_is_observed_before_wal_sync_and_meta_commit() {
             for occurrence in 1..=4usize {
                 let (acks, root, dir) = kill_run(point, occurrence, 0);
                 assert!(
-                    acks.iter().all(|(no, _)| *no < occurrence as u64),
+                    acks.iter().all(|(no, _, _)| *no < occurrence as u64),
                     "{point} #{occurrence}: a reply of the batch in flight was observed: {acks:?}"
                 );
                 let answer = restart_check(&root, &acks);
@@ -1552,9 +2054,10 @@ fn a_batch_identity_reused_after_its_dedup_window_survives_a_process_kill_and_th
             let seen = harness
                 .kill_at_seen(&["killreuse", &root_str, point, "3"].join("|"), point)
                 .unwrap_or_else(|e| panic!("{point}: {e}"));
-            let acks: Vec<&str> = seen
+            let acks: Vec<String> = seen
                 .iter()
                 .filter_map(|l| l.trim().strip_prefix("ACK "))
+                .map(|rest| rest.splitn(3, ' ').take(2).collect::<Vec<_>>().join(" "))
                 .collect();
             assert_eq!(acks, ["1 1", "1 2"], "{point}: the replies seen");
             let answer = harness
@@ -1562,6 +2065,89 @@ fn a_batch_identity_reused_after_its_dedup_window_survives_a_process_kill_and_th
                 .unwrap_or_else(|e| panic!("{point}: the fresh process failed: {e}"));
             assert_eq!(answer, "ok", "{point}");
             let _ = std::fs::remove_dir_all(root);
+        }
+    }
+}
+
+/// The recovery witnesses of the process-kill plan: batch 1, a cut, the rejected change of its content, the reuse of its
+/// identity after the dedup window and more batches, with the process killed at each named point of each entry in turn.
+/// The parent witnesses every reply it received (receipts in full, and the rejection); a fresh process must be served
+/// each witnessed entry above the cut with the outcome that was decided, and the public engine must return the
+/// acknowledged receipts identically.
+// obligation: R11-1 kind=process-kill suite=group-kill
+#[test]
+fn rejected_and_acknowledged_entries_are_served_as_decided_after_a_process_kill_past_a_cut_and_a_reuse()
+ {
+    if !cfg!(target_os = "linux") {
+        eprintln!("skipped: process-kill tests run on Linux (ext4) only");
+        return;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use sp_durablefs::KillHarness;
+        let _serial = common::serial();
+        let harness = KillHarness::reexec("group_kill_child_entry").expect("the test binary path");
+        let cases = [
+            ("wal_synced", 6usize),
+            ("meta_committed", 6),
+            ("view_published", 6),
+            ("reply_sent", 5),
+        ];
+        for (point, last) in cases {
+            for occurrence in 1..=last {
+                let root = common::scratch(&format!("kill-rec-{point}-{occurrence}"));
+                let root_str = root.to_str().expect("a UTF-8 scratch path").to_owned();
+                let seen = harness
+                    .kill_at_seen(
+                        &["killrec", &root_str, point, &occurrence.to_string()].join("|"),
+                        point,
+                    )
+                    .unwrap_or_else(|e| panic!("{point} #{occurrence}: {e}"));
+                // the entries whose reply the client had received: the replies of the entries before the one in flight,
+                // or at `reply_sent` those through the `occurrence`-th acknowledgement (entries 1, 3, 4, 5, 6)
+                let replied = if point == "reply_sent" {
+                    [1usize, 3, 4, 5, 6][occurrence - 1]
+                } else {
+                    occurrence - 1
+                };
+                let acks: Vec<(u64, String)> = seen
+                    .iter()
+                    .filter_map(|l| l.trim().strip_prefix("ACK "))
+                    .filter_map(|rest| {
+                        let mut fields = rest.split(' ');
+                        let (_, index, text) = (fields.next()?, fields.next()?, fields.next()?);
+                        Some((index.parse().ok()?, text.to_owned()))
+                    })
+                    .collect();
+                let rejected: Vec<&str> = seen
+                    .iter()
+                    .filter_map(|l| l.trim().strip_prefix("REJ "))
+                    .collect();
+                assert_eq!(
+                    acks.len(),
+                    replied - usize::from(replied >= 2),
+                    "{point} #{occurrence}: the replies seen were {seen:?}"
+                );
+                assert_eq!(
+                    rejected.len(),
+                    usize::from(replied >= 2),
+                    "{point} #{occurrence}: the rejections seen were {seen:?}"
+                );
+                let acked: Vec<String> = acks
+                    .iter()
+                    .map(|(index, text)| format!("{index}:{text}"))
+                    .collect();
+                let answer = harness
+                    .run(&["checkrec", &root_str, &acked.join(","), &rejected.join(",")].join("|"))
+                    .unwrap_or_else(|e| {
+                        panic!("{point} #{occurrence}: the fresh process failed: {e}")
+                    });
+                assert!(
+                    answer.starts_with("ok "),
+                    "{point} #{occurrence}: after the restart: {answer}"
+                );
+                let _ = std::fs::remove_dir_all(root);
+            }
         }
     }
 }
