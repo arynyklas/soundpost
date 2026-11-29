@@ -227,6 +227,16 @@ struct Ledger {
     rulings: BTreeSet<u32>,
     /// Registered simulator and crash-point suites (`suites.md`): name to evidence kind and owning crate.
     suites: BTreeMap<String, (Kind, String)>,
+    /// The tests each suite lists (`suites.md`, second table): the registry that decides membership.
+    registrations: Vec<Registration>,
+}
+
+/// One row of the suite registry: a test (`path/to/file.rs::name`) that belongs to a suite.
+#[derive(Debug)]
+struct Registration {
+    suite: String,
+    test: String,
+    line: usize,
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -489,6 +499,31 @@ fn parse_suite(
     }
 }
 
+/// `suites.md` registry row: `| suite | test |`, the test as `path/to/file.rs::module::name`.
+fn parse_registration(
+    file: &str,
+    line: usize,
+    cells: &[String],
+    errors: &mut Vec<String>,
+) -> Option<Registration> {
+    let [suite, test] = cells else { return None };
+    let test = test.trim_matches('`');
+    let shaped = test
+        .split_once(".rs::")
+        .is_some_and(|(path, name)| !path.is_empty() && !name.is_empty());
+    if !shaped {
+        errors.push(format!(
+            "{file}:{line}: `{test}` is not a test path (`path/to/file.rs::name`)"
+        ));
+        return None;
+    }
+    Some(Registration {
+        suite: suite.clone(),
+        test: test.to_owned(),
+        line,
+    })
+}
+
 fn read(path: &Path) -> Result<String, String> {
     fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))
 }
@@ -510,6 +545,7 @@ fn load(root: &Path, errors: &mut Vec<String>) -> Ledger {
     let mut rows = Vec::new();
     let mut discrepancies = Vec::new();
     let mut suites = BTreeMap::new();
+    let mut registrations = Vec::new();
     let mut rows_per_file: BTreeMap<String, usize> = BTreeMap::new();
     let mut files: Vec<PathBuf> = match fs::read_dir(&dir) {
         Ok(entries) => entries
@@ -555,7 +591,9 @@ fn load(root: &Path, errors: &mut Vec<String>) -> Ledger {
             if is_separator(&c) || c.first().is_some_and(|f| f == "ID" || f == "suite") {
                 continue;
             }
-            if is_suites {
+            if is_suites && c.len() == 2 {
+                registrations.extend(parse_registration(&rel, line_no, &c, errors));
+            } else if is_suites {
                 if let Some((suite, kind)) = parse_suite(&rel, line_no, &c, errors)
                     && suites.insert(suite.clone(), kind).is_some()
                 {
@@ -593,6 +631,7 @@ fn load(root: &Path, errors: &mut Vec<String>) -> Ledger {
         aliases: readme.aliases,
         rulings: readme.rulings,
         suites,
+        registrations,
     }
 }
 
@@ -1024,10 +1063,14 @@ fn known_decisions(ledger: &Ledger) -> BTreeSet<u32> {
     out
 }
 
-/// A sim or process-kill citation must belong to a registered suite of the same kind, and sit in a test target of the
-/// suite's owning crate (until the simulator's suite registry of Task 0.8 replaces this by registration-based
-/// membership, row `I-sim-11`).
-fn validate_suite(ledger: &Ledger, targets: &Targets, c: &Citation, errors: &mut Vec<String>) {
+/// A sim or process-kill citation must name a suite registered with its kind and be listed in that suite's registry
+/// (row `I-sim-11`): membership is by registration, so the runner executes exactly the registered tests of a suite.
+fn validate_suite(
+    ledger: &Ledger,
+    registered: &BTreeSet<(&str, &str)>,
+    c: &Citation,
+    errors: &mut Vec<String>,
+) {
     let at = format!("{}:{}", c.file, c.line);
     match (c.kind, &c.suite) {
         (Kind::Sim | Kind::ProcessKill, None) => errors.push(format!(
@@ -1036,14 +1079,11 @@ fn validate_suite(ledger: &Ledger, targets: &Targets, c: &Citation, errors: &mut
             c.kind.cell()
         )),
         (Kind::Sim | Kind::ProcessKill, Some(s)) => match ledger.suites.get(s) {
-            Some((k, package)) if *k == c.kind => {
-                if let Ok(resolved) = targets.resolve(&c.file)
-                    && resolved.package != *package
-                {
+            Some((k, _)) if *k == c.kind => {
+                if !registered.contains(&(s.as_str(), c.key().as_str())) {
                     errors.push(format!(
-                        "{at}: suite {s} belongs to crate {package}, but {} sits in crate {}",
-                        c.key(),
-                        resolved.package
+                        "{at}: {} is not registered in suite {s} (suites.md)",
+                        c.key()
                     ));
                 }
             }
@@ -1058,6 +1098,40 @@ fn validate_suite(ledger: &Ledger, targets: &Targets, c: &Citation, errors: &mut
             "{at}: `suite={s}` belongs to sim and process-kill citations only"
         )),
         (_, None) => {}
+    }
+}
+
+/// The registry itself: every row names a suite of the table and is listed once, and every listed test is cited
+/// into that suite by a test of the tree.
+fn validate_registry(ledger: &Ledger, scan: &Scan, errors: &mut Vec<String>) {
+    let mut seen: BTreeSet<(&str, &str)> = BTreeSet::new();
+    let cited: BTreeSet<(&str, String)> = scan
+        .citations
+        .iter()
+        .filter_map(|c| c.suite.as_deref().map(|s| (s, c.key())))
+        .collect();
+    for r in &ledger.registrations {
+        let at = format!("{DIR}/suites.md:{}", r.line);
+        if !ledger.suites.contains_key(&r.suite) {
+            errors.push(format!(
+                "{at}: registers a test in suite {}, which is not a suite of the table above",
+                r.suite
+            ));
+            continue;
+        }
+        if !seen.insert((r.suite.as_str(), r.test.as_str())) {
+            errors.push(format!(
+                "{at}: {} is registered twice in suite {}",
+                r.test, r.suite
+            ));
+            continue;
+        }
+        if !cited.contains(&(r.suite.as_str(), r.test.clone())) {
+            errors.push(format!(
+                "{at}: {} is registered in suite {} but no test cites that suite",
+                r.test, r.suite
+            ));
+        }
     }
 }
 
@@ -1122,8 +1196,14 @@ fn validate(root: &Path, ledger: &Ledger, scan: &Scan, targets: &Targets) -> Vec
         validate_row(ledger, row, &cited_by, &mut docs, &mut errors);
     }
 
+    validate_registry(ledger, scan, &mut errors);
+    let registered: BTreeSet<(&str, &str)> = ledger
+        .registrations
+        .iter()
+        .map(|r| (r.suite.as_str(), r.test.as_str()))
+        .collect();
     for c in &scan.citations {
-        validate_suite(ledger, targets, c, &mut errors);
+        validate_suite(ledger, &registered, c, &mut errors);
         for id in &c.ids {
             let at = format!("{}:{}", c.file, c.line);
             let Some(row) = by_id.get(id.as_str()) else {

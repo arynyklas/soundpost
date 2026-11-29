@@ -1,5 +1,6 @@
 mod cargo_targets;
 mod deps;
+mod lint_seams;
 mod notices;
 mod obligations;
 mod rustmods;
@@ -7,7 +8,7 @@ mod toolchain;
 
 use std::path::PathBuf;
 
-const USAGE: &str = "usage: cargo xtask <command>\n  toolchain verify\n  deps check\n  notices [--check]\n  obligations check | run --phase N\n  release (refuses --all-features)";
+const USAGE: &str = "usage: cargo xtask <command>\n  toolchain verify\n  deps check\n  notices [--check]\n  obligations check | run --phase N\n  lint-seams\n  release (refuses --all-features)";
 
 /// The repository root: the parent of this crate's directory.
 fn root() -> PathBuf {
@@ -27,6 +28,7 @@ fn execute(args: &[String]) -> Result<String, String> {
         "notices" => notices::run(&root(), rest),
         "release" => deps::release(&root(), rest),
         "obligations" => obligations::run(&root(), rest),
+        "lint-seams" => lint_seams::run(&root(), rest),
         _ => Err(USAGE.to_owned()),
     }
 }

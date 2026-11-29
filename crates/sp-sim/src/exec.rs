@@ -1,0 +1,461 @@
+//! The single-threaded executor: a virtual clock, a seeded event queue and the simulated disk and network, driven
+//! one event at a time.
+//!
+//! A suite is a function of a [`World`]. It issues actions (disk calls, completions, timers, messages), then pulls
+//! the next event with [`World::next_event`], which moves the virtual clock to the event's due time and hands the
+//! event over. Nothing waits and nothing runs concurrently, so a run is a pure function of its seed: [`run`] with the
+//! same seed and suite yields the same trace, byte for byte.
+//!
+//! # Completions
+//!
+//! A driver feeds the result of an action back to its core as a [`Completion`] carrying the identity of the
+//! operation, `{incarnation, group, generation, seq, op}`. The executor delivers completions in a seeded order, and
+//! delivers them after a crash of their issuer too: a crash starts the next incarnation
+//! ([`World::crash`]) but does not recall what was in flight, and the restarted core drops a completion whose
+//! incarnation, group generation or sequence is stale. Timers are volatile and die with the incarnation; messages
+//! in flight stay in the network.
+
+use core::fmt::Debug;
+use core::ops::Range;
+use core::time::Duration;
+use std::collections::BTreeMap;
+use std::panic::{self, AssertUnwindSafe};
+
+use crate::clock::{Clock, DEFAULT_WALL_BASE, Mono, SimClock, Wall};
+use crate::disk::{CrashPolicy, DiskConfig, SimDisk};
+use crate::net::{Delivery, NetConfig, SimNet};
+use crate::rng::{Rng, SimRng};
+use crate::seed::{Seed, fnv1a};
+use crate::trace::Trace;
+
+/// The identity of one asynchronous operation, carried by its completion.
+///
+/// * `incarnation`: the life of the node that issued it; a crash and restart starts the next one.
+/// * `group`: the replication group or other unit the operation belongs to.
+/// * `generation`: the generation of that unit's state (a leadership term, a reopened store).
+/// * `seq`: the issuer's sequence number of the operation.
+/// * `op`: the operation within the sequence number (a batch's several writes).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CompletionId {
+    pub incarnation: u64,
+    pub group: u64,
+    pub generation: u64,
+    pub seq: u64,
+    pub op: u64,
+}
+
+/// The result of an operation and the identity of the operation it answers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Completion<R> {
+    pub id: CompletionId,
+    pub result: R,
+}
+
+/// A timer set with [`World::set_timer`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct TimerId(u64);
+
+/// What the executor hands to the suite.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Event<R> {
+    Completion(Completion<R>),
+    Timer(TimerId),
+    Message(Delivery),
+}
+
+/// Parameters of a simulated world.
+#[derive(Clone, Debug)]
+pub struct WorldConfig {
+    /// What the wall clock reads at monotonic time zero.
+    pub wall_base: Wall,
+    /// A completion arrives a seeded `0..=completion_jitter_ns` after it is issued (plus any delay it asked for).
+    pub completion_jitter_ns: u64,
+    pub disk: DiskConfig,
+    /// The parameters every link of the network starts with.
+    pub net: NetConfig,
+}
+
+impl Default for WorldConfig {
+    fn default() -> WorldConfig {
+        WorldConfig {
+            wall_base: DEFAULT_WALL_BASE,
+            completion_jitter_ns: 2_000_000,
+            disk: DiskConfig::default(),
+            net: NetConfig::default(),
+        }
+    }
+}
+
+#[derive(Debug)]
+enum Item<R> {
+    Completion(Completion<R>),
+    Timer(TimerId),
+}
+
+/// Everything one simulated run owns.
+pub struct World<R> {
+    seed: Seed,
+    clock: SimClock,
+    trace: Trace,
+    /// Scheduling: delays, jitter and the order of simultaneous events.
+    scheduler: SimRng,
+    /// The suite's own draws, a stream apart so that suite code cannot perturb the schedule.
+    suite_rng: SimRng,
+    /// The simulated disk (a driver's [`crate::Disk`]).
+    pub disk: SimDisk,
+    /// The simulated network.
+    pub net: SimNet,
+    /// Pending completions and timers by `(due, tie-break draw, issue order)`.
+    agenda: BTreeMap<(Mono, u64, u64), Item<R>>,
+    issued: u64,
+    incarnation: u64,
+    next_timer: u64,
+    jitter_ns: u64,
+}
+
+impl<R: Debug> World<R> {
+    pub fn new(seed: Seed, config: WorldConfig) -> World<R> {
+        let clock = SimClock::new(config.wall_base);
+        let trace = Trace::new(clock.clone());
+        World {
+            seed,
+            disk: SimDisk::new(config.disk, seed, trace.clone()),
+            net: SimNet::new(config.net, seed, clock.clone(), trace.clone()),
+            scheduler: seed.fork("exec").rng(),
+            suite_rng: seed.fork("suite").rng(),
+            clock,
+            trace,
+            agenda: BTreeMap::new(),
+            issued: 0,
+            incarnation: 0,
+            next_timer: 0,
+            jitter_ns: config.completion_jitter_ns,
+        }
+    }
+
+    pub fn seed(&self) -> Seed {
+        self.seed
+    }
+
+    pub fn clock(&self) -> &SimClock {
+        &self.clock
+    }
+
+    pub fn now_mono(&self) -> Mono {
+        self.clock.now_mono()
+    }
+
+    pub fn now_wall(&self) -> Wall {
+        self.clock.now_wall()
+    }
+
+    pub fn trace(&self) -> &Trace {
+        &self.trace
+    }
+
+    /// The suite's seeded stream.
+    pub fn rng(&mut self) -> &mut SimRng {
+        &mut self.suite_rng
+    }
+
+    /// The current incarnation of the node under test: zero at the start, one more after each [`World::crash`].
+    pub fn incarnation(&self) -> u64 {
+        self.incarnation
+    }
+
+    /// Events not yet delivered: completions, timers and messages in flight.
+    pub fn pending_events(&self) -> usize {
+        self.agenda.len() + self.net.in_flight()
+    }
+
+    fn schedule(&mut self, due: Mono, item: Item<R>) {
+        let tie = self.scheduler.next_u64();
+        self.issued += 1;
+        self.agenda.insert((due, tie, self.issued), item);
+    }
+
+    /// Issues a completion that arrives after a seeded delay.
+    pub fn submit(&mut self, id: CompletionId, result: R) {
+        self.submit_after(Duration::ZERO, id, result);
+    }
+
+    /// Issues a completion that arrives `delay` plus a seeded delay from now (a disk or network operation of that
+    /// latency).
+    pub fn submit_after(&mut self, delay: Duration, id: CompletionId, result: R) {
+        let jitter = if self.jitter_ns > 0 {
+            self.scheduler.between(0, self.jitter_ns)
+        } else {
+            0
+        };
+        let due = self
+            .now_mono()
+            .plus(delay)
+            .plus(Duration::from_nanos(jitter));
+        self.trace
+            .event("exec", format_args!("submit {id:?} due={}", due.as_nanos()));
+        self.schedule(due, Item::Completion(Completion { id, result }));
+    }
+
+    /// Sets a timer that fires `after` from now.
+    pub fn set_timer(&mut self, after: Duration) -> TimerId {
+        self.next_timer += 1;
+        let timer = TimerId(self.next_timer);
+        let due = self.now_mono().plus(after);
+        self.trace.event(
+            "exec",
+            format_args!("timer {} due={}", timer.0, due.as_nanos()),
+        );
+        self.schedule(due, Item::Timer(timer));
+        timer
+    }
+
+    /// Power loss and restart of the node under test: the disk crashes per `policy`, the next incarnation begins and
+    /// the timers of the old one are gone. Completions and messages already in flight are not recalled; they arrive
+    /// later, naming the incarnation that issued them. Returns the new incarnation.
+    pub fn crash(&mut self, policy: CrashPolicy) -> u64 {
+        self.disk.crash(policy);
+        self.incarnation += 1;
+        let before = self.agenda.len();
+        self.agenda
+            .retain(|_, item| !matches!(item, Item::Timer(_)));
+        self.trace.event(
+            "exec",
+            format_args!(
+                "crash incarnation={} timers_dropped={}",
+                self.incarnation,
+                before - self.agenda.len()
+            ),
+        );
+        self.incarnation
+    }
+
+    /// The next event in time order, with the clock moved to its due time; `None` when nothing is pending.
+    /// Completions and timers due at the same instant come in a seeded order; at the same instant an agenda event
+    /// comes before a message.
+    pub fn next_event(&mut self) -> Option<Event<R>> {
+        let agenda_due = self.agenda.first_key_value().map(|(key, _)| key.0);
+        let net_due = self.net.next_due();
+        let take_agenda = match (agenda_due, net_due) {
+            (None, None) => return None,
+            (Some(_), None) => true,
+            (None, Some(_)) => false,
+            (Some(a), Some(n)) => a <= n,
+        };
+        if take_agenda {
+            let ((due, _, _), item) = self.agenda.pop_first()?;
+            self.clock.advance_to(due.max(self.now_mono()));
+            match item {
+                Item::Completion(c) => {
+                    self.trace.event(
+                        "event",
+                        format_args!("completion {:?} result={:?}", c.id, c.result),
+                    );
+                    Some(Event::Completion(c))
+                }
+                Item::Timer(t) => {
+                    self.trace.event("event", format_args!("timer {}", t.0));
+                    Some(Event::Timer(t))
+                }
+            }
+        } else {
+            let due = net_due?;
+            self.clock.advance_to(due.max(self.now_mono()));
+            let delivery = self.net.pop_next()?;
+            self.trace.event(
+                "event",
+                format_args!(
+                    "message {}->{} len={}",
+                    delivery.from,
+                    delivery.to,
+                    delivery.payload.len()
+                ),
+            );
+            Some(Event::Message(delivery))
+        }
+    }
+}
+
+/// Whether `name` is a legal suite name: lowercase letters, digits and `-`, as `docs/obligations/suites.md` requires.
+pub fn valid_suite_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+}
+
+/// A named, seed-driven test body. Register its name in `docs/obligations/suites.md` before citing it as evidence.
+pub struct Suite<R> {
+    name: &'static str,
+    config: WorldConfig,
+    body: fn(&mut World<R>) -> Result<(), String>,
+}
+
+impl<R> Suite<R> {
+    /// A suite named `name` (see [`valid_suite_name`]) that runs `body` in a default world.
+    pub fn new(name: &'static str, body: fn(&mut World<R>) -> Result<(), String>) -> Suite<R> {
+        assert!(
+            valid_suite_name(name),
+            "`{name}` is not a suite name: lowercase letters, digits and `-` only"
+        );
+        Suite {
+            name,
+            config: WorldConfig::default(),
+            body,
+        }
+    }
+
+    /// The same suite in a world with `config`.
+    pub fn with_config(mut self, config: WorldConfig) -> Suite<R> {
+        self.config = config;
+        self
+    }
+
+    pub fn name(&self) -> &'static str {
+        self.name
+    }
+}
+
+/// The result of one run.
+#[derive(Debug)]
+pub struct Outcome {
+    pub seed: u64,
+    pub suite: String,
+    /// The failure message of the suite, or the text of its panic.
+    pub failure: Option<String>,
+    /// The trace of the whole run.
+    pub trace: Vec<u8>,
+}
+
+impl Outcome {
+    /// The one-line repro of this run: set these variables and run the suite again.
+    pub fn repro_line(&self, build_digest: &str) -> String {
+        format!(
+            "SP_SIM_SEED={} SP_SIM_SUITE={} SP_BUILD_DIGEST={build_digest}",
+            self.seed, self.suite
+        )
+    }
+
+    /// What a failed run prints: the failure and its repro line.
+    pub fn failure_report(&self, build_digest: &str) -> Option<String> {
+        self.failure.as_ref().map(|failure| {
+            format!(
+                "simulation failed: {failure}\nrepro: {}",
+                self.repro_line(build_digest)
+            )
+        })
+    }
+
+    /// Panics with the failure report if the run failed.
+    pub fn assert_ok(&self) {
+        if let Some(report) = self.failure_report(&build_digest()) {
+            panic!("{report}");
+        }
+    }
+
+    /// FNV-1a of the trace: a cheap identity for comparing runs.
+    pub fn trace_digest(&self) -> u64 {
+        fnv1a(&self.trace)
+    }
+}
+
+/// The identity of the code under test, from `SP_BUILD_DIGEST` (set by the campaign runner), or `unknown`.
+pub fn build_digest() -> String {
+    std::env::var("SP_BUILD_DIGEST")
+        .ok()
+        .filter(|digest| !digest.is_empty())
+        .unwrap_or_else(|| "unknown".to_owned())
+}
+
+fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(text) = payload.downcast_ref::<&str>() {
+        (*text).to_owned()
+    } else if let Some(text) = payload.downcast_ref::<String>() {
+        text.clone()
+    } else {
+        "a non-text panic payload".to_owned()
+    }
+}
+
+/// Runs `suite` once with `seed`. A failure, or a panic, is reported with its repro line on standard error and in
+/// the [`Outcome`].
+pub fn run<R: Debug>(seed: u64, suite: &Suite<R>) -> Outcome {
+    let mut world = World::new(Seed(seed), suite.config.clone());
+    let body = suite.body;
+    let result = panic::catch_unwind(AssertUnwindSafe(|| body(&mut world)));
+    let failure = match result {
+        Ok(Ok(())) => None,
+        Ok(Err(message)) => Some(message),
+        Err(payload) => Some(format!("panicked: {}", panic_text(payload.as_ref()))),
+    };
+    let outcome = Outcome {
+        seed,
+        suite: suite.name.to_owned(),
+        failure,
+        trace: world.trace.bytes(),
+    };
+    if let Some(report) = outcome.failure_report(&build_digest()) {
+        eprintln!("{report}");
+    }
+    outcome
+}
+
+/// Which run to replay: the `SP_SIM_SEED` and `SP_SIM_SUITE` of a repro line.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Replay {
+    pub seed: Option<u64>,
+    pub suite: Option<String>,
+}
+
+impl Replay {
+    /// The replay the environment asks for; empty when neither variable is set.
+    pub fn from_env() -> Replay {
+        Replay {
+            seed: std::env::var("SP_SIM_SEED")
+                .ok()
+                .and_then(|seed| seed.trim().parse().ok()),
+            suite: std::env::var("SP_SIM_SUITE")
+                .ok()
+                .filter(|suite| !suite.is_empty()),
+        }
+    }
+}
+
+/// Runs `suite` over `seeds`, or over the one seed `replay` names (nothing, if it names another suite). Stops at the
+/// first failure and returns its report; otherwise the number of runs.
+pub fn campaign_over<R: Debug>(
+    suite: &Suite<R>,
+    seeds: Range<u64>,
+    replay: &Replay,
+) -> Result<u64, String> {
+    if replay
+        .suite
+        .as_deref()
+        .is_some_and(|wanted| wanted != suite.name)
+    {
+        return Ok(0);
+    }
+    let seeds: Box<dyn Iterator<Item = u64>> = match replay.seed {
+        Some(seed) => Box::new(core::iter::once(seed)),
+        None => Box::new(seeds),
+    };
+    let digest = build_digest();
+    let mut runs = 0;
+    for seed in seeds {
+        let outcome = run(seed, suite);
+        runs += 1;
+        if let Some(report) = outcome.failure_report(&digest) {
+            return Err(report);
+        }
+    }
+    Ok(runs)
+}
+
+/// [`campaign_over`] with the replay the environment asks for.
+pub fn campaign<R: Debug>(suite: &Suite<R>, seeds: Range<u64>) -> Result<u64, String> {
+    campaign_over(suite, seeds, &Replay::from_env())
+}
+
+/// Runs the campaign and panics with the report of the first failure.
+pub fn assert_campaign<R: Debug>(suite: &Suite<R>, seeds: Range<u64>) -> u64 {
+    campaign(suite, seeds).unwrap_or_else(|report| panic!("{report}"))
+}

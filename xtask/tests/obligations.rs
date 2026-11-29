@@ -1,6 +1,7 @@
 //! Black-box tests of `cargo xtask obligations`: each test builds a small repository tree in a temporary directory
 //! and runs the built `xtask` binary on it with `--root`.
 
+use std::cell::RefCell;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -15,8 +16,18 @@ const SPEC: &str =
 
 const SOURCE: &str = "spec#§6; spec#L3\"ACK waits for durable commit\"";
 
+/// The suite table of the fixture: `s1` (sim) and `s2` (process-kill), both owned by crate `x`.
+const SUITE_ROWS: &str = "| s1 | sim | x |\n| s2 | process-kill | x |\n";
+
 struct Tree {
     dir: PathBuf,
+    /// Rows of the suite table (`suites.md`, first table).
+    suite_rows: RefCell<String>,
+    /// `(suite, test)` registrations written to `suites.md`: `None` registers every test that `tests` cites with
+    /// `suite=` (a fixture that is correct by construction), `Some` pins the registry (negative tests).
+    registry: RefCell<Option<Vec<(String, String)>>>,
+    /// The registrations that follow from the tests written last.
+    cited: RefCell<Vec<(String, String)>>,
 }
 
 impl Tree {
@@ -27,17 +38,19 @@ impl Tree {
         let dir =
             std::env::temp_dir().join(format!("xtask-obligations-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        let tree = Tree { dir };
+        let tree = Tree {
+            dir,
+            suite_rows: RefCell::new(SUITE_ROWS.to_owned()),
+            registry: RefCell::new(None),
+            cited: RefCell::new(Vec::new()),
+        };
         tree.write(
             "docs/obligations/README.md",
             &format!("# Obligations\n\nLanded tasks: {landed}\nCurrent phase: {phase}\n\n| alias | path |\n|---|---|\n| `spec` | `docs/spec.md` |\n"),
         );
         tree.write("docs/spec.md", SPEC);
         tree.write("docs/obligations/discrepancies.md", DISCREPANCY_HEADER);
-        tree.write(
-            "docs/obligations/suites.md",
-            "| suite | evidence kind | owning crate |\n|---|---|---|\n| s1 | sim | x |\n| s2 | process-kill | x |\n",
-        );
+        tree.flush_suites();
         for (file, id) in [
             ("requirements", "R01-1"),
             ("design", "D6-1"),
@@ -71,6 +84,37 @@ impl Tree {
         fs::write(path, text).expect("write file");
     }
 
+    /// Writes `suites.md`: the suite table, then the registry of tests per suite.
+    fn flush_suites(&self) {
+        let registry = self.registry.borrow();
+        let registered = registry.as_ref().unwrap_or(&*self.cited.borrow()).clone();
+        let mut text = format!(
+            "| suite | evidence kind | owning crate |\n|---|---|---|\n{}\n| suite | test |\n|---|---|\n",
+            self.suite_rows.borrow()
+        );
+        for (suite, test) in registered {
+            text.push_str(&format!("| {suite} | {test} |\n"));
+        }
+        self.write("docs/obligations/suites.md", &text);
+    }
+
+    /// Replaces the suite table (a body of `| suite | kind | crate |` rows).
+    fn suites(&self, rows: &str) {
+        *self.suite_rows.borrow_mut() = rows.to_owned();
+        self.flush_suites();
+    }
+
+    /// Pins the registry of tests per suite instead of registering what `tests` cites.
+    fn register(&self, entries: &[(&str, &str)]) {
+        *self.registry.borrow_mut() = Some(
+            entries
+                .iter()
+                .map(|(s, t)| ((*s).to_owned(), (*t).to_owned()))
+                .collect(),
+        );
+        self.flush_suites();
+    }
+
     /// The infrastructure ledger: `rows` plus a base inventory row so that the file is never empty.
     fn ledger(&self, rows: &[String]) {
         self.write(
@@ -86,13 +130,22 @@ impl Tree {
     /// citation leaves the function uncited.
     fn tests(&self, fns: &[(&str, &str)]) {
         let mut text = String::new();
+        let mut cited = Vec::new();
         for (cite, name) in fns {
             if !cite.is_empty() {
                 text.push_str(&format!("// obligation: {cite}\n"));
             }
+            if let Some(suite) = cite
+                .split(|c: char| c == ',' || c.is_whitespace())
+                .find_map(|t| t.strip_prefix("suite="))
+            {
+                cited.push((suite.to_owned(), format!("crates/x/tests/t.rs::{name}")));
+            }
             text.push_str(&format!("#[test]\nfn {name}() {{}}\n"));
         }
         self.write("crates/x/tests/t.rs", &text);
+        *self.cited.borrow_mut() = cited;
+        self.flush_suites();
     }
 
     fn xtask(&self, args: &[&str]) -> (bool, String) {
@@ -815,42 +868,132 @@ fn sim_and_process_kill_citations_need_a_registered_suite_of_their_kind() {
     );
 
     // A model checker or drill is not a suite either.
-    tree.write(
-        "docs/obligations/suites.md",
-        "| suite | evidence kind | owning crate |\n|---|---|---|\n| s1 | model | x |\n",
-    );
+    tree.suites("| s1 | model | x |\n");
     assert_fails(tree.check(), "a suite is a lowercase name");
 }
 
 // obligation: I-oblig-12
 #[test]
-fn a_suite_citation_must_sit_in_the_owning_crate() {
-    let tree = Tree::new("suite-owner", "0.2, 0.7", 0);
+fn a_suite_must_name_a_package_of_the_workspace() {
+    let tree = Tree::new("suite-package", "0.2, 0.7", 0);
+    tree.ledger(&[row("I-x-1", "sim", "0.2", &format!("{T}::cited"))]);
+    tree.tests(&[("I-x-1 kind=sim suite=s1", "cited")]);
+    assert_passes(tree.check());
+    tree.suites("| s1 | sim | ghost |\n");
+    assert_fails(
+        tree.check(),
+        "suite s1 names crate ghost, which is not a package of the workspace",
+    );
+}
+
+const CITED: &str = "crates/x/tests/t.rs::cited";
+const KILLED: &str = "crates/x/tests/t.rs::killed";
+
+// obligation: I-sim-11
+#[test]
+fn a_sim_or_process_kill_test_the_registry_does_not_list_is_refused() {
+    let tree = Tree::new("registry-unlisted", "0.2, 0.7", 0);
+    tree.ledger(&[row(
+        "I-x-1",
+        "sim + process-kill",
+        "0.2",
+        &format!("{T}::cited, {T}::killed"),
+    )]);
+    let fns = [
+        ("I-x-1 kind=sim suite=s1", "cited"),
+        ("I-x-1 kind=process-kill suite=s2", "killed"),
+    ];
+    tree.tests(&fns);
+    assert_passes(tree.check());
+
+    // The registry lists no test of either suite.
+    tree.register(&[]);
+    let (ok, text) = tree.check();
+    assert!(!ok, "{text}");
+    assert!(
+        text.contains("crates/x/tests/t.rs::cited is not registered in suite s1 (suites.md)"),
+        "{text}"
+    );
+    assert!(
+        text.contains("crates/x/tests/t.rs::killed is not registered in suite s2 (suites.md)"),
+        "{text}"
+    );
+
+    // A test listed under another suite does not belong to the one it cites.
+    tree.register(&[("s2", CITED), ("s2", KILLED)]);
+    assert_fails(
+        tree.check(),
+        "crates/x/tests/t.rs::cited is not registered in suite s1 (suites.md)",
+    );
+
+    // Listing exactly the cited tests passes.
+    tree.register(&[("s1", CITED), ("s2", KILLED)]);
+    assert_passes(tree.check());
+}
+
+// obligation: I-sim-11
+#[test]
+fn membership_is_by_registration_not_by_the_crate_that_owns_the_suite() {
+    let tree = Tree::new("registry-crate", "0.2, 0.7", 0);
     tree.write(
         "crates/y/Cargo.toml",
         "[package]\nname = \"y\"\nversion = \"0.0.0\"\nedition = \"2024\"\n",
     );
     tree.write("crates/y/src/lib.rs", "");
-    tree.write(
-        "docs/obligations/suites.md",
-        "| suite | evidence kind | owning crate |\n|---|---|---|\n| s1 | sim | x |\n| s3 | sim | y |\n",
-    );
+    tree.suites("| s1 | sim | x |\n| s3 | sim | y |\n");
     tree.ledger(&[row("I-x-1", "sim", "0.2", &format!("{T}::cited"))]);
-    tree.tests(&[("I-x-1 kind=sim suite=s1", "cited")]);
-    assert_passes(tree.check());
-    // An ordinary test of crate x cannot claim membership in a suite that crate y owns.
+    // A test of crate x registered in the suite that crate y owns is a member of it.
     tree.tests(&[("I-x-1 kind=sim suite=s3", "cited")]);
-    assert_fails(tree.check(), "suite s3 belongs to crate y, but");
-    assert_fails(tree.check(), "sits in crate x");
-    // A suite must name a package of the workspace.
-    tree.write(
-        "docs/obligations/suites.md",
-        "| suite | evidence kind | owning crate |\n|---|---|---|\n| s1 | sim | ghost |\n",
-    );
+    assert_passes(tree.check());
+    // The registry, not the crate, decides: the same test unregistered is refused.
+    tree.register(&[("s1", CITED)]);
     assert_fails(
         tree.check(),
-        "suite s1 names crate ghost, which is not a package of the workspace",
+        "crates/x/tests/t.rs::cited is not registered in suite s3 (suites.md)",
     );
+}
+
+// obligation: I-sim-11
+#[test]
+fn a_registered_test_that_no_citation_names_in_that_suite_is_refused() {
+    let tree = Tree::new("registry-ghost", "0.2, 0.7", 0);
+    tree.ledger(&[row("I-x-1", "sim", "0.2", &format!("{T}::cited"))]);
+    tree.tests(&[("I-x-1 kind=sim suite=s1", "cited"), ("", "bystander")]);
+    assert_passes(tree.check());
+
+    // A name no test carries.
+    tree.register(&[("s1", CITED), ("s1", "crates/x/tests/t.rs::ghost")]);
+    assert_fails(
+        tree.check(),
+        "crates/x/tests/t.rs::ghost is registered in suite s1 but no test cites that suite",
+    );
+    // A test that exists but is not a member (no citation of the suite).
+    tree.register(&[("s1", CITED), ("s1", "crates/x/tests/t.rs::bystander")]);
+    assert_fails(
+        tree.check(),
+        "crates/x/tests/t.rs::bystander is registered in suite s1 but no test cites that suite",
+    );
+}
+
+// obligation: I-sim-11
+#[test]
+fn a_malformed_duplicate_or_foreign_registration_is_refused() {
+    let tree = Tree::new("registry-shape", "0.2, 0.7", 0);
+    tree.ledger(&[row("I-x-1", "sim", "0.2", &format!("{T}::cited"))]);
+    tree.tests(&[("I-x-1 kind=sim suite=s1", "cited")]);
+    let good = CITED;
+
+    tree.register(&[("s1", good), ("s1", good)]);
+    assert_fails(tree.check(), "registered twice in suite s1");
+    tree.register(&[("s1", good), ("nope", good)]);
+    assert_fails(
+        tree.check(),
+        "registers a test in suite nope, which is not a suite",
+    );
+    tree.register(&[("s1", good), ("s1", "cited")]);
+    assert_fails(tree.check(), "is not a test path (`path/to/file.rs::name`)");
+    tree.register(&[("s1", good), ("s1", "crates/x/tests/t.txt::cited")]);
+    assert_fails(tree.check(), "is not a test path (`path/to/file.rs::name`)");
 }
 
 // obligation: I-oblig-13
