@@ -257,6 +257,35 @@ impl DurableDisk for LinuxDisk {
         Some(full.to_string_lossy().into_owned())
     }
 
+    fn confined(&self, path: &Path) -> DiskResult<()> {
+        // Every existing component, the last one included, must be what it names: a link (to a sibling, to another
+        // domain, out of the root) is refused wherever it stands (ruling R-19). The check and the use are two steps:
+        // it keeps honest aliases out, it is not a defence against someone who can rewrite the domain's own
+        // directories while it runs.
+        let mut out = self.root.clone();
+        for component in path.components() {
+            match component {
+                Component::Normal(part) => {
+                    out.push(part);
+                    if fs::symlink_metadata(&out).is_ok_and(|meta| meta.file_type().is_symlink()) {
+                        return Err(DiskError::InvalidPath);
+                    }
+                }
+                Component::CurDir | Component::RootDir => {}
+                Component::ParentDir | Component::Prefix(_) => return Err(DiskError::InvalidPath),
+            }
+        }
+        Ok(())
+    }
+
+    fn exists_above_root(&self, name: &str) -> DiskResult<bool> {
+        Ok(self
+            .root
+            .ancestors()
+            .skip(1)
+            .any(|dir| fs::symlink_metadata(dir.join(name)).is_ok()))
+    }
+
     fn logical_block_size(&self, dir: &Path) -> DiskResult<Option<u32>> {
         // The device of the nearest directory of the path that exists.
         let mut path = self.resolve(dir)?;

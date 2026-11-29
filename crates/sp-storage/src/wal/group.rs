@@ -222,6 +222,16 @@ impl<D: Member, C: CrashPoints> GroupWal<D, C> {
         }
     }
 
+    /// The gate every operation that reports certified state passes last: the shared latch and the owner epoch,
+    /// read under the domain's disk mutex, immediately before the result is returned.
+    fn final_gate(&self) -> Result<(), GroupError> {
+        match self.disk.gate() {
+            MemberGate::Ready => Ok(()),
+            MemberGate::Latched => Err(GroupError::DomainLatched),
+            MemberGate::Stale => Err(GroupError::Revoked),
+        }
+    }
+
     /// Creates the WAL: probes and records the logical block size, and seeds the frontier with the snapshot base
     /// (see [`super::create`]). The group is then ready for appends. Only on a freshly opened object.
     pub fn create(
@@ -242,6 +252,7 @@ impl<D: Member, C: CrashPoints> GroupWal<D, C> {
         };
         match create(&mut self.disk, &self.paths, &params) {
             Ok(proven) => {
+                self.final_gate()?;
                 self.ready(&proven);
                 Ok(proven)
             }
@@ -284,6 +295,9 @@ impl<D: Member, C: CrashPoints> GroupWal<D, C> {
             });
             return Err(GroupError::Disk(e));
         }
+        self.driver.crash_point("recover_barrier_synced");
+        // The barrier's last sync is behind us; a latch raised meanwhile means nothing is installed or reported.
+        self.final_gate()?;
         self.ready(&recovered.proven);
         Ok(recovered)
     }
@@ -321,6 +335,9 @@ impl<D: Member, C: CrashPoints> GroupWal<D, C> {
             self.latch(latch.clone());
             return Err(GroupError::Latched(latch));
         }
+        // The last word is the domain's: a latch or an acknowledgement that came in while this batch was being made
+        // durable means the batch is not reported certified (the gate is read under the domain's disk mutex).
+        self.final_gate()?;
         Ok((batch, events))
     }
 

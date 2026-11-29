@@ -287,6 +287,10 @@ pub enum Error {
     FailedClosed(Corruption),
     /// The domain is open in another object or process: a write domain has exactly one owner for its lifetime.
     Owned,
+    /// Another write domain exists above this root or below it (a `DOMAIN` identity file in an ancestor directory or
+    /// in a directory under the root, ruling R-19): domains cannot nest or overlap, so no two owners can reach the
+    /// same file through different roots.
+    Nested,
     /// A sync failed on a file of this domain: the whole domain is latched and refuses every call.
     Latched,
     /// The domain carries an `UNCERTAIN` marker (a sync failed, or a publication was uncertain, in an earlier run):
@@ -313,6 +317,10 @@ impl core::fmt::Display for Error {
             Error::Corrupt(c) => write!(f, "corrupt ({:?}): {}", c.kind, c.detail),
             Error::FailedClosed(c) => write!(f, "failed closed ({:?}): {}", c.kind, c.detail),
             Error::Owned => write!(f, "the domain is owned by another object or process"),
+            Error::Nested => write!(
+                f,
+                "another write domain lies above or below this root (a `DOMAIN` identity file): domains cannot nest or overlap"
+            ),
             Error::Latched => write!(f, "a sync failed: the domain is latched"),
             Error::NeedsAcknowledgement => write!(
                 f,

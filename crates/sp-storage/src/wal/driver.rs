@@ -140,6 +140,12 @@ impl<D: DurableDisk, C: CrashPoints> WalDriver<D, C> {
         events
     }
 
+    /// Reports a crash point of the owner that holds this driver (`recover_barrier_synced`): the points of a
+    /// recovery are not in [`WAL_POINTS`], which lists those a batch hits.
+    pub fn crash_point(&self, point: &'static str) {
+        self.crash.hit(point);
+    }
+
     /// Releases every open file handle.
     pub fn close(&mut self, disk: &mut D) {
         if let Some(file) = self.frontier.take() {

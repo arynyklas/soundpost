@@ -663,3 +663,132 @@ fn a_barrier_failure_latches_and_certifies_nothing() {
     }
     assert!(fails, "no operation of the recovery was a failing sync");
 }
+
+/// A crash-point hook that lets a sibling handle latch the domain when the named point is hit: the failure that
+/// arrives between the last sync of an operation and the moment it reports its result.
+struct LatchAt {
+    point: &'static str,
+    sibling: std::cell::RefCell<DomainDisk<SimDisk>>,
+    fired: std::cell::Cell<bool>,
+}
+
+impl sp_durablefs::CrashPoints for LatchAt {
+    fn hit(&self, point: &'static str) {
+        if point == self.point && !self.fired.replace(true) {
+            self.sibling
+                .borrow_mut()
+                .latch_domain("a sibling latched the domain");
+        }
+    }
+}
+
+// obligation: I-wal-10
+#[test]
+fn a_latch_raised_while_an_append_completes_certifies_nothing() {
+    let domain = Domain::open(sim_disk(21), "w").expect("domain");
+    let hook = LatchAt {
+        point: "frontier_synced",
+        sibling: std::cell::RefCell::new(domain.disk()),
+        fired: std::cell::Cell::new(false),
+    };
+    let mut group = GroupWal::open_with_crash(domain.disk(), CHILD, config(), hook).expect("open");
+    group.create(0, 0, HardState::default()).expect("create");
+    // The last sync of the append succeeds; then a sibling latches the domain, before the append returns.
+    let result = group.append(vec![e(1, 1)]);
+    assert!(
+        matches!(result, Err(GroupError::DomainLatched)),
+        "an append reported certified frames after the domain was latched: {result:?}"
+    );
+    assert!(domain.is_latched());
+    assert!(matches!(
+        group.certified_upto(),
+        Err(GroupError::DomainLatched)
+    ));
+    assert!(matches!(
+        group.certified_hard_state(),
+        Err(GroupError::DomainLatched)
+    ));
+}
+
+// obligation: I-wal-10
+#[test]
+fn a_latch_raised_while_a_recovery_completes_certifies_nothing() {
+    let domain = Domain::open(sim_disk(22), "w").expect("domain");
+    {
+        let mut first = GroupWal::open(domain.disk(), CHILD, config()).expect("open");
+        first.create(0, 0, HardState::default()).expect("create");
+        first.append(vec![e(1, 1)]).expect("append");
+    }
+    let hook = LatchAt {
+        point: "recover_barrier_synced",
+        sibling: std::cell::RefCell::new(domain.disk()),
+        fired: std::cell::Cell::new(false),
+    };
+    let mut group = GroupWal::open_with_crash(domain.disk(), CHILD, config(), hook).expect("open");
+    // The barrier's last sync succeeds; then a sibling latches the domain, before the recovery installs its result.
+    let result = group.recover().map(|r| r.proven.frames);
+    assert!(
+        matches!(result, Err(GroupError::DomainLatched)),
+        "a recovery reported a certified prefix after the domain was latched: {result:?}"
+    );
+    assert!(matches!(
+        group.certified_upto(),
+        Err(GroupError::DomainLatched)
+    ));
+}
+
+// obligation: I-wal-9
+#[test]
+fn a_failed_acknowledgement_on_a_healthy_domain_latches_it() {
+    let mut failed = 0;
+    for failing in 0..8usize {
+        let ctl = Ctl::new();
+        let domain = Domain::open(Gate::new(sim_disk(23), &ctl), "w").expect("domain");
+        let member = domain.disk();
+        assert!(!domain.is_latched());
+        ctl.begin_failing(failing);
+        if domain.acknowledge_uncertain().is_err() {
+            failed += 1;
+            assert!(
+                domain.is_latched(),
+                "operation {failing}: a failed acknowledgement left a healthy domain open for service"
+            );
+            assert_eq!(member.gate(), MemberGate::Latched, "operation {failing}");
+        }
+    }
+    assert!(failed > 0, "no operation of the acknowledgement failed");
+}
+
+// obligation: I-wal-8
+#[test]
+fn a_symlinked_child_cannot_open_the_same_wal_under_another_name() {
+    #[cfg(target_os = "linux")]
+    {
+        use sp_durablefs::LinuxDisk;
+        let root = common::scratch("group-symlink");
+        let domain = Domain::open(LinuxDisk::new(&root).expect("disk"), "w").expect("domain");
+        {
+            let mut first = GroupWal::open(domain.disk(), CHILD, config()).expect("open");
+            first.create(0, 0, HardState::default()).expect("create");
+        }
+        // A second child name that is a link to the first one's directory, and one that is a link out of the domain.
+        std::os::unix::fs::symlink(root.join("w/wal-3"), root.join("w/wal-4")).expect("link");
+        let outside = common::scratch("group-symlink-outside");
+        std::os::unix::fs::symlink(&outside, root.join("w/wal-5")).expect("link out");
+        for child in ["wal-4", "wal-5"] {
+            let opened = GroupWal::open(domain.disk(), child, config()).map(|_| ());
+            assert!(
+                matches!(opened, Err(GroupError::Disk(DiskError::InvalidPath))),
+                "{child}: a symbolic link was followed: {opened:?}"
+            );
+        }
+        // And through the handle itself.
+        let mut handle = domain.disk();
+        assert_eq!(
+            handle.open(Path::new("w/wal-4/frontier")),
+            Err(DiskError::InvalidPath)
+        );
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&outside);
+    }
+}

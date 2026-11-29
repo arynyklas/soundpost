@@ -256,6 +256,8 @@ impl<D: DurableDisk> Domain<D> {
     /// [`Domain::acknowledge_uncertain`] clears it.
     pub fn open(mut disk: D, dir: impl AsRef<Path>) -> Result<Domain<D>, Error> {
         let root = validate_root(dir.as_ref()).map_err(Error::Disk)?;
+        // The root itself is reached without a link, as every member path is.
+        disk.confined(&root).map_err(Error::Disk)?;
         let key = disk.domain_key(&root);
         if let Some(key) = &key {
             let mut live = LIVE_ROOTS.lock().unwrap_or_else(PoisonError::into_inner);
@@ -267,7 +269,10 @@ impl<D: DurableDisk> Domain<D> {
             }
             live.push(key.clone());
         }
-        let opened = open_locked(&mut disk, &root);
+        let opened = open_locked(&mut disk, &root).and_then(|opened| {
+            claim(&mut disk, &root)?;
+            Ok(opened)
+        });
         let (owner, latched) = match opened {
             Ok(opened) => opened,
             Err(e) => {
@@ -322,28 +327,27 @@ impl<D: DurableDisk> Domain<D> {
     /// verified-set record (the next open verifies every sealed file, R-2), abandons every unpublished generation's
     /// staged files and root, makes every WAL directory durable, removes the `UNCERTAIN` marker, and only when all of
     /// that succeeded lifts the latch and bumps the owner epoch: every member opened before this call refuses until
-    /// it is opened again on [`Domain::disk`]. A failure anywhere leaves the domain latched, and the call can be
-    /// repeated. Acknowledging without the reboot defeats the point: a process restart alone may read data the kernel
+    /// it is opened again on [`Domain::disk`]. A failure anywhere latches the domain (it was healthy or not) before
+    /// the error is returned, and the call can be repeated. Acknowledging without the reboot defeats the point: a
+    /// process restart alone may read data the kernel
     /// kept in the page cache after its write-back failed.
     pub fn acknowledge_uncertain(&self) -> Result<(), Error> {
         let root = &self.handle.inner.root;
         let mut core = self.handle.inner.core();
-        recover_domain(&mut core.disk, root)?;
-        for name in core.disk.list_other(root).map_err(Error::Disk)? {
-            if name.starts_with("gen-") {
-                continue;
+        match acknowledge_locked(&mut core.disk, root) {
+            Ok(()) => {
+                core.latched = false;
+                core.epoch += 1;
+                Ok(())
             }
-            sync_dir_chain(&mut core.disk, &root.join(name)).map_err(Error::Disk)?;
+            Err(e) => {
+                // Whatever the domain was, a cleanup or marker operation that failed leaves it in an unknown state:
+                // it is latched before the error is returned, so no member serves while it is (re)examined.
+                let note = format!("an acknowledgement failed ({e}); acknowledge after a reboot");
+                latch_locked(&mut core, root, &note);
+                Err(e)
+            }
         }
-        match core.disk.remove(&root.join(UNCERTAIN_FILE)) {
-            Ok(()) | Err(DiskError::NotFound) => {}
-            Err(e) => return Err(Error::Disk(e)),
-        }
-        sync_dir_chain(&mut core.disk, root).map_err(Error::Disk)?;
-        unquarantine(&core.disk, root);
-        core.latched = false;
-        core.epoch += 1;
-        Ok(())
     }
 
     /// Gives the disk back once nothing else uses it (every owner opened on this domain was dropped or returned its
@@ -394,6 +398,102 @@ fn open_locked<D: DurableDisk>(disk: &mut D, root: &Path) -> Result<(Owner, bool
     Ok((owner, latched))
 }
 
+/// The identity file of a write domain, written at creation in the domain root (ruling R-19).
+const DOMAIN_FILE: &str = "DOMAIN";
+
+/// The content of the identity file: it names the format, so a stray file of that name is not mistaken for one.
+const DOMAIN_IDENTITY: &[u8] = b"soundpost write domain v1\n";
+
+/// Whether the entry `path` exists as a file; a link or another refusal of the path is "not a file of the domain".
+fn has_file<D: DurableDisk>(disk: &mut D, path: &Path) -> Result<bool, Error> {
+    match disk.open(path) {
+        Ok(file) => {
+            disk.close(file);
+            Ok(true)
+        }
+        Err(DiskError::NotFound | DiskError::InvalidPath) => Ok(false),
+        Err(e) => Err(Error::Disk(e)),
+    }
+}
+
+/// Claims the root: writes its `DOMAIN` identity file when it has none (creation), then refuses the root when
+/// another domain lies above it (a `DOMAIN` file in any ancestor directory up to `/`) or below it (in any directory
+/// under the root other than the generation staging directories). The file is written first and the search second,
+/// so two processes creating nested domains at once cannot both miss each other. A root refused here leaves no
+/// identity file that it created.
+fn claim<D: DurableDisk>(disk: &mut D, root: &Path) -> Result<(), Error> {
+    let identity = root.join(DOMAIN_FILE);
+    let created = if has_file(disk, &identity)? {
+        false
+    } else {
+        replace_atomically(disk, root, DOMAIN_FILE, DOMAIN_IDENTITY).map_err(|e| match e {
+            crate::ReplaceError::Unchanged(e) | crate::ReplaceError::Uncertain(e) => Error::Disk(e),
+        })?;
+        true
+    };
+    let verdict = check_nesting(disk, root);
+    if verdict.is_err() && created {
+        let _ = disk.remove(&identity);
+        let _ = sync_dir_chain(disk, root);
+    }
+    verdict
+}
+
+fn check_nesting<D: DurableDisk>(disk: &mut D, root: &Path) -> Result<(), Error> {
+    for ancestor in root.ancestors().skip(1) {
+        if has_file(disk, &ancestor.join(DOMAIN_FILE))? {
+            return Err(Error::Nested);
+        }
+    }
+    if disk.exists_above_root(DOMAIN_FILE).map_err(Error::Disk)? {
+        return Err(Error::Nested);
+    }
+    scan_below(disk, root, 0)
+}
+
+/// The deepest directory the search below a root looks into: a WAL directory holds files only, so a domain nested
+/// deeper than this is not reachable by any member path anyway.
+const SCAN_DEPTH: usize = 8;
+
+fn scan_below<D: DurableDisk>(disk: &mut D, dir: &Path, depth: usize) -> Result<(), Error> {
+    if depth >= SCAN_DEPTH {
+        return Ok(());
+    }
+    for name in disk.list_other(dir).map_err(Error::Disk)? {
+        if name.starts_with("gen-") {
+            continue;
+        }
+        let sub = dir.join(&name);
+        if has_file(disk, &sub.join(DOMAIN_FILE))? {
+            return Err(Error::Nested);
+        }
+        scan_below(disk, &sub, depth + 1)?;
+    }
+    Ok(())
+}
+
+/// The acknowledgement's work on the raw disk: nothing is lifted here, the caller does that on success.
+fn acknowledge_locked<D: DurableDisk>(disk: &mut D, root: &Path) -> Result<(), Error> {
+    recover_domain(disk, root)?;
+    for name in disk.list_other(root).map_err(Error::Disk)? {
+        if name.starts_with("gen-") {
+            continue;
+        }
+        match sync_dir_chain(disk, &root.join(name)) {
+            // A link is never followed (R-19): it is not a directory of the domain.
+            Ok(()) | Err(DiskError::InvalidPath) => {}
+            Err(e) => return Err(Error::Disk(e)),
+        }
+    }
+    match disk.remove(&root.join(UNCERTAIN_FILE)) {
+        Ok(()) | Err(DiskError::NotFound) => {}
+        Err(e) => return Err(Error::Disk(e)),
+    }
+    sync_dir_chain(disk, root).map_err(Error::Disk)?;
+    unquarantine(disk, root);
+    Ok(())
+}
+
 impl<D: DurableDisk> DomainDisk<D> {
     /// Locks the disk, refusing when the domain is latched or this handle is stale: the check and the operation are
     /// one step under the mutex.
@@ -409,6 +509,10 @@ impl<D: DurableDisk> DomainDisk<D> {
         let mut core = self.inner.core();
         if core.epoch != self.epoch || core.latched {
             return Err(DiskError::Latched);
+        }
+        // No link in the path (ruling R-19): a member path never reaches another directory through an alias.
+        if let Some(path) = path {
+            core.disk.confined(path)?;
         }
         let result = f(&mut core.disk);
         if sync
@@ -468,7 +572,10 @@ impl<D: DurableDisk> Disk for DomainDisk<D> {
     }
     fn rename(&mut self, from: &Path, to: &Path) -> DiskResult<()> {
         self.check_path(from, false)?;
-        self.gated(Some(to), false, |disk| disk.rename(from, to))
+        self.gated(Some(to), false, |disk| {
+            disk.confined(from)?;
+            disk.rename(from, to)
+        })
     }
     fn remove(&mut self, path: &Path) -> DiskResult<()> {
         self.gated(Some(path), false, |disk| disk.remove(path))
@@ -491,6 +598,8 @@ impl<D: DurableDisk> DurableDisk for DomainDisk<D> {
     /// under the domain root.
     fn lock_owner(&mut self, path: &Path) -> DiskResult<Option<Owner>> {
         self.check_path(path, false)?;
+        // No link anywhere in the path: two names cannot alias one directory (ruling R-19).
+        self.inner.core().disk.confined(path)?;
         let mut held = self
             .inner
             .locks

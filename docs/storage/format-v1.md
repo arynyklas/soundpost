@@ -191,6 +191,16 @@ handle: it verifies the checksum, the zero padding and that the frame was writte
 index and term are the locator's. `GroupWal::read_frame` runs it inline on the owner (`&mut self`, through the
 domain's one disk handle); an off-loop reader is a later integration and is not implemented here.
 
+## The write-domain directory
+
+A write domain is one directory. Its own files: `LOCK` (the lifetime `flock`, taken once per process), `DOMAIN` (the
+identity file, written durably at creation; content `soundpost write domain v1`), `UNCERTAIN` (the marker after a
+failed sync or acknowledgement, best effort), the generation-root files (`CURRENT`, `VERIFIED`, `root-<n>`,
+`BURNED-<n>`, `gen-<n>/` staging directories), and one child directory per WAL (`wal-...`, one validated level).
+Domains cannot nest or overlap (controller ruling R-19): opening a root is refused when any ancestor directory up to `/`
+holds a `DOMAIN` file or any directory under the root (other than `gen-*`) does, whether or not the other domain's
+owner is alive. Member paths are used without following symbolic links, so no second name can alias a member directory.
+
 ## Not yet specified
 
 The metadata store, the sealed segments and pages, the generation root, the applied cut and the receipts are specified

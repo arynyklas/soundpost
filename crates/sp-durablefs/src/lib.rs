@@ -97,6 +97,22 @@ pub trait DurableDisk: Disk {
         let _ = dir;
         Ok(None)
     }
+
+    /// Whether `path` can be used without following a symbolic link: `Err(InvalidPath)` when any existing component
+    /// of it below the disk's root is a link (ruling R-19: an alias must not reach another directory). A disk
+    /// without links answers `Ok`; `LinuxDisk` refuses links in every path it resolves, this only asks the question.
+    fn confined(&self, path: &Path) -> DiskResult<()> {
+        let _ = path;
+        Ok(())
+    }
+
+    /// Whether a directory strictly above the disk's root contains an entry named `name`: the part of the ancestor
+    /// search for a domain identity file that the disk's own paths cannot express (`LinuxDisk`: every directory up
+    /// to `/`). A disk with nothing above its root answers `false`.
+    fn exists_above_root(&self, name: &str) -> DiskResult<bool> {
+        let _ = name;
+        Ok(false)
+    }
 }
 
 impl DurableDisk for SimDisk {

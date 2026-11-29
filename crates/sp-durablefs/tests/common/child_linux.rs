@@ -178,6 +178,20 @@ fn open_domain(root: &str) -> String {
     run().unwrap_or_else(|e| format!("error: {e}"))
 }
 
+/// Tries to open the domain at `dir`: `opened`, `owned` when another owner holds it, `refused` for any other
+/// refusal (a domain nested in or around another one), `error: ..` for anything else.
+fn open_at(root: &str, dir: &str) -> String {
+    let run = || -> Result<String, String> {
+        let disk = LinuxDisk::new(root).map_err(|e| e.to_string())?;
+        Ok(match Domain::open(disk, dir) {
+            Ok(_) => "opened".to_owned(),
+            Err(sp_durablefs::Error::Owned) => "owned".to_owned(),
+            Err(_) => "refused".to_owned(),
+        })
+    };
+    run().unwrap_or_else(|e| format!("error: {e}"))
+}
+
 /// Runs the scenario the environment names; does nothing when it names none (a normal test run).
 pub fn run_from_env() {
     let Some(scenario) = child_scenario() else {
@@ -195,6 +209,7 @@ pub fn run_from_env() {
         ["generation-check", root] => report_result(&generation_check(root).expect("check")),
         ["own", root] => report_result(&own(root)),
         ["open", root] => report_result(&open_domain(root)),
+        ["open-at", root, dir] => report_result(&open_at(root, dir)),
         _ => panic!("unknown crash-child scenario {scenario:?}"),
     }
 }

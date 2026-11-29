@@ -8,8 +8,8 @@ use std::path::Path;
 
 use common::{Ctl, Gate, Recorder, Rooted, child, put, scratch};
 use sp_durablefs::{
-    DurableDisk, Error, FullReason, KillHarness, LinuxDisk, NoCrash, Publication, Verification,
-    read_file, replace_atomically, sealed_path,
+    Domain, DurableDisk, Error, FullReason, KillHarness, LinuxDisk, NoCrash, Publication,
+    Verification, read_file, replace_atomically, sealed_path,
 };
 use sp_sim::{Disk, DiskError};
 
@@ -410,4 +410,98 @@ fn a_disk_root_is_resolved_at_construction_so_a_chdir_cannot_redirect_its_io() {
     let file = base.join("not-a-directory");
     std::fs::write(&file, b"x").expect("write");
     assert!(LinuxDisk::new(file.join("root")).is_err());
+}
+
+// obligation: I-wal-8
+#[test]
+fn a_domain_nested_in_or_around_another_is_refused_across_processes() {
+    let _serial = common::serial();
+    let harness = KillHarness::reexec("crash_child_entry").expect("the test binary path");
+    let root = scratch("nested-processes");
+    let root_str = root.to_str().expect("UTF-8");
+    let at = |dir: &str| {
+        harness
+            .run(&child::scenario(&["open-at", root_str, dir]))
+            .expect("the child")
+    };
+    let parent = gr_at(LinuxDisk::new(&root).expect("a disk"), "a/b").expect("the first domain");
+    // Another process cannot open a domain around the live one, inside it, or the live one itself.
+    assert_eq!(at("a"), "refused", "a domain around a live domain");
+    assert_eq!(at("a/b/c"), "refused", "a domain inside a live domain");
+    assert_eq!(at("a/b"), "owned", "the live domain itself");
+    assert_eq!(at("z"), "opened", "an unrelated domain");
+    drop(parent);
+    // The identity file outlives the owner: nested and overlapping domains cannot exist at all.
+    assert_eq!(at("a"), "refused", "a domain around a dead domain");
+    assert_eq!(at("a/b/c"), "refused", "a domain inside a dead domain");
+    assert_eq!(at("a/b"), "opened", "the dead domain itself");
+}
+
+/// Opens the domain at `dir` of `disk` and its generation root (the lifetime lock and the root).
+fn gr_at<D: sp_durablefs::DurableDisk>(disk: D, dir: &str) -> Result<Rooted<D>, Error> {
+    Rooted::open(disk, dir, "dom", NoCrash)
+}
+
+// obligation: I-wal-8
+#[test]
+fn a_symbolic_link_is_not_followed_by_any_path_of_a_domain() {
+    use std::os::unix::fs::symlink;
+    let root = scratch("symlinks");
+    let outside = scratch("symlinks-outside");
+    let domain = Domain::open(LinuxDisk::new(&root).expect("a disk"), "d").expect("a domain");
+    let mut disk = domain.disk();
+    let file = disk.create(p("d/real/f")).expect("create");
+    disk.close(file);
+    symlink(root.join("d/real"), root.join("d/alias")).expect("a link to a sibling");
+    symlink(&outside, root.join("d/out")).expect("a link out of the root");
+    symlink(root.join("d/real/f"), root.join("d/real/flink")).expect("a link to a file");
+    // The real path works; no alias of it does, for any operation, whatever the link points at.
+    let open = disk.open(p("d/real/f")).expect("the real path");
+    disk.close(open);
+    for alias in ["d/alias/f", "d/out/f", "d/real/flink"] {
+        assert_eq!(
+            disk.open(p(alias)),
+            Err(DiskError::InvalidPath),
+            "open {alias}"
+        );
+        assert_eq!(
+            disk.create(p(alias)),
+            Err(DiskError::InvalidPath),
+            "create {alias}"
+        );
+        assert_eq!(
+            disk.remove(p(alias)),
+            Err(DiskError::InvalidPath),
+            "remove {alias}"
+        );
+        assert_eq!(
+            disk.rename(p(alias), p("d/moved")),
+            Err(DiskError::InvalidPath),
+            "rename {alias}"
+        );
+    }
+    for alias in ["d/alias", "d/out"] {
+        assert_eq!(
+            disk.list(p(alias)),
+            Err(DiskError::InvalidPath),
+            "list {alias}"
+        );
+        assert_eq!(
+            disk.sync_dir(p(alias)),
+            Err(DiskError::InvalidPath),
+            "sync {alias}"
+        );
+    }
+    assert!(
+        !outside.join("f").exists(),
+        "nothing was created through a link"
+    );
+    // A domain whose own root is reached through a link is refused.
+    drop(disk);
+    drop(domain);
+    symlink(root.join("d"), root.join("link-root")).expect("a link to the root");
+    assert!(matches!(
+        Domain::open(LinuxDisk::new(&root).expect("a disk"), "link-root").map(|_| ()),
+        Err(Error::Disk(DiskError::InvalidPath))
+    ));
 }
