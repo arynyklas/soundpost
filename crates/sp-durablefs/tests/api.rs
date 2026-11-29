@@ -8,7 +8,7 @@ use std::fs;
 use std::path::Path;
 
 use common::Shared;
-use sp_durablefs::GenerationRoot;
+use sp_durablefs::{Domain, DomainDisk, GenerationRoot};
 use sp_sim::SimDisk;
 
 /// `T: Clone` makes `T::some_item` ambiguous, which is a compile error: the owner lock cannot be duplicated.
@@ -104,5 +104,27 @@ fn no_public_function_takes_a_root_together_with_a_disk_or_a_path_for_its_domain
 #[test]
 fn a_root_cannot_be_cloned_so_the_owner_lock_cannot_be_duplicated() {
     // Does not compile if `GenerationRoot` is `Clone`.
-    let _ = <GenerationRoot<Shared<SimDisk>> as AmbiguousIfClone<_>>::some_item;
+    let _ = <GenerationRoot<DomainDisk<Shared<SimDisk>>> as AmbiguousIfClone<_>>::some_item;
+}
+
+// obligation: I-fs-18
+#[test]
+fn a_domain_is_the_only_source_of_a_domain_disk_and_cannot_be_cloned() {
+    // Does not compile if `Domain` is `Clone`: the lifetime lock cannot be duplicated.
+    let _ = <Domain<Shared<SimDisk>> as AmbiguousIfClone<_>>::some_item;
+    let source = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/domain.rs"))
+        .expect("read domain.rs");
+    let mut names: Vec<String> = public_signatures(&source)
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect();
+    names.sort_unstable();
+    // `open` is the one constructor; `disk` hands out the handle the owners are opened on.
+    assert_eq!(names, ["dir", "disk", "into_disk", "is_latched", "open"]);
+    let handles: Vec<String> = public_signatures(&source)
+        .into_iter()
+        .filter(|(_, signature)| signature.contains("-> DomainDisk"))
+        .map(|(name, _)| name)
+        .collect();
+    assert_eq!(handles, ["disk"], "only Domain::disk makes a DomainDisk");
 }

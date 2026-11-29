@@ -177,7 +177,7 @@ fn crc32c_matches_the_rfc_3720_vectors() {
 #[test]
 fn a_frame_is_sector_aligned_and_a_change_of_any_byte_of_it_is_rejected() {
     for unit in [512u32, 4096] {
-        for len in [0usize, 1, 100, unit as usize - 64, unit as usize - 63, 5000] {
+        for len in [0usize, 1, 100, unit as usize - 72, unit as usize - 71, 5000] {
             let at = Position {
                 group: 7,
                 generation: 3,
@@ -185,10 +185,10 @@ fn a_frame_is_sector_aligned_and_a_change_of_any_byte_of_it_is_rejected() {
                 offset: u64::from(unit) * 5,
             };
             let payload: Vec<u8> = (0..len).map(|i| (i * 31 + 7) as u8).collect();
-            let frame = encode(at, Kind::Entry, 9, 4, &payload, unit).expect("encode");
+            let frame = encode(at, Kind::Entry, 9, 4, 11, &payload, unit).expect("encode");
             assert_eq!(frame.len() as u64, frame_len(len as u32, unit));
             assert_eq!(frame.len() % unit as usize, 0, "sector aligned");
-            assert!(frame.len() >= 64 + len && frame.len() < 64 + len + unit as usize);
+            assert!(frame.len() >= 72 + len && frame.len() < 72 + len + unit as usize);
             let decoded = decode(&frame, at, unit).expect("decode");
             assert_eq!(
                 (decoded.kind, decoded.index, decoded.term),
@@ -208,10 +208,10 @@ fn a_frame_is_sector_aligned_and_a_change_of_any_byte_of_it_is_rejected() {
     // A hard state has exactly three words.
     let at = Position::default();
     assert_eq!(
-        encode(at, Kind::HardState, 0, 0, &[1, 2, 3], 4096),
+        encode(at, Kind::HardState, 0, 0, 0, &[1, 2, 3], 4096),
         Err(FrameError::Shape)
     );
-    let ok = encode(at, Kind::HardState, 0, 0, &[0u8; 24], 4096).expect("encode");
+    let ok = encode(at, Kind::HardState, 0, 0, 0, &[0u8; 24], 4096).expect("encode");
     assert_eq!(decode(&ok, at, 4096).expect("decode").kind, Kind::HardState);
 }
 
@@ -224,7 +224,7 @@ fn a_valid_frame_at_another_offset_or_segment_is_rejected() {
         segment: 0,
         offset: 0,
     };
-    let frame = encode(at, Kind::Entry, 1, 1, b"payload", 4096).expect("encode");
+    let frame = encode(at, Kind::Entry, 1, 1, 0, b"payload", 4096).expect("encode");
     for other in [
         Position { offset: 4096, ..at },
         Position { segment: 1, ..at },
@@ -279,7 +279,7 @@ fn a_valid_frame_at_another_offset_or_segment_is_rejected() {
 fn a_frame_length_is_bounded_before_any_allocation() {
     // The header alone refuses a length over the bound, before anything is read or allocated for the payload.
     let at = Position::default();
-    let mut header = encode(at, Kind::Entry, 1, 1, b"x", 4096).expect("encode")[..64].to_vec();
+    let mut header = encode(at, Kind::Entry, 1, 1, 0, b"x", 4096).expect("encode")[..72].to_vec();
     for length in [MAX_PAYLOAD + 1, u32::MAX] {
         header[12..16].copy_from_slice(&length.to_le_bytes());
         assert_eq!(
@@ -294,6 +294,7 @@ fn a_frame_length_is_bounded_before_any_allocation() {
             Kind::Entry,
             1,
             1,
+            0,
             &vec![0u8; MAX_PAYLOAD as usize + 1],
             4096
         ),
@@ -367,13 +368,13 @@ fn creation_probes_and_records_the_unit_and_refuses_a_unit_above_4_kib() {
             open_wal(&mut disk).expect("open").proven.unit as usize,
             sector
         );
-        // The header of the frontier file records it; each slot is exactly one unit at its own 4 KiB stride.
+        // The header of the frontier file records it; header and slots are 4 KiB regions (R-17).
         let header =
             decode_frontier_header(&peek(&mut disk, &paths().frontier(), 0, 512)).expect("header");
         assert_eq!(header.unit as usize, sector);
         assert_eq!(
             file_len(&mut disk, &paths().frontier()),
-            Some(slot_offset(1) + sector as u64)
+            Some(slot_offset(1) + REGION)
         );
         assert_eq!(slot_offset(1) - slot_offset(0), REGION);
     }
@@ -398,28 +399,41 @@ fn creation_probes_and_records_the_unit_and_refuses_a_unit_above_4_kib() {
         );
         assert!(disk.list(paths().dir()).expect("list").is_empty());
     }
-    // A WAL created on a 512-byte device is refused on a device that now reports 4096 (its slots would no longer be
-    // one atomic unit), before anything is changed; a smaller unit than recorded is fine.
+    // The probe is a fact about the device and nothing depends on it (R-17): a device that now reports a larger
+    // size up to 4096, or a smaller one, opens, and one above 4096 is refused before anything is changed.
     let ctl = Ctl::new();
     let mut disk = Gate::new(sim_disk(512, 3), &ctl);
     create(&mut disk, &paths(), &params(0, 0, HardState::default())).expect("create");
     let before = snapshot(&mut disk);
-    ctl.report_unit(Some(4096));
-    assert_eq!(
-        open_wal(&mut disk),
-        Err(OpenError::UnitChanged {
-            recorded: 512,
-            probed: 4096
-        })
-    );
+    ctl.report_unit(Some(8192));
+    assert_eq!(open_wal(&mut disk), Err(OpenError::UnitTooLarge(8192)));
     assert_eq!(snapshot(&mut disk), before);
+    ctl.report_unit(Some(4096));
+    open_wal(&mut disk).expect("a larger size up to 4096 is fine");
     ctl.report_unit(Some(512));
-    open_wal(&mut disk).expect("the recorded unit is still the device's");
+    open_wal(&mut disk).expect("the recorded size is still the device's");
     let ctl = Ctl::new();
     let mut disk = Gate::new(sim_disk(4096, 3), &ctl);
     create(&mut disk, &paths(), &params(0, 0, HardState::default())).expect("create");
     ctl.report_unit(Some(512));
     assert_eq!(open_wal(&mut disk).expect("open").proven.unit, 4096);
+
+    // A device that cannot say is not refused: creation proceeds under the 512-byte rule and records "unknown".
+    let ctl = Ctl::new();
+    ctl.report_unknown();
+    let mut disk = Gate::new(sim_disk(4096, 4), &ctl);
+    let proven = create(&mut disk, &paths(), &params(0, 0, HardState::default())).expect("create");
+    let header =
+        decode_frontier_header(&peek(&mut disk, &paths().frontier(), 0, 4096)).expect("header");
+    assert_eq!(header.unit, 0, "unknown is recorded as 0");
+    assert_eq!(
+        proven.unit, 512,
+        "frames are aligned to 512 when the size is unknown"
+    );
+    let mut rig = Rig::attach(disk, &proven, 1 << 20, 1);
+    rig.certify(vec![e(1, 1, 1, 700)]);
+    let mut disk = rig.into_disk();
+    assert_eq!(open_wal(&mut disk).expect("open").proven.frames, 1);
 }
 
 // obligation: O109-7
@@ -788,6 +802,49 @@ fn a_corrupt_frontier_slot_refuses_service_and_never_rolls_back() {
 
 // obligation: D7.1-5, O16-1
 #[test]
+fn a_certified_frame_missing_at_a_segment_boundary_is_corrupt_not_a_shorter_log() {
+    let unit = 4096usize;
+    // Every frame fills a segment, so hard-state frames are the last and the first frame of segments.
+    let batches: Vec<Vec<Input>> = vec![
+        vec![h(1, 1, 0), h(1, 2, 0)],
+        vec![e(1, 1, 7, 10), h(1, 3, 1)],
+        vec![h(1, 4, 1), h(1, 5, 1)],
+    ];
+    let build = || {
+        let mut rig = Rig::new(
+            sim_disk(unit, 77),
+            params(0, 0, HardState::default()),
+            unit as u64,
+            1,
+        );
+        for batch in &batches {
+            rig.certify(batch.clone());
+        }
+        rig.into_disk()
+    };
+    let mut control = build();
+    let rec = open_wal(&mut control).expect("the intact log opens");
+    assert_eq!(rec.proven.frames, 6);
+    for cut in 0..rec.proven.tail_segment {
+        // Shorten a segment before the last to nothing (and, in the second round, to one frame less than whole).
+        let mut disk = build();
+        let file = disk.open(&paths().segment(cut)).expect("open");
+        disk.set_len(file, 0).expect("set_len");
+        let before = snapshot(&mut disk);
+        match open_wal(&mut disk) {
+            Err(OpenError::Corrupt(_)) => {}
+            other => panic!("segment {cut} emptied: {other:?}"),
+        }
+        assert_eq!(
+            snapshot(&mut disk),
+            before,
+            "segment {cut}: nothing truncated"
+        );
+    }
+}
+
+// obligation: D7.1-5, O16-1
+#[test]
 fn a_damaged_frame_inside_the_proven_prefix_is_corrupt_wherever_it_is() {
     let unit = 4096usize;
     let batches: Vec<Vec<Input>> = vec![
@@ -798,7 +855,7 @@ fn a_damaged_frame_inside_the_proven_prefix_is_corrupt_wherever_it_is() {
     let sc = plan(unit, 3 * unit as u64, batches.clone());
     let total: usize = sc.flat().len();
     for target in 0..total {
-        for offset_in_frame in [0usize, 5, 8, 11, 12, 40, 63, 64, 100, 4095] {
+        for offset_in_frame in [0usize, 5, 8, 11, 12, 40, 63, 64, 71, 72, 100, 4095] {
             let mut rig = Rig::new(
                 sim_disk(unit, 41),
                 params(0, 0, HardState::default()),
@@ -1595,7 +1652,7 @@ mod kill {
                 } else {
                     index += 1;
                     let len = if variant == 0 {
-                        (b * 37 + i * 11) % (unit - 64)
+                        (b * 37 + i * 11) % (unit - 72)
                     } else {
                         (b * 701 + i * 313) % (2 * unit)
                     };
@@ -1630,8 +1687,9 @@ mod kill {
     fn blocked_run(root: &str, point: &str, occurrence: usize, variant: u8) -> Result<(), String> {
         let mut disk = LinuxDisk::new(root).map_err(|e| e.to_string())?;
         let unit = disk
-            .atomic_write_unit(Path::new("w"))
-            .map_err(|e| e.to_string())? as usize;
+            .logical_block_size(Path::new("w"))
+            .map_err(|e| e.to_string())?
+            .map_or(512, |unit| unit as usize);
         let sc = kill_scenario(variant, unit);
         let proven = create(&mut disk, &paths(), &sc.params()).map_err(|e| e.to_string())?;
         let hook = HookCrash::at_occurrence(point, occurrence, std::io::stdout());
@@ -1763,11 +1821,14 @@ mod kill {
         let _serial = serial();
         let root = super::common::scratch("probe");
         let mut disk = LinuxDisk::new(&root).expect("disk");
-        let unit = disk.atomic_write_unit(Path::new("w")).expect("probe");
-        assert!(
-            sp_storage::wal::valid_unit(unit),
-            "the probe answered {unit}, not a power of two from 512 to 4096"
-        );
+        let probed = disk.logical_block_size(Path::new("w")).expect("probe");
+        if let Some(unit) = probed {
+            assert!(
+                sp_storage::wal::valid_unit(unit),
+                "the probe answered {unit}, not a power of two from 512 to 4096"
+            );
+        }
+        let unit = probed.unwrap_or(512);
         let proven =
             create(&mut disk, &paths(), &params(0, 0, HardState::default())).expect("create");
         assert_eq!(

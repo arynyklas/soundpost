@@ -28,7 +28,8 @@ use sp_sim::{Disk, DiskError};
 
 use super::frame::{HardState, Kind, Position, frame_len};
 use super::frontier::{
-    FrontierHeader, MIN_UNIT, Slot, SlotFrame, decode_header, decode_slot, slot_offset,
+    FrontierHeader, MAX_UNIT, REGION, Slot, SlotFrame, decode_header, decode_slot, frame_align,
+    slot_offset,
 };
 use super::segment::{FrameFault, Locator, WalPaths, parse_segment_name, read_frame_at};
 
@@ -191,12 +192,8 @@ pub enum OpenError {
     Absent,
     /// Media corruption: the store refuses service; nothing was changed.
     Corrupt(Corruption),
-    /// The device now reports a larger atomic write unit than the one recorded at creation: the slots are no longer
-    /// one atomic unit, and the WAL is refused rather than risk a torn slot. Nothing was changed.
-    UnitChanged {
-        recorded: u32,
-        probed: u32,
-    },
+    /// The device now reports a logical block size above 4 KiB: refused, nothing was changed.
+    UnitTooLarge(u32),
     Io(DiskError),
 }
 
@@ -205,9 +202,9 @@ impl core::fmt::Display for OpenError {
         match self {
             OpenError::Absent => write!(f, "the WAL has no frontier file"),
             OpenError::Corrupt(c) => write!(f, "{c}"),
-            OpenError::UnitChanged { recorded, probed } => write!(
+            OpenError::UnitTooLarge(unit) => write!(
                 f,
-                "the WAL was created on a device with an atomic write unit of {recorded} bytes, which now reports {probed}"
+                "the device reports a logical block size of {unit} bytes, above the 4096 a WAL supports"
             ),
             OpenError::Io(e) => write!(f, "{e}"),
         }
@@ -270,31 +267,15 @@ fn recover_from<D: DurableDisk>(
 ) -> Result<Recovered, OpenError> {
     let file_len = disk.len(frontier).map_err(OpenError::Io)?;
 
-    // The header: written once, at creation.
-    if file_len < u64::from(MIN_UNIT) {
-        return Err(header_fault("the frontier file is shorter than a header"));
-    }
-    let first = read_exact(disk, frontier, 0, MIN_UNIT as usize)?;
-    let header = decode_header(&first).map_err(header_fault)?;
-    let unit = header.unit;
-    if file_len < u64::from(unit) {
+    // The header region: written once, at creation. Header and both slots are whole 4 KiB regions.
+    if file_len < slot_offset(1) + REGION {
         return Err(header_fault(
-            "the frontier file is shorter than its header block",
+            "the frontier file is shorter than its header and two slots",
         ));
     }
-    if unit > MIN_UNIT {
-        let rest = read_exact(
-            disk,
-            frontier,
-            u64::from(MIN_UNIT),
-            (unit - MIN_UNIT) as usize,
-        )?;
-        if rest.iter().any(|byte| *byte != 0) {
-            return Err(header_fault(
-                "a padding byte of the header block is not zero",
-            ));
-        }
-    }
+    let first = read_exact(disk, frontier, 0, REGION as usize)?;
+    let header = decode_header(&first).map_err(header_fault)?;
+    let unit = frame_align(header.unit);
     if (header.group, header.generation) != (group, generation) {
         return Err(header_fault(format!(
             "the file belongs to group {} generation {}, not group {group} generation {generation}",
@@ -305,15 +286,8 @@ fn recover_from<D: DurableDisk>(
     // Both slots must validate; a failing slot is corruption, whichever it is.
     let mut slots = Vec::with_capacity(2);
     for n in 0..2u8 {
-        let at = slot_offset(n);
-        if file_len < at + u64::from(unit) {
-            return Err(corrupt(Corruption::FrontierSlot {
-                slot: n,
-                reason: "the frontier file ends before the slot".to_owned(),
-            }));
-        }
-        let bytes = read_exact(disk, frontier, at, unit as usize)?;
-        let slot = decode_slot(&bytes, unit, n).map_err(|e| {
+        let bytes = read_exact(disk, frontier, slot_offset(n), REGION as usize)?;
+        let slot = decode_slot(&bytes, n).map_err(|e| {
             corrupt(Corruption::FrontierSlot {
                 slot: n,
                 reason: e.to_string(),
@@ -334,6 +308,15 @@ fn recover_from<D: DurableDisk>(
         if slot.seq % 2 != u64::from(n) {
             return Err(wrong("the sequence does not belong to this slot"));
         }
+        if let Some(last) = &slot.last {
+            // A frame starts at a multiple of the alignment, and an ordinal counts the frames before it, so the
+            // frame at ordinal 0 is the first of segment 0.
+            if last.offset % u64::from(unit) != 0
+                || (last.ordinal == 0 && (last.segment, last.offset) != (0, 0))
+            {
+                return Err(wrong("the frame it names is not at a possible position"));
+            }
+        }
         slots.push(slot);
     }
     let (a, b) = (slots[0], slots[1]);
@@ -343,9 +326,23 @@ fn recover_from<D: DurableDisk>(
             a.seq, b.seq
         ))));
     }
-    let proven = if a.seq > b.seq { a } else { b };
+    let (proven, older) = if a.seq > b.seq { (a, b) } else { (b, a) };
+    // The older record names a prefix of the newer one: every frontier write certifies at least one more frame.
+    match (older.last, proven.last) {
+        (Some(o), Some(n)) if o.ordinal >= n.ordinal => {
+            return Err(corrupt(Corruption::FrontierPair(
+                "the older slot does not name an earlier frame".to_owned(),
+            )));
+        }
+        (Some(_), None) => {
+            return Err(corrupt(Corruption::FrontierPair(
+                "the older slot certifies a frame the newer one does not".to_owned(),
+            )));
+        }
+        _ => {}
+    }
 
-    let scanned = scan(disk, paths, &header, &proven)?;
+    let scanned = scan(disk, paths, &header, unit, &proven, older.last)?;
     if scanned.hard_state != proven.hard_state {
         return Err(corrupt(Corruption::HardStateMismatch));
     }
@@ -425,6 +422,8 @@ struct Scanned {
     tail: (u64, u64),
     /// The length of the file of the tail segment.
     tail_len: u64,
+    /// The frame the older slot names was met on the way.
+    other_seen: bool,
 }
 
 fn open_segment<D: DurableDisk>(
@@ -451,7 +450,9 @@ fn scan<D: DurableDisk>(
     disk: &mut D,
     paths: &WalPaths,
     header: &FrontierHeader,
+    unit: u32,
     proven: &Slot,
+    other: Option<SlotFrame>,
 ) -> Result<Scanned, OpenError> {
     let mut state = Scanned {
         last_index: header.base_index,
@@ -461,13 +462,27 @@ fn scan<D: DurableDisk>(
         last_kind: None,
         tail: (0, 0),
         tail_len: 0,
+        other_seen: false,
     };
     let mut open: Option<D::File> = None;
-    let result = walk(disk, paths, header, proven.last, &mut state, &mut open);
+    let result = walk(
+        disk,
+        paths,
+        header,
+        unit,
+        (proven.last, other),
+        &mut state,
+        &mut open,
+    );
     if let Some(file) = open.take() {
         disk.close(file);
     }
     result?;
+    if other.is_some() && !state.other_seen {
+        return Err(corrupt(Corruption::FrontierMismatch(
+            "the older frontier slot names a position that is not the start of a frame".to_owned(),
+        )));
+    }
     Ok(state)
 }
 
@@ -475,11 +490,13 @@ fn walk<D: DurableDisk>(
     disk: &mut D,
     paths: &WalPaths,
     header: &FrontierHeader,
-    target: Option<SlotFrame>,
+    unit: u32,
+    frames: (Option<SlotFrame>, Option<SlotFrame>),
     state: &mut Scanned,
     open: &mut Option<D::File>,
 ) -> Result<(), OpenError> {
-    let unit = header.unit;
+    // The frame the proven slot names, and the one the older slot names.
+    let (target, other) = frames;
     let mut segment = 0u64;
     let mut offset = 0u64;
     let (mut file, mut len) = open_segment(disk, paths, 0)?;
@@ -543,14 +560,35 @@ fn walk<D: DurableDisk>(
                     .ok_or_else(|| sequence("the hard-state payload is not three words"))?;
             }
         }
+        if frame.ordinal != state.frames {
+            return Err(sequence(
+                "the frame ordinal does not continue: frames are missing before it",
+            ));
+        }
         state.frames += 1;
         let length = u32::try_from(frame.payload.len()).unwrap_or(u32::MAX);
         let size = frame_len(length, unit);
+        if let Some(o) = other
+            && (o.segment, o.offset) == (segment, offset)
+        {
+            if o.index != frame.index
+                || o.term != frame.term
+                || o.checksum != frame.checksum
+                || o.length != length
+                || o.ordinal != frame.ordinal
+            {
+                return Err(corrupt(Corruption::FrontierMismatch(format!(
+                    "the older frontier slot does not describe the frame at segment {segment} offset {offset}"
+                ))));
+            }
+            state.other_seen = true;
+        }
         if segment == target.segment && offset == target.offset {
             if frame.index != target.index
                 || frame.term != target.term
                 || frame.checksum != target.checksum
                 || length != target.length
+                || frame.ordinal != target.ordinal
             {
                 return Err(corrupt(Corruption::FrontierMismatch(format!(
                     "the frame at segment {segment} offset {offset} is not the one the frontier describes"
@@ -568,7 +606,7 @@ fn walk<D: DurableDisk>(
 /// Recovers the WAL ([`recover`]) and makes the truncation durable: the tail of the last segment is cut and synced and
 /// every later segment is removed, with the directory synced, before the WAL is used again (a stale frame that
 /// survived in the tail must not come back after a later crash). Refuses, changing nothing, when recovery finds
-/// corruption or when the device now reports a larger atomic write unit than the one recorded.
+/// corruption or when the device now reports a logical block size above 4 KiB.
 pub fn open<D: DurableDisk>(
     disk: &mut D,
     paths: &WalPaths,
@@ -576,12 +614,13 @@ pub fn open<D: DurableDisk>(
     generation: u64,
 ) -> Result<Recovered, OpenError> {
     let recovered = recover(disk, paths, group, generation)?;
-    let probed = disk.atomic_write_unit(paths.dir()).map_err(OpenError::Io)?;
-    if probed > recovered.proven.unit {
-        return Err(OpenError::UnitChanged {
-            recorded: recovered.proven.unit,
-            probed,
-        });
+    let probed = disk
+        .logical_block_size(paths.dir())
+        .map_err(OpenError::Io)?;
+    if let Some(probed) = probed
+        && probed > MAX_UNIT
+    {
+        return Err(OpenError::UnitTooLarge(probed));
     }
     let mut removed = false;
     for cut in &recovered.truncated {

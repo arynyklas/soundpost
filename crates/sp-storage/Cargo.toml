@@ -8,6 +8,16 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+# The raw WAL layer (the sans-IO core, the driver, the codecs and the free functions that take a disk and a path),
+# which bypasses the owner object and its lock and latch. A dev-dependency edge may enable it; `cargo xtask deps
+# check` fails when any non-dev edge does. It is never a default feature.
+testing = []
+
 [dependencies]
 sp-sim = { version = "0.0.0", path = "../sp-sim" }
 sp-durablefs = { version = "0.0.0", path = "../sp-durablefs" }
+
+[dev-dependencies]
+# The integration tests reach the raw layer through this dev-only edge.
+sp-storage = { path = ".", features = ["testing"] }

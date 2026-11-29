@@ -91,8 +91,8 @@ use sha2::{Digest, Sha256};
 use sp_sim::{Disk, DiskError, DiskResult};
 
 use crate::{
-    CrashPoints, DurableDisk, NoCrash, Owner, Points, ReplaceError, read_file, replace_atomically,
-    replace_with_points, sync_dir_chain,
+    CrashPoints, DurableDisk, Member, NoCrash, Owner, Points, ReplaceError, read_file,
+    replace_atomically, replace_with_points, sync_dir_chain,
 };
 
 /// The file that names the live generation.
@@ -115,7 +115,7 @@ const CHUNK: u64 = 256 * 1024;
 /// The longest name or path a root records.
 const MAX_NAME: usize = 4096;
 /// The lock file of a domain (see [`GenerationRoot`]).
-const LOCK_FILE: &str = "LOCK";
+pub(crate) const LOCK_FILE: &str = "LOCK";
 /// The prefix of the file that records a burned generation number.
 const BURNED_PREFIX: &str = "BURNED-";
 
@@ -741,14 +741,13 @@ struct RecordFailure {
     latch: bool,
 }
 
-impl<D: DurableDisk> GenerationRoot<D, NoCrash> {
-    /// Opens the write domain whose files live in `dir` of `disk` and takes ownership of both: the disk moves into
-    /// the object, and the exclusive, non-waiting lock on `LOCK` is held until the object is dropped or
-    /// [`GenerationRoot::into_disk`] is called (a second opener, in this process or another, gets [`Error::Owned`]).
-    /// `domain` names the domain inside every record, so a record of another domain is foreign. A domain that
-    /// carries an `UNCERTAIN` marker opens in a state where only [`GenerationRoot::acknowledge_uncertain`] works.
-    /// Nothing else is read until [`GenerationRoot::current`]. The disk comes back with
-    /// [`GenerationRoot::into_disk`].
+impl<D: Member> GenerationRoot<D, NoCrash> {
+    /// Opens the generation roots of the write domain `domain` on a handle of the [`crate::Domain`] that owns it (R-16):
+    /// the handle moves into the object, which takes the in-process lock on its name (a second root of the domain
+    /// gets [`Error::Owned`]; the file lock is the domain's). `domain` names the domain inside every record, so a
+    /// record of another domain is foreign. A domain that carries an `UNCERTAIN` marker opens in a state where only
+    /// [`GenerationRoot::acknowledge_uncertain`] works. Nothing else is read until [`GenerationRoot::current`]. The
+    /// handle comes back with [`GenerationRoot::into_disk`].
     pub fn open(disk: D, dir: impl Into<PathBuf>, domain: &str) -> Result<Self, Error> {
         GenerationRoot::open_with_crash(disk, dir, domain, NoCrash)
     }
@@ -761,7 +760,10 @@ impl<D: DurableDisk, C: CrashPoints> GenerationRoot<D, C> {
         dir: impl Into<PathBuf>,
         domain: &str,
         crash: C,
-    ) -> Result<Self, Error> {
+    ) -> Result<Self, Error>
+    where
+        D: Member,
+    {
         let dir = dir.into();
         // Ownership first; the latch and the marker are looked at only under it.
         let owner = disk
@@ -819,6 +821,8 @@ impl<D: DurableDisk, C: CrashPoints> GenerationRoot<D, C> {
             UNCERTAIN_FILE,
             content.as_bytes(),
         );
+        // The latch is the domain's: every other owner of it refuses from here on.
+        self.disk.on_latch();
     }
 
     /// Burns generation number `n`: its staged files are in an unknown state, so it can never be staged or committed
@@ -1391,6 +1395,7 @@ impl<D: DurableDisk, C: CrashPoints> GenerationRoot<D, C> {
     /// quarantine; the object is then ready for [`GenerationRoot::current`]. Acknowledging without the reboot defeats
     /// the point: a process restart alone may read data the kernel kept in the page cache after its write-back failed.
     pub fn acknowledge_uncertain(&mut self) -> Result<(), Error> {
+        self.disk.on_acknowledge();
         // The record first: if this is interrupted after it, the marker still refuses service, and if after the
         // marker, the record is already gone and the next open is a full verification.
         for name in [VERIFIED_FILE, UNCERTAIN_FILE] {

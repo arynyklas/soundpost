@@ -118,6 +118,11 @@ pub enum AppendError {
     TooLarge {
         length: usize,
     },
+    /// The index space is used up (an entry would need an index above `u64::MAX - 1`): refused before any I/O, so the
+    /// log never holds a frame recovery would reject.
+    IndexExhausted,
+    /// The frontier sequence cannot advance: refused before any I/O rather than wrapping.
+    SequenceExhausted,
 }
 
 impl core::fmt::Display for AppendError {
@@ -125,6 +130,13 @@ impl core::fmt::Display for AppendError {
         match self {
             AppendError::Latched(l) => write!(f, "the WAL is latched: {l}"),
             AppendError::EmptyBatch => write!(f, "an empty batch"),
+            AppendError::IndexExhausted => {
+                write!(
+                    f,
+                    "the entry index space is exhausted: no entry can follow u64::MAX"
+                )
+            }
+            AppendError::SequenceExhausted => write!(f, "the frontier sequence is exhausted"),
             AppendError::OutOfOrder { expected, got } => {
                 write!(f, "entry index {got}, expected {expected}")
             }
@@ -319,6 +331,9 @@ impl WalCore {
         if inputs.is_empty() {
             return Err(AppendError::EmptyBatch);
         }
+        if self.certified.seq >= u64::MAX - 1 {
+            return Err(AppendError::SequenceExhausted);
+        }
         let mut last = self.queued_index;
         for input in &inputs {
             if let Input::Entry { index, payload, .. } = input {
@@ -327,7 +342,10 @@ impl WalCore {
                         length: payload.len(),
                     });
                 }
-                let expected = last.saturating_add(1);
+                if *index == u64::MAX || last == u64::MAX {
+                    return Err(AppendError::IndexExhausted);
+                }
+                let expected = last + 1;
                 if *index != expected {
                     return Err(AppendError::OutOfOrder {
                         expected,
@@ -479,8 +497,17 @@ impl WalCore {
                 offset,
             };
             // `append` bounded every payload and a hard state is always three words: encoding cannot fail.
-            let bytes = encode(position, kind, frame_index, frame_term, &payload, unit)
-                .expect("a bounded payload and a three-word hard state encode");
+            let ordinal = self.certified.frames + frames.len() as u64;
+            let bytes = encode(
+                position,
+                kind,
+                frame_index,
+                frame_term,
+                ordinal,
+                &payload,
+                unit,
+            )
+            .expect("a bounded payload and a three-word hard state encode");
             let checksum = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
             match piece.as_mut() {
                 Some((_, _, buf)) => buf.extend_from_slice(&bytes),
@@ -493,6 +520,7 @@ impl WalCore {
                 term: frame_term,
                 checksum,
                 length,
+                ordinal,
             });
             frames.push(CertifiedFrame {
                 locator: Locator {
@@ -523,7 +551,7 @@ impl WalCore {
         };
         steps.push_back(Step::WriteFrontier {
             slot,
-            bytes: encode_slot(&record, unit),
+            bytes: encode_slot(&record),
         });
         steps.push_back(Step::SyncFrontier);
 

@@ -11,9 +11,10 @@ use std::path::Path;
 use common::{Ctl, Gate, ReadLog, Recorder, Shared, bytes, child, scratch};
 use sha2::{Digest, Sha256};
 use sp_durablefs::{
-    CorruptKind, CrashPoints, DurableDisk, Error, FULL_PASS_INTERVAL_MS, FullReason,
-    GENERATION_POINTS, GenerationRoot, KillHarness, MutableFile, Opened, PassProgress, Publication,
-    VERIFIED_FILE, Verification, VerifiedSet, read_file, replace_atomically, sealed_path,
+    CorruptKind, CrashPoints, Domain, DomainDisk, DurableDisk, Error, FULL_PASS_INTERVAL_MS,
+    FullReason, GENERATION_POINTS, GenerationRoot, KillHarness, MutableFile, Opened, PassProgress,
+    Publication, VERIFIED_FILE, Verification, VerifiedSet, read_file, replace_atomically,
+    sealed_path,
 };
 use sp_sim::sim;
 use sp_sim::{CrashPolicy, Disk, DiskConfig, DiskError, Rng, SimDisk, Suite, World};
@@ -43,13 +44,26 @@ fn sim_disk() -> Sim {
 }
 
 /// Opens the domain on `disk` (the root owns it until it is dropped).
-fn open_root<D: DurableDisk>(disk: D) -> GenerationRoot<D> {
-    GenerationRoot::open(disk, DOM, DOM).expect("open the domain")
+fn open_root<D: DurableDisk>(disk: D) -> GenerationRoot<DomainDisk<D>> {
+    open_gr(disk, DOM).expect("open the domain")
+}
+
+/// Opens the domain `DOM` on `disk` (the lifetime lock) and the generation roots of the domain `name` on it.
+fn open_gr<D: DurableDisk>(disk: D, name: &str) -> Result<GenerationRoot<DomainDisk<D>>, Error> {
+    GenerationRoot::open(Domain::open(disk, DOM)?.disk(), DOM, name)
+}
+
+/// [`open_gr`] with crash points.
+fn open_gr_crash<D: DurableDisk, C: CrashPoints>(
+    disk: D,
+    crash: C,
+) -> Result<GenerationRoot<DomainDisk<D>, C>, Error> {
+    GenerationRoot::open_with_crash(Domain::open(disk, DOM)?.disk(), DOM, DOM, crash)
 }
 
 /// Opens the domain, reads the live generation and lets go of the domain again.
 fn open<D: DurableDisk>(disk: D) -> Result<Option<Opened>, Error> {
-    GenerationRoot::open(disk, DOM, DOM)?.current()
+    open_gr(disk, DOM)?.current()
 }
 
 fn open_ok<D: DurableDisk>(disk: D) -> Opened {
@@ -286,7 +300,7 @@ fn check_reopened(sim: &Sim, plan: &Plan) -> Result<u64, String> {
 
 /// Generation 1 of a plan, committed on a fresh domain.
 fn plan_one<D: DurableDisk>(disk: D, plan: &Plan) -> Result<(), String> {
-    let mut root = GenerationRoot::open(disk, DOM, DOM).map_err(|e| format!("setup: {e}"))?;
+    let mut root = open_gr(disk, DOM).map_err(|e| format!("setup: {e}"))?;
     root.current().map_err(|e| format!("setup: {e}"))?;
     publish(
         &mut root,
@@ -309,8 +323,7 @@ fn commit_sweep(world: &mut World<()>) -> Result<(), String> {
     let dry = Gate::new(sim_with(cfg.clone(), seed.fork("dry")), &ctl);
     plan_one(dry.clone(), &plan)?;
     let recorder = Recorder::new(&ctl);
-    let mut root = GenerationRoot::open_with_crash(dry, DOM, DOM, &recorder)
-        .map_err(|e| format!("dry run: {e}"))?;
+    let mut root = open_gr_crash(dry, &recorder).map_err(|e| format!("dry run: {e}"))?;
     root.current().map_err(|e| e.to_string())?;
     ctl.begin(usize::MAX);
     publish(&mut root, 2, Some(1), &plan.second, &plan.publication2())
@@ -504,7 +517,7 @@ fn a_handle_that_expects_an_outdated_generation_cannot_commit() {
     first.current().expect("open");
     // While the first handle lives nobody else can open the domain: there is no second committer.
     assert!(matches!(
-        GenerationRoot::open(disk.clone(), DOM, DOM),
+        Domain::open(disk.clone(), DOM).map(|_| ()),
         Err(Error::Owned)
     ));
     publish(&mut first, 2, Some(1), &files(&[("t", 100, 1)]), &plain()).expect("commit 2");
@@ -615,7 +628,7 @@ fn current_replace_position() -> usize {
     let disk = Gate::new(sim_disk(), &ctl);
     generation_one(disk.clone());
     let recorder = Recorder::new(&ctl);
-    let mut root = GenerationRoot::open_with_crash(disk, DOM, DOM, &recorder).expect("open");
+    let mut root = open_gr_crash(disk, &recorder).expect("open");
     root.current().expect("open");
     ctl.begin(usize::MAX);
     publish(&mut root, 2, Some(1), &files(&[("t", 3000, 4)]), &plain()).expect("commit");
@@ -761,7 +774,7 @@ fn a_generation_root_that_fails_validation_is_corrupt_and_never_replaced_by_an_o
 
     // A root that is valid but belongs to another domain is not this domain's.
     let disk = two();
-    let mut foreign = GenerationRoot::open(disk.clone(), DOM, "other").expect("open");
+    let mut foreign = open_gr(disk.clone(), "other").expect("open");
     assert!(matches!(foreign.current(), Err(Error::Corrupt(_))));
     drop(foreign);
 
@@ -900,7 +913,7 @@ fn a_record_bound_to_the_parent_root_is_still_trusted_after_an_interrupted_commi
         generation_one(dry.clone());
         open_ok(dry.clone());
         let recorder = Recorder::new(&ctl);
-        let mut root = GenerationRoot::open_with_crash(dry, DOM, DOM, &recorder).expect("open");
+        let mut root = open_gr_crash(dry, &recorder).expect("open");
         root.current().expect("open");
         ctl.begin(usize::MAX);
         publish(&mut root, 2, Some(1), &second, &carry).expect("commit");
@@ -1281,7 +1294,7 @@ fn a_sync_failure_on_any_file_latches_the_whole_domain() {
         generation_one(disk.clone());
         open_ok(disk.clone());
         let recorder = Recorder::new(&ctl);
-        let mut root = GenerationRoot::open_with_crash(disk, DOM, DOM, &recorder).expect("open");
+        let mut root = open_gr_crash(disk, &recorder).expect("open");
         root.current().expect("open");
         ctl.begin(usize::MAX);
         publish(&mut root, 2, Some(1), &t, &plain()).expect("commit");
@@ -1619,8 +1632,8 @@ fn acknowledge_sweep(world: &mut World<()>) -> Result<(), String> {
     if sim.list(&staging) != Ok(vec!["t".to_owned()]) {
         return Err("the setup left no staged file to abandon".to_owned());
     }
-    let mut root = GenerationRoot::open(Gate::new(sim.clone(), &ctl), DOM, DOM)
-        .map_err(|e| format!("dry run: {e}"))?;
+    let mut root =
+        open_gr(Gate::new(sim.clone(), &ctl), DOM).map_err(|e| format!("dry run: {e}"))?;
     ctl.begin(usize::MAX);
     root.acknowledge_uncertain()
         .map_err(|e| format!("the dry run failed: {e}"))?;
@@ -1641,8 +1654,8 @@ fn acknowledge_sweep(world: &mut World<()>) -> Result<(), String> {
             let ctl = Ctl::new();
             let sim = sim_with(cfg.clone(), seed.fork(&format!("a{k}p{i}")));
             latched_domain_with_a_durable_failed_stage(&sim);
-            let mut root = GenerationRoot::open(Gate::new(sim.clone(), &ctl), DOM, DOM)
-                .map_err(|e| format!("{at}: {e}"))?;
+            let mut root =
+                open_gr(Gate::new(sim.clone(), &ctl), DOM).map_err(|e| format!("{at}: {e}"))?;
             ctl.begin(k);
             let result = root.acknowledge_uncertain();
             drop(root);
@@ -1662,8 +1675,7 @@ fn acknowledge_sweep(world: &mut World<()>) -> Result<(), String> {
             }
 
             // Whatever the crash left, the domain recovers: acknowledge again if the marker survived.
-            let mut again = GenerationRoot::open(sim.clone(), DOM, DOM)
-                .map_err(|e| format!("{at}: reopen: {e}"))?;
+            let mut again = open_gr(sim.clone(), DOM).map_err(|e| format!("{at}: reopen: {e}"))?;
             if marker {
                 if again.current() != Err(Error::NeedsAcknowledgement) {
                     return Err(format!("{at}: the marker survived but the domain opened"));

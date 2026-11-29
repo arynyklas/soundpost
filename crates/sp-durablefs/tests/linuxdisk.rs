@@ -8,8 +8,8 @@ use std::path::Path;
 
 use common::{Ctl, Gate, Recorder, child, put, scratch};
 use sp_durablefs::{
-    DurableDisk, Error, FullReason, GenerationRoot, KillHarness, LinuxDisk, Publication,
-    Verification, read_file, replace_atomically, sealed_path,
+    Domain, DomainDisk, DurableDisk, Error, FullReason, GenerationRoot, KillHarness, LinuxDisk,
+    Publication, Verification, read_file, replace_atomically, sealed_path,
 };
 use sp_sim::{Disk, DiskError};
 
@@ -133,6 +133,11 @@ fn a_preallocated_file_is_zero_filled_real_storage() {
     assert_eq!(disk.create(p("p/f")), Err(DiskError::AlreadyExists));
 }
 
+/// Opens the domain `dom` on `disk` (the lifetime lock) and its generation roots on it.
+fn gr<D: sp_durablefs::DurableDisk>(disk: D) -> Result<GenerationRoot<DomainDisk<D>>, Error> {
+    GenerationRoot::open(Domain::open(disk, "dom")?.disk(), "dom", "dom")
+}
+
 // obligation: I-fs-6
 #[test]
 fn replace_and_generation_commit_run_over_the_real_file_system() {
@@ -143,7 +148,7 @@ fn replace_and_generation_commit_run_over_the_real_file_system() {
     replace_atomically(&mut disk, p("d"), "f", b"two").expect("replace");
     assert_eq!(read_file(&mut disk, p("d/f")), Ok(b"two".to_vec()));
 
-    let mut generations = GenerationRoot::open(disk, "dom", "dom").expect("open");
+    let mut generations = gr(disk).expect("open");
     assert_eq!(generations.current(), Ok(None));
     generations
         .stage_file(1, "seg", &[5u8; 6000])
@@ -168,8 +173,8 @@ fn crash_child_entry() {
 }
 
 /// Generation 1 of the domain `dom` on `disk`; the disk comes back.
-fn domain_with_generation_one<D: sp_durablefs::DurableDisk>(disk: D) -> D {
-    let mut domain = GenerationRoot::open(disk, "dom", "dom").expect("open");
+fn domain_with_generation_one<D: sp_durablefs::DurableDisk>(disk: D) -> DomainDisk<D> {
+    let mut domain = gr(disk).expect("open");
     domain.current().expect("open");
     domain.stage_file(1, "seg", &[1u8; 4000]).expect("stage");
     domain
@@ -184,18 +189,15 @@ fn a_second_object_cannot_open_a_domain_that_is_owned() {
     let _serial = common::serial();
     let root = scratch("owner-in-process");
     let disk_a = LinuxDisk::new(&root).expect("a disk");
-    let mut a = GenerationRoot::open(disk_a, "dom", "dom").expect("open");
+    let mut a = gr(disk_a).expect("open");
     assert_eq!(a.current(), Ok(None));
     // The owner holds the domain for its whole lifetime, whatever disk another object brings.
     let disk_b = LinuxDisk::new(&root).expect("a disk");
-    assert!(matches!(
-        GenerationRoot::open(disk_b, "dom", "dom"),
-        Err(Error::Owned)
-    ));
+    assert!(matches!(gr(disk_b).map(|_| ()), Err(Error::Owned)));
     // Dropping the owner releases it.
     drop(a);
     let disk_b = LinuxDisk::new(&root).expect("a disk");
-    let mut b = GenerationRoot::open(disk_b, "dom", "dom").expect("the domain is free again");
+    let mut b = gr(disk_b).expect("the domain is free again");
     assert_eq!(b.current(), Ok(None));
 }
 
@@ -218,10 +220,7 @@ fn a_second_process_cannot_open_a_domain_that_is_owned() {
     assert!(signal.exists(), "the owner never opened the domain");
     // This process and a fresh child are both second owners.
     let disk = LinuxDisk::new(&root).expect("a disk");
-    assert!(matches!(
-        GenerationRoot::open(disk, "dom", "dom"),
-        Err(Error::Owned)
-    ));
+    assert!(matches!(gr(disk).map(|_| ()), Err(Error::Owned)));
     assert_eq!(
         harness
             .run(&child::scenario(&["open", root.to_str().expect("UTF-8")]))
@@ -232,7 +231,7 @@ fn a_second_process_cannot_open_a_domain_that_is_owned() {
     assert_eq!(owner.finish().expect("the owner"), "done");
     // A dead owner holds nothing.
     let disk = LinuxDisk::new(&root).expect("a disk");
-    let mut domain = GenerationRoot::open(disk, "dom", "dom").expect("the owner is gone");
+    let mut domain = gr(disk).expect("the owner is gone");
     assert_eq!(domain.current(), Ok(None));
 }
 
@@ -323,14 +322,11 @@ fn after_an_uncertain_publication_the_domain_needs_an_acknowledgement() {
     // failed owner lives nobody else can open the domain; once it is gone the next open meets the marker, which
     // only an operator's acknowledgement (after a reboot or a cache drop) clears.
     let other_disk = LinuxDisk::new(&root).expect("a disk");
-    assert!(matches!(
-        GenerationRoot::open(other_disk, "dom", "dom"),
-        Err(Error::Owned)
-    ));
+    assert!(matches!(gr(other_disk).map(|_| ()), Err(Error::Owned)));
     drop(publisher);
     assert!(root.join("dom").join("UNCERTAIN").exists(), "the marker");
     let other_disk = LinuxDisk::new(&root).expect("a disk");
-    let mut successor = GenerationRoot::open(other_disk, "dom", "dom").expect("open");
+    let mut successor = gr(other_disk).expect("open");
     assert_eq!(successor.current(), Err(Error::NeedsAcknowledgement));
     assert_eq!(successor.current(), Err(Error::NeedsAcknowledgement));
     successor.acknowledge_uncertain().expect("acknowledge");
@@ -346,7 +342,7 @@ fn nested_entries_in_a_staged_generation_are_refused_not_dropped() {
     for (what, nested) in [("a subdirectory", "sub/deep"), ("a symbolic link", "")] {
         let root = scratch(&format!("nested-{}", what.replace(' ', "-")));
         let disk = LinuxDisk::new(&root).expect("a disk");
-        let mut domain = GenerationRoot::open(disk, "dom", "dom").expect("open");
+        let mut domain = gr(disk).expect("open");
         domain.current().expect("open");
         domain.stage_file(1, "seg", &[1u8; 100]).expect("stage");
         let staging = root.join("dom").join(sealed_path(1, "x"));
@@ -365,13 +361,7 @@ fn nested_entries_in_a_staged_generation_are_refused_not_dropped() {
         );
         let disk = domain.into_disk(); // one owner at a time
         // Nothing was published.
-        assert_eq!(
-            GenerationRoot::open(disk, "dom", "dom")
-                .expect("open")
-                .current(),
-            Ok(None),
-            "{what}"
-        );
+        assert_eq!(gr(disk).expect("open").current(), Ok(None), "{what}");
     }
 }
 
@@ -412,12 +402,9 @@ fn a_disk_root_is_resolved_at_construction_so_a_chdir_cannot_redirect_its_io() {
     std::env::set_current_dir(&base).expect("chdir");
     let relative = LinuxDisk::new("disk").expect("a disk");
     std::env::set_current_dir(&elsewhere).expect("chdir");
-    let a = GenerationRoot::open(relative, "dom", "dom").expect("open");
+    let a = gr(relative).expect("open");
     let absolute = LinuxDisk::new(base.join("disk")).expect("a disk");
-    assert!(matches!(
-        GenerationRoot::open(absolute, "dom", "dom"),
-        Err(Error::Owned)
-    ));
+    assert!(matches!(gr(absolute).map(|_| ()), Err(Error::Owned)));
     drop(a);
 
     // A root that cannot be resolved is refused (here: below a regular file).

@@ -21,7 +21,8 @@ use super::frame::{
     Frame, FrameError, HEADER_LEN, HardState, Position, decode, decode_header, frame_len,
 };
 use super::frontier::{
-    FrontierHeader, MAX_UNIT, Slot, encode_header, encode_slot, slot_offset, valid_unit,
+    FrontierHeader, MAX_UNIT, Slot, encode_header, encode_slot_region, frame_align, slot_offset,
+    valid_unit,
 };
 use super::recover::{Corruption, Proven};
 
@@ -219,7 +220,7 @@ pub struct CreateParams {
 /// Why a WAL could not be created.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CreateError {
-    /// The device reports an atomic write unit above 4 KiB: a slot could not be written atomically.
+    /// The device reports a logical block size above 4 KiB.
     UnitTooLarge(u32),
     /// The reported unit is not a power of two of at least 512.
     UnitInvalid(u32),
@@ -256,15 +257,17 @@ pub fn create<D: DurableDisk>(
     paths: &WalPaths,
     params: &CreateParams,
 ) -> Result<Proven, CreateError> {
-    let unit = disk
-        .atomic_write_unit(paths.dir())
+    // The probe is a fact about the device, not a promise: nothing depends on it (R-17). A device above 4 KiB is
+    // refused; one that cannot say proceeds under the 512-byte rule, recorded as unknown (0).
+    let probed = disk
+        .logical_block_size(paths.dir())
         .map_err(CreateError::Io)?;
-    if unit > MAX_UNIT {
-        return Err(CreateError::UnitTooLarge(unit));
-    }
-    if !valid_unit(unit) {
-        return Err(CreateError::UnitInvalid(unit));
-    }
+    let unit = match probed {
+        None => 0,
+        Some(unit) if unit > MAX_UNIT => return Err(CreateError::UnitTooLarge(unit)),
+        Some(unit) if !valid_unit(unit) => return Err(CreateError::UnitInvalid(unit)),
+        Some(unit) => unit,
+    };
 
     let segment = disk.create(&paths.segment(0)).map_err(CreateError::Io)?;
     let synced = disk.sync_data(segment);
@@ -292,8 +295,8 @@ pub fn create<D: DurableDisk>(
     let frontier = disk.create(&paths.frontier()).map_err(CreateError::Io)?;
     let written = disk
         .write_all_at(frontier, 0, &encode_header(&header))
-        .and_then(|()| disk.write_all_at(frontier, slot_offset(0), &encode_slot(&slot(0), unit)))
-        .and_then(|()| disk.write_all_at(frontier, slot_offset(1), &encode_slot(&slot(1), unit)))
+        .and_then(|()| disk.write_all_at(frontier, slot_offset(0), &encode_slot_region(&slot(0))))
+        .and_then(|()| disk.write_all_at(frontier, slot_offset(1), &encode_slot_region(&slot(1))))
         .and_then(|()| disk.sync_data(frontier));
     disk.close(frontier);
     written.map_err(CreateError::Io)?;
@@ -304,7 +307,7 @@ pub fn create<D: DurableDisk>(
     Ok(Proven {
         group: params.group,
         generation: params.generation,
-        unit,
+        unit: frame_align(unit),
         base_index: params.base_index,
         base_term: params.base_term,
         seq: 1,

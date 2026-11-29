@@ -16,7 +16,9 @@
 //! 40  8  offset of the frame in the segment (a multiple of the unit)
 //! 48  8  index: the entry's index; for a hard-state frame, the index of the last entry before it
 //! 56  8  term:  the entry's term;  for a hard-state frame, the term of the last entry before it
-//! 64  .. payload, then zero padding
+//! 64  8  ordinal: the number of frames before this one in the log (0 for the first): a segment that lost frames, or a
+//!        missing frame at a segment boundary, shows as an ordinal that does not continue
+//! 72  .. payload, then zero padding
 //! ```
 //!
 //! The checksum covers group, generation, segment, offset, index, term, kind and length as well as the bytes, and the
@@ -29,7 +31,7 @@
 /// The magic of a frame.
 pub const FRAME_MAGIC: [u8; 4] = *b"SPWF";
 /// The size of a frame header.
-pub const HEADER_LEN: usize = 64;
+pub const HEADER_LEN: usize = 72;
 /// The longest payload of a frame, 16 MiB: four times the largest decompressed ingest body (design, ingestion
 /// limits). A length above it is refused from the header alone, before anything is allocated or read for it.
 pub const MAX_PAYLOAD: u32 = 16 * 1024 * 1024;
@@ -168,6 +170,7 @@ pub struct FrameHeader {
     pub position: Position,
     pub index: u64,
     pub term: u64,
+    pub ordinal: u64,
 }
 
 /// Why bytes are not a valid frame at the expected place.
@@ -233,6 +236,7 @@ pub struct Frame {
     pub kind: Kind,
     pub index: u64,
     pub term: u64,
+    pub ordinal: u64,
     pub checksum: u32,
     pub payload: Vec<u8>,
 }
@@ -260,6 +264,7 @@ pub fn encode(
     kind: Kind,
     index: u64,
     term: u64,
+    ordinal: u64,
     payload: &[u8],
     unit: u32,
 ) -> Result<Vec<u8>, FrameError> {
@@ -286,6 +291,7 @@ pub fn encode(
     buf[40..48].copy_from_slice(&position.offset.to_le_bytes());
     buf[48..56].copy_from_slice(&index.to_le_bytes());
     buf[56..64].copy_from_slice(&term.to_le_bytes());
+    buf[64..72].copy_from_slice(&ordinal.to_le_bytes());
     buf[HEADER_LEN..HEADER_LEN + payload.len()].copy_from_slice(payload);
     let checksum = checksum_of(&buf[..HEADER_LEN], payload);
     buf[8..12].copy_from_slice(&checksum.to_le_bytes());
@@ -322,6 +328,7 @@ pub fn decode_header(bytes: &[u8]) -> Result<FrameHeader, FrameError> {
         },
         index: le_u64(bytes, 48),
         term: le_u64(bytes, 56),
+        ordinal: le_u64(bytes, 64),
     })
 }
 
@@ -360,6 +367,7 @@ pub fn decode(bytes: &[u8], expected: Position, unit: u32) -> Result<Frame, Fram
         kind: header.kind,
         index: header.index,
         term: header.term,
+        ordinal: header.ordinal,
         checksum: header.checksum,
         payload: payload.to_vec(),
     })

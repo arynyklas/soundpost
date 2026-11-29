@@ -40,7 +40,7 @@ struct CtlState {
     limit: Cell<usize>,
     fail: Cell<Option<usize>>,
     log: RefCell<Vec<String>>,
-    unit: Cell<Option<u32>>,
+    unit: Cell<Option<Option<u32>>>,
     max_read: Cell<usize>,
 }
 
@@ -93,9 +93,14 @@ impl Ctl {
         self.0.log.borrow().clone()
     }
 
-    /// Makes the disk report this atomic write unit instead of its own.
+    /// Makes the disk report this logical block size instead of its own (`None` restores its own answer).
     pub fn report_unit(&self, unit: Option<u32>) {
-        self.0.unit.set(unit);
+        self.0.unit.set(unit.map(Some));
+    }
+
+    /// Makes the disk report that it cannot determine its logical block size.
+    pub fn report_unknown(&self) {
+        self.0.unit.set(Some(None));
     }
 
     /// The largest buffer a read asked for since the last call.
@@ -242,10 +247,10 @@ impl<D: DurableDisk> DurableDisk for Gate<D> {
         self.inner.domain_key(dir)
     }
 
-    fn atomic_write_unit(&self, dir: &Path) -> DiskResult<u32> {
+    fn logical_block_size(&self, dir: &Path) -> DiskResult<Option<u32>> {
         match self.ctl.0.unit.get() {
-            Some(unit) => Ok(unit),
-            None => self.inner.atomic_write_unit(dir),
+            Some(reported) => Ok(reported),
+            None => self.inner.logical_block_size(dir),
         }
     }
 }
@@ -956,6 +961,7 @@ pub fn replay(
         after: BTreeMap::new(),
     };
     let mut proposed = 0u64;
+    let mut last_frontier: Option<(u8, u64)> = None;
     let mut next_index = 1u64;
     let mut positions: Vec<(u64, u64)> = Vec::new();
     let events = schedule
@@ -969,8 +975,16 @@ pub fn replay(
             .and_then(Json::str)
             .ok_or("an event has no name")?
             .to_owned();
-        let ok = event.get("ok").and_then(Json::boolean).unwrap_or(true);
         let at = format!("event {n} ({name})");
+        let ok = event.get("ok").and_then(Json::boolean).unwrap_or(true);
+        if !ok {
+            return Err(format!(
+                "{at}: a failing operation is not replayed (its surviving bytes are not modelled here)"
+            ));
+        }
+        if event.get("gen").and_then(Json::int).is_some_and(|g| g != 0) {
+            return Err(format!("{at}: only generation 0 is replayed"));
+        }
         let skip = |report: &mut ReplayReport, why: &str| {
             report.skipped.push(format!("{at}: {why}"));
         };
@@ -1046,6 +1060,11 @@ pub fn replay(
                         segment, offset, ..
                     } = &action
                     {
+                        if event.get("index").and_then(Json::int) != Some(proposed as i64) {
+                            return Err(format!(
+                                "{at}: the schedule writes an index the core did not propose"
+                            ));
+                        }
                         positions.push((*segment, *offset));
                     }
                     complete!(action, ok);
@@ -1068,15 +1087,17 @@ pub fn replay(
             },
             // The directory sync is the last step of the one `Rotate` action the event before it executed.
             "segment_dir_sync" => {
-                if !ok {
-                    return Err(format!("{at}: a failing directory sync is not replayed"));
-                }
+                return Err(format!(
+                    "{at}: the core performs the directory sync inside its rotation; a trace that separates it is not replayed"
+                ));
             }
             "frontier_write" => match pending.front() {
                 Some(Action::WriteFrontier { slot, bytes, .. }) => {
                     let want_slot = event.get("slot").and_then(Json::int);
                     let want_seq = event.get("seq").and_then(Json::int);
-                    let decoded = sp_storage::wal::decode_slot(bytes, unit, *slot)
+                    let mut region = bytes.clone();
+                    region.resize(sp_storage::wal::REGION as usize, 0);
+                    let decoded = sp_storage::wal::decode_slot(&region, *slot)
                         .map_err(|e| format!("{at}: the core's slot does not decode: {e}"))?;
                     if want_slot != Some(i64::from(*slot)) || want_seq != Some(decoded.seq as i64) {
                         return Err(format!(
@@ -1084,6 +1105,7 @@ pub fn replay(
                             decoded.seq
                         ));
                     }
+                    last_frontier = Some((*slot, decoded.seq));
                     let action = pending.pop_front().expect("front");
                     complete!(action, ok);
                 }
@@ -1097,16 +1119,40 @@ pub fn replay(
                 _ => skip(&mut report, "no SyncFrontier issued"),
             },
             "crash" => {
-                let kept_unsynced = event
+                // The supported subset: the survivors are exactly the unsynced frontier write the schedule made last
+                // (slot and sequence checked against it, not bad), or none. The simulator's `Keep` keeps every unsynced
+                // sector, which for these traces (one pending change) is the same survivor set; a trace with more
+                // than one pending change is refused rather than reinterpreted.
+                let survive = event
                     .get("survive")
                     .and_then(Json::array)
-                    .ok_or("a crash has no survive list")?
-                    .iter()
-                    .any(|s| s.get("kept").and_then(Json::str) == Some("unsynced"));
-                let policy = if kept_unsynced {
-                    CrashPolicy::Keep
-                } else {
+                    .ok_or("a crash has no survive list")?;
+                if survive.len() > 1 {
+                    return Err(format!(
+                        "{at}: a crash with {} survivors is not replayed",
+                        survive.len()
+                    ));
+                }
+                for s in survive {
+                    let sector = s.get("sector").ok_or("a survivor has no sector")?;
+                    let version = s.get("version").ok_or("a survivor has no version")?;
+                    let ok_shape = s.get("kept").and_then(Json::str) == Some("unsynced")
+                        && sector.get("file").and_then(Json::str) == Some("frontier")
+                        && sector.get("n").and_then(Json::int)
+                            == last_frontier.map(|(slot, _)| i64::from(slot))
+                        && version.get("seq").and_then(Json::int)
+                            == last_frontier.map(|(_, seq)| seq as i64)
+                        && version.get("bad").and_then(Json::boolean) == Some(false);
+                    if !ok_shape {
+                        return Err(format!(
+                            "{at}: the survivor {s:?} is not the unsynced frontier write {last_frontier:?}"
+                        ));
+                    }
+                }
+                let policy = if survive.is_empty() {
                     CrashPolicy::Lose
+                } else {
+                    CrashPolicy::Keep
                 };
                 let _ = world.crash(policy);
                 core = None;

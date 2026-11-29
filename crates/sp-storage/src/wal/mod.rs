@@ -28,22 +28,31 @@ mod group;
 mod recover;
 mod segment;
 
-pub use self::core::{
-    Action, Actions, AppendError, CertifiedFrame, CoreConfig, Input, IoResult, Latch, Status,
-    WalCore, WalEvent,
-};
-pub use driver::{WAL_POINTS, WalDriver};
-pub use frame::{
-    FRAME_MAGIC, Frame, FrameError, FrameHeader, HARD_STATE_LEN, HEADER_LEN, HardState, Kind,
-    MAX_PAYLOAD, Position, crc32c, decode, decode_header, encode, frame_len,
-};
-pub use frontier::{
-    FrontierError, FrontierHeader, MAX_UNIT, MIN_UNIT, RECORD_LEN, REGION, Slot, SlotFrame,
-    decode_header as decode_frontier_header, decode_slot, encode_header as encode_frontier_header,
-    encode_slot, slot_offset, valid_unit,
-};
+pub use self::core::{AppendError, CertifiedFrame, Input, Latch, Status, WalEvent};
+pub use frame::{Frame, FrameError, HARD_STATE_LEN, HEADER_LEN, HardState, Kind, MAX_PAYLOAD};
 pub use group::{GroupConfig, GroupError, GroupWal};
-pub use recover::{Corruption, FrameRef, OpenError, Proven, Recovered, Truncated, open, recover};
-pub use segment::{
-    CreateError, CreateParams, Locator, ReadError, WalPaths, create, parse_segment_name, read_frame,
+pub use recover::{Corruption, FrameRef, OpenError, Proven, Recovered, Truncated};
+pub use segment::{CreateError, Locator, ReadError};
+
+// The raw layer: the sans-IO core, the driver, the codecs and the free functions that take a disk and a path. They
+// bypass the owner ([`GroupWal`]) and its lock and latch, so they exist only behind the `testing` feature, which
+// `xtask deps check` refuses on any non-dev edge (the pattern of `sp-auth`).
+#[cfg(feature = "testing")]
+pub use self::core::{Action, Actions, CoreConfig, IoResult, WalCore};
+#[cfg(feature = "testing")]
+pub use driver::{WAL_POINTS, WalDriver};
+#[cfg(feature = "testing")]
+pub use frame::{
+    FRAME_MAGIC, FrameHeader, Position, crc32c, decode, decode_header, encode, frame_len,
 };
+#[cfg(feature = "testing")]
+pub use frontier::{
+    FrontierError, FrontierHeader, MAX_UNIT, MIN_UNIT, RECORD_BLOCK, RECORD_LEN, REGION, Slot,
+    SlotFrame, decode_header as decode_frontier_header, decode_slot,
+    encode_header as encode_frontier_header, encode_slot, encode_slot_region, frame_align,
+    slot_offset, valid_unit,
+};
+#[cfg(feature = "testing")]
+pub use recover::{open, recover};
+#[cfg(feature = "testing")]
+pub use segment::{CreateParams, WalPaths, create, parse_segment_name, read_frame};

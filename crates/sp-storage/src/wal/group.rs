@@ -24,8 +24,8 @@
 use std::path::{Path, PathBuf};
 
 use sp_durablefs::{
-    CrashPoints, DurableDisk, NoCrash, Owner, UncertainError, check_uncertain, clear_uncertain,
-    mark_uncertain,
+    CrashPoints, DurableDisk, Member, NoCrash, Owner, UncertainError, check_uncertain,
+    clear_uncertain, mark_uncertain,
 };
 use sp_sim::DiskError;
 
@@ -34,7 +34,7 @@ use super::frame::{Frame, HardState};
 use super::recover::{OpenError, Proven, Recovered, open};
 use super::segment::{CreateError, CreateParams, Locator, ReadError, WalPaths, create, read_frame};
 
-/// The lock file of a WAL directory.
+/// The name of the in-process lock of a WAL directory (a virtual lock of the domain: no file is created).
 const LOCK_FILE: &str = "LOCK";
 
 /// What a group's WAL is: its identity and the parameters of its core.
@@ -110,7 +110,7 @@ pub struct GroupWal<D: DurableDisk, C: CrashPoints = NoCrash> {
     _owner: Owner,
 }
 
-impl<D: DurableDisk> GroupWal<D, NoCrash> {
+impl<D: Member> GroupWal<D, NoCrash> {
     /// Opens the WAL directory `dir` of `disk` and takes ownership of both. A directory that carries an `UNCERTAIN`
     /// marker opens in a state where only [`GroupWal::acknowledge_uncertain`] works. Nothing is read until
     /// [`GroupWal::create`] or [`GroupWal::recover`].
@@ -123,7 +123,7 @@ impl<D: DurableDisk> GroupWal<D, NoCrash> {
     }
 }
 
-impl<D: DurableDisk, C: CrashPoints> GroupWal<D, C> {
+impl<D: Member, C: CrashPoints> GroupWal<D, C> {
     /// [`GroupWal::open`] with crash points ([`super::WAL_POINTS`]).
     pub fn open_with_crash(
         mut disk: D,
@@ -132,12 +132,14 @@ impl<D: DurableDisk, C: CrashPoints> GroupWal<D, C> {
         crash: C,
     ) -> Result<GroupWal<D, C>, GroupError> {
         let dir = dir.into();
-        // Ownership first; the marker is looked at only under it.
+        // The domain's file lock is held by the `Domain`; here the owner takes the in-process lock on this WAL
+        // directory, so a second owner of the same WAL fails at once. No file is created for it.
         let owner = disk
             .lock_owner(&dir.join(LOCK_FILE))
             .map_err(GroupError::Disk)?
             .ok_or(GroupError::Owned)?;
-        let state = match check_uncertain(&mut disk, &dir) {
+        let marker_dir = disk.domain_dir().unwrap_or_else(|| dir.clone());
+        let state = match check_uncertain(&mut disk, &marker_dir) {
             Ok(()) => State::Unopened,
             Err(UncertainError::NeedsAcknowledgement) => State::NeedsAck,
             Err(UncertainError::Disk(e)) => return Err(GroupError::Disk(e)),
@@ -174,17 +176,27 @@ impl<D: DurableDisk, C: CrashPoints> GroupWal<D, C> {
         }
     }
 
+    /// Where the `UNCERTAIN` marker lives: the domain directory, shared with every other owner of the domain.
+    fn marker_dir(&self) -> PathBuf {
+        self.disk
+            .domain_dir()
+            .unwrap_or_else(|| self.paths.dir().to_path_buf())
+    }
+
     /// A sync failed or an outcome is unknown: the whole group is latched (R-14), the directory quarantined and the
     /// `UNCERTAIN` marker written best effort (R-15).
     fn latch(&mut self, latch: Latch) {
         self.driver.close(&mut self.disk);
+        let marker_dir = self.marker_dir();
         mark_uncertain(
             &mut self.disk,
-            self.paths.dir(),
+            &marker_dir,
             &format!(
                 "a write or sync failed or its outcome is unknown ({latch}); acknowledge after a reboot\n"
             ),
         );
+        // The latch is the domain's: the generation roots and the other WALs of it refuse from here on.
+        self.disk.on_latch();
         self.state = State::Latched(latch);
     }
 
@@ -269,8 +281,8 @@ impl<D: DurableDisk, C: CrashPoints> GroupWal<D, C> {
     }
 
     /// Appends a batch and drives it to its certification (and that of everything queued behind it). Returns the batch
-    /// number and the events of the core: [`WalEvent::Certified`] for every frontier that was synced, then, if a
-    /// write or sync failed, [`WalEvent::Latched`]: the group is latched and every later call refuses.
+    /// number and the events of the core: [`WalEvent::Certified`] for the frontier that was synced. If a write or sync
+    /// failed the group is latched and this returns [`GroupError::Latched`]: the batch is not certified.
     pub fn append(&mut self, inputs: Vec<Input>) -> Result<(u64, Vec<WalEvent>), GroupError> {
         let State::Ready { core, .. } = &mut self.state else {
             return Err(self.refusal());
@@ -282,7 +294,10 @@ impl<D: DurableDisk, C: CrashPoints> GroupWal<D, C> {
             WalEvent::Certified { .. } => None,
         });
         if let Some(latch) = latch {
-            self.latch(latch);
+            // A failed flush is an error at this boundary, not an event next to a successful return: the batch is not
+            // certified and the caller must not treat it as persisted.
+            self.latch(latch.clone());
+            return Err(GroupError::Latched(latch));
         }
         Ok((batch, events))
     }
@@ -328,7 +343,9 @@ impl<D: DurableDisk, C: CrashPoints> GroupWal<D, C> {
             return Ok(());
         }
         self.driver.close(&mut self.disk);
-        clear_uncertain(&mut self.disk, self.paths.dir()).map_err(GroupError::Disk)?;
+        self.disk.on_acknowledge();
+        let marker_dir = self.marker_dir();
+        clear_uncertain(&mut self.disk, &marker_dir).map_err(GroupError::Disk)?;
         self.state = State::Unopened;
         Ok(())
     }

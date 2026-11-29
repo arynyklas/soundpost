@@ -64,15 +64,11 @@ fn map_io(e: &std::io::Error) -> DiskError {
     }
 }
 
-/// The atomic write unit assumed when the device cannot be determined (a file system on an anonymous device such as
-/// tmpfs or an overlay, a container without `/sys`): the largest unit a WAL accepts, so that no slot is smaller than
-/// the real unit of any device it could be on. The Phase 8 power-cut drill qualifies the hardware.
-const FALLBACK_UNIT: u32 = 4096;
-
 /// The logical block size of the block device `dev` (a `st_dev`), from sysfs: `/sys/dev/block/<major>:<minor>/queue`,
-/// or the queue of the whole disk for a partition (`../queue`). `None` when the device is anonymous (major 0) or sysfs
-/// does not say. A value is returned as reported, even one above 4096, so that the caller can refuse it.
-fn logical_block_size(dev: u64) -> Option<u32> {
+/// or the queue of the whole disk for a partition (`../queue`). `None` when the device is anonymous (major 0; tmpfs,
+/// overlay, btrfs subvolumes) or sysfs does not say: nothing is guessed. A value is returned as reported, even one
+/// above 4096, so that the caller can refuse it.
+fn sysfs_block_size(dev: u64) -> Option<u32> {
     // The glibc `major()` and `minor()` of a 64-bit `dev_t`.
     let major = ((dev >> 8) & 0xfff) | ((dev >> 32) & !0xfff);
     let minor = (dev & 0xff) | ((dev >> 12) & !0xff);
@@ -261,7 +257,7 @@ impl DurableDisk for LinuxDisk {
         Some(full.to_string_lossy().into_owned())
     }
 
-    fn atomic_write_unit(&self, dir: &Path) -> DiskResult<u32> {
+    fn logical_block_size(&self, dir: &Path) -> DiskResult<Option<u32>> {
         // The device of the nearest directory of the path that exists.
         let mut path = self.resolve(dir)?;
         let meta = loop {
@@ -273,7 +269,7 @@ impl DurableDisk for LinuxDisk {
                 Err(e) => return Err(map_io(&e)),
             }
         };
-        Ok(logical_block_size(meta.dev()).unwrap_or(FALLBACK_UNIT))
+        Ok(sysfs_block_size(meta.dev()))
     }
 }
 

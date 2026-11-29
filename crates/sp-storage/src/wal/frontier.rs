@@ -1,24 +1,27 @@
 //! The frontier file: the certified prefix and the hard state, in two alternating slots.
 //!
 //! ```text
-//! offset 0                 header: one atomic write unit, written once at creation and never again
-//! offset 4096              slot 0: one atomic write unit
-//! offset 8192              slot 1: one atomic write unit
+//! offset 0                 header region (4 KiB), written once at creation and never again
+//! offset 4096              slot 0 region (4 KiB)
+//! offset 8192              slot 1 region (4 KiB)
 //! ```
 //!
-//! The slots sit one 4 KiB region apart, whatever the unit: two slots never share a physical sector, so a
-//! read-modify-write of one cannot tear the other on a device whose logical block is smaller than its physical one.
-//! A write of a slot is exactly one unit (the logical block size probed at creation and recorded in the header, at
-//! most 4 KiB), the unit in which the device writes atomically.
+//! **Atomicity (controller ruling R-17): correctness does not depend on the probe.** A slot is a 4 KiB-aligned region.
+//! Its record is at most 512 bytes and sits at the start of the region; the rest of the region is written (as zeros)
+//! at creation and **never again**. Every frontier update is a write of exactly [`RECORD_BLOCK`] (512) bytes at the
+//! start of the region: on a device with 512-byte sectors that is one sector, written atomically; on a device with
+//! 4 KiB sectors the whole 4 KiB block is the atomic unit and the 512-byte write is inside it, so the record is
+//! atomic on both. The logical block size the device reports is recorded in the header for information and refused
+//! above 4 KiB; when it cannot be determined, creation proceeds under the 512-byte rule.
 //!
-//! Every record is 128 bytes (little-endian integers) followed by zero padding to the unit; the CRC-32C of bytes
-//! `0..124` is at 124..128. A record with a bad checksum, or with a non-zero padding byte, is corrupt.
+//! Every record is 128 bytes (little-endian integers) followed by zero padding; the CRC-32C of bytes `0..124` is at
+//! 124..128. A record with a bad checksum, or with a non-zero padding byte anywhere in its region, is corrupt.
 //!
 //! ```text
 //! header                                  slot
 //!  0  4  magic "SPWH"                      0  4  magic "SPWS"
 //!  4  4  version, 1                        4  1  slot number, 0 or 1
-//!  8  4  unit                              5  1  flags, bit 0: a frame is certified
+//!  8  4  logical block size, 0 = unknown   5  1  flags, bit 0: a frame is certified
 //! 12  4  reserved                          6  2  reserved
 //! 16  8  group                             8  8  seq
 //! 24  8  generation                       16  8  group
@@ -34,13 +37,14 @@
 //!                                         88  8  hard state: term
 //!                                         96  8  hard state: vote
 //!                                        104  8  hard state: commit
-//!                                        112 12  zero
+//!                                        112  8  ordinal of the last certified frame | (zero if none)
+//!                                        120  4  zero
 //!                                        124  4  checksum
 //! ```
 //!
 //! Slot `s` holds sequences congruent to `s` modulo 2: creation writes sequence 0 to slot 0 and 1 to slot 1, and the
 //! next frontier (sequence 2) goes to slot 0, overwriting the older record. After any crash one slot holds the last
-//! record that was synced and the other that or a newer one, each whole (a slot write is one atomic unit).
+//! record that was synced and the other that or a newer one, each whole.
 
 use super::frame::{Crc, HardState, crc32c, le_u32, le_u64};
 
@@ -48,9 +52,11 @@ use super::frame::{Crc, HardState, crc32c, le_u32, le_u64};
 pub const REGION: u64 = 4096;
 /// The size of a record before its padding.
 pub const RECORD_LEN: usize = 128;
-/// The smallest atomic write unit.
+/// The bytes written to a slot after creation: the record at the start of the region, padded with zeros.
+pub const RECORD_BLOCK: usize = 512;
+/// The smallest logical block size a WAL is created on.
 pub const MIN_UNIT: u32 = 512;
-/// The largest atomic write unit a WAL is created on.
+/// The largest logical block size a WAL is created on.
 pub const MAX_UNIT: u32 = 4096;
 
 const HEADER_MAGIC: [u8; 4] = *b"SPWH";
@@ -63,6 +69,12 @@ pub fn valid_unit(unit: u32) -> bool {
     unit.is_power_of_two() && (MIN_UNIT..=MAX_UNIT).contains(&unit)
 }
 
+/// The alignment of frames in the segments: the recorded logical block size, or 512 when the device could not say
+/// (0). It is a layout choice, not a durability argument: a torn frame is never certified.
+pub fn frame_align(unit: u32) -> u32 {
+    if unit == 0 { MIN_UNIT } else { unit }
+}
+
 /// The offset of a slot in the frontier file.
 pub fn slot_offset(slot: u8) -> u64 {
     REGION * (1 + u64::from(slot))
@@ -71,6 +83,8 @@ pub fn slot_offset(slot: u8) -> u64 {
 /// What the frontier file records once, at creation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FrontierHeader {
+    /// The logical block size the device reported at creation; 0 when it could not say (ruling R-17: nothing
+    /// depends on it, a device above 4096 is refused).
     pub unit: u32,
     pub group: u64,
     pub generation: u64,
@@ -91,6 +105,8 @@ pub struct SlotFrame {
     pub checksum: u32,
     /// The payload length in the frame's header.
     pub length: u32,
+    /// The number of frames before it in the log.
+    pub ordinal: u64,
 }
 
 /// One slot of the frontier file.
@@ -182,9 +198,10 @@ fn get_hard_state(record: &[u8], at: usize) -> HardState {
     }
 }
 
-/// The header block: one unit.
+/// The header region: written once at creation, with the record at its start and zeros after it. `unit` is the
+/// logical block size the device reported (0: it could not say).
 pub fn encode_header(header: &FrontierHeader) -> Vec<u8> {
-    let mut block = vec![0u8; header.unit as usize];
+    let mut block = vec![0u8; REGION as usize];
     block[0..4].copy_from_slice(&HEADER_MAGIC);
     block[4..8].copy_from_slice(&VERSION.to_le_bytes());
     block[8..12].copy_from_slice(&header.unit.to_le_bytes());
@@ -207,7 +224,7 @@ pub fn decode_header(bytes: &[u8]) -> Result<FrontierHeader, FrontierError> {
         return Err(FrontierError::Version);
     }
     let unit = le_u32(bytes, 8);
-    if !valid_unit(unit) {
+    if unit != 0 && !valid_unit(unit) {
         return Err(FrontierError::Unit(unit));
     }
     if bytes[12..16] != [0; 4] || bytes[72..CHECKSUM_AT].iter().any(|byte| *byte != 0) {
@@ -223,9 +240,8 @@ pub fn decode_header(bytes: &[u8]) -> Result<FrontierHeader, FrontierError> {
     })
 }
 
-/// A slot: exactly one unit.
-pub fn encode_slot(slot: &Slot, unit: u32) -> Vec<u8> {
-    let mut block = vec![0u8; unit as usize];
+fn slot_block(slot: &Slot, len: usize) -> Vec<u8> {
+    let mut block = vec![0u8; len];
     block[0..4].copy_from_slice(&SLOT_MAGIC);
     block[4] = slot.slot;
     block[8..16].copy_from_slice(&slot.seq.to_le_bytes());
@@ -241,23 +257,37 @@ pub fn encode_slot(slot: &Slot, unit: u32) -> Vec<u8> {
         block[72..80].copy_from_slice(&last.term.to_le_bytes());
         block[80..84].copy_from_slice(&last.checksum.to_le_bytes());
         block[84..88].copy_from_slice(&last.length.to_le_bytes());
+        block[112..120].copy_from_slice(&last.ordinal.to_le_bytes());
     }
     put_hard_state(&mut block, 88, &slot.hard_state);
     seal(&mut block);
     block
 }
 
-/// Decodes the unit-sized block of slot `expected`: the checksum, the zero padding (the whole unit is checked), the
-/// slot number and the consistency of the fields.
-pub fn decode_slot(bytes: &[u8], unit: u32, expected: u8) -> Result<Slot, FrontierError> {
-    if bytes.len() != unit as usize {
+/// The bytes of a slot write after creation: the record and its zero padding, [`RECORD_BLOCK`] (512) bytes at the start
+/// of the slot's region. A 512-byte write into one 512-byte sector is atomic on a device with 512-byte sectors, and
+/// on one with 4 KiB sectors the whole block is the atomic unit, so the record is atomic on both (ruling R-17).
+pub fn encode_slot(slot: &Slot) -> Vec<u8> {
+    slot_block(slot, RECORD_BLOCK)
+}
+
+/// The whole 4 KiB region of a slot, as creation writes it: the record, then zeros that are never written again.
+pub fn encode_slot_region(slot: &Slot) -> Vec<u8> {
+    slot_block(slot, REGION as usize)
+}
+
+/// Decodes slot `expected` from its whole 4 KiB region: the checksum, the zero padding (the whole region is checked:
+/// only the first [`RECORD_BLOCK`] bytes are ever written after creation), the slot number and the consistency of
+/// the fields.
+pub fn decode_slot(bytes: &[u8], expected: u8) -> Result<Slot, FrontierError> {
+    if bytes.len() != REGION as usize {
         return Err(FrontierError::Short);
     }
     check(bytes)?;
     if bytes[0..4] != SLOT_MAGIC {
         return Err(FrontierError::Magic);
     }
-    if bytes[6..8] != [0, 0] || bytes[112..CHECKSUM_AT].iter().any(|byte| *byte != 0) {
+    if bytes[6..8] != [0, 0] || bytes[120..CHECKSUM_AT].iter().any(|byte| *byte != 0) {
         return Err(FrontierError::Padding);
     }
     if bytes[4] != expected {
@@ -268,7 +298,9 @@ pub fn decode_slot(bytes: &[u8], unit: u32, expected: u8) -> Result<Slot, Fronti
     }
     let last = match bytes[5] {
         0 => {
-            if bytes[48..88].iter().any(|byte| *byte != 0) {
+            if bytes[48..88].iter().any(|byte| *byte != 0)
+                || bytes[112..120].iter().any(|b| *b != 0)
+            {
                 return Err(FrontierError::Shape);
             }
             None
@@ -280,6 +312,7 @@ pub fn decode_slot(bytes: &[u8], unit: u32, expected: u8) -> Result<Slot, Fronti
             term: le_u64(bytes, 72),
             checksum: le_u32(bytes, 80),
             length: le_u32(bytes, 84),
+            ordinal: le_u64(bytes, 112),
         }),
         _ => return Err(FrontierError::Shape),
     };

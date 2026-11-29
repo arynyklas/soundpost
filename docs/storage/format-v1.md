@@ -47,7 +47,8 @@ configured segment size of a non-empty segment, and a frame larger than a whole 
 40  8  offset of the frame in the segment
 48  8  index  (Entry: the entry's index. HardState: the index of the last entry before it, the base if none)
 56  8  term   (likewise)
-64  .. payload, then zero padding
+64  8  ordinal: the number of frames before this one in the log, from 0
+72  .. payload, then zero padding up to a multiple of the frame alignment
 ```
 
 The checksum covers group, generation, segment, offset, index, term, kind, length and the bytes, and the header repeats
@@ -61,50 +62,83 @@ before it.
 ### The frontier file
 
 ```text
-offset 0       header: one atomic write unit, written once at creation and never again
-offset 4096    slot 0: one atomic write unit
-offset 8192    slot 1: one atomic write unit
+offset 0       header region, 4 KiB, written once at creation and never again
+offset 4096    slot 0 region, 4 KiB
+offset 8192    slot 1 region, 4 KiB
 ```
 
-Every record is 128 bytes followed by zero padding to `U`; the CRC-32C of its first 124 bytes is at bytes 124 to 128;
-a record with a bad checksum or a non-zero padding byte is corrupt. The slots sit one 4 KiB region apart whatever `U`
-is, so that two slots never share a physical sector (a read-modify-write of one cannot tear the other on a device whose
-logical block is smaller than its physical block).
+Every record is 128 bytes at the start of its region, and the region is zero after it; the CRC-32C of the record's first
+124 bytes is at bytes 124 to 128. A record with a bad checksum, or a non-zero byte anywhere else in its region, is
+corrupt. Offsets in the record (little-endian):
 
-Header: magic `SPWH`, version 1, `U`, group, generation, base index, base term, the hard state at the cut.
-
-Slot: magic `SPWS`, its slot number, a flag that a frame is certified, `seq`, group, generation, base index, base
-term, and, when a frame is certified, the last certified frame `{segment, offset, index, term, frame checksum, payload
-length}`, and the certified hard state `{term, vote, commit}`.
+```text
+header                                   slot
+ 0  4  magic "SPWH"                       0  4  magic "SPWS"
+ 4  4  version, 1                         4  1  slot number, 0 or 1
+ 8  4  logical block size, 0 = unknown    5  1  flags, bit 0: a frame is certified; other bits zero
+12  4  reserved, zero                     6  2  reserved, zero
+16  8  group                              8  8  seq
+24  8  generation                        16  8  group
+32  8  base index                        24  8  generation
+40  8  base term                         32  8  base index
+48  8  hard state at the cut: term       40  8  base term
+56  8  hard state at the cut: vote       48  8  segment    |
+64  8  hard state at the cut: commit     56  8  offset     | the last certified frame,
+72 52  reserved, zero                     64  8  index      | all zero when none is certified
+124 4  checksum                          72  8  term       |
+                                         80  4  frame checksum
+                                         84  4  frame payload length
+                                         88  8  hard state: term
+                                         96  8  hard state: vote
+                                        104  8  hard state: commit
+                                        112  8  ordinal of the last certified frame, zero when none
+                                        120  4  reserved, zero
+                                        124  4  checksum
+```
 
 Slot `s` holds the sequences congruent to `s` modulo 2. Creation writes sequence 0 to slot 0 and sequence 1 to slot 1,
-both with no frame certified, and syncs the file and its directory entry. A frontier with sequence `n` goes to slot
-`n mod 2`, so the slot written is never the one holding the last certified record.
+both with no frame certified (the **initial empty representation**: segment 0 exists and is empty, the hard state is
+the seed, the last entry is the base), and syncs the file and the directory chain. A frontier with sequence `n` goes to
+slot `n mod 2`, so the slot written is never the one holding the last certified record.
 
-### The atomic write unit
+**Logical end of a segment.** A segment has no terminator: the end of the file is the end of its frames, and the
+authenticated length of the log is the frame ordinal. Every frame carries the number of frames before it in the log; the
+frontier records the ordinal of the last certified frame; recovery requires the ordinals to count up from 0 without a
+gap across every segment boundary, so a segment that lost frames (to a shortened or replaced file) is corruption, not a
+shorter log. Entry indexes cannot reach `u64::MAX` (an append that would is refused before any I/O), and the frontier
+sequence is checked the same way.
 
-**Assumption.** A write of exactly `U` bytes at an offset that is a multiple of `U` is atomic on the device: after
-power loss the sector holds all of the old bytes or all of the new bytes, never a mix. The frontier rests on it: a slot is
-one such write. `U` is the device's logical block size, **probed at creation** and **recorded in the frontier header**.
+### The atomic write unit (controller ruling R-17)
 
-* **Probe.** `DurableDisk::atomic_write_unit` of `sp-durablefs`: on Linux, the logical block size of the block device of
+**Assumption.** A write of 512 bytes at a 4 KiB-aligned offset is atomic on the device: after power loss the sector
+holds all of the old bytes or all of the new bytes, never a mix. The frontier rests on it, and it is an assumption on
+the qualified hardware and file-system stack, which the Phase 8 power-cut drill qualifies; nothing in the file layout
+proves it. The layout does the following to keep the assumption small:
+
+* each slot is a 4 KiB-aligned region whose record sits in its first 512 bytes, the rest is written (zeros) at
+  creation and **never again**, and every frontier update writes exactly the first 512 bytes: one sector on a device
+  with 512-byte sectors, inside the one atomic block on a device with 4 KiB sectors;
+* a device with a unit between the two is the same case as a 4 KiB one; the probe is therefore **information, not
+  a promise**, and correctness never depends on it.
+
+* **Probe.** `DurableDisk::logical_block_size` of `sp-durablefs`: on Linux, the logical block size of the block device of
   the file system, read from sysfs (`/sys/dev/block/<major>:<minor>/queue/logical_block_size`, the whole disk's queue
   for a partition). When it cannot be determined (an anonymous device such as tmpfs or an overlay, a container without
-  `/sys`) the answer is the fallback 4096, the largest unit a WAL accepts. The simulator answers its sector size.
-* **Refusal.** Creation refuses a device whose unit is above 4096 (`UnitTooLarge`) or not a power of two of at least
-  512 (`UnitInvalid`), and creates nothing.
-* **Open.** The recorded `U` is what the file is read with. An open on a device that now reports a larger unit than the
-  one recorded refuses (`UnitChanged`), changing nothing: its slots would no longer be one atomic write. A smaller or
-  equal reported unit is accepted.
-* **Fail-closed consequence.** If a device tears a slot despite its reported unit, the slot fails its checksum and
+  `/sys`) the answer is `None`: nothing is guessed, the header records 0 ("unknown"), and creation proceeds under the
+  512-byte rule. Frames are aligned to the recorded size (512 when unknown), a layout choice, not a durability argument:
+  a torn frame is never certified. The simulator answers its sector size.
+* **Refusal.** Creation refuses a device that reports a size above 4096 (`UnitTooLarge`) or not a power of two of at
+  least 512 (`UnitInvalid`), and creates no WAL files. The owner object takes the in-process lock of the WAL directory
+  first; the domain's lock file lives in the domain directory (`Domain::open`), not in the WAL's.
+* **Open.** An open on a device that now reports a size above 4096 refuses (`UnitTooLarge`), changing nothing. Any other
+  reported size is accepted: the file is read with the layout alone.
+* **Fail-closed consequence.** If a device tears a slot despite the assumption, the slot fails its checksum and
   recovery refuses service (`Corrupt`): it never rolls back to the other slot, never ignores the failing slot and never
   serves an older state. The refusal is safe; it is not a repair.
 * **Drills that check it.** The simulator tears sectors on demand (`DiskConfig::tear_within_sector`), and the tests
   `a_corrupt_frontier_slot_refuses_service_and_never_rolls_back` and
-  `every_certified_frame_survives_a_crash_at_any_operation` assert the refusal. The hardware is qualified by the
-  Phase 8 power-cut drill (sysrq and hypervisor power cuts on the supported file systems and devices, with a WAL
-  under load and a check on every reopen); until that drill passes for a device and file system, the assumption is
-  stated, not proven, for them.
+  `every_certified_frame_survives_a_crash_at_any_operation` assert the refusal. Until the Phase 8 drill passes for a
+  device and file system, the assumption is stated, not proven, for them.
 
 ### Certification
 
@@ -122,14 +156,18 @@ duplicate, or an answer to nothing certifies nothing.
 
 ### Recovery
 
-1. The header and **both** slots must validate: checksum, zero padding, slot number, group, generation, base equal to
-   the header's, sequence belonging to the slot, and the two sequences exactly one apart. A slot that fails is media
-   corruption, not a torn update: the store refuses service. There is no fallback to the other slot.
-2. The slot with the higher sequence is the proven prefix.
+1. The header region and **both** slot regions must validate: checksum, zero padding (the whole region), slot number,
+   group, generation, base equal to the header's, sequence belonging to the slot, a certified frame at an aligned
+   position, and the two sequences exactly one apart. A slot that fails is media corruption, not a torn update: the
+   store refuses service. There is no fallback to the other slot.
+2. The slot with the higher sequence is the proven prefix. The older slot must name an earlier frame (a smaller
+   ordinal), and it is checked against the log as well: the frame at the position it names must be the frame it
+   describes.
 3. Every frame from the start of the log to the frame the slot names must validate: checksum, zero padding, position,
-   contiguous offsets and segments, indexes one after the other, hard-state frames at the last entry; the last frame must
-   be the one the slot describes, and the last hard-state frame must equal the slot's hard state. Any failure inside the
-   proven prefix is corruption, never a torn tail (controller ruling R-1).
+   contiguous offsets and segments, ordinals counting up from 0 without a gap, indexes one after the other, hard-state
+   frames at the last entry; the last frame must be the one the slot describes, and the last hard-state frame must
+   equal the slot's hard state. Any failure inside the proven prefix is corruption, never a torn tail (controller
+   ruling R-1).
 4. Everything beyond the proven prefix was never certified and nothing released depended on it: the tail of the segment
    holding the last certified frame is cut off, synced, and every later segment is removed and the directory synced
    (even a complete frame with a bad checksum, or a good one). The result names the proven prefix and the truncated
@@ -142,8 +180,9 @@ sync). That is sound because a frontier is written only after the frames and dir
 ### Reading a frame
 
 A reader holds a locator `{group, generation, segment, offset, index, term}` and reads the frame with its own file
-handle, off the owner loop: it verifies the checksum, the zero padding and that the frame was written at exactly that
-position, and that the index and term are the locator's.
+handle: it verifies the checksum, the zero padding and that the frame was written at exactly that position, and that the
+index and term are the locator's. `GroupWal::read_frame` runs it inline on the owner (`&mut self`, through the
+domain's one disk handle); an off-loop reader is a later integration and is not implemented here.
 
 ## Not yet specified
 
