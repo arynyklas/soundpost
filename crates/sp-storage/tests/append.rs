@@ -10,7 +10,7 @@ use group_support::*;
 use sp_model::{Code, Ctx, Cursor, Fault, Outcome, Receipt, RouteSlot, Signal, Value};
 use sp_sim::Mono;
 
-// obligation: D6-4, R11-1, D6-7
+// obligation: D6-4, D6-7
 #[test]
 fn a_receipt_replay_returns_the_identical_cursor_after_restart() {
     let rig = Rig::new(1);
@@ -373,7 +373,7 @@ fn float_bits_and_large_counts_are_stored_losslessly_through_wal_apply_sealing_a
     engine.close().expect("close");
 }
 
-// obligation: D6-3, D6-16
+// obligation: D6-3
 #[test]
 fn equal_time_samples_collapse_conflicting_ones_reject_the_whole_batch_and_out_of_order_ones_stay()
 {

@@ -27,5 +27,5 @@ redb = "5.0.0"
 
 [dev-dependencies]
 # The integration tests reach the raw layer through this dev-only edge.
-sp-storage = { path = ".", features = ["testing"] }
-sp-auth = { path = "../sp-auth", features = ["testing"] }
+sp-storage = { version = "0.0.0", path = ".", features = ["testing"] }
+sp-auth = { version = "0.0.0", path = "../sp-auth", features = ["testing"] }

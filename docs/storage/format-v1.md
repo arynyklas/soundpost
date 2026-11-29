@@ -343,7 +343,67 @@ and the applied cursor hands the backend about 33,600 and 38,200 bytes on averag
 1.14; `crates/sp-storage/tests/meta_bounds.rs` asserts a ratio below 1.25 and the bound above for each size. The whole
 append to ACK path is measured in Task 1.6.
 
+## The group: entries, apply, windows, segments, receipts (Task 1.6)
+
+A single-voter group is one write domain `<dir>/g<slot>` holding `wal/` (the WAL above), `meta/` (the metadata database)
+and the generation root (`CURRENT`, `root-<n>`, `gen-<n>/`). The group identity is fixed by the slot (`sp-group` plus the
+slot plus one, big-endian, in the low eight bytes, which the WAL records as its group number). The metadata database
+belongs to the domain: one per write domain, enforced by a domain-wide in-process lock (`I-meta-12`); each domain has one
+ordered metadata worker on a bounded pool shared by all domains.
+
+### The WAL entry (`SPBE`, version 1)
+
+One entry is one normalized batch, little-endian: magic `SPBE`, version (2), route slot (2, below 64), org, project,
+source, producer and batch IDs (16 each), the canonical hash (32), policy epoch (8), policy hash (32), source class (1),
+the opaque quota-reservation token (16), admission time (8), dedup deadline (8), the record count (4), then each record:
+kind (1), owner key (4-byte length and bytes), time (8, signed), admission time (8), retention deadline (8), payload tag
+(1: float bits, 2: counter, 3: body) and the payload (8 bytes, 8 bytes, or a 4-byte length and bytes). A decode checks
+structure only; routing and payload-against-kind are checked again at apply. The payload is written once, in the WAL.
+
+### Apply and the receipt
+
+Apply is a pure function of the log: entries are applied in log order against the state at their position (dedup
+identity: org, project, source, producer, slot, batch ID; equal-time metric samples of one series with the same type and
+value collapse; a conflicting sample or changed content under one identity is an ordered rejection). One metadata
+transaction commits per apply cohort: the applied cut `{index, term, generation}`, and for each admitted batch its
+receipt keyed by the dedup identity, holding the original hash, cursor, minimum retain deadline, the per-kind deadlines
+and the dedup deadline. A replay returns the stored receipt unchanged. Expiry is judged lazily against the receipt's own
+dedup deadline at lookup and, at apply, against the entry's admission time.
+
+### The window and the segments
+
+A window is an immutable chain of rows `{org, project, kind, owner key, entry index, batch, record ordinal, locator}`;
+a row references its WAL frame by locator (group, generation, segment, offset, index, term), never copies the payload.
+Readers hold an `Arc` of the view (window, sealed segments, cut) and a publish never waits for a reader. A cut seals the
+rows of the entries since the last cut into segment files in a new generation (staged, then published by the generation
+root with a compare-and-swap; earlier files stay live through the root's `keep` list), so the bytes a cut writes depend
+on the new commands only. A segment file is `<org><project>-<kind>-d<day>-c<class>-p<policy epoch>-<ordinal>.seg`:
+
+```text
+  0  4  magic "SPSG"            4  4  version, 1
+  8 16  org                    24 16  project
+ 40  1  kind                   41  1  source class      42  1  encoding (1: rows v1)   43  5  zero
+ 48  8  policy revision        56  8  least time        64  8  greatest time (signed ns)
+ 72  8  row count             80  8  first entry index 88  8  last entry index
+ 96  4  CRC-32C of all row bytes   100 4 zero   104 4 CRC-32C of header bytes 0..104   108 20 zero
+```
+
+Rows follow: `{length (4), CRC-32C of the body (4), body}`, the body being entry index (8), batch ID (16), the record's ordinal
+in its batch (2) and the record in the entry form above. Every byte is covered by a checksum, a zero check or a length,
+so a flipped, truncated or extended file never decodes. Every key and name begins with the org and the project.
+
+### Reads, open and the metadata as derived state
+
+Reads by locator use a handle of their own and check the domain's latch and owner epoch before and after the positional
+read, outside the disk mutex (ruling R-21); a latch or an acknowledgement in between discards the read. An open creates
+or recovers the domain and does not return until the applied cut reaches the certified commit point: entries the log
+commits and the metadata has not applied are applied again in cohorts, and entries the metadata applied are re-derived
+and checked to rebuild the window. The metadata database is derived state (rulings R-20 and R-22). `redb` serves the
+previous commit for a flipped selector only while the file did not shrink in between; otherwise it reports the file as
+damaged (a page past the end of its region). An open that finds the database damaged deletes and rebuilds it only when
+the WAL starts at index 0 (the whole log is the source); otherwise it refuses with `corrupt` and deletes nothing.
+
 ## Not yet specified
 
-The sealed segments and pages, the generation root files, the applied cut and the replay of the unapplied WAL tail are
-specified by the tasks that land them (Task 1.6 and later).
+WAL reclamation, the rebuild of the metadata from a verified generation snapshot plus the certified WAL suffix, and
+the compacted page codecs belong to later tasks.

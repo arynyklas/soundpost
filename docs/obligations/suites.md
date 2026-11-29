@@ -28,6 +28,13 @@ Registration is bound to execution: a `sim` test runs its suite through `sp_sim:
 | meta-sync-persist-sim | sim | sp-storage | 16 |
 | meta-create-sim | sim | sp-storage | 16 |
 | meta-kill | process-kill | sp-storage | — |
+| group-crash-sim | sim | sp-storage | 16 |
+| group-order-sim | sim | sp-storage | 8 |
+| group-early-ack-sim | sim | sp-storage | 4 |
+| group-replay-sim | sim | sp-storage | 8 |
+| group-selector-sim | sim | sp-storage | 4 |
+| group-latch-sim | sim | sp-storage | 8 |
+| group-kill | process-kill | sp-storage | — |
 
 | suite | test |
 |---|---|
@@ -46,3 +53,13 @@ Registration is bound to execution: a `sim` test runs its suite through `sp_sim:
 | meta-create-sim | crates/sp-storage/tests/meta.rs::a_crash_while_the_database_is_created_leaves_no_store_or_a_complete_one |
 | meta-kill | crates/sp-storage/tests/meta_bounds.rs::a_process_killed_at_the_metadata_commit_point_reopens_all_new_or_all_old |
 | meta-sync-persist-sim | crates/sp-storage/tests/meta_bounds.rs::a_sync_that_persists_and_then_reports_failure_latches_and_is_never_reported_as_success |
+| group-crash-sim | crates/sp-storage/tests/group_sim.rs::a_group_survives_a_crash_at_every_operation_boundary_with_checked_histories |
+| group-order-sim | crates/sp-storage/tests/group_sim.rs::every_trace_orders_persist_commit_apply_publish_release |
+| group-order-sim | crates/sp-storage/tests/group_sim.rs::racing_proposers_of_one_identity_apply_in_log_order_and_survive_a_crash_between_the_applies |
+| group-early-ack-sim | crates/sp-storage/tests/group_sim.rs::the_early_ack_schedule_never_releases_before_the_frontier_is_synced |
+| group-replay-sim | crates/sp-storage/tests/group_sim.rs::committed_but_unapplied_entries_are_replayed_before_the_group_serves |
+| group-selector-sim | crates/sp-storage/tests/group_sim.rs::a_flipped_selector_is_repaired_by_replaying_the_certified_tail_on_the_simulator |
+| group-latch-sim | crates/sp-storage/tests/group_sim.rs::a_sync_failure_latches_the_group_and_every_operation_refuses |
+| group-kill | crates/sp-storage/tests/group_sim.rs::an_observed_ack_reads_back_with_its_original_receipt_after_restart |
+| group-kill | crates/sp-storage/tests/group_sim.rs::no_reply_is_observed_before_wal_sync_and_meta_commit |
+| group-kill | crates/sp-storage/tests/group_sim.rs::a_flipped_selector_on_a_real_file_system_is_repaired_by_replaying_the_certified_tail |

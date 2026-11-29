@@ -277,3 +277,14 @@ fn a_window_is_an_immutable_chain_that_a_cut_trims_without_changing_older_reader
     assert_eq!(long.len(), 200_000);
     drop(long);
 }
+
+#[test]
+fn the_metadata_is_rebuilt_only_from_a_wal_that_starts_at_index_zero() {
+    // ruling R-22: the open checks the precondition before it deletes anything
+    assert!(sp_storage::store::check_rebuild_source(0).is_ok());
+    for base in [1, 7, u64::MAX] {
+        let fault = sp_storage::store::check_rebuild_source(base)
+            .expect_err("a reclaimed WAL is not a complete source");
+        assert_eq!(fault.code(), sp_model::Code::Corrupt);
+    }
+}

@@ -377,6 +377,16 @@ where
 /// Opening a group.
 pub struct GroupStore;
 
+/// Ruling R-22: whether the WAL is a complete authoritative source to rebuild the metadata from. It is only while it
+/// starts at index 0 (nothing was reclaimed); otherwise `corrupt`, and the open deletes nothing.
+pub fn check_rebuild_source(wal_base_index: u64) -> Result<(), Fault> {
+    if wal_base_index == 0 {
+        Ok(())
+    } else {
+        Err(Fault::from(Cause::Corrupt))
+    }
+}
+
 /// Removes the files of a half-made child directory (a domain without `CURRENT` was never finished).
 fn clear_child<X>(disk: &mut DomainDisk<X>, child: &str) -> Result<(), Fault>
 where
@@ -453,15 +463,16 @@ impl GroupStore {
                 (recovered.proven, false, Some(opened))
             }
         };
-        // The metadata store is a cache of the log (ruling R-20): an open that finds it damaged, in a domain whose WAL
-        // still holds the whole history (it starts at the origin), removes it and rebuilds it by replaying that log from
-        // its first entry, which apply makes identical. Once the WAL no longer starts at the origin the store cannot be
-        // rebuilt, and a damaged one refuses, as in every other case.
-        let can_rebuild = opened.is_some() && proven.base_index == 0;
+        // The metadata store is derived state (rulings R-20 and R-22): an open that finds it damaged rebuilds it only from
+        // a complete authoritative source. Today that is the whole WAL from index 0, replayed from its first entry, which
+        // apply makes identical; [`check_rebuild_source`] refuses (`corrupt`) before anything is deleted when the WAL does
+        // not start there. Once WAL reclamation exists (Task 1.8) the source is the current generation's verified snapshot
+        // plus the certified WAL suffix.
         let (store, snapshot, meta_applied, meta_rebuilt) =
             match probe_meta(&disk, &crash, &config.group) {
                 Ok((store, snapshot, applied)) => (store, snapshot, applied, false),
-                Err(failure) if failure.damaged() && can_rebuild => {
+                Err(failure) if failure.damaged() && opened.is_some() => {
+                    check_rebuild_source(proven.base_index)?;
                     clear_child(&mut disk.clone(), META_CHILD)?;
                     let (store, snapshot, applied) =
                         probe_meta(&disk, &crash, &config.group).map_err(MetaFailure::fault)?;

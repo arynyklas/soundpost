@@ -79,7 +79,7 @@ fn an_append_beyond_the_operations_in_flight_bound_is_refused_with_a_retryable_r
     engine.close().expect("close");
 }
 
-// obligation: D7.1-9, O81-1
+// obligation: O81-1
 #[test]
 fn an_ack_costs_one_group_commit_and_one_metadata_commit_and_a_burst_shares_them() {
     let rig = Rig::new(32);

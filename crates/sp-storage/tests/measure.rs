@@ -25,7 +25,8 @@ fn percentile(sorted: &[Duration], p: f64) -> Duration {
 }
 
 fn run(slots: u16, seconds: u64, batches_per_second: u64) {
-    let root = std::env::var("SP_MEASURE_DIR").expect("SP_MEASURE_DIR names a directory on the disk to measure");
+    let root = std::env::var("SP_MEASURE_DIR")
+        .expect("SP_MEASURE_DIR names a directory on the disk to measure");
     let root = format!("{root}/m{slots}-{}", std::process::id());
     let state = ProbeState::new();
     let disk_root = root.clone();
@@ -33,7 +34,10 @@ fn run(slots: u16, seconds: u64, batches_per_second: u64) {
     let engine = Engine::open(EngineConfig {
         dir: "data".to_owned(),
         disks: Box::new(move |_| {
-            Probe::new(LinuxDisk::new(&disk_root).expect("a disk"), disk_state.clone())
+            Probe::new(
+                LinuxDisk::new(&disk_root).expect("a disk"),
+                disk_state.clone(),
+            )
         }),
         clock: Arc::new(SystemClock),
         slots: (0..slots).map(slot).collect(),
@@ -48,7 +52,10 @@ fn run(slots: u16, seconds: u64, batches_per_second: u64) {
     // warm: one batch per group
     for s in 0..slots {
         let b = one(&t, slot(s), 1_000_000, 0, 1, 1);
-        assert!(matches!(engine.append(&Ctx::background(), &t.scope(), &b), Outcome::Applied(_)));
+        assert!(matches!(
+            engine.append(&Ctx::background(), &t.scope(), &b),
+            Outcome::Applied(_)
+        ));
     }
     state.reset();
     let total = seconds * batches_per_second;
@@ -67,10 +74,23 @@ fn run(slots: u16, seconds: u64, batches_per_second: u64) {
             let t = Tenant::new();
             let mut records = Vec::new();
             for i in 0..30usize {
-                records.push(metric(&t, s, i % 10, (n * 40 + i as u64) as i64, sp_model::Value::Count(n), RETAIN));
+                records.push(metric(
+                    &t,
+                    s,
+                    i % 10,
+                    (n * 40 + i as u64) as i64,
+                    sp_model::Value::Count(n),
+                    RETAIN,
+                ));
             }
             for i in 0..10usize {
-                records.push(log_record(&t, s, i % 4, (n * 40 + 30 + i as u64) as i64, &[b'x'; 200]));
+                records.push(log_record(
+                    &t,
+                    s,
+                    i % 4,
+                    (n * 40 + 30 + i as u64) as i64,
+                    &[b'x'; 200],
+                ));
             }
             let b = batch(&t, s, n, n, records);
             let at = Instant::now();
@@ -89,7 +109,9 @@ fn run(slots: u16, seconds: u64, batches_per_second: u64) {
     let meta = state.syncs_of("meta.redb");
     let all_syncs = state.syncs();
     let acks = all.len() as f64;
-    eprintln!("| groups | batches | records/s | syncs/ACK (WAL) | syncs/ACK (metadata) | p50 | p95 | p99 | max |");
+    eprintln!(
+        "| groups | batches | records/s | syncs/ACK (WAL) | syncs/ACK (metadata) | p50 | p95 | p99 | max |"
+    );
     eprintln!(
         "| {slots} | {} | {:.0} | {:.2} | {:.2} | {:?} | {:?} | {:?} | {:?} |",
         all.len(),

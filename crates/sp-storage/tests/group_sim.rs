@@ -533,7 +533,7 @@ fn crash_sweep(world: &mut World<SimEvent>) -> Result<(), String> {
     Ok(())
 }
 
-// obligation: R11-1, D6-2, D7.1-10, D7.2-2, D6-4, O109-5, D7.1-9 kind=sim suite=group-crash-sim
+// obligation: R11-1, D6-2, D7.1-10, D7.2-2, D7.1-9 kind=sim suite=group-crash-sim
 #[test]
 fn a_group_survives_a_crash_at_every_operation_boundary_with_checked_histories() {
     let suite = Suite::new("group-crash-sim", crash_sweep);
@@ -695,7 +695,7 @@ fn identity_race(world: &mut World<SimEvent>) -> Result<(), String> {
     Ok(())
 }
 
-// obligation: D6-16, D6-5 kind=sim suite=group-order-sim
+// obligation: D6-16 kind=sim suite=group-order-sim
 #[test]
 fn racing_proposers_of_one_identity_apply_in_log_order_and_survive_a_crash_between_the_applies() {
     let suite = Suite::new("group-order-sim", identity_race);
@@ -1092,7 +1092,7 @@ fn latch_suite(world: &mut World<SimEvent>) -> Result<(), String> {
     Ok(())
 }
 
-// obligation: O109-5, D7.1-9 kind=sim suite=group-latch-sim
+// obligation: D7.1-9 kind=sim suite=group-latch-sim
 #[test]
 fn a_sync_failure_latches_the_group_and_every_operation_refuses() {
     let suite = Suite::new("group-latch-sim", latch_suite);
