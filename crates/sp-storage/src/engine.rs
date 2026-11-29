@@ -36,15 +36,15 @@ use sp_sim::{Clock, Completion, CompletionId, DiskError, Mono, Wall};
 
 use crate::apply::{EntryRef, Staged};
 use crate::cut::{CutDone, CutReport};
+use crate::deny::{DeletePredicate, DenyCursor, DenyEpoch, DenySet, fence_payload};
 use crate::entry::encode_batch;
 use crate::group::{CutSchedule, Dispatch, GroupCore, GroupCoreConfig, GroupRt, OpMeta};
+use crate::live::{Feed, SubscribeRequest};
 use crate::pool::{OrderedPool, Pool};
 use crate::receipt::{self, ReceiptRequest};
-use crate::store::{GroupStore, MetaSide, Opened, SharedCrash, StoreConfig, StoreSource};
-use crate::deny::{DeletePredicate, DenyCursor, DenyEpoch, DenySet};
-use crate::live::{Feed, SubscribeRequest};
-use crate::scan::{ReadLimits, Scan, ScanRequest};
+use crate::scan::{GroupRead, Hooks, ReadEnv, ReadLimits, ReadSite, Scan, ScanRequest};
 use crate::slots::SlotPool;
+use crate::store::{GroupStore, MetaSide, Opened, SharedCrash, StoreConfig, StoreSource};
 use crate::view::{RecordSource, ViewCell, ViewHandle};
 use crate::wal::WalIo;
 use crate::wal::core::{Action as WalAction, IoResult};
@@ -182,7 +182,7 @@ enum LoopMsg {
     Propose {
         slot: usize,
         token: u64,
-        meta: OpMeta,
+        meta: Option<OpMeta>,
         payload: Vec<u8>,
         waiter: Arc<Waiter>,
     },
@@ -218,6 +218,8 @@ where
     source: Arc<StoreSource<X>>,
     wal: Mutex<Option<WalIo<DomainDisk<X>, SharedCrash>>>,
     meta: Mutex<Option<MetaSide<X>>>,
+    /// The deny set the owner publishes; read by every handoff.
+    deny: Arc<DenyEpoch>,
     /// Held for its lifetime lock until the engine is closed.
     domain: Mutex<Option<Domain<X>>>,
 }
@@ -238,14 +240,16 @@ where
     read_pool: Arc<Pool>,
     clock: Arc<dyn Clock + Send + Sync>,
     crash: SharedCrash,
-    deny: Arc<DenyEpoch>,
+    read: ReadEnv,
     scan_slots: Arc<SlotPool>,
     live_slots: Arc<SlotPool>,
     limits: Limits,
     counts: Mutex<Counts>,
     idle: Condvar,
     next_token: AtomicU64,
-    closing: AtomicBool,
+    /// The life of this open of the engine (it names the operations of its denies).
+    incarnation: u64,
+    closing: Arc<AtomicBool>,
     cuts_pending: Arc<AtomicUsize>,
     cuts: Mutex<Vec<(RouteSlot, CutReport)>>,
     #[cfg(feature = "testing")]
@@ -413,7 +417,10 @@ fn run_loop<X: DurableDisk + Send + 'static>(
                     waiters: &mut waiters,
                     ix,
                 };
-                rt.propose(&mut fx, token, meta, payload);
+                match meta {
+                    Some(meta) => rt.propose(&mut fx, token, meta, payload),
+                    None => rt.propose_fence(&mut fx, token, payload),
+                }
             }
             LoopMsg::Wal { completion, .. } => {
                 let mut fx = Effects {
@@ -508,6 +515,21 @@ fn ctx_cause(fault: &Fault) -> Cause {
     }
 }
 
+/// The cause a fault of a group's answer stands for, for the answer of an operation across groups.
+fn cause_of(fault: &Fault) -> Cause {
+    if fault.latched() {
+        return Cause::Latched;
+    }
+    match (fault.code(), fault.detail()) {
+        (sp_model::Code::Cancelled, _) => Cause::Cancelled,
+        (sp_model::Code::Timeout, _) => Cause::DeadlineExceeded,
+        (sp_model::Code::Forbidden, _) => Cause::Forbidden,
+        (sp_model::Code::Unavailable, "closing") => Cause::Closing,
+        (sp_model::Code::Unavailable, "overloaded") => Cause::RetryableRefusal(Refusal::Overloaded),
+        _ => Cause::Untyped,
+    }
+}
+
 impl<X: DurableDisk + Send + 'static> Engine<X>
 where
     X::File: Send + Sync + 'static,
@@ -534,8 +556,6 @@ where
             limits.max_reads,
             (limits.max_reads as u64).saturating_mul(64 * 1024),
         ));
-        let deny = Arc::new(DenyEpoch::new());
-
         // open every group: the owners are collected per loop, the rest is shared
         let mut shared_slots: Vec<Option<Arc<SlotShared<X>>>> =
             (0..ROUTE_SLOTS).map(|_| None).collect();
@@ -565,6 +585,7 @@ where
                 applied,
                 report,
                 serving,
+                deny: opened_deny,
                 ..
             } = GroupStore::open(
                 domain.disk(),
@@ -573,6 +594,9 @@ where
                 Some(read_pool.clone()),
             )?;
             let cell = Arc::new(ViewCell::new(view.clone()));
+            // the fences the log holds are published before the group serves: a restart never opens intake without them
+            let deny = Arc::new(DenyEpoch::new());
+            deny.publish(opened_deny);
             let core = GroupCore::new(
                 GroupCoreConfig {
                     group,
@@ -602,6 +626,7 @@ where
                 source,
                 wal: Mutex::new(Some(wal)),
                 meta: Mutex::new(Some(meta)),
+                deny,
                 domain: Mutex::new(Some(domain)),
             }));
         }
@@ -613,6 +638,26 @@ where
             senders.push(tx);
             receivers.push(rx);
         }
+        let closing = Arc::new(AtomicBool::new(false));
+        let groups: Vec<GroupRead> = shared_slots
+            .iter()
+            .flatten()
+            .map(|s| GroupRead {
+                group: s.group,
+                cell: s.cell.clone(),
+                source: s.source.clone() as Arc<dyn RecordSource>,
+                deny: s.deny.clone(),
+            })
+            .collect();
+        let read = ReadEnv {
+            clock: clock.clone(),
+            closing: closing.clone(),
+            limits: reads,
+            groups: Arc::new(groups),
+            hooks: Arc::new(Hooks::default()),
+            pins: Arc::new(AtomicUsize::new(0)),
+            ids: Arc::new(AtomicU64::new(1)),
+        };
         let shared = Arc::new(Shared {
             slots: shared_slots,
             loops: senders,
@@ -631,14 +676,15 @@ where
             read_pool,
             clock,
             crash,
-            deny,
+            read,
             scan_slots: SlotPool::new(reads.scan_slots),
             live_slots: SlotPool::new(reads.live_slots),
             limits,
             counts: Mutex::new(Counts { ops: 0, bytes: 0 }),
             idle: Condvar::new(),
             next_token: AtomicU64::new(1),
-            closing: AtomicBool::new(false),
+            incarnation,
+            closing,
             cuts_pending: Arc::new(AtomicUsize::new(0)),
             cuts: Mutex::new(Vec::new()),
             #[cfg(feature = "testing")]
@@ -672,8 +718,7 @@ where
 
     /// The deny set a slot's owner has published (`None`: the slot is not open).
     pub fn deny_set(&self, slot: RouteSlot) -> Option<Arc<DenySet>> {
-        self.shared.slot(slot)?;
-        Some(self.shared.deny.snapshot())
+        Some(self.shared.slot(slot)?.deny.snapshot())
     }
 
     /// The scan slot pool.
@@ -686,56 +731,172 @@ where
         &self.shared.live_slots
     }
 
-    /// The file handles of sealed segments `slot` has open (`None`: the slot is not open).
+    /// The file handles of sealed segments `slot` has open (`None`: the slot is not open); never more than
+    /// [`crate::store::MAX_OPEN_HANDLES`].
     pub fn open_file_handles(&self, slot: RouteSlot) -> Option<usize> {
-        let _ = slot;
-        None
+        Some(self.shared.slot(slot)?.source.open_handles())
     }
 
     /// Closes the idle file handles of `slot`'s sealed segments, waiting (as long as `ctx` allows) for the leases that
     /// still hold one: what reclamation of superseded files waits for.
     pub fn drain_file_handles(&self, ctx: &Ctx, slot: RouteSlot) -> Result<(), Fault> {
-        let _ = (ctx, slot);
-        Err(refusal(Cause::Unsupported))
+        let Some(group) = self.shared.slot(slot) else {
+            return Err(refusal(Cause::Invalid(InvalidReason::Route)));
+        };
+        group.source.drain_handles(ctx, &*self.shared.clock)
     }
 
     /// The scans that hold a pin on the applied views right now.
     pub fn open_pins(&self) -> usize {
-        0
+        self.shared.read.pins.load(Ordering::SeqCst)
     }
 
     /// Sets the hook the reads call at their [`crate::scan::ReadSite`]s (feature `testing`).
     #[cfg(feature = "testing")]
     pub fn set_read_hook(&self, hook: Option<crate::scan::ReadHook>) {
-        let _ = hook;
+        self.shared.read.hooks.set(hook);
     }
 
-    /// Commits a deny fence in every open group and publishes its epoch before it reports success.
+    /// Commits a deny fence in every open group and publishes its epoch before it reports success (design section 12;
+    /// row `D12-13`).
+    ///
+    /// The fence is an entry of each group's own log: the owner of the group orders it with the writes, it is durable
+    /// in the WAL, applied (the metadata store holds the fence) and its epoch published by the owner in the step that
+    /// learns of the commit, before the fence is released. The answer is `Applied` only when every open group
+    /// released its fence: a group that cannot commit its fence (latched, closing, out of room) makes the whole deny
+    /// not done (`Ambiguous` when some fence may have committed, `NotCommitted` when none was proposed), never a silent
+    /// skip. The same deny asked again is idempotent.
     pub fn deny(
         &self,
         ctx: &Ctx,
         cap: &EraseCapability,
         predicates: &[DeletePredicate],
     ) -> Outcome<DenyCursor> {
-        let _ = (ctx, cap, predicates);
-        Outcome::not_committed(Cause::Unsupported)
+        let shared = &self.shared;
+        if shared.closing.load(Ordering::SeqCst) {
+            return Outcome::not_committed(Cause::Closing);
+        }
+        if let Err(fault) = ctx.check(&*shared.clock) {
+            return Outcome::not_committed(ctx_cause(&fault));
+        }
+        // the operation: this life of the engine and a number of it, so two denies never share one
+        let token = shared.next_token.fetch_add(1, Ordering::SeqCst);
+        let mut operation = [0u8; 16];
+        operation[..8].copy_from_slice(&shared.incarnation.to_be_bytes());
+        operation[8..].copy_from_slice(&token.to_be_bytes());
+        let Ok(operation) = Id::from_bytes(operation) else {
+            return Outcome::not_committed(Cause::Untyped);
+        };
+        let payload = match fence_payload(cap, operation, predicates) {
+            Ok(payload) => payload,
+            Err(fault) => {
+                return Outcome::not_committed(if fault.code() == sp_model::Code::TooLarge {
+                    Cause::TooLarge
+                } else {
+                    Cause::Invalid(InvalidReason::Batch)
+                });
+            }
+        };
+        // one fence for each open group, all proposed before any is awaited
+        let bytes = payload.len() as u64;
+        let mut pending: Vec<(Arc<Waiter>, Id)> = Vec::new();
+        for slot in shared.slots.iter().flatten() {
+            if !shared.reserve(bytes) {
+                return self.deny_unfinished(
+                    ctx,
+                    pending,
+                    Cause::RetryableRefusal(Refusal::Overloaded),
+                );
+            }
+            let waiter = Arc::new(Waiter {
+                answer: Mutex::new(None),
+                ready: Condvar::new(),
+                bytes,
+            });
+            let sent = shared.loops[slot.loop_ix].send(LoopMsg::Propose {
+                slot: usize::from(slot.slot.get()),
+                token: shared.next_token.fetch_add(1, Ordering::SeqCst),
+                meta: None,
+                payload: payload.clone(),
+                waiter: waiter.clone(),
+            });
+            if sent.is_err() {
+                shared.release(bytes);
+                return self.deny_unfinished(ctx, pending, Cause::Closing);
+            }
+            pending.push((waiter, slot.group));
+        }
+        let mut fences = Vec::with_capacity(pending.len());
+        let mut failed: Option<(bool, Cause)> = None;
+        for (waiter, _group) in &pending {
+            let (committed_maybe, fault) = match waiter.wait(ctx, &*shared.clock) {
+                Ok(Outcome::Applied(receipt)) => {
+                    fences.push(receipt.cursor);
+                    continue;
+                }
+                Ok(Outcome::NotCommitted(fault)) => (false, *fault.fault()),
+                Ok(Outcome::Ambiguous(fault)) => (true, *fault.fault()),
+                Ok(Outcome::AppliedRejected(fault)) => (true, *fault.fault()),
+                // the context ended with the fence in flight: it may commit
+                Err(fault) => (true, fault),
+            };
+            let cause = cause_of(&fault);
+            failed = Some(match failed {
+                Some((maybe, first)) => (maybe || committed_maybe, first),
+                None => (committed_maybe, cause),
+            });
+        }
+        match failed {
+            None => Outcome::Applied(DenyCursor {
+                org: cap.org(),
+                policy_epoch: cap.policy_epoch(),
+                fences,
+            }),
+            // some other group's fence has committed whatever this one did: the deny is not done, and not nothing
+            Some((maybe, cause)) if maybe || !fences.is_empty() => Outcome::ambiguous(cause),
+            Some((_, cause)) => Outcome::not_committed(cause),
+        }
     }
 
-    /// A scan of the rows `scope` may read.
+    /// The answer of a deny that could not propose a fence to every group: the fences already proposed may commit.
+    fn deny_unfinished(
+        &self,
+        ctx: &Ctx,
+        pending: Vec<(Arc<Waiter>, Id)>,
+        cause: Cause,
+    ) -> Outcome<DenyCursor> {
+        if pending.is_empty() {
+            return Outcome::not_committed(cause);
+        }
+        for (waiter, _) in &pending {
+            let _ = waiter.wait(ctx, &*self.shared.clock);
+        }
+        Outcome::ambiguous(cause)
+    }
+
+    /// A scan of the rows `scope` may read, pinned on the applied views (see [`crate::scan`]).
     pub fn scan(&self, ctx: &Ctx, scope: &Scope, request: ScanRequest) -> Result<Scan, Fault> {
-        let _ = (ctx, scope, request);
-        Err(refusal(Cause::Unsupported))
+        let shared = &self.shared;
+        if shared.closing.load(Ordering::SeqCst) {
+            return Err(refusal(Cause::Closing));
+        }
+        ctx.check(&*shared.clock)?;
+        crate::scan::start(&shared.read, &shared.scan_slots, ctx, scope, request)
     }
 
-    /// A live subscription to the rows `scope` may read.
+    /// A live subscription to the rows `scope` may read (see [`crate::live`]).
     pub fn subscribe(
         &self,
         ctx: &Ctx,
         scope: &Scope,
         request: SubscribeRequest,
     ) -> Result<Feed, Fault> {
-        let _ = (ctx, scope, request);
-        Err(refusal(Cause::Unsupported))
+        let shared = &self.shared;
+        if shared.closing.load(Ordering::SeqCst) {
+            return Err(refusal(Cause::Closing));
+        }
+        ctx.check(&*shared.clock)?;
+        crate::live::start(&shared.read, &shared.live_slots, ctx, scope, request)
     }
 
     /// The operations proposed and not yet answered (what the bound `max_ops` limits).
@@ -763,7 +924,7 @@ where
         let allowed = scope.org() == batch.org
             && scope.principal() == batch.source
             && scope.allows(batch.project, Permission::TelemetryIngest)
-            && !shared.deny.denies(batch.org, batch.project);
+            && !slot.deny.denies(batch.org, batch.project);
         if !allowed {
             return Outcome::not_committed(Cause::Forbidden);
         }
@@ -787,7 +948,7 @@ where
         let sent = shared.loops[slot.loop_ix].send(LoopMsg::Propose {
             slot: usize::from(batch.slot.get()),
             token,
-            meta,
+            meta: Some(meta),
             payload,
             waiter: waiter.clone(),
         });
@@ -829,7 +990,7 @@ where
         // the policy epoch is not part of the check: a restrictive change that keeps the grant keeps the receipt
         if scope.principal() != request.source
             || !scope.allows(request.project, Permission::TelemetryIngest)
-            || shared.deny.denies(org, request.project)
+            || slot.deny.denies(org, request.project)
         {
             return Err(refusal(Cause::Forbidden));
         }
@@ -857,6 +1018,18 @@ where
                 Err(RecvTimeoutError::Disconnected) => return Err(refusal(Cause::Closing)),
             }
         }?;
+        // the fence after the read, before anything is returned (a lookup is fenced like a release): the domain still
+        // serves, the published deny epoch does not deny the project now, and the published view covers the cursor of
+        // the receipt (row `I-meta-17`)
+        shared.read.hooks.fire(ReadSite::ReceiptRead {
+            slot: request.slot.get(),
+        });
+        receipt::fence_lookup(
+            RecordSource::gate(&*slot.source),
+            slot.deny.denies(org, request.project),
+            found.as_ref().map_or(0, |stored| stored.cursor.index),
+            slot.cell.current().cut,
+        )?;
         let Some(stored) = found else {
             return Err(refusal(Cause::NotFound));
         };

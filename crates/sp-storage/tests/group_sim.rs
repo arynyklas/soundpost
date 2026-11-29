@@ -25,6 +25,7 @@ use sp_sim::history::{
 };
 use sp_sim::{CrashPolicy, Disk, DiskConfig, Rng, Seed, SimDisk, Suite, World, WorldConfig, sim};
 use sp_storage::apply::EntryOutcome;
+use sp_storage::deny::DenyEpoch;
 use sp_storage::engine::{Engine, EngineConfig};
 use sp_storage::group::{
     Action, Event, GroupCore, GroupCoreConfig, Milestone, OpMeta, ReleaseGate,
@@ -32,7 +33,6 @@ use sp_storage::group::{
 use sp_storage::meta::ReceiptKey;
 use sp_storage::sim_suite::{ProbeState, SharedDisk, SimEvent, SimGroup, SimGroupConfig};
 use sp_storage::store::SharedCrash;
-use sp_storage::deny::DenyEpoch;
 use sp_storage::wal::{CreateParams, HardState, WalPaths};
 
 /// Sorts the actions of the core: WAL steps are kept to be completed, the rest is counted.

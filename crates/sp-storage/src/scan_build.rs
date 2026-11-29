@@ -1,0 +1,381 @@
+//! Building the rows of a read from pinned views: which rows match (from the window and the indexes of the sealed
+//! segments, without touching a record), and the column pages of the rows picked (a read by locator or by segment row,
+//! off the owner loop, verified, decoded).
+//!
+//! Shared by the scan ([`crate::scan`]) and the live feed ([`crate::live`]); neither holds a lock while it reads or
+//! decodes: a [`PinnedGroup`] is an `Arc` of an immutable [`View`] and the [`RecordSource`] of its group.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+use sp_model::{Cause, Cursor, Fault, Id, Payload, Record, Signal, Value};
+
+use crate::entry::decode_batch;
+use crate::scan::{Bodies, ColumnValues, Loss, Page, ReadEnv, RowId, Selector};
+use crate::segment::decode_row;
+use crate::view::{RecordSource, View};
+use crate::wal::Locator;
+
+/// The most rows one read selects before it reads any: more is a request that is too large by itself (`too_large`).
+pub const MAX_CANDIDATES: usize = 1 << 19;
+
+/// The most selectors a request carries.
+pub const MAX_SELECTORS: usize = 64;
+
+/// One group's applied view, pinned for a read.
+pub(crate) struct PinnedGroup {
+    /// The group's place in the engine's list of open groups.
+    pub read_ix: usize,
+    pub view: Arc<View>,
+}
+
+/// What a read selects.
+pub(crate) struct Query {
+    pub org: Id,
+    pub projects: BTreeSet<Id>,
+    pub signal: Signal,
+    /// The `[start, end)` range of the row's time (`None`: every time).
+    pub time: Option<(i64, i64)>,
+    pub selectors: Vec<Selector>,
+}
+
+impl Query {
+    fn in_time(&self, time_ns: i64) -> bool {
+        self.time
+            .is_none_or(|(start, end)| start <= time_ns && time_ns < end)
+    }
+
+    fn matches(&self, owner_key: &[u8]) -> bool {
+        self.selectors.is_empty()
+            || self.selectors.iter().any(|s| match s {
+                Selector::OwnerKey(key) => owner_key == key.as_slice(),
+                Selector::OwnerKeyPrefix(prefix) => owner_key.starts_with(prefix),
+            })
+    }
+}
+
+/// Where the record of a selected row is.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Src {
+    /// A row of a sealed segment: the segment and the entry of its index.
+    Segment { segment: u32, entry: u32 },
+    /// A record of the batch in a WAL frame.
+    Window { locator: Locator },
+}
+
+/// A row a read selected: enough to order it and to find its record, never the record itself.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Candidate {
+    pub time_ns: i64,
+    /// The pinned group the row is in (an index into the read's [`PinnedGroup`]s).
+    pub pin: u16,
+    pub index: u64,
+    pub ordinal: u16,
+    pub project: Id,
+    pub src: Src,
+}
+
+fn corrupt() -> Fault {
+    Fault::from(Cause::Corrupt)
+}
+
+fn too_large() -> Fault {
+    Fault::from(Cause::TooLarge)
+}
+
+/// The rows of `pins` that `query` selects with an entry index in `(after, through]` (`None`: every entry), unordered,
+/// appended to `out`. Only metadata is looked at: the window rows and the indexes of the sealed segments.
+pub(crate) fn select(
+    pins: &[PinnedGroup],
+    pin_range: std::ops::Range<usize>,
+    query: &Query,
+    entries: Option<(u64, u64)>,
+    out: &mut Vec<Candidate>,
+) -> Result<(), Fault> {
+    let in_entries =
+        |index: u64| entries.is_none_or(|(after, through)| after < index && index <= through);
+    for pin_ix in pin_range {
+        let view = &pins[pin_ix].view;
+        let pin = u16::try_from(pin_ix).map_err(|_| too_large())?;
+        for (segment_ix, segment) in view.segments.segments.iter().enumerate() {
+            let h = &segment.header;
+            if h.org != query.org
+                || !query.projects.contains(&h.project)
+                || h.kind != query.signal
+                || entries.is_some_and(|(after, through)| {
+                    h.last_index <= after || h.first_index > through
+                })
+                || query
+                    .time
+                    .is_some_and(|(start, end)| h.max_time_ns < start || h.min_time_ns >= end)
+            {
+                continue;
+            }
+            for (entry_ix, entry) in segment.index.iter().enumerate() {
+                // the key is the org, the project, the kind, the owner key and the time (eight bytes, big endian)
+                let key = &entry.key;
+                if key.len() < 41 || !in_entries(entry.index) {
+                    continue;
+                }
+                let split = key.len() - 8;
+                let mut raw = [0u8; 8];
+                raw.copy_from_slice(&key[split..]);
+                let time_ns = i64::from_be_bytes(raw);
+                if !query.in_time(time_ns) || !query.matches(&key[33..split]) {
+                    continue;
+                }
+                out.push(Candidate {
+                    time_ns,
+                    pin,
+                    index: entry.index,
+                    ordinal: entry.record_no,
+                    project: h.project,
+                    src: Src::Segment {
+                        segment: u32::try_from(segment_ix).map_err(|_| too_large())?,
+                        entry: u32::try_from(entry_ix).map_err(|_| too_large())?,
+                    },
+                });
+                if out.len() > MAX_CANDIDATES {
+                    return Err(too_large());
+                }
+            }
+        }
+        for row in view.window.rows() {
+            if row.org != query.org
+                || row.kind != query.signal
+                || !query.projects.contains(&row.project)
+                || !in_entries(row.index)
+                || !query.in_time(row.time_ns)
+                || !query.matches(&row.owner_key)
+            {
+                continue;
+            }
+            out.push(Candidate {
+                time_ns: row.time_ns,
+                pin,
+                index: row.index,
+                ordinal: row.record,
+                project: row.project,
+                src: Src::Window {
+                    locator: row.locator,
+                },
+            });
+            if out.len() > MAX_CANDIDATES {
+                return Err(too_large());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The order of a scan: by time, then by group, entry and ordinal (the order of apply within a group).
+pub(crate) fn order(candidates: &mut [Candidate]) {
+    candidates.sort_unstable_by_key(|c| (c.time_ns, c.pin, c.index, c.ordinal));
+}
+
+/// The columns of one page, reused from page to page: a page borrows them until the next call.
+#[derive(Default)]
+pub(crate) struct PageBuf {
+    ids: Vec<RowId>,
+    times: Vec<i64>,
+    projects: Vec<Id>,
+    samples: Vec<Value>,
+    ends: Vec<usize>,
+    bytes: Vec<u8>,
+    bodies: bool,
+    expired: u32,
+}
+
+impl PageBuf {
+    pub fn clear(&mut self) {
+        self.ids.clear();
+        self.times.clear();
+        self.projects.clear();
+        self.samples.clear();
+        self.ends.clear();
+        self.bytes.clear();
+        self.expired = 0;
+    }
+
+    pub fn len(&self) -> usize {
+        self.ids.len()
+    }
+
+    pub fn first(&self) -> Option<Cursor> {
+        self.ids.first().map(|id| id.cursor)
+    }
+
+    pub fn last(&self) -> Option<Cursor> {
+        self.ids.last().map(|id| id.cursor)
+    }
+
+    /// Keeps the rows for which `keep(project, time)` holds, in order.
+    pub fn retain(&mut self, keep: impl Fn(Id, i64) -> bool) {
+        let kept: Vec<bool> = self
+            .projects
+            .iter()
+            .zip(&self.times)
+            .map(|(p, t)| keep(*p, *t))
+            .collect();
+        if kept.iter().all(|k| *k) {
+            return;
+        }
+        let mut at = 0;
+        self.ids.retain(|_| {
+            at += 1;
+            kept[at - 1]
+        });
+        at = 0;
+        self.times.retain(|_| {
+            at += 1;
+            kept[at - 1]
+        });
+        at = 0;
+        self.projects.retain(|_| {
+            at += 1;
+            kept[at - 1]
+        });
+        if self.bodies {
+            let (mut bytes, mut ends) = (Vec::new(), Vec::new());
+            let mut start = 0;
+            for (i, end) in self.ends.iter().enumerate() {
+                if kept[i] {
+                    bytes.extend_from_slice(&self.bytes[start..*end]);
+                    ends.push(bytes.len());
+                }
+                start = *end;
+            }
+            self.bytes = bytes;
+            self.ends = ends;
+        } else {
+            at = 0;
+            self.samples.retain(|_| {
+                at += 1;
+                kept[at - 1]
+            });
+        }
+    }
+
+    /// The page the columns make.
+    pub fn page(&self) -> Page<'_> {
+        Page::new(
+            &self.ids,
+            &self.times,
+            if self.bodies {
+                ColumnValues::Bodies(Bodies::new(&self.ends, &self.bytes))
+            } else {
+                ColumnValues::Samples(&self.samples)
+            },
+            Loss {
+                expired_rows: self.expired,
+            },
+        )
+    }
+
+    fn push(&mut self, candidate: &Candidate, group: Id, record: &Record) -> Result<(), Fault> {
+        match &record.payload {
+            Payload::Sample(value) => {
+                if self.bodies {
+                    return Err(corrupt());
+                }
+                self.samples.push(*value);
+            }
+            Payload::Body(body) => {
+                if !self.bodies {
+                    return Err(corrupt());
+                }
+                self.bytes.extend_from_slice(body);
+                self.ends.push(self.bytes.len());
+            }
+        }
+        self.ids.push(RowId {
+            cursor: Cursor {
+                group,
+                index: candidate.index,
+            },
+            ordinal: candidate.ordinal,
+        });
+        self.times.push(record.time_ns);
+        self.projects.push(candidate.project);
+        Ok(())
+    }
+
+    /// A buffer for a read of `signal`: metric pages hold samples, the others bodies.
+    pub fn for_signal(signal: Signal) -> PageBuf {
+        PageBuf {
+            bodies: signal != Signal::Metric,
+            ..PageBuf::default()
+        }
+    }
+}
+
+/// Reads and decodes the records of `picks` into `buf` (cleared first), charging the bytes read to `bytes`. A record
+/// past its retention deadline is not delivered and is counted in the page's loss. A frame, a row or a record that is
+/// missing, does not verify or does not say what the view's index says is `corrupt`, never an empty page.
+pub(crate) fn fill(
+    env: &ReadEnv,
+    reader: u64,
+    pins: &[PinnedGroup],
+    picks: &[Candidate],
+    buf: &mut PageBuf,
+    bytes: &mut u64,
+) -> Result<(), Fault> {
+    buf.clear();
+    let now = env.clock.now_wall().as_nanos();
+    let mut frames: BTreeMap<(u16, Locator), sp_model::NormalizedBatch> = BTreeMap::new();
+    for pick in picks {
+        let pinned = &pins[usize::from(pick.pin)];
+        let group = pinned.view.group;
+        let source: &dyn RecordSource = &*env.groups[pinned.read_ix].source;
+        match pick.src {
+            Src::Window { locator } => {
+                let key = (pick.pin, locator);
+                if let std::collections::btree_map::Entry::Vacant(slot) = frames.entry(key) {
+                    let payload = source.frame(&locator)?;
+                    *bytes += payload.len() as u64;
+                    env.hooks
+                        .fire(crate::scan::ReadSite::Decode { scan: reader });
+                    slot.insert(decode_batch(&payload)?);
+                }
+                let record = frames[&key]
+                    .records
+                    .get(usize::from(pick.ordinal))
+                    .ok_or_else(corrupt)?;
+                if record.time_ns != pick.time_ns {
+                    return Err(corrupt());
+                }
+                if record.retain_until_ns <= now {
+                    buf.expired += 1;
+                    continue;
+                }
+                buf.push(pick, group, record)?;
+            }
+            Src::Segment { segment, entry } => {
+                let segment = pinned
+                    .view
+                    .segments
+                    .segments
+                    .get(segment as usize)
+                    .ok_or_else(corrupt)?;
+                let index = segment.index.get(entry as usize).ok_or_else(corrupt)?;
+                let raw = source.segment_bytes(&segment.path, index.offset, index.len)?;
+                *bytes += raw.len() as u64;
+                env.hooks
+                    .fire(crate::scan::ReadSite::Decode { scan: reader });
+                let row = decode_row(&raw)?;
+                if row.index != pick.index
+                    || row.record_no != pick.ordinal
+                    || row.record.time_ns != pick.time_ns
+                {
+                    return Err(corrupt());
+                }
+                if row.record.retain_until_ns <= now {
+                    buf.expired += 1;
+                    continue;
+                }
+                buf.push(pick, group, &row.record)?;
+            }
+        }
+    }
+    Ok(())
+}

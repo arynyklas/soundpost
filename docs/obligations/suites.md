@@ -37,6 +37,8 @@ Registration is bound to execution: a `sim` test runs its suite through `sp_sim:
 | group-replay-sim | sim | sp-storage | 8 |
 | group-selector-sim | sim | sp-storage | 4 |
 | group-latch-sim | sim | sp-storage | 8 |
+| group-fence-sim | sim | sp-storage | 8 |
+| group-fence-latch-sim | sim | sp-storage | 8 |
 | group-kill | process-kill | sp-storage | — |
 
 | suite | test |
@@ -77,3 +79,5 @@ Registration is bound to execution: a `sim` test runs its suite through `sp_sim:
 | group-replay-sim | crates/sp-storage/tests/group_sim.rs::the_outcomes_held_are_the_windows_and_the_cut_that_seals_the_entries_removes_them |
 | group-replay-sim | crates/sp-storage/tests/group_sim.rs::a_rowless_workload_still_cuts_and_keeps_outcome_table_bounded |
 | group-crash-sim | crates/sp-storage/tests/group_sim.rs::a_group_that_cuts_ten_times_and_merges_its_manifest_survives_a_crash_at_any_operation |
+| group-fence-sim | crates/sp-storage/tests/scan_toctou.rs::a_fence_in_the_log_resumes_before_intake_after_a_restart_and_rejects_later_matching_writes |
+| group-fence-latch-sim | crates/sp-storage/tests/scan_toctou.rs::a_fence_that_cannot_commit_latches_the_group_is_never_acknowledged_and_publishes_nothing |

@@ -275,6 +275,16 @@ impl TombstoneKey {
         put_id(&mut out, 41, &self.operation);
         out
     }
+
+    pub(crate) fn decode(bytes: &[u8; TOMBSTONE_KEY_LEN]) -> Result<TombstoneKey, Corrupt> {
+        Ok(TombstoneKey {
+            org: id_at(bytes, 0, "a tombstone key holds a zero organization")?,
+            project: id_at(bytes, 16, "a tombstone key holds a zero project")?,
+            signal: bytes[32],
+            start_ns: u64::from_be_bytes(bytes[33..41].try_into().expect("eight bytes")),
+            operation: id_at(bytes, 41, "a tombstone key holds a zero operation")?,
+        })
+    }
 }
 
 /// A tombstone fence: the end of the deleted range, the epoch of the deletion and the cursor index at which the data
@@ -317,6 +327,13 @@ impl DenyKey {
         put_id(&mut out, 0, &self.org);
         put_id(&mut out, 16, &self.project);
         out
+    }
+
+    pub(crate) fn decode(bytes: &[u8; DENY_KEY_LEN]) -> Result<DenyKey, Corrupt> {
+        Ok(DenyKey {
+            org: id_at(bytes, 0, "a deny key holds a zero organization")?,
+            project: id_at(bytes, 16, "a deny key holds a zero project")?,
+        })
     }
 }
 

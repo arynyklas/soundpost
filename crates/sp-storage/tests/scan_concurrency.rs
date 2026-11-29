@@ -81,7 +81,9 @@ fn blocked_scan_case(sealed: bool, seed: u64) {
         let rows = drain(&mut scan);
         (rows, started.elapsed())
     });
-    wait_until("scan A to reach its decode", || entered.load(Ordering::SeqCst));
+    wait_until("scan A to reach its decode", || {
+        entered.load(Ordering::SeqCst)
+    });
 
     let started = Instant::now();
     put(&engine, &t, s, 5, 0, 50, 5);
@@ -447,7 +449,7 @@ fn an_expired_pin_ends_the_read_with_a_typed_fault() {
             Err(fault) => break fault,
         }
     };
-    assert!(pages >= 1 && pages < 10, "{pages} pages before the fault");
+    assert!((1..10).contains(&pages), "{pages} pages before the fault");
     assert_eq!(fault.code(), Code::Stale);
     assert!(!scan.is_pinned());
     assert_eq!(engine.open_pins(), 0);
@@ -459,7 +461,8 @@ fn an_expired_pin_ends_the_read_with_a_typed_fault() {
 
 // obligation: C05-4, C05-8, D7.3-3
 #[test]
-fn a_scan_covers_its_half_open_range_in_time_order_over_window_and_segments_and_a_page_never_changes() {
+fn a_scan_covers_its_half_open_range_in_time_order_over_window_and_segments_and_a_page_never_changes()
+ {
     let rig = Rig::new(48);
     let t = Tenant::new();
     let (s1, s2) = (slot(30), slot(31));
@@ -521,7 +524,10 @@ fn a_scan_covers_its_half_open_range_in_time_order_over_window_and_segments_and_
     );
     assert_eq!(values_of(&rows), [2, 7, 3, 4]);
     // each row is named by the cursor of its entry
-    assert!(rows.iter().all(|r| r.id.cursor.index >= 1 && r.id.ordinal == 0));
+    assert!(
+        rows.iter()
+            .all(|r| r.id.cursor.index >= 1 && r.id.ordinal == 0)
+    );
     engine.close().expect("close");
 }
 
@@ -554,7 +560,11 @@ fn a_scan_of_a_signal_with_bodies_carries_the_bodies_and_the_selectors_narrow_it
     }
     assert_eq!(
         bodies,
-        [b"first".to_vec(), b"second".to_vec(), b"other stream".to_vec()]
+        [
+            b"first".to_vec(),
+            b"second".to_vec(),
+            b"other stream".to_vec()
+        ]
     );
     // a selector keeps the rows of one stream
     request.selectors = vec![sp_storage::scan::Selector::OwnerKey(key_of_first)];
@@ -660,7 +670,10 @@ fn file_handles_of_sealed_segments_are_bounded_and_reclamation_waits_for_them() 
     assert_eq!(drain(&mut scan).expect("rows").len(), 40);
     // 40 files were read; the handles open now are bounded and held by no one between reads
     let open = engine.open_file_handles(s).expect("a slot");
-    assert!(open <= sp_storage::store::MAX_OPEN_HANDLES, "{open} handles");
+    assert!(
+        open <= sp_storage::store::MAX_OPEN_HANDLES,
+        "{open} handles"
+    );
     // reclamation (Task 1.8) closes the idle handles and so waits for leases only
     engine.drain_file_handles(&ctx(), s).expect("drained");
     assert_eq!(engine.open_file_handles(s), Some(0));

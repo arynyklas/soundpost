@@ -25,7 +25,7 @@
 //! injected faults, production on bounded worker pools, and feeds each completion back as an event carrying a
 //! completion identity; a stale or duplicate one is dropped.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
 use sp_auth::{Permission, Scope};
@@ -493,6 +493,7 @@ pub type DomainGate = Arc<dyn Fn() -> bool + Send + Sync>;
 /// The release check of the owner step: the domain, the scope of the operation and the published deny epoch.
 struct RtGate<'a> {
     ops: &'a BTreeMap<u64, OpMeta>,
+    fences: &'a BTreeSet<u64>,
     deny: &'a DenyEpoch,
     serving: &'a DomainGate,
 }
@@ -502,6 +503,10 @@ impl ReleaseGate for RtGate<'_> {
         // a latch that came in after the metadata commit (a newer WAL failure) means nothing is released as applied
         if !(self.serving)() {
             return Err(Cause::Latched);
+        }
+        // a fence is released when it is applied and published: nothing of a scope is checked
+        if self.fences.contains(&token) {
+            return Ok(());
         }
         let Some(op) = self.ops.get(&token) else {
             return Err(Cause::Untyped);
@@ -528,6 +533,8 @@ pub struct GroupRt {
     window: Window,
     segments: Arc<SegmentSet>,
     ops: BTreeMap<u64, OpMeta>,
+    /// The operations that are deny fences.
+    fences: BTreeSet<u64>,
     /// The rows of applied cohorts whose view is not published yet, by the cut of the cohort.
     stash: BTreeMap<u64, Vec<Row>>,
     deny: Arc<DenyEpoch>,
@@ -556,6 +563,7 @@ impl GroupRt {
             window,
             segments,
             ops: BTreeMap::new(),
+            fences: BTreeSet::new(),
             stash: BTreeMap::new(),
             deny,
             serving,
@@ -568,8 +576,20 @@ impl GroupRt {
     /// A client operation proposes a batch (already validated and encoded).
     pub fn propose(&mut self, d: &mut dyn Dispatch, token: u64, meta: OpMeta, payload: Vec<u8>) {
         self.ops.insert(token, meta);
+        self.propose_entry(d, token, payload);
+    }
+
+    /// A client operation proposes a deny fence (an encoded fence entry, [`crate::deny::fence_payload`]): the owner
+    /// orders it with the writes, and its release checks the domain only (the capability was checked at the seam).
+    pub fn propose_fence(&mut self, d: &mut dyn Dispatch, token: u64, payload: Vec<u8>) {
+        self.fences.insert(token);
+        self.propose_entry(d, token, payload);
+    }
+
+    fn propose_entry(&mut self, d: &mut dyn Dispatch, token: u64, payload: Vec<u8>) {
         let mut gate = RtGate {
             ops: &self.ops,
+            fences: &self.fences,
             deny: &self.deny,
             serving: &self.serving,
         };
@@ -584,6 +604,7 @@ impl GroupRt {
         let before = self.core.persisted();
         let mut gate = RtGate {
             ops: &self.ops,
+            fences: &self.fences,
             deny: &self.deny,
             serving: &self.serving,
         };
@@ -604,6 +625,12 @@ impl GroupRt {
     ) {
         let event = match result {
             Ok(staged) => {
+                // the fence this cohort holds is published in this owner step, before any of its entries is released:
+                // no release check of this cohort sees the old epoch after another has seen the new one, and a
+                // publisher cannot run between a release check and its reply (row `I-meta-17`)
+                if let Some(set) = staged.deny {
+                    self.deny.publish(set);
+                }
                 self.stash.insert(staged.cut, staged.rows);
                 Event::ApplyCommitted {
                     id,
@@ -615,6 +642,7 @@ impl GroupRt {
         };
         let mut gate = RtGate {
             ops: &self.ops,
+            fences: &self.fences,
             deny: &self.deny,
             serving: &self.serving,
         };
@@ -695,6 +723,7 @@ impl GroupRt {
                     d.point("view_published");
                     let mut gate = RtGate {
                         ops: &self.ops,
+                        fences: &self.fences,
                         deny: &self.deny,
                         serving: &self.serving,
                     };
@@ -703,6 +732,7 @@ impl GroupRt {
                 }
                 Action::Reply { token, outcome } => {
                     self.ops.remove(&token);
+                    self.fences.remove(&token);
                     d.reply(token, outcome);
                 }
             }

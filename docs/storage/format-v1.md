@@ -491,6 +491,43 @@ the WAL starts at index 0 (the whole log is the source); otherwise it refuses wi
 database written before the `outcomes` table existed has no such table and is not migrated: format v1 is not frozen and
 no such file was ever deployed.
 
+## Fence entries, scans and live subscriptions (Task 1.7)
+
+### The deny fence entry (`SPDN`, version 1)
+
+A deny is an entry of each group's own log, ordered with the writes. Little-endian: magic `SPDN` (instead of the `SPBE`
+of a batch), version (2), the number of predicates (2, one to 64), organization, principal and operation IDs (16 each),
+the policy epoch of the capability (8), then each predicate: a tag (1: project, 2: range), the project ID (16) and, for
+a range, the signal (1) and the start and the end of `[start, end)` (8 each, signed times with the sign bit flipped so
+that they sort as unsigned numbers). A decode checks structure only; the log is certified, so a payload that does not
+decode is `corrupt`.
+
+Apply decides a fence at its position in the log: a project predicate writes the `deny` row `(org, project)` (the
+generation is the policy epoch, the fence index is the entry's index), a range predicate the `tombstones` row
+`(org, project, signal, start, operation)` (end, epoch, fence index). The outcome of the entry is `Fenced` (kind 6; it
+is answered with a receipt whose cursor is the fence entry and whose hash and deadlines are zero; nothing is stored in
+the `receipts` table). A batch ordered after a fence that holds a record the fence denies (a denied project, or a time
+inside a denied range of its signal) is an ordered, durable rejection with the cause `forbidden`, outcome `Denied`
+(kind 7): nothing is stored but the outcome. A replay of a batch admitted before the fence is still answered with its
+original receipt (ruling R-7). A batch ordered before the fence is admitted under the old policy.
+
+The owner publishes the resulting immutable deny set into the group's published deny epoch in the step that learns of
+the metadata commit, before it releases anything of that cohort (row `I-meta-17`). An open rebuilds the set from the two
+tables and the entries it replays, and publishes it before the group serves (row `D12-13`).
+
+### Scans, live subscriptions, slots and handles
+
+A scan pins the applied view of every open group (`Arc` of an immutable view, no lock) and selects rows from the window
+and from the indexes of the sealed segments; it reads records by locator or segment row off the owner loop. The deny
+epoch, the scope's policy epoch and the domain are checked at the handoff of every page, after it is built. A pin has an
+age budget (60 s) and a byte budget (256 MiB read through it); past either the next page is a `stale` fault and the pin
+is dropped. A request selects at most 128 projects and takes one scan slot for each; the pool is `MaxConcurrent x
+MaxProjects` = 16 x 128 = 2,048 slots (`docs/queries/admission.md`, ruling R-9), a request waits for its turn first come
+first served within its context, and live subscriptions have a pool of their own (32). A live feed is woken by the
+owner's publication of a view and re-reads the committed rows it has not delivered from the published view; past the lag
+limit (4,096 commits or 30 s) it announces the exact range it skips and resumes at the tail. The handles of sealed
+segment files are held by leases of one read each; at most 16 are open per group, and reclamation drains them.
+
 ## Not yet specified
 
 WAL reclamation, the rebuild of the metadata from a verified generation snapshot plus the certified WAL suffix, and

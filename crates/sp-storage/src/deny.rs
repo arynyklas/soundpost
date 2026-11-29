@@ -3,16 +3,43 @@
 //! A deny is a command of the group's own log: [`crate::engine::Engine::deny`] proposes a fence entry to every open
 //! group, each group's owner orders it with the writes, applies it (the `deny` and `tombstones` tables of the metadata
 //! store hold it) and publishes the resulting [`DenySet`] into the group's [`DenyEpoch`] in the same owner step, before
-//! the fence is acknowledged. The published set is immutable and swapped whole.
+//! the fence is acknowledged. The published set is immutable and swapped whole. Everything that hands data over (a scan
+//! page, a live delivery, a receipt lookup, a release) reads the published set at the moment of the handoff, after the
+//! data was built.
+//!
+//! # Fence entry (format version 1)
+//!
+//! A WAL entry payload that begins with the magic `SPDN` instead of `SPBE` (a batch), all integers little-endian:
+//!
+//! ```text
+//!  0  4 magic "SPDN"      4  2 version, 1       6  2 number of predicates (1 to 64)
+//!  8 16 organization     24 16 principal (the audit record)      40 16 operation
+//! 56  8 policy epoch of the capability
+//! 64 .. predicates, each: tag (1: project, 2: range), project (16) and, for a range, the signal (1), the start (8) and
+//!       the end (8) of `[start, end)` (signed times with the sign bit flipped, so that they sort as unsigned)
+//! ```
+//!
+//! # Ordering
+//!
+//! Apply decides every batch against the state at its position in the log (row `D12-4`): a batch ordered after a fence
+//! that holds a record the fence denies is rejected, durably, with nothing stored; a batch ordered before the fence is
+//! admitted under the old policy. A fence also advances the newest policy epoch the organization has (row `D4-6`).
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use sp_auth::PolicyEpoch;
-use sp_model::{Cursor, Id, NormalizedBatch, Signal};
+use sp_auth::{EraseCapability, PolicyEpoch};
+use sp_model::{Cause, Cursor, Fault, Id, InvalidReason, NormalizedBatch, Signal};
+
+use crate::entry::{Reader, Writer};
 
 /// The most predicates one deny carries.
 pub const MAX_PREDICATES: usize = 64;
+
+const MAGIC: [u8; 4] = *b"SPDN";
+const VERSION: u16 = 1;
+const TAG_PROJECT: u8 = 1;
+const TAG_RANGE: u8 = 2;
 
 /// What a deny covers (contract C12: retire a project, or a persistent `[start, end)` range of one signal).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -28,6 +55,18 @@ pub enum DeletePredicate {
     },
 }
 
+impl DeletePredicate {
+    fn check(&self) -> Result<(), Fault> {
+        match self {
+            DeletePredicate::Project { .. } => Ok(()),
+            DeletePredicate::Range {
+                start_ns, end_ns, ..
+            } if start_ns < end_ns => Ok(()),
+            DeletePredicate::Range { .. } => Err(Fault::from(Cause::Invalid(InvalidReason::Batch))),
+        }
+    }
+}
+
 /// Where a deny committed: the cursor of its fence entry in each group that holds it, in slot order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DenyCursor {
@@ -36,41 +75,135 @@ pub struct DenyCursor {
     pub fences: Vec<Cursor>,
 }
 
+/// A time as it sorts as an unsigned number.
+pub(crate) fn bias(time_ns: i64) -> u64 {
+    (time_ns as u64) ^ (1 << 63)
+}
+
+/// A time of a stored range, back as a signed number.
+pub(crate) fn unbias(biased: u64) -> i64 {
+    (biased ^ (1 << 63)) as i64
+}
+
+/// A denied range of one signal of one project, in biased times.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RangeDeny {
+    start: u64,
+    end: u64,
+}
+
 /// An immutable set of denies: the retired projects, the denied ranges and the newest policy epoch of each
 /// organization that a fence carried.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DenySet {
     projects: BTreeMap<(Id, Id), u64>,
+    ranges: BTreeMap<(Id, Id, u8), Vec<RangeDeny>>,
+    orgs: BTreeMap<Id, u64>,
 }
 
 impl DenySet {
+    /// The set the stored fences make: the rows of the `deny` and `tombstones` tables.
+    pub(crate) fn from_stored(
+        denies: &[(crate::meta::DenyKey, crate::meta::Deny)],
+        tombstones: &[(crate::meta::TombstoneKey, crate::meta::Tombstone)],
+    ) -> DenySet {
+        let mut set = DenySet::default();
+        for (key, deny) in denies {
+            set.add_project(key.org, key.project, deny.generation);
+        }
+        for (key, tombstone) in tombstones {
+            set.add_range(
+                key.org,
+                key.project,
+                key.signal,
+                key.start_ns,
+                tombstone.end_ns,
+                tombstone.epoch,
+            );
+        }
+        set
+    }
+
+    fn add_org_epoch(&mut self, org: Id, epoch: u64) {
+        let newest = self.orgs.entry(org).or_insert(epoch);
+        *newest = (*newest).max(epoch);
+    }
+
+    fn add_project(&mut self, org: Id, project: Id, epoch: u64) {
+        self.projects.insert((org, project), epoch);
+        self.add_org_epoch(org, epoch);
+    }
+
+    fn add_range(&mut self, org: Id, project: Id, signal: u8, start: u64, end: u64, epoch: u64) {
+        let ranges = self.ranges.entry((org, project, signal)).or_default();
+        let new = RangeDeny { start, end };
+        if !ranges.contains(&new) {
+            ranges.push(new);
+        }
+        self.add_org_epoch(org, epoch);
+    }
+
+    /// This set with the predicates of a fence of `org` at `epoch` added; this set is unchanged.
+    #[must_use]
+    pub(crate) fn with_fence(&self, fence: &Fence) -> DenySet {
+        let mut set = self.clone();
+        set.add_org_epoch(fence.org, fence.epoch);
+        for predicate in &fence.predicates {
+            match *predicate {
+                DeletePredicate::Project { project } => {
+                    set.add_project(fence.org, project, fence.epoch);
+                }
+                DeletePredicate::Range {
+                    project,
+                    signal,
+                    start_ns,
+                    end_ns,
+                } => set.add_range(
+                    fence.org,
+                    project,
+                    signal.code(),
+                    bias(start_ns),
+                    bias(end_ns),
+                    fence.epoch,
+                ),
+            }
+        }
+        set
+    }
+
     /// Whether every row of `project` of `org` is denied.
     pub fn denies_project(&self, org: Id, project: Id) -> bool {
-        let _ = (org, project);
-        false
+        self.projects.contains_key(&(org, project))
     }
 
     /// Whether the row of kind `kind` at `time_ns` of `project` of `org` is hidden by a denied project or range.
     pub fn hides(&self, org: Id, project: Id, kind: Signal, time_ns: i64) -> bool {
-        let _ = (org, project, kind, time_ns);
-        false
+        if self.denies_project(org, project) {
+            return true;
+        }
+        let biased = bias(time_ns);
+        self.ranges
+            .get(&(org, project, kind.code()))
+            .is_some_and(|ranges| ranges.iter().any(|r| r.start <= biased && biased < r.end))
     }
 
     /// The newest policy epoch a fence of `org` carried (`None`: no fence).
     pub fn org_epoch(&self, org: Id) -> Option<u64> {
-        let _ = org;
-        None
+        self.orgs.get(&org).copied()
     }
 
     /// Whether a batch holds a record the set denies: an ordered write after the fence is rejected.
     pub fn rejects(&self, batch: &NormalizedBatch) -> bool {
-        let _ = batch;
-        false
+        self.denies_project(batch.org, batch.project)
+            || batch
+                .records
+                .iter()
+                .any(|r| self.hides(batch.org, batch.project, r.kind, r.time_ns))
     }
 
     /// Whether the set denies nothing.
     pub fn is_empty(&self) -> bool {
-        self.projects.is_empty()
+        self.projects.is_empty() && self.ranges.is_empty() && self.orgs.is_empty()
     }
 }
 
@@ -113,13 +246,109 @@ impl DenyEpoch {
     }
 }
 
+/// A decoded fence entry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Fence {
+    pub org: Id,
+    pub principal: Id,
+    pub operation: Id,
+    pub epoch: u64,
+    pub predicates: Vec<DeletePredicate>,
+}
+
+/// Whether a WAL entry payload is a fence (a batch begins with another magic).
+pub(crate) fn is_fence(payload: &[u8]) -> bool {
+    payload.starts_with(&MAGIC)
+}
+
 /// The payload of the fence entry of `predicates` for the organization of `cap`, as the group's WAL carries it.
 /// `operation` names the deny: two denies over the same start of a range do not collide.
 pub fn fence_payload(
-    cap: &sp_auth::EraseCapability,
+    cap: &EraseCapability,
     operation: Id,
     predicates: &[DeletePredicate],
-) -> Result<Vec<u8>, sp_model::Fault> {
-    let _ = (cap, operation, predicates);
-    Err(sp_model::Fault::from(sp_model::Cause::Unsupported))
+) -> Result<Vec<u8>, Fault> {
+    if predicates.is_empty() || predicates.len() > MAX_PREDICATES {
+        return Err(Fault::from(Cause::TooLarge));
+    }
+    for predicate in predicates {
+        predicate.check()?;
+    }
+    let mut w = Writer::default();
+    w.raw(&MAGIC);
+    w.u16(VERSION);
+    w.u16(u16::try_from(predicates.len()).unwrap_or(u16::MAX));
+    w.id(&cap.org());
+    w.id(&cap.principal());
+    w.id(&operation);
+    w.u64(cap.policy_epoch().get());
+    for predicate in predicates {
+        match *predicate {
+            DeletePredicate::Project { project } => {
+                w.u8(TAG_PROJECT);
+                w.id(&project);
+            }
+            DeletePredicate::Range {
+                project,
+                signal,
+                start_ns,
+                end_ns,
+            } => {
+                w.u8(TAG_RANGE);
+                w.id(&project);
+                w.u8(signal.code());
+                w.u64(bias(start_ns));
+                w.u64(bias(end_ns));
+            }
+        }
+    }
+    Ok(w.0)
+}
+
+/// The fence an entry payload holds; the log is certified, so a payload that does not decode is damage (`corrupt`).
+pub(crate) fn decode_fence(bytes: &[u8]) -> Result<Fence, Fault> {
+    let corrupt = || Fault::from(Cause::Corrupt);
+    let mut r = Reader::new(bytes);
+    if r.array::<4>()? != MAGIC || r.u16()? != VERSION {
+        return Err(corrupt());
+    }
+    let count = usize::from(r.u16()?);
+    if count == 0 || count > MAX_PREDICATES {
+        return Err(corrupt());
+    }
+    let org = r.id()?;
+    let principal = r.id()?;
+    let operation = r.id()?;
+    let epoch = r.u64()?;
+    let mut predicates = Vec::with_capacity(count);
+    for _ in 0..count {
+        let predicate = match r.u8()? {
+            TAG_PROJECT => DeletePredicate::Project { project: r.id()? },
+            TAG_RANGE => {
+                let project = r.id()?;
+                let signal = Signal::from_code(r.u8()?).ok_or_else(corrupt)?;
+                let start_ns = unbias(r.u64()?);
+                let end_ns = unbias(r.u64()?);
+                DeletePredicate::Range {
+                    project,
+                    signal,
+                    start_ns,
+                    end_ns,
+                }
+            }
+            _ => return Err(corrupt()),
+        };
+        predicate.check().map_err(|_| corrupt())?;
+        predicates.push(predicate);
+    }
+    if r.left() != 0 {
+        return Err(corrupt());
+    }
+    Ok(Fence {
+        org,
+        principal,
+        operation,
+        epoch,
+        predicates,
+    })
 }

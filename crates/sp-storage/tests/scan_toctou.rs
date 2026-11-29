@@ -108,7 +108,10 @@ fn a_deny_committed_before_a_page_release_hides_its_rows() {
     // 2. between pages: the first page was handed over before the deny, none of the rest may hold a hidden row
     let f = fixture(61, 2);
     let scope = f.t.scope_at(2);
-    let mut scan = f.engine.scan(&ctx(), &scope, everything(&f.t)).expect("scan");
+    let mut scan = f
+        .engine
+        .scan(&ctx(), &scope, everything(&f.t))
+        .expect("scan");
     let before: Vec<u64> = {
         let page = scan.next_page(&ctx()).expect("a page").expect("rows");
         rows_of(&page).iter().map(|r| r.value).collect()
@@ -121,7 +124,10 @@ fn a_deny_committed_before_a_page_release_hides_its_rows() {
     // 3. after the page was built and before it is handed over (the check is at the handoff, not at the build)
     let f = fixture(62, 2);
     let scope = f.t.scope_at(2);
-    let mut scan = f.engine.scan(&ctx(), &scope, everything(&f.t)).expect("scan");
+    let mut scan = f
+        .engine
+        .scan(&ctx(), &scope, everything(&f.t))
+        .expect("scan");
     let id = scan.id();
     let built = Arc::new(AtomicBool::new(false));
     let release = Arc::new(AtomicBool::new(false));
@@ -150,7 +156,10 @@ fn a_deny_committed_before_a_page_release_hides_its_rows() {
     // a hidden row, and every kept row comes exactly once
     let f = fixture(63, 2);
     let scope = f.t.scope_at(2);
-    let mut feed = f.engine.subscribe(&ctx(), &scope, follow(&f)).expect("feed");
+    let mut feed = f
+        .engine
+        .subscribe(&ctx(), &scope, follow(&f))
+        .expect("feed");
     let first = match poll(&mut feed, &f.rig) {
         Polled::Rows(d) => d.rows,
         other => panic!("the first item was {other:?}"),
@@ -178,8 +187,14 @@ fn a_deny_committed_before_a_page_release_hides_its_rows() {
     // a retired project is the final denial: the scan and the feed fail typed, they do not end as if complete
     let f = fixture(64, 2);
     let scope = f.t.scope_at(2);
-    let mut scan = f.engine.scan(&ctx(), &scope, everything(&f.t)).expect("scan");
-    let mut feed = f.engine.subscribe(&ctx(), &scope, follow(&f)).expect("feed");
+    let mut scan = f
+        .engine
+        .scan(&ctx(), &scope, everything(&f.t))
+        .expect("scan");
+    let mut feed = f
+        .engine
+        .subscribe(&ctx(), &scope, follow(&f))
+        .expect("feed");
     committed(f.engine.deny(
         &ctx(),
         &admin(&f.t, 2),
@@ -188,7 +203,9 @@ fn a_deny_committed_before_a_page_release_hides_its_rows() {
         }],
     ));
     assert_eq!(
-        scan.next_page(&ctx()).expect_err("a retired project").code(),
+        scan.next_page(&ctx())
+            .expect_err("a retired project")
+            .code(),
         Code::Forbidden
     );
     assert!(matches!(poll(&mut feed, &f.rig), Polled::Revoked));
@@ -309,7 +326,9 @@ fn a_receipt_lookup_is_fenced_like_a_release() {
     assert!(fence_lookup(Ok(()), false, 5, 5).is_ok());
     assert!(fence_lookup(Ok(()), false, 5, 9).is_ok());
     assert_eq!(
-        fence_lookup(Ok(()), false, 6, 5).expect_err("not covered").code(),
+        fence_lookup(Ok(()), false, 6, 5)
+            .expect_err("not covered")
+            .code(),
         Code::Stale
     );
     assert_eq!(
@@ -326,7 +345,11 @@ fn a_receipt_lookup_is_fenced_like_a_release() {
     let (t, s1) = (f.t, f.s1);
     let scope = t.scope_at(2);
     let b = one(&t, s1, 1, 0, 10, 1);
-    assert!(f.engine.lookup_receipt(&ctx(), &scope, &request(&t, &b)).is_ok());
+    assert!(
+        f.engine
+            .lookup_receipt(&ctx(), &scope, &request(&t, &b))
+            .is_ok()
+    );
 
     // the receipt is read, then a deny commits, then the answer is due: the answer is the refusal
     let read = Arc::new(AtomicBool::new(false));
@@ -452,7 +475,7 @@ fn follow_of(t: &Tenant, s: RouteSlot) -> SubscribeRequest {
     }
 }
 
-// obligation: D12-13
+// obligation: I-meta-17
 #[test]
 fn a_deny_that_cannot_commit_in_every_group_is_not_reported_as_done() {
     let t = Tenant::new();
@@ -536,7 +559,14 @@ impl SimEnv {
             self.s,
             no,
             no,
-            vec![metric(&self.t, self.s, 0, time_ns, Value::Count(no), RETAIN)],
+            vec![metric(
+                &self.t,
+                self.s,
+                0,
+                time_ns,
+                Value::Count(no),
+                RETAIN,
+            )],
         );
         let meta = OpMeta {
             scope: self.t.scope(),
@@ -547,7 +577,13 @@ impl SimEnv {
         group.propose(world, no, meta, sp_storage::entry::encode_batch(&b));
     }
 
-    fn fence(&self, world: &mut World<SimEvent>, group: &mut SimGroup, token: u64, p: DeletePredicate) {
+    fn fence(
+        &self,
+        world: &mut World<SimEvent>,
+        group: &mut SimGroup,
+        token: u64,
+        p: DeletePredicate,
+    ) {
         let payload = fence_payload(&admin(&self.t, 2), id(77), &[p]).expect("a fence payload");
         group.propose_fence(world, token, payload);
     }
@@ -592,7 +628,10 @@ fn restart_suite(world: &mut World<SimEvent>) -> Result<(), String> {
         .open(world, &ProbeState::new())
         .map_err(|e| format!("reopen: {e}"))?;
     if group.report().replayed_committed != 4 {
-        return Err(format!("the entries were not replayed: {:?}", group.report()));
+        return Err(format!(
+            "the entries were not replayed: {:?}",
+            group.report()
+        ));
     }
     let set = env.deny.snapshot();
     if !set.hides(env.t.org, env.t.project, Signal::Metric, 150)
@@ -620,10 +659,45 @@ fn restart_suite(world: &mut World<SimEvent>) -> Result<(), String> {
     Ok(())
 }
 
-// obligation: D12-13, D12-4 kind=sim suite=group-fence-sim
+// obligation: D12-13 kind=sim suite=group-fence-sim
 #[test]
 fn a_fence_in_the_log_resumes_before_intake_after_a_restart_and_rejects_later_matching_writes() {
     let suite = Suite::new("group-fence-sim", restart_suite);
+    sim::evidence(&suite, 0..8);
+}
+
+/// A fence whose WAL sync fails: the group latches, the fence is answered ambiguous with the latch and its epoch is not
+/// published (the completion of a deny is refused when a required local fence does not commit).
+fn latch_suite(world: &mut World<SimEvent>) -> Result<(), String> {
+    let env = SimEnv::new(world.seed().0);
+    let mut group = env
+        .open(world, &ProbeState::new())
+        .map_err(|e| e.to_string())?;
+    env.write(world, &mut group, 1, 150);
+    group.run(world);
+    if group.take_replies().len() != 1 {
+        return Err("the first write was not answered".to_owned());
+    }
+    env.disk
+        .with(|d| d.fail_next_sync_data(Path::new("w/g09/wal/seg-00000000000000000000")))
+        .map_err(|e| format!("arming the failure: {e}"))?;
+    env.fence(world, &mut group, 2, range_over(&env.t));
+    group.run(world);
+    let replies = group.take_replies();
+    match replies.as_slice() {
+        [(2, Outcome::Ambiguous(fault))] if fault.latched() => {}
+        other => return Err(format!("the failed fence was answered {other:?}")),
+    }
+    if !group.is_latched() || !env.deny.snapshot().is_empty() {
+        return Err("a fence that did not commit was published or the group serves".to_owned());
+    }
+    Ok(())
+}
+
+// obligation: D12-13 kind=sim suite=group-fence-latch-sim
+#[test]
+fn a_fence_that_cannot_commit_latches_the_group_is_never_acknowledged_and_publishes_nothing() {
+    let suite = Suite::new("group-fence-latch-sim", latch_suite);
     sim::evidence(&suite, 0..8);
 }
 
@@ -684,10 +758,14 @@ fn order_suite(world: &mut World<SimEvent>) -> Result<(), String> {
         let after_the_fence = *token >= 5 && *token <= 6;
         let refused = matches!(outcome, Outcome::Ambiguous(f) if f.code() == Code::Forbidden);
         if after_the_fence && !refused {
-            return Err(format!("write {token} after the fence was answered {outcome:?}"));
+            return Err(format!(
+                "write {token} after the fence was answered {outcome:?}"
+            ));
         }
         if (1..=3).contains(token) && !(matches!(outcome, Outcome::Applied(_)) || refused) {
-            return Err(format!("write {token} before the fence was answered {outcome:?}"));
+            return Err(format!(
+                "write {token} before the fence was answered {outcome:?}"
+            ));
         }
     }
     Ok(())

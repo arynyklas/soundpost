@@ -18,12 +18,11 @@
 //! A domain that has no `CURRENT` was never finished: nothing was ever acknowledged from it, so its half-made members
 //! are removed and creation starts again. Once `CURRENT` exists every member must open, or the open refuses.
 
-use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, PoisonError, mpsc};
+use std::sync::{Arc, mpsc};
 
 use sp_durablefs::{
-    CrashPoints, DomainDisk, DurableDisk, Error as RootError, FileReader, GenerationRoot,
+    CrashPoints, DomainDisk, DurableDisk, Error as RootError, GenerationRoot,
     MAX_MANIFEST_SEGMENTS, Member, MutableFile, Publication, ReadableMember, Verification,
     read_file,
 };
@@ -32,7 +31,9 @@ use sp_sim::{Disk, DiskError};
 
 use crate::apply::{ApplyState, EntryOutcome, EntryRef, Staged};
 use crate::cut::{self, CutDone, CutReport};
+use crate::deny::DenySet;
 use crate::entry::decode_batch;
+use crate::lease::FileLeases;
 use crate::meta::{self, Applied, MetaError, MetaStore, ReceiptKey, Snapshot};
 use crate::pool::Pool;
 use crate::segment::{self, Segment, SegmentSet};
@@ -234,9 +235,8 @@ where
     wal: WalReader<DomainDisk<X>>,
     disk: DomainDisk<X>,
     root: PathBuf,
-    /// A reader of each sealed segment file read so far (an immutable file; its first read opens it under the disk
-    /// mutex, every later one reads on its own handle).
-    files: Mutex<BTreeMap<String, Arc<FileReader>>>,
+    /// The handles of the sealed segment files being read: bounded, each held by the lease of one read.
+    files: FileLeases,
 }
 
 impl<X: DurableDisk + Send + 'static> SourceInner<X>
@@ -251,34 +251,19 @@ where
     }
 
     fn segment_bytes(&self, path: &str, offset: u64, len: u32) -> Result<Vec<u8>, Fault> {
-        let fault = |e: DiskError| match e {
-            DiskError::Latched => Fault::from(Cause::Latched),
-            _ => Fault::from(Cause::Corrupt),
-        };
-        let cached = self
+        // a handle is leased for this one read: its first read opens the file under the disk mutex (with the lease
+        // table unlocked), every later one reads on the handle that is open
+        let lease = self
             .files
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(path)
-            .cloned();
-        let reader = match cached {
-            Some(reader) => reader,
-            None => {
-                let opened = Arc::new(
-                    self.disk
-                        .open_reader(&self.root.join(path))
-                        .map_err(fault)?,
-                );
-                self.files
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .entry(path.to_owned())
-                    .or_insert(opened)
-                    .clone()
-            }
-        };
+            .lease(path, || self.disk.open_reader(&self.root.join(path)))?;
         let mut bytes = vec![0u8; len as usize];
-        reader.read_exact_at(offset, &mut bytes).map_err(fault)?;
+        lease
+            .reader()
+            .read_exact_at(offset, &mut bytes)
+            .map_err(|e| match e {
+                DiskError::Latched => Fault::from(Cause::Latched),
+                _ => Fault::from(Cause::Corrupt),
+            })?;
         Ok(bytes)
     }
 }
@@ -292,6 +277,25 @@ where
 {
     inner: Arc<SourceInner<X>>,
     pool: Option<Arc<Pool>>,
+}
+
+impl<X: DurableDisk + Send + 'static> StoreSource<X>
+where
+    X::File: Send + Sync + 'static,
+{
+    /// The handles of sealed segment files open now (never more than [`MAX_OPEN_HANDLES`]).
+    pub fn open_handles(&self) -> usize {
+        self.inner.files.open_handles()
+    }
+
+    /// Closes the idle handles of sealed segment files and waits, as long as `ctx` allows, for the leases still out.
+    pub fn drain_handles(
+        &self,
+        ctx: &sp_model::Ctx,
+        clock: &dyn sp_sim::Clock,
+    ) -> Result<(), Fault> {
+        self.inner.files.drain(ctx, clock)
+    }
 }
 
 impl<X: DurableDisk + Send + 'static> StoreSource<X>
@@ -395,6 +399,8 @@ where
     /// Whether the write domain still serves (not latched, not acknowledged since this open): what the owner reads in
     /// the step that releases a reply.
     pub serving: crate::group::DomainGate,
+    /// The deny set the log holds, after the replay: the owner publishes it before the group serves.
+    pub deny: Arc<DenySet>,
 }
 
 /// Opening a group.
@@ -536,6 +542,11 @@ impl GroupStore {
 
         let mut apply = ApplyState::new(config.group, WAL_GENERATION);
         apply.set_sealed_cut(sealed_cut);
+        // the fences the metadata store holds; the entries above its applied cut that the open replays add theirs
+        let (mut denies, mut tombstones) = (Vec::new(), Vec::new());
+        snapshot.each_deny(|key, deny| denies.push((key, deny)))?;
+        snapshot.each_tombstone(|key, tombstone| tombstones.push((key, tombstone)))?;
+        apply.load_deny(DenySet::from_stored(&denies, &tombstones));
         let mut segments = Vec::new();
         let mut loader = disk.clone();
         let base = loader.root();
@@ -641,10 +652,13 @@ impl GroupStore {
                 wal: reader,
                 disk: disk.clone(),
                 root: base,
-                files: Mutex::new(BTreeMap::new()),
+                files: FileLeases::new(MAX_OPEN_HANDLES),
             }),
             pool: reads,
         });
+        // the fences the log holds (those of the metadata store and of the entries the open replayed): the owner publishes
+        // them before the group serves, so a restart never opens intake without them (row `D12-13`)
+        let deny = side.apply.deny_set();
         Ok(Opened {
             wal,
             meta: side,
@@ -654,6 +668,7 @@ impl GroupStore {
             applied: certified,
             report,
             replayed,
+            deny,
             serving: {
                 let gate = disk.clone();
                 Arc::new(move || gate.gate_unlocked() == sp_durablefs::MemberGate::Ready)

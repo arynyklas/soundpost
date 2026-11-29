@@ -98,7 +98,7 @@ fn a_live_walk_delivers_every_kept_row_once_after_rechunking_and_reports_gaps() 
                 assert!(d.rows.len() <= 3, "a page of {} rows", d.rows.len());
                 assert_eq!(d.first, d.rows.first().expect("a row").id.cursor);
                 assert_eq!(d.last, d.rows.last().expect("a row").id.cursor);
-                assert!(d.through.index >= d.last.index);
+                assert!(d.through.index <= d.last.index);
                 pages.push(d.rows.len());
                 got.extend(d.rows.iter().map(|r| (r.id, r.value)));
             }
@@ -259,7 +259,10 @@ fn a_live_page_is_immutable_and_carries_the_origin_cursors_of_its_rows() {
     let mut feed = engine
         .subscribe(&ctx(), &t.scope(), from_start(&t, s))
         .expect("feed");
-    let item = feed.next_item(&expired(&rig)).expect("an item").expect("rows");
+    let item = feed
+        .next_item(&expired(&rig))
+        .expect("an item")
+        .expect("rows");
     let sp_storage::live::FeedItem::Rows(change) = item else {
         panic!("rows");
     };

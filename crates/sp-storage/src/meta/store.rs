@@ -775,6 +775,35 @@ where
         })
     }
 
+    /// Calls `each` with every read-deny fence, by project: what an open rebuilds the published deny set from.
+    pub fn each_deny(&self, mut each: impl FnMut(DenyKey, Deny)) -> Result<(), Fault> {
+        self.read(|txn| {
+            let table = txn.open_table(DENY)?;
+            for entry in table.iter()? {
+                let (key, value) = entry?;
+                let key = DenyKey::decode(key.value()).map_err(corrupted)?;
+                each(key, Deny::decode(value.value()));
+            }
+            Ok(())
+        })
+    }
+
+    /// Calls `each` with every tombstone fence (a denied range): what an open rebuilds the published deny set from.
+    pub fn each_tombstone(
+        &self,
+        mut each: impl FnMut(TombstoneKey, Tombstone),
+    ) -> Result<(), Fault> {
+        self.read(|txn| {
+            let table = txn.open_table(TOMBSTONES)?;
+            for entry in table.iter()? {
+                let (key, value) = entry?;
+                let key = TombstoneKey::decode(key.value()).map_err(corrupted)?;
+                each(key, Tombstone::decode(value.value()));
+            }
+            Ok(())
+        })
+    }
+
     /// The terminal outcome of entry `index` of `group`.
     pub fn outcome(&self, group: &Id, index: u64) -> Result<Option<Outcome>, Fault> {
         let key = outcome_key(group, index);

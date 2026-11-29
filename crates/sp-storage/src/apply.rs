@@ -28,12 +28,15 @@ use std::sync::Arc;
 
 use sp_durablefs::Member;
 use sp_model::{
-    Cause, Cursor, Fault, Id, InvalidReason, NormalizedBatch, Payload, Receipt, Record, Signal,
-    Value,
+    Cause, Cursor, Fault, Id, InvalidReason, NormalizedBatch, Payload, Receipt, Record, SIGNALS,
+    Signal, Value,
 };
 
+use crate::deny::{self, DeletePredicate, DenySet};
 use crate::entry::decode_batch;
-use crate::meta::{self, OutcomeKind, ReceiptKey, Snapshot, Tx};
+use crate::meta::{
+    self, Deny, DenyKey, OutcomeKind, ReceiptKey, Snapshot, Tombstone, TombstoneKey, Tx,
+};
 use crate::receipt;
 use crate::segment::index_key;
 use crate::wal::Locator;
@@ -74,6 +77,9 @@ pub struct Staged {
     /// The highest admission time of the batches of the cohort: the log's own clock, with which a cut judges which
     /// receipts are past their dedup window for good.
     pub admitted_ns: u64,
+    /// The deny set after the cohort, when the cohort held a fence: the owner publishes it in the step that learns of the
+    /// commit.
+    pub deny: Option<Arc<DenySet>>,
     series: Vec<(Vec<u8>, (u8, u64))>,
 }
 
@@ -88,6 +94,18 @@ fn sample_of(value: Value) -> (u8, u64) {
 /// The corrupt fault: the store and the log do not describe one history.
 fn corrupt() -> Fault {
     Fault::from(Cause::Corrupt)
+}
+
+/// The receipt a fence is answered with: the cursor of its entry, no hash, no deadlines. It is never stored in the
+/// receipt table (a fence has no identity to replay).
+fn fence_receipt(group: Id, index: u64) -> meta::Receipt {
+    meta::Receipt {
+        hash: [0u8; 32],
+        cursor: Cursor { group, index },
+        retain_until_ns: 0,
+        signal_deadlines: [0u64; SIGNALS],
+        dedup_until_ns: 0,
+    }
 }
 
 /// The row of record `ordinal` of the batch of `entry`.
@@ -129,6 +147,7 @@ pub struct ApplyState {
     pub generation: u64,
     sealed_cut: u64,
     series: BTreeMap<Vec<u8>, (u8, u64)>,
+    deny: Arc<DenySet>,
 }
 
 impl ApplyState {
@@ -138,6 +157,7 @@ impl ApplyState {
             generation,
             sealed_cut: 0,
             series: BTreeMap::new(),
+            deny: Arc::new(DenySet::default()),
         }
     }
 
@@ -149,6 +169,16 @@ impl ApplyState {
     /// Records a sealed row's metric sample in the series state (an open loads the sealed segments with it).
     pub fn load_sample(&mut self, key: Vec<u8>, sample: (u8, u64)) {
         self.series.insert(key, sample);
+    }
+
+    /// Loads the fences the metadata store holds (an open does, before it replays the entries above its applied cut).
+    pub(crate) fn load_deny(&mut self, set: DenySet) {
+        self.deny = Arc::new(set);
+    }
+
+    /// The deny set as of the last entry applied.
+    pub(crate) fn deny_set(&self) -> Arc<DenySet> {
+        self.deny.clone()
     }
 
     /// The series key and sample of a stored metric record.
@@ -182,7 +212,61 @@ impl ApplyState {
         let mut rows = Vec::new();
         let mut admitted_ns = 0u64;
         let mut receipts = Vec::new();
+        let mut current = self.deny.clone();
+        let mut fenced = false;
         for entry in entries {
+            if deny::is_fence(&entry.payload) {
+                let fence = deny::decode_fence(&entry.payload)?;
+                for predicate in &fence.predicates {
+                    match *predicate {
+                        DeletePredicate::Project { project } => {
+                            tx.put_deny(
+                                &DenyKey {
+                                    org: fence.org,
+                                    project,
+                                },
+                                &Deny {
+                                    generation: fence.epoch,
+                                    fence_index: entry.index,
+                                },
+                            )?;
+                        }
+                        DeletePredicate::Range {
+                            project,
+                            signal,
+                            start_ns,
+                            end_ns,
+                        } => {
+                            tx.put_tombstone(
+                                &TombstoneKey::new(
+                                    fence.org,
+                                    project,
+                                    signal,
+                                    deny::bias(start_ns),
+                                    fence.operation,
+                                ),
+                                &Tombstone {
+                                    end_ns: deny::bias(end_ns),
+                                    epoch: fence.epoch,
+                                    fence_index: entry.index,
+                                },
+                            )?;
+                        }
+                    }
+                }
+                current = Arc::new(current.with_fence(&fence));
+                fenced = true;
+                let decided = meta::Outcome::new(
+                    OutcomeKind::Fenced,
+                    entry.locator.segment,
+                    entry.locator.offset,
+                    entry.locator.term,
+                    Some(fence_receipt(self.group, entry.index)),
+                )?;
+                results.push((entry.index, entry_outcome(&decided, fence.operation)?));
+                outcomes.push((entry.index, decided));
+                continue;
+            }
             let batch = decode_batch(&entry.payload)?;
             admitted_ns = admitted_ns.max(batch.admitted_ns);
             let frame = (
@@ -224,6 +308,11 @@ impl ApplyState {
                         // the same identity with changed content: an ordered durable rejection
                         break 'entry rejected(OutcomeKind::Conflict)?;
                     }
+                }
+                // a fence ordered before this batch denies what it covers: an ordered, durable rejection (a replay of
+                // an admitted batch was answered above, with its original receipt, until its dedup_until)
+                if current.rejects(&batch) {
+                    break 'entry rejected(OutcomeKind::Denied)?;
                 }
                 let admitted_receipt = receipt::to_stored(&receipt::build(
                     &batch,
@@ -289,6 +378,7 @@ impl ApplyState {
             outcomes,
             series: staged_series.into_iter().collect(),
             admitted_ns,
+            deny: fenced.then_some(current),
         })
     }
 
@@ -307,6 +397,53 @@ impl ApplyState {
         let mut rows = Vec::new();
         let mut admitted_ns = 0u64;
         for entry in entries {
+            if deny::is_fence(&entry.payload) {
+                let fence = deny::decode_fence(&entry.payload)?;
+                let Some(stored) = store.outcome(&self.group, entry.index)? else {
+                    return Err(corrupt());
+                };
+                let frame = (
+                    entry.locator.segment,
+                    entry.locator.offset,
+                    entry.locator.term,
+                );
+                if (stored.segment, stored.offset, stored.term) != frame
+                    || stored.kind != OutcomeKind::Fenced
+                    || stored.receipt != Some(fence_receipt(self.group, entry.index))
+                {
+                    return Err(corrupt());
+                }
+                // the tables hold what the fence decided: its own rows, or those of a later fence over the same keys
+                for predicate in &fence.predicates {
+                    let held = match *predicate {
+                        DeletePredicate::Project { project } => store
+                            .deny(&DenyKey {
+                                org: fence.org,
+                                project,
+                            })?
+                            .map(|d| d.fence_index),
+                        DeletePredicate::Range {
+                            project,
+                            signal,
+                            start_ns,
+                            ..
+                        } => store
+                            .tombstone(&TombstoneKey::new(
+                                fence.org,
+                                project,
+                                signal,
+                                deny::bias(start_ns),
+                                fence.operation,
+                            ))?
+                            .map(|t| t.fence_index),
+                    };
+                    if held.is_none_or(|at| at < entry.index) {
+                        return Err(corrupt());
+                    }
+                }
+                results.push((entry.index, entry_outcome(&stored, fence.operation)?));
+                continue;
+            }
             let batch = decode_batch(&entry.payload)?;
             admitted_ns = admitted_ns.max(batch.admitted_ns);
             let Some(stored) = store.outcome(&self.group, entry.index)? else {
@@ -394,6 +531,7 @@ impl ApplyState {
             outcomes: Vec::new(),
             series: staged_series.into_iter().collect(),
             admitted_ns,
+            deny: None,
         })
     }
 
@@ -402,6 +540,9 @@ impl ApplyState {
     pub fn install(&mut self, staged: &Staged) {
         for (key, sample) in &staged.series {
             self.series.insert(key.clone(), *sample);
+        }
+        if let Some(set) = &staged.deny {
+            self.deny = set.clone();
         }
     }
 }

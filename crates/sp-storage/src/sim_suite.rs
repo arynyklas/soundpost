@@ -19,12 +19,12 @@ use sp_sim::{Clock, Completion, CompletionId, Disk, DiskError, DiskResult, Event
 
 use crate::apply::{EntryOutcome, EntryRef};
 use crate::cut::{CutDone, CutReport};
+use crate::deny::DenyEpoch;
 use crate::group::{CutSchedule, Dispatch, GroupCore, GroupCoreConfig, GroupRt, Milestone, OpMeta};
 use crate::meta::{self, ReceiptKey};
 use crate::store::{
     GroupStore, MetaSide, OpenReport, Opened, SharedCrash, StoreConfig, StoreSource,
 };
-use crate::deny::DenyEpoch;
 use crate::view::{ViewCell, ViewHandle};
 use crate::wal::WalIo;
 use crate::wal::core::{Action as WalAction, IoResult};
@@ -618,6 +618,7 @@ impl SimGroup {
             report,
             replayed,
             serving,
+            deny: opened_deny,
         } = GroupStore::open(domain.disk(), &store_config, SharedCrash::none(), None)?;
         let cell = Arc::new(ViewCell::new(view.clone()));
         let core = GroupCore::new(
@@ -630,6 +631,8 @@ impl SimGroup {
             applied,
         );
         let schedule = CutSchedule::staggered(config.slot, report.sealed_cut, config.cut_every);
+        // the fences the log holds are published before the group serves (a restart never opens without them)
+        deny.publish(opened_deny);
         let rt = GroupRt::new(
             core,
             cell.clone(),
@@ -705,7 +708,7 @@ impl SimGroup {
 
     /// A client operation proposes a deny fence (an encoded fence entry): the owner orders it with the writes.
     pub fn propose_fence(&mut self, world: &mut World<SimEvent>, token: u64, payload: Vec<u8>) {
-        let _ = (world, token, payload);
+        self.step(world, |rt, fx| rt.propose_fence(fx, token, payload));
     }
 
     /// Delivers the next event of the executor to the group; `false` when there is none (or the process is dead).

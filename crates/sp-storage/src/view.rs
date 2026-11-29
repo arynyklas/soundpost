@@ -9,13 +9,14 @@
 
 use core::time::Duration;
 use std::collections::BTreeMap;
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
 
 use sp_auth::{Permission, Scope};
 use sp_model::{Cause, Cursor, Fault, Id, NormalizedBatch, Record, Signal};
 use sp_sim::Clock;
 
 use crate::entry::decode_batch;
+use crate::live::FeedWake;
 use crate::segment::{SegmentSet, decode_row, index_key};
 use crate::wal::Locator;
 use crate::window::Window;
@@ -34,6 +35,8 @@ pub struct View {
 pub struct ViewCell {
     current: Mutex<Arc<View>>,
     changed: Condvar,
+    /// The live feeds to wake when a view is published, with the position of this group in each.
+    feeds: Mutex<Vec<(Weak<FeedWake>, usize)>>,
 }
 
 impl ViewCell {
@@ -41,13 +44,35 @@ impl ViewCell {
         ViewCell {
             current: Mutex::new(Arc::new(view)),
             changed: Condvar::new(),
+            feeds: Mutex::new(Vec::new()),
         }
     }
 
-    /// Publishes `view`: readers that ask from now on see it.
+    /// Publishes `view`: readers that ask from now on see it, and the live feeds are woken (the owner's step: a feed's
+    /// lock is taken for a few instructions and nothing waits).
     pub fn publish(&self, view: View) {
+        let cut = view.cut;
         *self.current.lock().unwrap_or_else(PoisonError::into_inner) = Arc::new(view);
         self.changed.notify_all();
+        self.feeds
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|(feed, ix)| match feed.upgrade() {
+                Some(feed) => {
+                    feed.notify(*ix, cut);
+                    true
+                }
+                None => false,
+            });
+    }
+
+    /// Registers a live feed (its group `ix`) and returns the cut it starts from. A publish after the registration
+    /// wakes the feed; one before it is in the cut returned.
+    pub(crate) fn subscribe(&self, feed: &Arc<FeedWake>, ix: usize) -> u64 {
+        let mut feeds = self.feeds.lock().unwrap_or_else(PoisonError::into_inner);
+        let cut = self.current().cut;
+        feeds.push((Arc::downgrade(feed), ix));
+        cut
     }
 
     /// The published view.

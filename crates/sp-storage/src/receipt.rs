@@ -116,6 +116,12 @@ pub fn fence_lookup(
     receipt_index: u64,
     view_cut: u64,
 ) -> Result<(), Fault> {
-    let _ = (gate, denied, receipt_index, view_cut);
-    Err(Fault::from(sp_model::Cause::Unsupported))
+    gate?;
+    if denied {
+        return Err(Fault::from(sp_model::Cause::Forbidden));
+    }
+    if receipt_index > view_cut {
+        return Err(Fault::from(sp_model::Cause::ReadBehind));
+    }
+    Ok(())
 }

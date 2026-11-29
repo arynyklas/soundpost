@@ -70,6 +70,8 @@ fn no_public_function_of_the_meta_store_takes_a_disk_or_a_path_after_open() {
         "receipt",
         "tombstone",
         "deny",
+        "each_deny",
+        "each_tombstone",
         "outcome",
         "table_names",
         "shapes",

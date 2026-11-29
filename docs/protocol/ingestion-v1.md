@@ -51,6 +51,8 @@ Clients partition normalized records by slot before assigning independent batch 
 
 Within the single ordered apply path, equal-time canonical metric samples with identical type/value collapse across producers; conflicting samples reject the entire batch. Out-of-order nonconflicting samples remain. Terminal job attempts cannot be rewritten through later ingestion. The state-machine checks run under the same ordering lock as proposal and again at apply, not only in a router preflight.
 
+> **Amendment note (decision D110, controller ruling R-8, Task 1.7; pending owner veto).** The "same ordering lock as proposal" above is restated as its observable guarantee: proposals and their apply follow one total order of the group's log, and the state-machine checks (dedup identity, equal-time collapse, conflict, and a deny fence ordered earlier) are validated **at apply**, against the state at the entry's position, never against a stale view. No lock is part of the protocol.
+
 The hash covers canonical **received input**: the document as parsed, before any normalization (see "Canonical bytes and the batch hash"). It never covers server admission time, quota reservation ID, policy epoch/hash metadata, or newly calculated retention/dedup deadlines. The dedup identity is org/project/source/producer/slot/batch. Same identity with changed canonical content is conflict. Receipts and data persist atomically with the applied cursor after the owned WAL is fsynced. Data-group consumption proofs and original receipts are durable, not in-memory acknowledgements.
 
 ## Quotas, barriers and retries
