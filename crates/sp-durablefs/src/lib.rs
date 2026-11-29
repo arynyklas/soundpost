@@ -37,8 +37,9 @@ pub use domain::{
 };
 pub use generation::{
     BackgroundPass, CURRENT_FILE, Committed, CorruptKind, Corruption, Error, FULL_PASS_INTERVAL_MS,
-    FullReason, Generation, GenerationRoot, MutableFile, Opened, PassProgress, Publication,
-    SealedFile, UNCERTAIN_FILE, VERIFIED_FILE, Verification, VerifiedSet, sealed_path,
+    FullReason, Generation, GenerationRoot, MANIFEST_FANOUT, MANIFEST_FILE, MAX_MANIFEST_SEGMENTS,
+    MERGE_BUDGET_ENTRIES, ManifestSegment, MutableFile, Opened, PassProgress, Publication,
+    SealedFile, UNCERTAIN_FILE, VERIFIED_FILE, Verification, VerifiedSet, pick_merge, sealed_path,
 };
 #[cfg(target_os = "linux")]
 pub use linux::{LinuxDisk, LinuxFile};

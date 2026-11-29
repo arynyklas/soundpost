@@ -6,6 +6,7 @@
 //! CURRENT                  names the live generation and the digest of its root; replaced atomically
 //! root-<n>                 the checksummed generation root of generation n
 //! gen-<n>/<file>           the sealed immutable files staged for generation n (flat: files directly in the directory)
+//! gen-<n>/MANIFEST         the manifest segment of generation n (a sealed file too), when n adds, removes or merges
 //! VERIFIED                 the verified-set record (controller ruling R-2, owner decision D15)
 //! LOCK                     the domain's lock file (`flock`): never written, only locked, by the one owner
 //! UNCERTAIN                the marker a latched domain leaves (best effort); refuses service until acknowledged
@@ -18,10 +19,11 @@
 //! `CURRENT` replaced ([`crate::replace_atomically_with`]). A crash at any point leaves the previous generation live,
 //! or the new one with all its files.
 //!
-//! The root records the generation, its cut, the deny generation, the digests of its **sealed** immutable files and
-//! the identities (incarnation, format version, initial state) of its **mutable** files, which their own protocols
-//! verify on reopen. Appends never rewrite the root. The sealed files of a generation are the files staged in its own
-//! directory plus the files of the previous generation it keeps ([`Publication::keep`]).
+//! The root records the generation, its cut, the deny generation, the manifest segments that name its **sealed**
+//! immutable files with their digests, and the identities (incarnation, format version, initial state) of its
+//! **mutable** files, which their own protocols verify on reopen. Appends never rewrite the root. The sealed files of
+//! a generation are the files staged in its own directory plus the files of the previous generation it keeps (all of
+//! them, less [`Publication::remove`]).
 //!
 //! # One handle, single owner, compare-and-swap, latch and recovery (controller rulings R-13, R-14, R-15)
 //!
@@ -70,20 +72,38 @@
 //! synced nor digested, so [`GenerationRoot::commit`] refuses it rather than leave it out of a successful commit; the
 //! way to stage is [`GenerationRoot::stage_file`].
 //!
+//! # The manifest (Task 1.6b, controller ruling R-23)
+//!
+//! The root does not list the sealed files: it references a **bounded number of manifest segments**, each an immutable,
+//! checksummed, sealed file `gen-<n>/MANIFEST` (its length and SHA-256 are in the root, and it carries its own
+//! checksum) that names the sealed files some generations added, with their digests, and the files they removed
+//! again. The sealed files of a generation are the adds of its segments, oldest first, less the removals. A commit
+//! writes the files it stages, **at most one new manifest segment** (the files it adds and removes: the cost of the
+//! commit, not of the history), the root, `CURRENT` and the verified-set record; a commit that adds and removes
+//! nothing writes no segment. [`GenerationRoot::merge_manifest`] keeps the number of segments bounded: it merges
+//! [`MANIFEST_FANOUT`] neighbours of one level into one of the next (a binary-counter tiering), reading and writing at
+//! most [`MERGE_BUDGET_ENTRIES`] entries, and is a generation of its own that stages no file; a root above
+//! [`MAX_MANIFEST_SEGMENTS`] pays one merge that ignores the budget. The segments are small, are all read at every open
+//! (they are the manifest) and are checked there against the root; the sealed files they name are verified as below.
+//!
 //! # Verification (ruling R-2)
 //!
-//! [`GenerationRoot::current`] validates `CURRENT` and the root (a failure is [`Error::Corrupt`], and the root is
-//! never silently replaced by an older generation) and verifies the content of the sealed files written or changed
-//! since the last fully verified point: those the verified-set record does not list with the same digest. The record
-//! is bound to the node-local generation root digest (the root's own, or that of the generation it replaced, for the
-//! window between a commit and the record update that follows it) and checksummed; a record that is absent, cannot be
-//! read, fails its checksum or is of a foreign domain, format or root forces full verification before readiness. For
-//! every sealed file, verified or not, the length is checked, so a missing or truncated file is found at open. A
-//! [`BackgroundPass`] re-verifies every sealed file at every startup and at least daily ([`FULL_PASS_INTERVAL_MS`]); a
-//! mismatch fails the object closed ([`Error::FailedClosed`]), so bit rot in an already verified file is found by the
-//! pass after readiness, not at open.
+//! [`GenerationRoot::current`] validates `CURRENT`, the root and the manifest segments (a failure is
+//! [`Error::Corrupt`], and the root is never silently replaced by an older generation) and verifies the content of the
+//! sealed files written or changed since the last fully verified point: those of the manifest segments the verified-set
+//! record does not list. A segment names its files with their digests and cannot change without its digest changing,
+//! so the record lists segments, not files (ruling R-23): its size is that of the root, and it stays valid across a
+//! commit (the new segment is unlisted, so its files are read at the next open) and across a merge (the merged segment
+//! is listed when every segment it replaces was). The record is bound to the node-local generation root digest (the
+//! root's own, or that of the generation it replaced, for the window between a commit and the record update that
+//! follows it) and checksummed; a record that is absent, cannot be read, fails its checksum or is of a foreign domain,
+//! format or root forces full verification before readiness. For every sealed file, verified or not, the length is
+//! checked, so a missing or truncated file is found at open. A [`BackgroundPass`] re-verifies every sealed file at
+//! every startup and at least daily ([`FULL_PASS_INTERVAL_MS`]); a mismatch fails the object closed
+//! ([`Error::FailedClosed`]), so bit rot in an already verified file is found by the pass after readiness, not at open.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
@@ -118,6 +138,17 @@ const MAX_NAME: usize = 4096;
 pub(crate) const LOCK_FILE: &str = "LOCK";
 /// The prefix of the file that records a burned generation number.
 const BURNED_PREFIX: &str = "BURNED-";
+/// The name of the manifest segment inside a generation directory (`gen-<n>/MANIFEST`): reserved, it cannot be staged.
+pub const MANIFEST_FILE: &str = "MANIFEST";
+/// This many neighbouring manifest segments of one level (and one verified status) are merged into one of the next.
+pub const MANIFEST_FANOUT: usize = 4;
+/// A merge reads and writes at most this many manifest entries (files added and removed), so its cost does not grow
+/// with the history: segments that large stay as they are.
+pub const MERGE_BUDGET_ENTRIES: u64 = 2048;
+/// A root references at most this many manifest segments once merges have caught up; above it a merge ignores the
+/// budget and the verified status and combines the cheapest neighbours.
+pub const MAX_MANIFEST_SEGMENTS: usize = 64;
+const MANIFEST_MAGIC: &[u8; 4] = b"SPGM";
 
 /// The crash points of the `CURRENT` replacement: the generation's names for the rename and the directory sync.
 const CURRENT_POINTS: Points = Points {
@@ -177,9 +208,33 @@ pub struct Publication {
     pub deny_generation: u64,
     /// The mutable files of the generation and their identities.
     pub mutable: Vec<MutableFile>,
-    /// Sealed files of the current generation that stay live (paths as in [`SealedFile::path`]); they keep their
-    /// recorded digest and are not read again. The files staged in the new generation directory are always sealed.
-    pub keep: Vec<String>,
+    /// Sealed files of the current generation that stop being live (paths as in [`SealedFile::path`]): the
+    /// generation's manifest segment removes them. Every other sealed file of the current generation stays live, keeps
+    /// its recorded digest and is not read again; the files staged in the new generation directory are always sealed.
+    pub remove: Vec<String>,
+}
+
+/// A manifest segment of a root: an immutable, checksummed file `gen-<generation>/MANIFEST` naming the sealed files
+/// some generations added, with their digests, and the files they removed again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ManifestSegment {
+    /// The generation whose directory holds the file.
+    pub generation: u64,
+    /// 0 for the segment of a commit; a merge writes one level above its highest input.
+    pub level: u32,
+    /// The files and removals the segment lists.
+    pub entries: u32,
+    /// The length of the file.
+    pub len: u64,
+    /// The SHA-256 of the file: the root's digest of the segment, and its name in the verified-set record.
+    pub digest: [u8; 32],
+}
+
+impl ManifestSegment {
+    /// The path of the segment's file relative to the domain directory.
+    pub fn path(&self) -> String {
+        sealed_path(self.generation, MANIFEST_FILE)
+    }
 }
 
 /// A validated generation root.
@@ -188,8 +243,10 @@ pub struct Generation {
     pub generation: u64,
     pub cut: u64,
     pub deny_generation: u64,
-    /// Every sealed file of the generation, sorted by path.
+    /// Every sealed file of the generation, sorted by path (the manifest segments' adds less their removals).
     pub sealed: Vec<SealedFile>,
+    /// The manifest segments the root references, oldest first.
+    pub manifest: Vec<ManifestSegment>,
     pub mutable: Vec<MutableFile>,
     /// The SHA-256 of the root file: the node-local generation root digest the verified-set record is bound to.
     pub root_digest: [u8; 32],
@@ -228,7 +285,7 @@ pub struct Opened {
     pub verified: Vec<String>,
 }
 
-/// The result of a successful [`GenerationRoot::commit`].
+/// The result of a successful [`GenerationRoot::commit`] or [`GenerationRoot::merge_manifest`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Committed {
     pub generation: u64,
@@ -236,6 +293,8 @@ pub struct Committed {
     /// Set when the generation is published but the verified-set record could not be advanced: the next open
     /// verifies more files, nothing is unsafe.
     pub record_error: Option<DiskError>,
+    /// How many manifest segments the new root references.
+    pub segments: usize,
 }
 
 /// What kind of validation failure a [`Corruption`] is.
@@ -253,6 +312,11 @@ pub enum CorruptKind {
     SealedLength,
     /// A sealed file's content does not hash to the digest the root records.
     SealedDigest,
+    /// A manifest segment named by the root does not exist.
+    ManifestMissing,
+    /// A manifest segment has another length or digest than the root records, fails its own checksum, is malformed, or
+    /// contradicts the segments before it (a file added twice, a removal of a file nobody added).
+    Manifest,
 }
 
 /// A validation failure: what failed and where.
@@ -388,6 +452,24 @@ impl Enc {
         }
     }
 
+    fn segments(&mut self, segments: &[ManifestSegment]) {
+        self.u32(u32::try_from(segments.len()).unwrap_or(u32::MAX));
+        for segment in segments {
+            self.u64(segment.generation);
+            self.u32(segment.level);
+            self.u32(segment.entries);
+            self.u64(segment.len);
+            self.raw(&segment.digest);
+        }
+    }
+
+    fn digests(&mut self, digests: &[[u8; 32]]) {
+        self.u32(u32::try_from(digests.len()).unwrap_or(u32::MAX));
+        for digest in digests {
+            self.raw(digest);
+        }
+    }
+
     fn finish(mut self) -> Vec<u8> {
         let digest = sha(&self.0);
         self.0.extend_from_slice(&digest);
@@ -468,6 +550,30 @@ impl<'a> Dec<'a> {
         Some(files)
     }
 
+    fn segments(&mut self) -> Option<Vec<ManifestSegment>> {
+        let count = self.u32()?;
+        let mut segments = Vec::new();
+        for _ in 0..count {
+            segments.push(ManifestSegment {
+                generation: self.u64()?,
+                level: self.u32()?,
+                entries: self.u32()?,
+                len: self.u64()?,
+                digest: self.digest()?,
+            });
+        }
+        Some(segments)
+    }
+
+    fn digests(&mut self) -> Option<Vec<[u8; 32]>> {
+        let count = self.u32()?;
+        let mut digests = Vec::new();
+        for _ in 0..count {
+            digests.push(self.digest()?);
+        }
+        Some(digests)
+    }
+
     fn end(&self) -> bool {
         self.pos == self.bytes.len()
     }
@@ -501,7 +607,7 @@ struct RootBody {
     parent: Option<[u8; 32]>,
     cut: u64,
     deny_generation: u64,
-    sealed: Vec<SealedFile>,
+    segments: Vec<ManifestSegment>,
     mutable: Vec<MutableFile>,
 }
 
@@ -521,7 +627,7 @@ fn encode_root(root: &RootBody) -> Vec<u8> {
     }
     enc.u64(root.cut);
     enc.u64(root.deny_generation);
-    enc.sealed(&root.sealed);
+    enc.segments(&root.segments);
     enc.u32(u32::try_from(root.mutable.len()).unwrap_or(u32::MAX));
     for file in &root.mutable {
         enc.blob(file.name.as_bytes());
@@ -545,7 +651,7 @@ fn decode_root(bytes: &[u8]) -> Option<RootBody> {
     };
     let cut = dec.u64()?;
     let deny_generation = dec.u64()?;
-    let sealed = dec.sealed()?;
+    let segments = dec.segments()?;
     let count = dec.u32()?;
     let mut mutable = Vec::new();
     for _ in 0..count {
@@ -562,12 +668,47 @@ fn decode_root(bytes: &[u8]) -> Option<RootBody> {
         parent,
         cut,
         deny_generation,
-        sealed,
+        segments,
         mutable,
     })
 }
 
-/// The verified-set record: the sealed files known to match their digests as of a root, bound to that root's digest.
+/// A manifest segment as it is in its file: the sealed files it adds and the paths it removes (files an older segment
+/// added), each list sorted and without repeats.
+struct ManifestBody {
+    adds: Vec<SealedFile>,
+    tombs: Vec<String>,
+}
+
+/// The checksummed bytes of a manifest segment: `SPGM`, the format version, the added files (path, length, digest), the
+/// removed paths, and the SHA-256 of everything before it.
+fn encode_manifest(adds: &[SealedFile], tombs: &[String]) -> Vec<u8> {
+    let mut enc = Enc::new(MANIFEST_MAGIC);
+    enc.sealed(adds);
+    enc.u32(u32::try_from(tombs.len()).unwrap_or(u32::MAX));
+    for path in tombs {
+        enc.blob(path.as_bytes());
+    }
+    enc.finish()
+}
+
+fn decode_manifest(bytes: &[u8]) -> Option<ManifestBody> {
+    let mut dec = Dec::open(bytes, MANIFEST_MAGIC).ok()?;
+    let adds = dec.sealed()?;
+    let count = dec.u32()?;
+    let mut tombs = Vec::new();
+    for _ in 0..count {
+        tombs.push(dec.string()?);
+    }
+    let ordered =
+        adds.windows(2).all(|w| w[0].path < w[1].path) && tombs.windows(2).all(|w| w[0] < w[1]);
+    (dec.end() && ordered).then_some(ManifestBody { adds, tombs })
+}
+
+/// The verified-set record: the manifest segments whose sealed files are known to match their digests as of a root,
+/// bound to that root's digest. A manifest segment is immutable and names its files with their digests, so the digest
+/// of a segment stands for every file it adds (ruling R-23): the record is as long as the root's list of segments, not
+/// as the files behind it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifiedSet {
     pub domain: String,
@@ -577,19 +718,20 @@ pub struct VerifiedSet {
     pub cut: u64,
     /// When a background pass last re-verified every file (wall clock, milliseconds); 0 if none did.
     pub full_pass_at_ms: u64,
-    pub files: Vec<SealedFile>,
+    /// The digests of the manifest segments whose sealed files were verified.
+    pub segments: Vec<[u8; 32]>,
 }
 
 impl VerifiedSet {
     /// The checksummed bytes of the record: `SPVR`, the format version (`u32`), the domain, the root digest, the cut,
-    /// the time of the last full pass, the files, and the SHA-256 of everything before it.
+    /// the time of the last full pass, the segment digests, and the SHA-256 of everything before it.
     pub fn encode(&self) -> Vec<u8> {
         let mut enc = Enc::new(RECORD_MAGIC);
         enc.blob(self.domain.as_bytes());
         enc.raw(&self.root_digest);
         enc.u64(self.cut);
         enc.u64(self.full_pass_at_ms);
-        enc.sealed(&self.files);
+        enc.digests(&self.segments);
         enc.finish()
     }
 
@@ -606,7 +748,7 @@ impl VerifiedSet {
                 root_digest: dec.digest()?,
                 cut: dec.u64()?,
                 full_pass_at_ms: dec.u64()?,
-                files: dec.sealed()?,
+                segments: dec.digests()?,
             })
         })();
         match parsed {
@@ -667,8 +809,18 @@ enum State {
     Failed(Corruption),
 }
 
+/// The live generation as the object holds it: what a commit needs, with no list that grows with the history except the
+/// map of live sealed files (updated by the files a commit adds and removes, never rebuilt).
 struct Held {
-    generation: Generation,
+    generation: u64,
+    cut: u64,
+    deny_generation: u64,
+    mutable: Vec<MutableFile>,
+    root_digest: [u8; 32],
+    /// The manifest segments of the root, oldest first.
+    segments: Vec<ManifestSegment>,
+    /// Every live sealed file, by path.
+    live: BTreeMap<String, SealedFile>,
     /// The record as it is on disk, bound to this generation's root; `None` if it is not known to be.
     record: Option<VerifiedSet>,
 }
@@ -677,6 +829,56 @@ struct Held {
 enum Record {
     Usable(VerifiedSet),
     Unusable(FullReason),
+}
+
+/// What a publication does to the manifest.
+enum Plan {
+    /// A commit: the generation's own manifest segment lists the files it adds and removes.
+    Delta,
+    /// A merge of the manifest segments at these positions of the root into one.
+    Merge(Range<usize>),
+}
+
+/// The manifest segment a merge writes.
+struct Merged {
+    level: u32,
+    entries: u32,
+    bytes: Vec<u8>,
+}
+
+/// The positions of the `segments` (oldest first) the next merge combines, as [`GenerationRoot::merge_manifest`]
+/// decides: the lowest level that has [`MANIFEST_FANOUT`] neighbours of that level and of one verified status (`verified`
+/// says whether the record vouches for a segment's digest; segments of different status stay apart, so that merging an
+/// unverified segment never makes the verified files of its neighbours be read again at open) whose entries fit
+/// [`MERGE_BUDGET_ENTRIES`], the leftmost of them; and, above [`MAX_MANIFEST_SEGMENTS`] segments, the cheapest
+/// neighbours, whatever they are. `None`: no merge is due.
+pub fn pick_merge(
+    segments: &[ManifestSegment],
+    verified: &dyn Fn(&[u8; 32]) -> bool,
+) -> Option<Range<usize>> {
+    let entries =
+        |window: &[ManifestSegment]| -> u64 { window.iter().map(|s| u64::from(s.entries)).sum() };
+    let mut best: Option<(u32, usize)> = None;
+    for (start, window) in segments.windows(MANIFEST_FANOUT).enumerate() {
+        let (level, status) = (window[0].level, verified(&window[0].digest));
+        let alike = window
+            .iter()
+            .all(|s| s.level == level && verified(&s.digest) == status);
+        if alike && entries(window) <= MERGE_BUDGET_ENTRIES && best.is_none_or(|(l, _)| level < l) {
+            best = Some((level, start));
+        }
+    }
+    if let Some((_, start)) = best {
+        return Some(start..start + MANIFEST_FANOUT);
+    }
+    if segments.len() > MAX_MANIFEST_SEGMENTS {
+        return segments
+            .windows(MANIFEST_FANOUT)
+            .enumerate()
+            .min_by_key(|(_, window)| entries(window))
+            .map(|(start, _)| start..start + MANIFEST_FANOUT);
+    }
+    None
 }
 
 /// The generation roots of one write domain: opened once with [`GenerationRoot::open`], which takes the lifetime owner
@@ -858,12 +1060,18 @@ impl<D: Member, C: CrashPoints> GenerationRoot<D, C> {
 
     /// Creates the sealed file `name` of generation `n` with `content`, without syncing: the way to stage. Staging is
     /// refused unless the domain is open and not latched (R-14), for a generation that is not newer than the current
-    /// one, and for a burned number. `name` is a plain file name (not empty, not `.` or `..`, no `/`): generation
-    /// directories are flat. A failed stage burns `n`: a partial file may be left, and nothing may certify it later.
+    /// one, and for a burned number. `name` is a plain file name (not empty, not `.` or `..`, no `/`, not the reserved
+    /// [`MANIFEST_FILE`]): generation directories are flat. A failed stage burns `n`: a partial file may be left, and
+    /// nothing may certify it later.
     pub fn stage_file(&mut self, n: u64, name: &str, content: &[u8]) -> Result<(), Error> {
-        if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\0']) {
+        if name.is_empty()
+            || name == "."
+            || name == ".."
+            || name == MANIFEST_FILE
+            || name.contains(['/', '\0'])
+        {
             return Err(Error::Invalid(
-                "a staged file is named by a plain file name: generation directories are flat",
+                "a staged file is named by a plain file name (not the reserved MANIFEST): generation directories are flat",
             ));
         }
         self.require_open()?;
@@ -896,7 +1104,7 @@ impl<D: Member, C: CrashPoints> GenerationRoot<D, C> {
         if n == 0 {
             return Err(Error::Invalid("generation numbers start at 1"));
         }
-        if let Some(current) = self.held.as_ref().map(|h| h.generation.generation)
+        if let Some(current) = self.held.as_ref().map(|h| h.generation)
             && n <= current
         {
             return Err(Error::NotNewer {
@@ -973,7 +1181,11 @@ impl<D: Member, C: CrashPoints> GenerationRoot<D, C> {
         Ok(Some((generation, digest)))
     }
 
-    fn load_root(&mut self, generation: u64, digest: [u8; 32]) -> Result<Generation, Error> {
+    fn load_root(
+        &mut self,
+        generation: u64,
+        digest: [u8; 32],
+    ) -> Result<(RootBody, [u8; 32]), Error> {
         let name = root_name(generation);
         let bytes = match read_file(&mut self.disk, &self.dir.join(&name)) {
             Ok(bytes) => bytes,
@@ -994,18 +1206,19 @@ impl<D: Member, C: CrashPoints> GenerationRoot<D, C> {
         if body.generation != generation || body.domain != self.domain {
             return Err(bad("is of another generation or domain"));
         }
-        Ok(Generation {
-            generation,
-            cut: body.cut,
-            deny_generation: body.deny_generation,
-            sealed: body.sealed,
-            mutable: body.mutable,
-            root_digest,
-            parent_root_digest: body.parent,
-        })
+        // a manifest segment lives in the directory of a generation that is not later than the root's, once
+        let mut directories = BTreeSet::new();
+        if body.segments.iter().any(|s| {
+            s.generation == 0 || s.generation > generation || !directories.insert(s.generation)
+        }) {
+            return Err(bad(
+                "lists a manifest segment twice, or one of a later generation",
+            ));
+        }
+        Ok((body, root_digest))
     }
 
-    fn load_record(&mut self, generation: &Generation) -> Record {
+    fn load_record(&mut self, root_digest: [u8; 32], parent: Option<[u8; 32]>) -> Record {
         let bytes = match read_file(&mut self.disk, &self.dir.join(VERIFIED_FILE)) {
             Ok(bytes) => bytes,
             Err(DiskError::NotFound) => return Record::Unusable(FullReason::Absent),
@@ -1014,8 +1227,7 @@ impl<D: Member, C: CrashPoints> GenerationRoot<D, C> {
         match VerifiedSet::decode(&bytes) {
             Err(reason) => Record::Unusable(reason),
             Ok(set) => {
-                let bound = set.root_digest == generation.root_digest
-                    || Some(set.root_digest) == generation.parent_root_digest;
+                let bound = set.root_digest == root_digest || Some(set.root_digest) == parent;
                 if set.domain == self.domain && bound {
                     Record::Usable(set)
                 } else {
@@ -1089,38 +1301,41 @@ impl<D: Member, C: CrashPoints> GenerationRoot<D, C> {
             self.state = State::Open;
             return Ok(None);
         };
-        let generation = self.load_root(n, digest)?;
-        let record = self.load_record(&generation);
+        let (body, root_digest) = self.load_root(n, digest)?;
+        let record = self.load_record(root_digest, body.parent);
         let (trusted, verification): (Option<&VerifiedSet>, Verification) = match &record {
             Record::Usable(set) => (Some(set), Verification::Incremental),
             Record::Unusable(reason) => (None, Verification::Full(*reason)),
         };
-        let known: BTreeMap<&str, &SealedFile> = trusted
-            .map(|set| set.files.iter().map(|f| (f.path.as_str(), f)).collect())
+        // The manifest segments are always read (they are the manifest) and checked against the root; the record
+        // vouches for the sealed files of the segments it lists.
+        let known: BTreeSet<[u8; 32]> = trusted
+            .map(|set| set.segments.iter().copied().collect())
             .unwrap_or_default();
+        let folded = self.fold_manifest(&body.segments)?;
 
         let mut verified = Vec::new();
-        for file in &generation.sealed {
-            let covered = known.get(file.path.as_str()).is_some_and(|k| *k == file);
+        for (path, (file, at)) in &folded {
+            let covered = known.contains(&body.segments[*at].digest);
             self.check_sealed(file, !covered)?;
             if !covered {
-                verified.push(file.path.clone());
+                verified.push(path.clone());
             }
         }
 
         // The verified point now covers every sealed file of this generation.
-        let unchanged = trusted.is_some_and(|set| {
-            set.root_digest == generation.root_digest && set.files == generation.sealed
-        });
+        let all: Vec<[u8; 32]> = body.segments.iter().map(|s| s.digest).collect();
+        let unchanged =
+            trusted.is_some_and(|set| set.root_digest == root_digest && set.segments == all);
         let record = match (unchanged, trusted) {
             (true, Some(set)) => set.clone(),
             _ => {
                 let set = VerifiedSet {
                     domain: self.domain.clone(),
-                    root_digest: generation.root_digest,
-                    cut: generation.cut,
+                    root_digest,
+                    cut: body.cut,
                     full_pass_at_ms: trusted.map_or(0, |set| set.full_pass_at_ms),
-                    files: generation.sealed.clone(),
+                    segments: all,
                 };
                 if let Err(failure) = self.write_record(&set) {
                     if failure.latch {
@@ -1131,8 +1346,28 @@ impl<D: Member, C: CrashPoints> GenerationRoot<D, C> {
                 set
             }
         };
+        let live: BTreeMap<String, SealedFile> = folded
+            .into_iter()
+            .map(|(path, (file, _))| (path, file))
+            .collect();
+        let generation = Generation {
+            generation: n,
+            cut: body.cut,
+            deny_generation: body.deny_generation,
+            sealed: live.values().cloned().collect(),
+            manifest: body.segments.clone(),
+            mutable: body.mutable.clone(),
+            root_digest,
+            parent_root_digest: body.parent,
+        };
         self.held = Some(Held {
-            generation: generation.clone(),
+            generation: n,
+            cut: body.cut,
+            deny_generation: body.deny_generation,
+            mutable: body.mutable,
+            root_digest,
+            segments: body.segments,
+            live,
             record: Some(record),
         });
         self.state = State::Open;
@@ -1145,18 +1380,64 @@ impl<D: Member, C: CrashPoints> GenerationRoot<D, C> {
 
     /// Publishes generation `n`, a compare-and-swap against `expected_current` (the generation
     /// [`GenerationRoot::current`] or the last commit of this object saw): a stale expectation is refused and changes
-    /// nothing. The sealed files of the generation are the files this object staged for `n`
-    /// ([`GenerationRoot::stage_file`]) plus `publication.keep`.
+    /// nothing. The sealed files of the generation are those of the current generation, less `publication.remove`,
+    /// plus the files this object staged for `n` ([`GenerationRoot::stage_file`]). The commit hands the disk the
+    /// staged files, at most one manifest segment (`gen-<n>/MANIFEST`, naming the files the generation adds and
+    /// removes), the root, `CURRENT` and the verified-set record: nothing in it depends on how many files were sealed
+    /// before.
     pub fn commit(
         &mut self,
         n: u64,
         expected_current: Option<u64>,
         publication: &Publication,
     ) -> Result<Committed, Error> {
+        self.publish(n, expected_current, publication, Plan::Delta)
+    }
+
+    /// Merges the manifest segments of the current generation, if a merge is due ([`MANIFEST_FANOUT`] neighbours of
+    /// one level and one verified status, within [`MERGE_BUDGET_ENTRIES`]; above [`MAX_MANIFEST_SEGMENTS`] the
+    /// cheapest neighbours whatever they are), as generation `n`: a generation of its own, with the cut, the deny
+    /// generation, the mutable files and the sealed files of the current one, whose root references one new
+    /// manifest segment instead of the ones it merges. The inputs are read back and checked against the digests the
+    /// root records, the merged segment is a sealed file like any other (synced, digested, verified at the next open
+    /// unless the record vouches for every input), and the verified-set record carries over for every segment that
+    /// stays and for the merged one when all its inputs were verified. At most one merge per call, reading and writing
+    /// at most the budget (a root above the segment bound pays one larger merge). `Ok(None)`: nothing is due, and
+    /// nothing was written.
+    pub fn merge_manifest(
+        &mut self,
+        n: u64,
+        expected_current: Option<u64>,
+    ) -> Result<Option<Committed>, Error> {
+        self.require_open()?;
+        let Some(run) = self.merge_run() else {
+            return Ok(None);
+        };
+        let publication = match self.held.as_ref() {
+            Some(held) => Publication {
+                cut: held.cut,
+                deny_generation: held.deny_generation,
+                mutable: held.mutable.clone(),
+                remove: Vec::new(),
+            },
+            None => return Ok(None),
+        };
+        self.publish(n, expected_current, &publication, Plan::Merge(run))
+            .map(Some)
+    }
+
+    /// The one publication: a commit (`Plan::Delta`) or a manifest merge (`Plan::Merge`).
+    fn publish(
+        &mut self,
+        n: u64,
+        expected_current: Option<u64>,
+        publication: &Publication,
+        plan: Plan,
+    ) -> Result<Committed, Error> {
         self.require_open()?;
         // The swap is checked against the disk, under the owner lock.
         let on_disk = self.read_current()?.map(|(generation, _)| generation);
-        let held_generation = self.held.as_ref().map(|h| h.generation.generation);
+        let held_generation = self.held.as_ref().map(|h| h.generation);
         if on_disk != held_generation || on_disk != expected_current {
             return Err(Error::Stale { current: on_disk });
         }
@@ -1171,15 +1452,31 @@ impl<D: Member, C: CrashPoints> GenerationRoot<D, C> {
                 requested: n,
             });
         }
-        let kept = self.validate(publication)?;
+        self.validate(publication)?;
         // A burned number is never committed: what was staged under it failed to sync, here or in an earlier run.
         if self.is_burned(n)? {
             return Err(Error::StagedSyncFailed { generation: n });
         }
+        // The segment of a merge is built from the segments it replaces (read back and checked), before anything is
+        // staged.
+        let merged = match &plan {
+            Plan::Merge(run) => Some(self.merge_body(run)?),
+            Plan::Delta => None,
+        };
 
         // Phase 1: nothing is published yet; any failure leaves the previous generation live and is a plain error.
         let staging = self.stage_dir(n);
+        // A manifest segment left by an earlier unpublished attempt at this generation is not reused.
+        match self.disk.remove(&staging.join(MANIFEST_FILE)) {
+            Ok(()) | Err(DiskError::NotFound) => {}
+            Err(e) => return Err(Error::Disk(e)),
+        }
         let names = self.disk.list(&staging).map_err(Error::Disk)?;
+        if merged.is_some() && !names.is_empty() {
+            return Err(Error::Invalid(
+                "a manifest merge is a generation of its own: it stages no files",
+            ));
+        }
         // Generation directories are flat. Anything else in one (a subdirectory, a link) would be neither synced nor
         // digested, so a successful commit would silently leave it out: it is refused instead.
         if !self
@@ -1216,29 +1513,99 @@ impl<D: Member, C: CrashPoints> GenerationRoot<D, C> {
         }
         self.crash.hit("staged_dirs_synced");
 
-        let mut sealed = Vec::with_capacity(names.len() + kept.len());
+        let mut adds = Vec::with_capacity(names.len());
         for name in &names {
             let file = self.disk.open(&staging.join(name)).map_err(Error::Disk)?;
             let digested = digest_open(&mut self.disk, file);
             self.disk.close(file);
             let (len, digest) = digested.map_err(Error::Disk)?;
-            sealed.push(SealedFile {
+            adds.push(SealedFile {
                 path: sealed_path(n, name),
                 len,
                 digest,
             });
         }
-        sealed.extend(kept);
-        sealed.sort_by(|a, b| a.path.cmp(&b.path));
+        let mut removes = publication.remove.clone();
+        removes.sort();
 
-        let parent = self.held.as_ref().map(|h| h.generation.root_digest);
+        // The manifest segment of the generation: what it adds and removes (a commit), or what its inputs add and
+        // remove once merged. A generation that adds and removes nothing has none.
+        let manifest: Option<(u32, u32, Vec<u8>)> = match &merged {
+            Some(m) => (m.entries > 0).then(|| (m.level, m.entries, m.bytes.clone())),
+            None => {
+                let entries = u32::try_from(adds.len() + removes.len()).unwrap_or(u32::MAX);
+                (entries > 0).then(|| (0, entries, encode_manifest(&adds, &removes)))
+            }
+        };
+        let segment = manifest
+            .as_ref()
+            .map(|(level, entries, bytes)| ManifestSegment {
+                generation: n,
+                level: *level,
+                entries: *entries,
+                len: bytes.len() as u64,
+                digest: sha(bytes),
+            });
+        if let Some((_, _, bytes)) = &manifest {
+            let file = self
+                .disk
+                .create(&staging.join(MANIFEST_FILE))
+                .map_err(Error::Disk)?;
+            let written = self
+                .disk
+                .write_all_at(file, 0, bytes)
+                .and_then(|()| self.disk.sync_data(file));
+            self.disk.close(file);
+            if let Err(e) = written {
+                if is_sync_failure(&e) {
+                    self.latch(Some(n));
+                }
+                return Err(Error::Disk(e));
+            }
+            // its entry in the generation directory, like the staged files'
+            if let Err(e) = sync_dir_chain(&mut self.disk, &staging) {
+                if is_sync_failure(&e) {
+                    self.latch(Some(n));
+                }
+                return Err(Error::Disk(e));
+            }
+        }
+        self.crash.hit("manifest_written");
+
+        let mut segments: Vec<ManifestSegment> = self
+            .held
+            .as_ref()
+            .map(|h| h.segments.clone())
+            .unwrap_or_default();
+        // the merged segment is as verified as its inputs all were
+        let mut merged_verified = None;
+        match &plan {
+            Plan::Delta => segments.extend(segment.iter().cloned()),
+            Plan::Merge(run) => {
+                let known: BTreeSet<[u8; 32]> = self
+                    .held
+                    .as_ref()
+                    .and_then(|h| h.record.as_ref())
+                    .map(|r| r.segments.iter().copied().collect())
+                    .unwrap_or_default();
+                if segments[run.clone()]
+                    .iter()
+                    .all(|s| known.contains(&s.digest))
+                {
+                    merged_verified = segment.as_ref().map(|s| s.digest);
+                }
+                segments.splice(run.clone(), segment.iter().cloned());
+            }
+        }
+
+        let parent = self.held.as_ref().map(|h| h.root_digest);
         let root_bytes = encode_root(&RootBody {
             domain: self.domain.clone(),
             generation: n,
             parent,
             cut: publication.cut,
             deny_generation: publication.deny_generation,
-            sealed: sealed.clone(),
+            segments: segments.clone(),
             mutable: publication.mutable.clone(),
         });
         let root_digest = sha(&root_bytes);
@@ -1294,17 +1661,26 @@ impl<D: Member, C: CrashPoints> GenerationRoot<D, C> {
             }
         }
 
-        let generation = Generation {
+        let (record, failure) =
+            self.advance_record(root_digest, publication.cut, &segments, merged_verified);
+        let mut live = self.held.take().map(|h| h.live).unwrap_or_default();
+        for path in &removes {
+            live.remove(path);
+        }
+        for file in adds {
+            live.insert(file.path.clone(), file);
+        }
+        let segment_count = segments.len();
+        self.held = Some(Held {
             generation: n,
             cut: publication.cut,
             deny_generation: publication.deny_generation,
-            sealed,
             mutable: publication.mutable.clone(),
             root_digest,
-            parent_root_digest: parent,
-        };
-        let (record, failure) = self.advance_record(&generation);
-        self.held = Some(Held { generation, record });
+            segments,
+            live,
+            record,
+        });
         let mut record_error = None;
         if let Some(failure) = failure {
             if failure.latch {
@@ -1316,11 +1692,12 @@ impl<D: Member, C: CrashPoints> GenerationRoot<D, C> {
             generation: n,
             root_digest,
             record_error,
+            segments: segment_count,
         })
     }
 
-    /// Checks the publication against the current generation and returns the sealed entries it keeps.
-    fn validate(&self, publication: &Publication) -> Result<Vec<SealedFile>, Error> {
+    /// Checks the publication against the current generation.
+    fn validate(&self, publication: &Publication) -> Result<(), Error> {
         let mut names = BTreeSet::new();
         for file in &publication.mutable {
             if file.name.is_empty() || file.name.len() > MAX_NAME {
@@ -1332,45 +1709,161 @@ impl<D: Member, C: CrashPoints> GenerationRoot<D, C> {
                 return Err(Error::Invalid("two mutable files have the same name"));
             }
         }
-        let held = self
-            .held
-            .as_ref()
-            .map(|h| &h.generation.sealed[..])
-            .unwrap_or_default();
-        let mut kept = Vec::new();
         let mut seen = BTreeSet::new();
-        for path in &publication.keep {
+        for path in &publication.remove {
             if !seen.insert(path.as_str()) {
-                return Err(Error::Invalid("a kept file is listed twice"));
+                return Err(Error::Invalid("a removed file is listed twice"));
             }
-            let entry = held.iter().find(|s| &s.path == path).ok_or(Error::Invalid(
-                "a kept file is not sealed in the current generation",
-            ))?;
-            kept.push(entry.clone());
+            if !self
+                .held
+                .as_ref()
+                .is_some_and(|held| held.live.contains_key(path))
+            {
+                return Err(Error::Invalid(
+                    "a removed file is not sealed in the current generation",
+                ));
+            }
         }
-        Ok(kept)
+        Ok(())
     }
 
-    /// After a publication: the record of the previous generation, carried over to the new root for the files that
-    /// stay as they were. Written only if there was a record to carry; a failure is reported, not fatal.
+    /// The manifest segments the next merge would combine, if one is due.
+    fn merge_run(&self) -> Option<Range<usize>> {
+        let held = self.held.as_ref()?;
+        let known: BTreeSet<[u8; 32]> = held
+            .record
+            .iter()
+            .flat_map(|record| record.segments.iter().copied())
+            .collect();
+        pick_merge(&held.segments, &|digest| known.contains(digest))
+    }
+
+    /// Reads manifest segment `segment` and checks its length, its digest (the root's) and its own checksum.
+    fn read_manifest(&mut self, segment: &ManifestSegment) -> Result<ManifestBody, Error> {
+        let path = segment.path();
+        let bytes = match read_file(&mut self.disk, &self.dir.join(&path)) {
+            Ok(bytes) => bytes,
+            Err(DiskError::NotFound) => {
+                return Err(Error::Corrupt(corrupt(
+                    CorruptKind::ManifestMissing,
+                    format!("{path} does not exist"),
+                )));
+            }
+            Err(e) => return Err(Error::Disk(e)),
+        };
+        let bad =
+            |why: &str| Error::Corrupt(corrupt(CorruptKind::Manifest, format!("{path} {why}")));
+        if bytes.len() as u64 != segment.len || sha(&bytes) != segment.digest {
+            return Err(bad("does not match the length and digest the root records"));
+        }
+        let body =
+            decode_manifest(&bytes).ok_or_else(|| bad("fails its checksum or is malformed"))?;
+        if (body.adds.len() + body.tombs.len()) as u64 != u64::from(segment.entries) {
+            return Err(bad("holds another number of entries than the root records"));
+        }
+        Ok(body)
+    }
+
+    /// The sealed files the manifest segments name, each with the position of the segment that adds it: the adds
+    /// of every segment, oldest first, less the files a newer segment removes.
+    fn fold_manifest(
+        &mut self,
+        segments: &[ManifestSegment],
+    ) -> Result<BTreeMap<String, (SealedFile, usize)>, Error> {
+        let mut live: BTreeMap<String, (SealedFile, usize)> = BTreeMap::new();
+        for (at, segment) in segments.iter().enumerate() {
+            let body = self.read_manifest(segment)?;
+            let bad = |detail: String| {
+                Error::Corrupt(corrupt(
+                    CorruptKind::Manifest,
+                    format!("{}: {detail}", segment.path()),
+                ))
+            };
+            // a segment removes files of older segments only
+            for path in &body.tombs {
+                if live.remove(path).is_none() {
+                    return Err(bad(format!("removes {path}, which no older segment adds")));
+                }
+            }
+            for file in body.adds {
+                let path = file.path.clone();
+                if live.insert(path.clone(), (file, at)).is_some() {
+                    return Err(bad(format!("adds {path}, which is sealed already")));
+                }
+            }
+        }
+        Ok(live)
+    }
+
+    /// The manifest segment that replaces the `run` of the current generation: the adds of its inputs less the
+    /// files a later input removes, and the removals that reach an older segment than the run's first. The inputs are
+    /// read back and checked against the root.
+    fn merge_body(&mut self, run: &Range<usize>) -> Result<Merged, Error> {
+        let inputs: Vec<ManifestSegment> = self
+            .held
+            .as_ref()
+            .and_then(|held| held.segments.get(run.clone()))
+            .map(<[ManifestSegment]>::to_vec)
+            .ok_or(Error::Invalid(
+                "the merge run is not in the current generation",
+            ))?;
+        let mut adds: BTreeMap<String, SealedFile> = BTreeMap::new();
+        let mut tombs: BTreeSet<String> = BTreeSet::new();
+        for segment in &inputs {
+            let body = self.read_manifest(segment)?;
+            for path in body.tombs {
+                if adds.remove(&path).is_none() {
+                    tombs.insert(path);
+                }
+            }
+            for file in body.adds {
+                let path = file.path.clone();
+                if adds.insert(path.clone(), file).is_some() {
+                    return Err(Error::Corrupt(corrupt(
+                        CorruptKind::Manifest,
+                        format!("{}: adds {path} twice", segment.path()),
+                    )));
+                }
+            }
+        }
+        if run.start == 0 && !tombs.is_empty() {
+            return Err(Error::Corrupt(corrupt(
+                CorruptKind::Manifest,
+                "the oldest segments remove files that no segment adds",
+            )));
+        }
+        let adds: Vec<SealedFile> = adds.into_values().collect();
+        let tombs: Vec<String> = tombs.into_iter().collect();
+        Ok(Merged {
+            level: inputs.iter().map(|s| s.level).max().unwrap_or(0) + 1,
+            entries: u32::try_from(adds.len() + tombs.len()).unwrap_or(u32::MAX),
+            bytes: encode_manifest(&adds, &tombs),
+        })
+    }
+
+    /// After a publication: the record of the previous generation, carried over to the new root for the manifest
+    /// segments that stay as they were (and the merged one, when `merged` names it: all its inputs were verified).
+    /// Written only if there was a record to carry; a failure is reported, not fatal.
     fn advance_record(
         &mut self,
-        generation: &Generation,
+        root_digest: [u8; 32],
+        cut: u64,
+        segments: &[ManifestSegment],
+        merged: Option<[u8; 32]>,
     ) -> (Option<VerifiedSet>, Option<RecordFailure>) {
         let Some(old) = self.held.as_ref().and_then(|h| h.record.as_ref()) else {
             return (None, None);
         };
-        let verified: BTreeSet<&SealedFile> = old.files.iter().collect();
+        let known: BTreeSet<[u8; 32]> = old.segments.iter().copied().collect();
         let set = VerifiedSet {
             domain: self.domain.clone(),
-            root_digest: generation.root_digest,
-            cut: generation.cut,
+            root_digest,
+            cut,
             full_pass_at_ms: old.full_pass_at_ms,
-            files: generation
-                .sealed
+            segments: segments
                 .iter()
-                .filter(|file| verified.contains(file))
-                .cloned()
+                .map(|s| s.digest)
+                .filter(|digest| known.contains(digest) || Some(*digest) == merged)
                 .collect(),
         };
         match self.write_record(&set) {
@@ -1421,8 +1914,8 @@ impl<D: Member, C: CrashPoints> GenerationRoot<D, C> {
     pub fn background_pass(&self) -> Result<Option<BackgroundPass>, Error> {
         self.require_open()?;
         Ok(self.held.as_ref().map(|held| BackgroundPass {
-            root_digest: held.generation.root_digest,
-            files: held.generation.sealed.clone(),
+            root_digest: held.root_digest,
+            files: held.live.values().cloned().collect(),
             next: 0,
             done: false,
         }))
@@ -1436,12 +1929,15 @@ impl<D: Member, C: CrashPoints> GenerationRoot<D, C> {
         now_ms: u64,
     ) -> Result<PassProgress, Error> {
         self.require_open()?;
-        let cut = self
+        let held = self
             .held
             .as_ref()
-            .filter(|held| held.generation.root_digest == pass.root_digest)
-            .map(|held| held.generation.cut)
+            .filter(|held| held.root_digest == pass.root_digest)
             .ok_or(Error::Invalid("the pass belongs to another generation"))?;
+        let (cut, segments) = (
+            held.cut,
+            held.segments.iter().map(|s| s.digest).collect::<Vec<_>>(),
+        );
         if pass.done {
             return Ok(PassProgress::Complete);
         }
@@ -1458,12 +1954,13 @@ impl<D: Member, C: CrashPoints> GenerationRoot<D, C> {
                 Err(other) => Err(other),
             };
         }
+        // every sealed file of every manifest segment was read again: the record vouches for all of them
         let set = VerifiedSet {
             domain: self.domain.clone(),
             root_digest: pass.root_digest,
             cut,
             full_pass_at_ms: now_ms,
-            files: pass.files.clone(),
+            segments,
         };
         if let Err(failure) = self.write_record(&set) {
             if failure.latch {

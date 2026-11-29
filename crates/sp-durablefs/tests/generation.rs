@@ -12,9 +12,10 @@ use common::{Ctl, Gate, ReadLog, Recorder, Rooted, Shared, bytes, child, scratch
 use sha2::{Digest, Sha256};
 use sp_durablefs::{
     CorruptKind, CrashPoints, Domain, DurableDisk, Error, FULL_PASS_INTERVAL_MS, FullReason,
-    GENERATION_POINTS, GenerationRoot, KillHarness, Member, MutableFile, NoCrash, Opened,
-    PassProgress, Publication, VERIFIED_FILE, Verification, VerifiedSet, read_file,
-    replace_atomically, sealed_path,
+    GENERATION_POINTS, GenerationRoot, KillHarness, MANIFEST_FANOUT, MANIFEST_FILE,
+    MAX_MANIFEST_SEGMENTS, MERGE_BUDGET_ENTRIES, ManifestSegment, Member, MutableFile, NoCrash,
+    Opened, PassProgress, Publication, VERIFIED_FILE, Verification, VerifiedSet, pick_merge,
+    read_file, replace_atomically, sealed_path,
 };
 use sp_sim::sim;
 use sp_sim::{CrashPolicy, Disk, DiskConfig, DiskError, Rng, SimDisk, Suite, World};
@@ -124,7 +125,12 @@ fn record_of(domain: &str, opened: &Opened) -> VerifiedSet {
         root_digest: opened.generation.root_digest,
         cut: opened.generation.cut,
         full_pass_at_ms: 0,
-        files: opened.generation.sealed.clone(),
+        segments: opened
+            .generation
+            .manifest
+            .iter()
+            .map(|s| s.digest)
+            .collect(),
     }
 }
 
@@ -175,7 +181,7 @@ struct Plan {
     first: Files,
     second: Files,
     third: Files,
-    keep: Vec<String>,
+    remove: Vec<String>,
 }
 
 impl Plan {
@@ -189,25 +195,25 @@ impl Plan {
                 format_version: 1,
                 initial_state: vec![9, 9],
             }],
-            keep: self.keep.clone(),
+            remove: self.remove.clone(),
         }
     }
 
     /// Every sealed file that generation `g` must have, by path.
     fn expected(&self, g: u64) -> Result<BTreeMap<String, Vec<u8>>, String> {
         let mut out = BTreeMap::new();
-        let first = |out: &mut BTreeMap<String, Vec<u8>>, only: Option<&Vec<String>>| {
+        let first = |out: &mut BTreeMap<String, Vec<u8>>, removed: &[String]| {
             for (name, content) in &self.first {
                 let path = sealed(1, name);
-                if only.is_none_or(|keep| keep.contains(&path)) {
+                if !removed.contains(&path) {
                     out.insert(path, content.clone());
                 }
             }
         };
         match g {
-            1 => first(&mut out, None),
+            1 => first(&mut out, &[]),
             2 => {
-                first(&mut out, Some(&self.keep));
+                first(&mut out, &self.remove);
                 for (name, content) in &self.second {
                     out.insert(sealed(2, name), content.clone());
                 }
@@ -237,10 +243,10 @@ fn plan(world: &mut World<()>) -> Plan {
     let first = set(world, "s", 3);
     let second = set(world, "t", 2);
     let third = set(world, "u", 2);
-    let mut keep = Vec::new();
+    let mut remove = Vec::new();
     for (name, _) in &first {
         if world.rng().below(2) == 0 {
-            keep.push(sealed(1, name));
+            remove.push(sealed(1, name));
         }
     }
     Plan {
@@ -251,7 +257,7 @@ fn plan(world: &mut World<()>) -> Plan {
         first,
         second,
         third,
-        keep,
+        remove,
     }
 }
 
@@ -376,8 +382,11 @@ fn commit_sweep(world: &mut World<()>) -> Result<(), String> {
             let next = if g == 1 {
                 root.discard(2).map_err(|e| format!("{at}: discard: {e}"))?;
                 publish(&mut root, 2, Some(1), &plan.second, &plan.publication2())
+                    .map_err(|e| e.to_string())
             } else {
-                publish(&mut root, 3, Some(2), &plan.third, &plan_publication3())
+                plan_publication3(&plan).and_then(|p3| {
+                    publish(&mut root, 3, Some(2), &plan.third, &p3).map_err(|e| e.to_string())
+                })
             };
             next.map_err(|e| format!("{at}: the next commit failed: {e}"))?;
             drop(root);
@@ -394,8 +403,13 @@ fn commit_sweep(world: &mut World<()>) -> Result<(), String> {
     Ok(())
 }
 
-fn plan_publication3() -> Publication {
-    Publication { cut: 30, ..plain() }
+fn plan_publication3(plan: &Plan) -> Result<Publication, String> {
+    // generation 3 keeps nothing of generation 2: its manifest segment removes every file of it
+    Ok(Publication {
+        cut: 30,
+        remove: plan.expected(2)?.into_keys().collect(),
+        ..plain()
+    })
 }
 
 // obligation: I-fs-2 kind=sim suite=durablefs-generation-sim
@@ -431,7 +445,9 @@ fn a_generation_commit_after_a_process_kill_is_old_or_new_with_all_its_files() {
         );
         // The page cache survives a killed process: CURRENT names the new generation from the rename on.
         let expected = match point {
-            "staged_files_synced" | "staged_dirs_synced" | "root_written" => "generation=1 ok",
+            "staged_files_synced" | "staged_dirs_synced" | "manifest_written" | "root_written" => {
+                "generation=1 ok"
+            }
             _ => "generation=2 ok",
         };
         assert_eq!(state, expected, "after a kill at {point}");
@@ -554,23 +570,23 @@ fn an_invalid_publication_is_refused_and_changes_nothing() {
 
     let bad: Vec<(&str, Publication)> = vec![
         (
-            "keep of a file that is not sealed in the current generation",
+            "remove of a file that is not sealed in the current generation",
             Publication {
-                keep: vec![sealed(1, "nope")],
+                remove: vec![sealed(1, "nope")],
                 ..plain()
             },
         ),
         (
-            "keep inside the new generation",
+            "remove inside the new generation",
             Publication {
-                keep: vec![sealed(2, "t")],
+                remove: vec![sealed(2, "t")],
                 ..plain()
             },
         ),
         (
-            "keep listed twice",
+            "remove listed twice",
             Publication {
-                keep: vec![sealed(1, "a"), sealed(1, "a")],
+                remove: vec![sealed(1, "a"), sealed(1, "a")],
                 ..plain()
             },
         ),
@@ -730,7 +746,7 @@ fn a_generation_root_that_fails_validation_is_corrupt_and_never_replaced_by_an_o
             Some(1),
             &files(&[("t", 4000, 7)]),
             &Publication {
-                keep: vec![sealed(1, "a")],
+                remove: vec![sealed(1, "b")],
                 ..plain()
             },
         )
@@ -837,11 +853,12 @@ fn open_verifies_only_files_written_or_changed_since_the_verified_point() {
     assert!(opened.verified.is_empty(), "{:?}", opened.verified);
     let seen = reads.take();
     assert!(
-        seen.keys().all(|p| !p.contains("gen-")),
+        seen.keys()
+            .all(|p| !p.contains("gen-") || p.ends_with("/MANIFEST")),
         "sealed files were read: {seen:?}"
     );
 
-    // Generation 2 keeps `a` and adds `c`: only `c` is new.
+    // Generation 2 removes `b` and adds `c`: only `c` is new.
     let mut root = open_root(log.clone());
     root.current().expect("open");
     let c = sealed(2, "c");
@@ -851,7 +868,7 @@ fn open_verifies_only_files_written_or_changed_since_the_verified_point() {
         Some(1),
         &files(&[("c", 4000, 3)]),
         &Publication {
-            keep: vec![a.clone()],
+            remove: vec![b.clone()],
             ..plain()
         },
     )
@@ -873,10 +890,11 @@ fn open_verifies_only_files_written_or_changed_since_the_verified_point() {
     assert!(open_ok(log.clone()).verified.is_empty());
     reads.take();
 
-    // A file whose digest in the record differs from the root's changed since the verified point: it is read.
+    // A manifest segment whose digest in the record differs from the root's changed since the verified point: the
+    // files it names are read.
     let opened = open_ok(log.clone());
     let mut record = record_of(DOM, &opened);
-    record.files[0].digest[0] ^= 1;
+    record.segments[0][0] ^= 1;
     write_record(&log, &record.encode());
     reads.take();
     let opened = open_ok(log.clone());
@@ -888,7 +906,7 @@ fn open_verifies_only_files_written_or_changed_since_the_verified_point() {
 
     // ... and a changed file that really differs from the root's digest is corrupt, found at open.
     let mut record = record_of(DOM, &open_ok(log.clone()));
-    record.files[0].digest[0] ^= 1;
+    record.segments[0][0] ^= 1;
     write_record(&log, &record.encode());
     flip(&sim, &format!("dom/{a}"), 7, 2);
     let mut root = open_root(log.clone());
@@ -903,7 +921,7 @@ fn open_verifies_only_files_written_or_changed_since_the_verified_point() {
 fn a_record_bound_to_the_parent_root_is_still_trusted_after_an_interrupted_commit() {
     let second = files(&[("c", 4000, 3)]);
     let carry = Publication {
-        keep: vec![sealed(1, "a")],
+        remove: vec![sealed(1, "b")],
         ..plain()
     };
     // A dry run finds the first operation after `CURRENT` is durable: it belongs to the record update.
@@ -1107,7 +1125,10 @@ fn a_flipped_byte_in_an_old_verified_segment_is_found_by_the_background_pass_aft
     assert_eq!(opened.verification, Verification::Incremental);
     assert!(opened.verified.is_empty());
     assert!(
-        reads.take().keys().all(|p| !p.contains("gen-")),
+        reads
+            .take()
+            .keys()
+            .all(|p| !p.contains("gen-") || p.ends_with("/MANIFEST")),
         "open read sealed content"
     );
 
@@ -1239,10 +1260,7 @@ fn a_full_pass_re_verifies_every_sealed_file_at_every_startup_and_at_least_daily
         2,
         Some(1),
         &files(&[("c", 10, 1)]),
-        &Publication {
-            keep: vec![sealed(1, "a"), sealed(1, "b")],
-            ..plain()
-        },
+        &plain(),
     )
     .expect("commit");
     assert_eq!(committed.record_error, None);
@@ -1260,11 +1278,7 @@ fn the_verified_set_record_round_trips_and_refuses_what_it_did_not_write() {
         root_digest: [3; 32],
         cut: 9,
         full_pass_at_ms: NOW,
-        files: vec![sp_durablefs::SealedFile {
-            path: sealed(1, "a"),
-            len: 5,
-            digest: [4; 32],
-        }],
+        segments: vec![[4; 32], [5; 32]],
     };
     let encoded = record.encode();
     assert_eq!(VerifiedSet::decode(&encoded), Ok(record));
@@ -1288,7 +1302,7 @@ fn the_verified_set_record_round_trips_and_refuses_what_it_did_not_write() {
 fn a_sync_failure_on_any_file_latches_the_whole_domain() {
     let t = files(&[("t", 3000, 4)]);
     // Where the operations of one commit of generation 2 fall (staging included), from a dry run.
-    let (staged, dirs, root_written, switched) = {
+    let (staged, dirs, manifest_written, root_written, switched) = {
         let ctl = Ctl::new();
         let disk = Gate::new(sim_disk(), &ctl);
         generation_one(disk.clone());
@@ -1302,15 +1316,17 @@ fn a_sync_failure_on_any_file_latches_the_whole_domain() {
         (
             recorder.ops_at("staged_files_synced"),
             recorder.ops_at("staged_dirs_synced"),
+            recorder.ops_at("manifest_written"),
             recorder.ops_at("root_written"),
             recorder.ops_at("current_dir_synced"),
         )
     };
-    // (what fails, the operation, whether it is the record update after the switch). Each file written after
-    // staging is a temporary file: remove, create, write, sync.
+    // (what fails, the operation, whether it is the record update after the switch). The manifest segment is created,
+    // written and synced; each file written after it is a temporary file: remove, create, write, sync.
     let variants = [
         ("a staged file sync", staged - 1, false),
-        ("the root file sync", dirs + 3, false),
+        ("the manifest segment file sync", dirs + 2, false),
+        ("the root file sync", manifest_written + 3, false),
         ("the CURRENT temporary file sync", root_written + 3, false),
         ("the record sync after the switch", switched + 3, true),
     ];
@@ -1572,7 +1588,7 @@ fn only_plain_file_names_can_be_staged() {
     let disk = sim_disk();
     let mut root = open_root(disk.clone());
     root.current().expect("open");
-    for name in ["", ".", "..", "a/b", "/abs", "sub/"] {
+    for name in ["", ".", "..", "a/b", "/abs", "sub/", MANIFEST_FILE] {
         let refused = root.stage_file(1, name, b"x");
         assert!(
             matches!(refused, Err(Error::Invalid(_))),
@@ -1709,44 +1725,738 @@ fn the_acknowledgement_deletes_the_failed_stage_durably_before_it_removes_the_ma
 // ---------------------------------------------------------------------------------------------------------------
 // The incremental manifest (Task 1.6b, review finding I5 of Task 1.6)
 
-/// The bytes the commit of generation `history + 1` (one new sealed file, every earlier file kept) hands to the disk
-/// after `history` generations that each added one sealed file.
-fn commit_bytes_after(history: u64) -> u64 {
+fn name_of(g: u64) -> String {
+    format!("f{g}")
+}
+
+/// Commits generation `n` on top of `n - 1`: the files `fs`, with `cut` as its cut.
+fn commit_files<D: Member, C: CrashPoints>(
+    root: &mut GenerationRoot<D, C>,
+    n: u64,
+    fs: &Files,
+    cut: u64,
+) -> sp_durablefs::Committed {
+    publish(
+        root,
+        n,
+        n.checked_sub(1).filter(|p| *p > 0),
+        fs,
+        &Publication { cut, ..plain() },
+    )
+    .expect("commit")
+}
+
+/// The merge a store runs after each cut: the generation number that is live afterwards, and the merge if one ran.
+fn merge_after<D: Member, C: CrashPoints>(
+    root: &mut GenerationRoot<D, C>,
+    live: u64,
+) -> (u64, Option<sp_durablefs::Committed>) {
+    match root.merge_manifest(live + 1, Some(live)).expect("merge") {
+        Some(done) => (live + 1, Some(done)),
+        None => (live, None),
+    }
+}
+
+/// The bytes the commit of the file number `history + 1` (one new sealed file, every earlier file kept) hands to the disk
+/// after `history` commits that each added one sealed file, each followed by the merge a store runs (accounted apart).
+fn commit_bytes_after(history: u64) -> (u64, usize) {
     let disk = sim_disk();
     let mut root = open_root(disk.clone());
     assert_eq!(root.current(), Ok(None));
-    let mut kept: Vec<String> = Vec::new();
-    for g in 1..=history + 1 {
-        let name = format!("f{g}");
+    let mut live = 0u64;
+    for i in 1..=history + 1 {
         let before = disk.with(|d| Disk::bytes_submitted(d));
-        publish(
+        let committed = commit_files(
             &mut root,
-            g,
-            g.checked_sub(1).filter(|p| *p > 0),
-            &files(&[(&name, 300, g as u8)]),
-            &Publication {
-                cut: g,
-                keep: kept.clone(),
-                ..plain()
-            },
-        )
-        .expect("commit");
-        if g == history + 1 {
-            return disk.with(|d| Disk::bytes_submitted(d)) - before;
+            live + 1,
+            &files(&[(&name_of(i), 300, i as u8)]),
+            i,
+        );
+        live += 1;
+        if i == history + 1 {
+            return (
+                disk.with(|d| Disk::bytes_submitted(d)) - before,
+                committed.segments,
+            );
         }
-        kept.push(sealed(g, &name));
+        live = merge_after(&mut root, live).0;
     }
-    unreachable!("the loop returns at the last generation")
+    unreachable!("the loop returns at the last commit")
 }
 
 // obligation: I-fs-20
 #[test]
 fn the_bytes_of_a_commit_do_not_grow_with_the_number_of_sealed_files_behind_it() {
-    let few = commit_bytes_after(8);
-    let many = commit_bytes_after(160);
-    eprintln!("bytes of a commit of one new file: after 8 sealed files {few}, after 160 {many}");
-    assert!(
-        (many as f64) / (few as f64) < 1.25,
-        "the bytes of a commit grew with the sealed history: {few} versus {many}"
+    let (few, few_segments) = commit_bytes_after(8);
+    let (many, many_segments) = commit_bytes_after(160);
+    eprintln!(
+        "bytes of a commit of one new file: after 8 sealed files {few} ({few_segments} manifest segments), after 160 {many} ({many_segments})"
     );
+    // The commit writes the file (300 bytes), its manifest segment, the root, CURRENT and (when a record exists) the
+    // record: a fixed part of about 620 bytes and, in the root, about 56 bytes for each manifest segment it
+    // references. The number of segments is bounded (merges), not of the number of files: a commit after 160 files
+    // costs what a commit after 8 files costs for the same number of segments.
+    for (bytes, segments) in [(few, few_segments), (many, many_segments)] {
+        assert!(
+            bytes <= 700 + 60 * segments as u64,
+            "{bytes} bytes for a commit with {segments} manifest segments"
+        );
+    }
+    assert!(
+        many_segments <= MAX_MANIFEST_SEGMENTS && many <= 700 + 60 * MAX_MANIFEST_SEGMENTS as u64,
+        "{many} bytes, {many_segments} segments"
+    );
+}
+
+// obligation: I-fs-24
+#[test]
+fn over_a_thousand_commits_of_twenty_files_the_manifest_stays_bounded_and_every_merge_is_within_its_budget()
+ {
+    let disk = sim_disk();
+    let mut root = open_root(disk.clone());
+    assert_eq!(root.current(), Ok(None));
+    let (mut live, mut most_segments, mut most_merge_bytes, mut merges) =
+        (0u64, 0usize, 0u64, 0u32);
+    for i in 1..=1_000u64 {
+        let fs: Files = (0..20usize)
+            .map(|j| (format!("f{i}-{j:02}"), vec![(i % 251) as u8; 40 + j]))
+            .collect();
+        let committed = commit_files(&mut root, live + 1, &fs, i);
+        live += 1;
+        most_segments = most_segments.max(committed.segments);
+        let before = disk.with(|d| Disk::bytes_submitted(d));
+        let (next, merged) = merge_after(&mut root, live);
+        live = next;
+        if let Some(done) = merged {
+            merges += 1;
+            most_segments = most_segments.max(done.segments);
+            most_merge_bytes =
+                most_merge_bytes.max(disk.with(|d| Disk::bytes_submitted(d)) - before);
+        }
+    }
+    eprintln!(
+        "1,000 commits of 20 files: at most {most_segments} manifest segments, {merges} merges, the largest wrote {most_merge_bytes} bytes"
+    );
+    assert!(
+        most_segments <= MAX_MANIFEST_SEGMENTS,
+        "{most_segments} manifest segments"
+    );
+    // an entry is a path of about 30 bytes, its length and its digest: the budget bounds what a merge writes
+    assert!(
+        most_merge_bytes <= MERGE_BUDGET_ENTRIES * 128 + 16 * 1024,
+        "a merge wrote {most_merge_bytes} bytes"
+    );
+    assert!(merges > 100, "{merges} merges");
+    drop(root);
+    let opened = open_ok(disk);
+    assert_eq!(opened.generation.sealed.len(), 20_000);
+    assert_eq!(opened.generation.generation, live);
+    assert!(opened.generation.manifest.len() <= MAX_MANIFEST_SEGMENTS);
+}
+
+fn segment(generation: u64, level: u32, entries: u32, tag: u8) -> ManifestSegment {
+    ManifestSegment {
+        generation,
+        level,
+        entries,
+        len: 100,
+        digest: [tag; 32],
+    }
+}
+
+// obligation: I-fs-24
+#[test]
+fn the_merge_picker_takes_the_lowest_level_within_the_budget_and_never_mixes_verified_and_unverified()
+ {
+    let none = |_: &[u8; 32]| false;
+    let at = |level: u32, entries: u32, n: usize| -> Vec<ManifestSegment> {
+        (0..n)
+            .map(|i| segment(i as u64 + 1, level, entries, i as u8 + 1))
+            .collect()
+    };
+    // fewer neighbours than the fanout: nothing; the fanout of one level: those
+    assert_eq!(pick_merge(&at(0, 1, MANIFEST_FANOUT - 1), &none), None);
+    assert_eq!(
+        pick_merge(&at(0, 1, MANIFEST_FANOUT), &none),
+        Some(0..MANIFEST_FANOUT)
+    );
+    // the lowest level goes first, wherever it is
+    let mut mixed = at(1, 4, MANIFEST_FANOUT);
+    mixed.extend(at(0, 1, MANIFEST_FANOUT));
+    assert_eq!(
+        pick_merge(&mixed, &none),
+        Some(MANIFEST_FANOUT..2 * MANIFEST_FANOUT)
+    );
+    // neighbours of different levels are not merged
+    let mut staircase = at(2, 1, 2);
+    staircase.extend(at(1, 1, 2));
+    assert_eq!(pick_merge(&staircase, &none), None);
+    // the budget: four segments whose entries do not fit stay as they are
+    let big = (MERGE_BUDGET_ENTRIES as u32) / MANIFEST_FANOUT as u32 + 1;
+    assert_eq!(pick_merge(&at(0, big, MANIFEST_FANOUT), &none), None);
+    assert_eq!(
+        pick_merge(&at(0, big - 1, MANIFEST_FANOUT), &none),
+        Some(0..MANIFEST_FANOUT)
+    );
+    // verified and unverified segments stay apart: of eight segments of one level, two verified and six not, the
+    // window of four that is merged holds the unverified ones only
+    let eight = at(0, 1, 8);
+    let two_verified = |digest: &[u8; 32]| digest[0] <= 2;
+    assert_eq!(
+        pick_merge(&eight, &two_verified),
+        Some(2..2 + MANIFEST_FANOUT)
+    );
+    let three_verified = |digest: &[u8; 32]| digest[0] <= 3;
+    assert_eq!(
+        pick_merge(&eight, &three_verified),
+        Some(3..3 + MANIFEST_FANOUT)
+    );
+    // ... and with verified and unverified alternating nothing is alike
+    let alternate = |digest: &[u8; 32]| digest[0].is_multiple_of(2);
+    assert_eq!(pick_merge(&eight, &alternate), None);
+    // above the bound a merge ignores the budget and the level: the cheapest neighbours go
+    let mut over: Vec<ManifestSegment> = (0..=MAX_MANIFEST_SEGMENTS)
+        .map(|i| segment(i as u64 + 1, (i % 2) as u32, 1_000 + i as u32, i as u8))
+        .collect();
+    over[10].entries = 1;
+    over[11].entries = 1;
+    over[12].entries = 1;
+    over[13].entries = 1;
+    assert_eq!(over.len(), MAX_MANIFEST_SEGMENTS + 1);
+    assert_eq!(pick_merge(&over, &none), Some(10..10 + MANIFEST_FANOUT));
+    over.pop();
+    assert_eq!(
+        pick_merge(&over, &none),
+        None,
+        "at the bound nothing is forced"
+    );
+}
+
+/// A domain whose generations 1 to 4 were verified at open and 5 to 8 were not, merged as a store would: the first four
+/// into one manifest segment (generation 9), the others into another (generation 10).
+fn merged_domain(log: &ReadLog<Sim>) {
+    let mut root = open_root(log.clone());
+    assert_eq!(root.current(), Ok(None));
+    for g in 1..=4u64 {
+        commit_files(
+            &mut root,
+            g,
+            &files(&[(&name_of(g), 1000 + g as usize, g as u8)]),
+            g,
+        );
+    }
+    let opened = root.current().expect("open").expect("a generation");
+    assert_eq!(opened.verified.len(), 4);
+    for g in 5..=8u64 {
+        commit_files(
+            &mut root,
+            g,
+            &files(&[(&name_of(g), 1000 + g as usize, g as u8)]),
+            g,
+        );
+    }
+    let first = root
+        .merge_manifest(9, Some(8))
+        .expect("merge")
+        .expect("a merge is due");
+    assert_eq!((first.generation, first.segments), (9, 5));
+    let second = root
+        .merge_manifest(10, Some(9))
+        .expect("merge")
+        .expect("a merge is due");
+    assert_eq!((second.generation, second.segments), (10, 2));
+    assert_eq!(root.merge_manifest(11, Some(10)), Ok(None));
+}
+
+// obligation: I-fs-22
+#[test]
+fn a_merge_keeps_the_verified_set_of_verified_inputs_and_leaves_the_others_to_be_read_at_the_next_open()
+ {
+    let sim = sim_disk();
+    let log = ReadLog::new(sim.clone());
+    let reads = log.reads();
+    merged_domain(&log);
+    // the record vouches for the segment merged from verified inputs, and for no other
+    let record = VerifiedSet::decode(&read_rel(&sim, VERIFIED_FILE)).expect("a record");
+    reads.take();
+    let opened = open_ok(log.clone());
+    assert_eq!(opened.verification, Verification::Incremental);
+    assert_eq!(opened.generation.generation, 10);
+    assert_eq!(opened.generation.manifest.len(), 2);
+    assert_eq!(opened.generation.sealed.len(), 8, "a merge changes no file");
+    assert_eq!(record.segments, vec![opened.generation.manifest[0].digest]);
+    // a merge is a generation of its own: the cut of the one it merged
+    assert_eq!(opened.generation.cut, 8);
+    // the files of the unverified inputs are read at this open, the others are not
+    let unverified: Vec<String> = (5..=8).map(|g| sealed(g, &name_of(g))).collect();
+    assert_eq!(opened.verified, unverified);
+    let seen = reads.take();
+    for g in 1..=4u64 {
+        assert!(
+            !seen.contains_key(&format!("dom/{}", sealed(g, &name_of(g)))),
+            "a verified file was read again: {seen:?}"
+        );
+    }
+    for g in 5..=8u64 {
+        assert_eq!(
+            seen.get(&format!("dom/{}", sealed(g, &name_of(g)))),
+            Some(&(1000 + g)),
+            "{seen:?}"
+        );
+    }
+    // now everything is verified
+    assert!(open_ok(log).verified.is_empty());
+}
+
+// obligation: I-fs-22
+#[test]
+fn bit_rot_behind_a_merged_segment_is_found_by_the_pass_when_verified_and_at_open_when_not() {
+    // in a file of the segment merged from verified inputs: the node is ready, the pass finds it
+    let sim = sim_disk();
+    let log = ReadLog::new(sim.clone());
+    merged_domain(&log);
+    let damaged = sealed(2, &name_of(2));
+    flip(&sim, &format!("dom/{damaged}"), 5, 1);
+    let mut node = open_root(log.clone());
+    let opened = node
+        .current()
+        .expect("the node is ready")
+        .expect("a generation");
+    assert_eq!(opened.verification, Verification::Incremental);
+    let mut pass = node.background_pass().expect("pass").expect("a generation");
+    let failure = loop {
+        match node.pass_step(&mut pass, NOW) {
+            Ok(PassProgress::Verified(_)) => {}
+            Ok(PassProgress::Complete) => panic!("the pass completed over a damaged file"),
+            Err(e) => break e,
+        }
+    };
+    match failure {
+        Error::FailedClosed(c) => {
+            assert_eq!(c.kind, CorruptKind::SealedDigest);
+            assert!(c.detail.contains(&damaged), "{c:?}");
+        }
+        other => panic!("expected the root to fail closed, got {other:?}"),
+    }
+    drop(node);
+
+    // in a file of the segment merged from unverified inputs: found at open
+    let sim = sim_disk();
+    let log = ReadLog::new(sim.clone());
+    merged_domain(&log);
+    flip(&sim, &format!("dom/{}", sealed(6, &name_of(6))), 5, 1);
+    let mut root = open_root(log);
+    match root.current() {
+        Err(Error::Corrupt(c)) => assert_eq!(c.kind, CorruptKind::SealedDigest),
+        other => panic!("expected corruption, got {other:?}"),
+    }
+}
+
+// obligation: I-fs-22
+#[test]
+fn damage_to_a_manifest_segment_is_corruption_and_never_an_older_generation() {
+    let three = || {
+        let disk = sim_disk();
+        let mut root = open_root(disk.clone());
+        root.current().expect("open");
+        for g in 1..=3u64 {
+            commit_files(&mut root, g, &files(&[(&name_of(g), 500, g as u8)]), g);
+        }
+        drop(root);
+        disk
+    };
+    let corrupt = |disk: &Sim, kind: CorruptKind, what: &str| {
+        let mut root = open_root(disk.clone());
+        match root.current() {
+            Err(Error::Corrupt(c)) => assert_eq!(c.kind, kind, "{what}: {c:?}"),
+            other => panic!("{what}: expected corruption, got {other:?}"),
+        }
+        // nothing is served, no older generation takes over, and nothing commits on top of an unvalidated root
+        assert_eq!(
+            root.commit(4, Some(3), &plain()).unwrap_err(),
+            Error::NotOpened,
+            "{what}"
+        );
+    };
+    let second = format!("dom/{}", sealed(2, MANIFEST_FILE));
+
+    assert_eq!(open_ok(three()).generation.manifest.len(), 3);
+
+    let disk = three();
+    flip(&disk, &second, 12, 3);
+    corrupt(&disk, CorruptKind::Manifest, "a flipped bit in a segment");
+
+    let disk = three();
+    let len = read_rel(&disk, &sealed(2, MANIFEST_FILE)).len() as u64;
+    truncate(&disk, &second, len - 5);
+    corrupt(&disk, CorruptKind::Manifest, "a truncated segment");
+
+    let disk = three();
+    remove(&disk, &second);
+    corrupt(&disk, CorruptKind::ManifestMissing, "a missing segment");
+
+    // a valid segment of another generation in its place: its own checksum holds, the root's digest does not
+    let disk = three();
+    let other = read_rel(&disk, &sealed(3, MANIFEST_FILE));
+    replace_atomically(
+        &mut disk.clone(),
+        &dom().join(format!("gen-{:020}", 2)),
+        MANIFEST_FILE,
+        &other,
+    )
+    .expect("swap the segments");
+    corrupt(&disk, CorruptKind::Manifest, "another generation's segment");
+}
+
+/// Four commits of one file each (generations 1 to 4), the state the crash sweep of the manifest starts from.
+fn four<D: DurableDisk>(disk: D) -> Result<(), String> {
+    let mut root = open_gr(disk, DOM).map_err(|e| format!("setup: {e}"))?;
+    root.current().map_err(|e| format!("setup: {e}"))?;
+    for g in 1..=4u64 {
+        publish(
+            &mut root,
+            g,
+            g.checked_sub(1).filter(|p| *p > 0),
+            &ops_files(g),
+            &Publication { cut: g, ..plain() },
+        )
+        .map_err(|e| format!("setup: {e}"))?;
+    }
+    Ok(())
+}
+
+fn ops_files(g: u64) -> Files {
+    files(&[(&name_of(g), 100 * g as usize, g as u8)])
+}
+
+/// The operation generation 5 is: a merge of the four manifest segments, a commit that adds and removes nothing (a cut
+/// of a window without rows) and a commit that removes a file.
+#[derive(Clone, Copy, Debug)]
+enum Next {
+    Merge,
+    Empty,
+    Remove,
+}
+
+fn next_op<D: Member, C: CrashPoints>(
+    root: &mut GenerationRoot<D, C>,
+    op: Next,
+) -> Result<(), Error> {
+    match op {
+        Next::Merge => root
+            .merge_manifest(5, Some(4))
+            .map(|done| assert!(done.is_some(), "a merge is due after four commits")),
+        Next::Empty => root
+            .commit(5, Some(4), &Publication { cut: 40, ..plain() })
+            .map(drop),
+        Next::Remove => root
+            .commit(
+                5,
+                Some(4),
+                &Publication {
+                    cut: 40,
+                    remove: vec![sealed(2, &name_of(2))],
+                    ..plain()
+                },
+            )
+            .map(drop),
+    }
+}
+
+/// What a generation of the sweep must show: its files with their content, its cut and the number of manifest segments
+/// its root references.
+type OpsState = (BTreeMap<String, Vec<u8>>, u64, usize);
+
+/// What the domain must show at generation `g` after `op`.
+fn ops_expected(g: u64, op: Next) -> Result<OpsState, String> {
+    let mut out = BTreeMap::new();
+    for h in 1..=4u64 {
+        out.insert(sealed(h, &name_of(h)), ops_files(h).remove(0).1);
+    }
+    match (g, op) {
+        (4, _) => Ok((out, 4, 4)),
+        // a merge changes no file and keeps the cut
+        (5, Next::Merge) => Ok((out, 4, 1)),
+        (5, Next::Empty) => Ok((out, 40, 4)),
+        (5, Next::Remove) => {
+            out.remove(&sealed(2, &name_of(2)));
+            Ok((out, 40, 5))
+        }
+        (6, _) => {
+            let (mut five, _, segments) = ops_expected(5, op)?;
+            five.insert(sealed(6, &name_of(6)), ops_files(6).remove(0).1);
+            Ok((five, 60, segments + 1))
+        }
+        _ => Err(format!("generation {g} is not 4, 5 or 6")),
+    }
+}
+
+/// What a reopened domain must show: generation 4, 5 or 6 of the plan of `op`, with all its files byte for byte.
+fn ops_check(sim: &Sim, op: Next) -> Result<u64, String> {
+    let opened = {
+        let mut root = open_root(sim.clone());
+        root.current()
+            .map_err(|e| format!("the reopened domain is not valid: {e}"))?
+            .ok_or("the reopened domain has no generation")?
+    };
+    let g = opened.generation.generation;
+    let (want, cut, segments) = ops_expected(g, op)?;
+    let got: Vec<&str> = opened
+        .generation
+        .sealed
+        .iter()
+        .map(|s| s.path.as_str())
+        .collect();
+    let want_paths: Vec<&str> = want.keys().map(String::as_str).collect();
+    if got != want_paths {
+        return Err(format!(
+            "generation {g} lists {got:?}, expected {want_paths:?}"
+        ));
+    }
+    for (path, content) in &want {
+        let on_disk =
+            read_file(&mut sim.clone(), &dom().join(path)).map_err(|e| format!("{path}: {e}"))?;
+        if &on_disk != content {
+            return Err(format!("{path} of generation {g} has other content"));
+        }
+    }
+    if opened.generation.cut != cut || opened.generation.manifest.len() != segments {
+        return Err(format!(
+            "generation {g} has cut {} and {} manifest segments, expected {cut} and {segments}",
+            opened.generation.cut,
+            opened.generation.manifest.len()
+        ));
+    }
+    Ok(g)
+}
+
+fn ops_sweep(world: &mut World<()>, op: Next) -> Result<(), String> {
+    let seed = world.seed();
+    let sector = if world.rng().below(2) == 0 { 512 } else { 4096 };
+    let cfg = DiskConfig {
+        sector_size: sector,
+        ..DiskConfig::default()
+    };
+    // One dry run decides where the boundaries are and where `current_dir_synced` falls.
+    let ctl = Ctl::new();
+    let dry = Gate::new(sim_with(cfg.clone(), seed.fork("dry")), &ctl);
+    four(dry.clone())?;
+    let recorder = Recorder::new(&ctl);
+    let mut root = open_gr_crash(dry, &recorder).map_err(|e| format!("dry run: {e}"))?;
+    root.current().map_err(|e| e.to_string())?;
+    ctl.begin(usize::MAX);
+    next_op(&mut root, op).map_err(|e| format!("{op:?}: the dry run failed: {e}"))?;
+    drop(root);
+    let total = ctl.count();
+    let synced_at = recorder.ops_at("current_dir_synced");
+    if recorder.names() != GENERATION_POINTS {
+        return Err(format!("points hit: {:?}", recorder.names()));
+    }
+
+    for k in 0..=total {
+        for (i, policy) in [
+            CrashPolicy::Lose,
+            CrashPolicy::Keep,
+            CrashPolicy::Subset,
+            CrashPolicy::Subset,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let at = format!("{op:?}: boundary {k} of {total}, policy {policy:?} #{i}");
+            let ctl = Ctl::new();
+            let sim = sim_with(cfg.clone(), seed.fork(&format!("{op:?}k{k}p{i}")));
+            let disk = Gate::new(sim.clone(), &ctl);
+            four(disk.clone())?;
+            let mut root = open_root(disk);
+            root.current().map_err(|e| format!("{at}: {e}"))?;
+            ctl.begin(k);
+            let result = next_op(&mut root, op);
+            drop(root);
+            sim.with(|s| s.crash(policy));
+
+            // never an old generation with a new one's manifest, never a partial generation
+            let g = ops_check(&sim, op).map_err(|e| format!("{at}: {e}"))?;
+            if g != 4 && g != 5 {
+                return Err(format!("{at}: generation {g} is live"));
+            }
+            if k >= synced_at && g != 5 {
+                return Err(format!(
+                    "{at}: current_dir_synced was observed but generation {g} is live"
+                ));
+            }
+            if k == total && result.is_err() {
+                return Err(format!(
+                    "{at}: nothing failed but the operation returned {result:?}"
+                ));
+            }
+
+            // The domain keeps working after the restart: whatever the crash left unpublished is discarded and the
+            // operation, or the next commit, goes through.
+            let mut root = open_root(sim.clone());
+            root.current().map_err(|e| format!("{at}: {e}"))?;
+            if g == 4 {
+                root.discard(5).map_err(|e| format!("{at}: discard: {e}"))?;
+                next_op(&mut root, op)
+                    .map_err(|e| format!("{at}: the next operation failed: {e}"))?;
+            } else {
+                publish(
+                    &mut root,
+                    6,
+                    Some(5),
+                    &ops_files(6),
+                    &Publication { cut: 60, ..plain() },
+                )
+                .map_err(|e| format!("{at}: the next commit failed: {e}"))?;
+            }
+            drop(root);
+            let now = ops_check(&sim, op).map_err(|e| format!("{at}: after the next step: {e}"))?;
+            if now != if g == 4 { 5 } else { 6 } {
+                return Err(format!(
+                    "{at}: generation {now} is live after the next step"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn manifest_sweep(world: &mut World<()>) -> Result<(), String> {
+    for op in [Next::Merge, Next::Empty, Next::Remove] {
+        ops_sweep(world, op)?;
+    }
+    Ok(())
+}
+
+// obligation: I-fs-21 kind=sim suite=durablefs-manifest-sim
+#[test]
+fn a_manifest_merge_a_removal_and_a_window_without_files_are_all_or_nothing_at_every_operation() {
+    let suite = Suite::new("durablefs-manifest-sim", manifest_sweep);
+    sim::evidence(&suite, 0..16);
+}
+
+// obligation: I-fs-21 kind=process-kill suite=durablefs-manifest-kill
+#[test]
+fn a_manifest_merge_after_a_process_kill_is_the_old_or_the_new_generation_with_all_its_files() {
+    if !cfg!(target_os = "linux") {
+        eprintln!("skipped: process-kill tests run on Linux (ext4) only");
+        return;
+    }
+    let _serial = common::serial();
+    let harness = KillHarness::reexec("crash_child_entry").expect("the test binary path");
+    for point in GENERATION_POINTS {
+        let root = scratch(&format!("merge-{point}"));
+        let root = root.to_str().expect("a UTF-8 scratch path");
+        harness
+            .kill_at(&child::scenario(&["merge", root, point]), point)
+            .unwrap_or_else(|e| panic!("{point}: {e}"));
+        let state = harness
+            .run(&child::scenario(&["merge-check", root]))
+            .unwrap_or_else(|e| {
+                panic!("{point}: the fresh process could not open the domain: {e}")
+            });
+        // The page cache survives a killed process: CURRENT names the merge generation from the rename on.
+        let expected = match point {
+            "staged_files_synced" | "staged_dirs_synced" | "manifest_written" | "root_written" => {
+                "generation=4 ok"
+            }
+            _ => "generation=5 ok",
+        };
+        assert_eq!(state, expected, "after a kill at {point}");
+    }
+}
+
+/// Random histories of commits (with files added and removed), merges and reopens: after every step the sealed files
+/// are those of a model, the root references a bounded number of segments, and the manifest segments agree with each
+/// other (a segment that removes what no older segment adds, or adds twice, would fail the open).
+fn manifest_model(world: &mut World<()>) -> Result<(), String> {
+    let sim = sim_with(DiskConfig::default(), world.seed().fork("model"));
+    let mut root = open_root(sim.clone());
+    root.current().map_err(|e| e.to_string())?;
+    let mut model: BTreeMap<String, [u8; 32]> = BTreeMap::new();
+    let (mut live, mut counter) = (0u64, 0u64);
+    let steps = world.rng().between(40, 90);
+    for step in 0..steps {
+        match world.rng().below(10) {
+            0..=5 => {
+                let mut added: Files = Vec::new();
+                for _ in 0..world.rng().between(0, 3) {
+                    counter += 1;
+                    let len = world.rng().between(1, 300) as usize;
+                    added.push((format!("f{counter}"), bytes(world.rng(), len)));
+                }
+                let mut remove = Vec::new();
+                for path in model.keys() {
+                    if remove.len() < 3 && world.rng().below(5) == 0 {
+                        remove.push(path.clone());
+                    }
+                }
+                let n = live + 1;
+                publish(
+                    &mut root,
+                    n,
+                    (live > 0).then_some(live),
+                    &added,
+                    &Publication {
+                        cut: n,
+                        remove: remove.clone(),
+                        ..plain()
+                    },
+                )
+                .map_err(|e| format!("step {step}: commit {n}: {e}"))?;
+                live = n;
+                for path in &remove {
+                    model.remove(path);
+                }
+                for (name, content) in &added {
+                    model.insert(sealed(n, name), Sha256::digest(content).into());
+                }
+            }
+            6..=8 => {
+                let merged = root
+                    .merge_manifest(live + 1, (live > 0).then_some(live))
+                    .map_err(|e| format!("step {step}: merge: {e}"))?;
+                if merged.is_some() {
+                    live += 1;
+                }
+            }
+            _ => {}
+        }
+        // the open of the domain again: it validates every segment against the root and against each other
+        let Some(opened) = root
+            .current()
+            .map_err(|e| format!("step {step}: reopen: {e}"))?
+        else {
+            continue;
+        };
+        let got: Vec<(String, [u8; 32])> = opened
+            .generation
+            .sealed
+            .iter()
+            .map(|s| (s.path.clone(), s.digest))
+            .collect();
+        let want: Vec<(String, [u8; 32])> = model.iter().map(|(p, d)| (p.clone(), *d)).collect();
+        if opened.generation.generation != live || got != want {
+            return Err(format!(
+                "step {step}: generation {} seals {} files, the model has {} at generation {live}",
+                opened.generation.generation,
+                got.len(),
+                want.len()
+            ));
+        }
+        if opened.generation.manifest.len() > MAX_MANIFEST_SEGMENTS {
+            return Err(format!(
+                "step {step}: {} manifest segments",
+                opened.generation.manifest.len()
+            ));
+        }
+    }
+    Ok(())
+}
+
+// obligation: I-fs-23 kind=sim suite=durablefs-manifest-model-sim
+#[test]
+fn a_random_history_of_commits_removals_and_merges_seals_the_files_of_its_model() {
+    let suite = Suite::new("durablefs-manifest-model-sim", manifest_model);
+    sim::evidence(&suite, 0..16);
 }

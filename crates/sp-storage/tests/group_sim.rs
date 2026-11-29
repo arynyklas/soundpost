@@ -1702,7 +1702,10 @@ fn rowless_suite(world: &mut World<SimEvent>) -> Result<(), String> {
         .map_err(|e| format!("reopen: {e}"))?;
     let report = group.report();
     if report.sealed_cut + EVERY + CHUNK < ENTRIES {
-        return Err(format!("the seal stayed at {}: {report:?}", report.sealed_cut));
+        return Err(format!(
+            "the seal stayed at {}: {report:?}",
+            report.sealed_cut
+        ));
     }
     Ok(())
 }

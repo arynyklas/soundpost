@@ -1,11 +1,14 @@
 //! Cuts: sealing the window into segments of a new generation (decision D110: "segments are built at apply" and
-//! "sealing it writes segments in a new generation"; Task 1.6).
+//! "sealing it writes segments in a new generation"; Task 1.6, Task 1.6b).
 //!
 //! A cut reads the WAL frames of the commands applied since the last cut (and no others), groups their records by
 //! project, kind, day, source class and policy revision, writes one segment file per group into the staged directory of
 //! the next generation and publishes that generation through the generation root (compare-and-swap against the
-//! current one). The files of the earlier generations stay live through the root's `keep` list and are not read or
-//! written again, so the bytes a cut writes are proportional to the new commands, not to the window or to history.
+//! current one). The files of the earlier generations stay live (a commit keeps every sealed file of the current
+//! generation) and are not read or written again, and the root references them through a bounded number of manifest
+//! segments, so the bytes a cut writes are proportional to the new commands, not to the window or to history. A window
+//! that made no row (replays, rejections) is sealed all the same, by a generation without segment files. A manifest
+//! merge, when one is due, follows as a generation of its own and is accounted apart.
 //! Readers hold the view they started with; the owner moves them to the new one by publishing it (an atomic swap).
 
 use std::collections::BTreeMap;
@@ -30,8 +33,19 @@ pub struct CutReport {
     pub bytes_read: u64,
     /// The names of the segment files written, in their generation directory.
     pub files: Vec<String>,
-    /// The bytes handed to the disk by the whole cut (segments, the root, `CURRENT` and the verified-set record).
+    /// The bytes handed to the disk by the whole cut (segments, the manifest segment, the root, `CURRENT`, the
+    /// verified-set record and the metadata transaction that removes the sealed outcomes), not by the merge that may
+    /// follow it.
     pub bytes_written: u64,
+    /// The manifest segments the root references after the cut (and the merge, if one ran).
+    pub manifest_segments: usize,
+    /// The generation of the manifest merge that followed the cut, if one was due.
+    pub merge_generation: Option<u64>,
+    /// The bytes handed to the disk by that merge (a manifest segment, the root, `CURRENT`, the record): at most the
+    /// merge budget, whatever the history.
+    pub merge_bytes_written: u64,
+    /// Why the merge failed (the cut is published all the same; the next cut tries again).
+    pub merge_error: Option<Fault>,
 }
 
 /// What a cut hands to the owner: the report, and the new sealed segments to add to the view.

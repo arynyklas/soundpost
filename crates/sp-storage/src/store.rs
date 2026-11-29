@@ -24,7 +24,7 @@ use std::sync::{Arc, Mutex, PoisonError, mpsc};
 
 use sp_durablefs::{
     CrashPoints, DomainDisk, DurableDisk, Error as RootError, FileReader, GenerationRoot, Member,
-    MutableFile, Publication, ReadableMember, Verification, read_file, sealed_path,
+    MutableFile, Publication, ReadableMember, Verification, read_file,
 };
 use sp_model::{Cause, Code, Fault, Id, Refusal, Signal, Value};
 use sp_sim::{Disk, DiskError};
@@ -351,7 +351,6 @@ where
     /// The rows applied since the last cut (what the next cut seals).
     unsealed: Vec<Row>,
     generation: u64,
-    sealed_paths: Vec<String>,
     applied: u64,
 }
 
@@ -495,7 +494,7 @@ impl GroupStore {
                         cut: 0,
                         deny_generation: 0,
                         mutable: mutable_files(&config.group),
-                        keep: Vec::new(),
+                        remove: Vec::new(),
                     },
                 )
                 .map_err(root_fault)?;
@@ -565,7 +564,6 @@ impl GroupStore {
             group: config.group,
             unsealed: Vec::new(),
             generation,
-            sealed_paths: sealed_files,
             applied: meta_applied,
         };
         let mut window = Window::empty();
@@ -684,12 +682,17 @@ where
             .commit(|tx| tx.remove_outcomes_through(&group, limit))
     }
 
-    /// Seals the rows of the entries up to `limit` into a new generation; `None` when there is nothing to seal.
+    /// Seals the entries up to `limit` into a new generation; `None` when every entry up to it is sealed already. The
+    /// generation holds a segment file per group of the rows of those entries, and none at all when the window made no
+    /// row (replays, ordered rejections, invalid batches, collapsed samples): it still advances the seal, so that the
+    /// outcomes of those entries go with it (review finding O81-1 of Task 1.6). After the cut a manifest merge may follow
+    /// as a generation of its own (at most one, bounded by the merge budget); its cost is reported apart, and a failed
+    /// merge does not undo the cut.
     pub fn cut(&mut self, limit: u64) -> Result<Option<CutDone>, Fault> {
-        let split = self.unsealed.partition_point(|row| row.index <= limit);
-        if split == 0 {
+        if limit <= self.apply.sealed_cut() {
             return Ok(None);
         }
+        let split = self.unsealed.partition_point(|row| row.index <= limit);
         let rows: Vec<Row> = self.unsealed[..split].to_vec();
         let generation = self.generation + 1;
         let before = Disk::bytes_submitted(&self.disk);
@@ -710,26 +713,43 @@ where
             cut: limit,
             deny_generation: 0,
             mutable: mutable_files(&self.group),
-            keep: self.sealed_paths.clone(),
+            remove: Vec::new(),
         };
-        self.root
+        let committed = self
+            .root
             .commit(generation, Some(self.generation), &publication)
             .map_err(root_fault)?;
         self.generation = generation;
-        self.sealed_paths
-            .extend(built.iter().map(|b| sealed_path(generation, &b.name)));
         self.apply.set_sealed_cut(limit);
         self.unsealed.drain(..split);
         // the entries up to the cut are served from the segments now. A crash before this transaction leaves their
         // outcomes behind, and the next cut removes them with its own.
         self.prune_outcomes(limit)?;
+        let bytes_written = Disk::bytes_submitted(&self.disk) - before;
+        // the merge is a generation of its own: the cut above is published and stands whatever happens to it
+        let before_merge = Disk::bytes_submitted(&self.disk);
+        let mut manifest_segments = committed.segments;
+        let (merge_generation, merge_error) =
+            match self.root.merge_manifest(generation + 1, Some(generation)) {
+                Ok(Some(merged)) => {
+                    self.generation = merged.generation;
+                    manifest_segments = merged.segments;
+                    (Some(merged.generation), None)
+                }
+                Ok(None) => (None, None),
+                Err(e) => (None, Some(root_fault(e))),
+            };
         let report = CutReport {
             cut: limit,
             generation,
             frames_read,
             bytes_read,
             files: built.iter().map(|b| b.name.clone()).collect(),
-            bytes_written: Disk::bytes_submitted(&self.disk) - before,
+            bytes_written,
+            manifest_segments,
+            merge_generation,
+            merge_bytes_written: Disk::bytes_submitted(&self.disk) - before_merge,
+            merge_error,
         };
         Ok(Some(CutDone {
             report,

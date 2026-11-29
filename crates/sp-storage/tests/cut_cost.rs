@@ -143,7 +143,8 @@ fn cuts_of_different_slots_are_staggered() {
     engine.close().expect("close");
 }
 
-/// The path of the segment files the first generation above the creation one holds, with their bytes.
+/// The path of the segment files the first generation above the creation one holds, with their bytes (the manifest
+/// segments of the generation root are not segment files).
 fn segment_files(rig: &Rig, slot_dir: &str) -> Vec<(String, Vec<u8>)> {
     rig.disk.with(|d| {
         let mut out = Vec::new();
@@ -152,7 +153,12 @@ fn segment_files(rig: &Rig, slot_dir: &str) -> Vec<(String, Vec<u8>)> {
         // candidates by their name
         for n in 1..16u64 {
             let dir = root.join(format!("gen-{n:020}"));
-            for name in d.list(&dir).unwrap_or_default() {
+            for name in d
+                .list(&dir)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|name| name != sp_durablefs::MANIFEST_FILE)
+            {
                 let path = dir.join(&name);
                 let file = d.open(&path).expect("open");
                 let len = d.len(file).expect("len") as usize;
@@ -365,8 +371,10 @@ fn cut_after_generations(prior: u64) -> sp_storage::cut::CutReport {
 // not depend on the history, and they are small.
 
 /// The most bytes a cut of ten one-sample commands may hand to the disk, whatever the history behind it: the segment
-/// file, one manifest segment, the root, `CURRENT` and the verified-set record.
-const TEN_COMMAND_CUT_BYTES: u64 = 3_072;
+/// file, one manifest segment, the root, `CURRENT`, the verified-set record and the metadata transaction that removes
+/// the sealed outcomes (the pages `redb` rewrites for that commit are most of it: 18.6 KiB were measured after 8 and
+/// after 160 sealed generations).
+const TEN_COMMAND_CUT_BYTES: u64 = 24_576;
 
 // obligation: I-fs-20
 #[test]
@@ -392,4 +400,116 @@ fn the_bytes_of_a_cut_of_ten_new_commands_do_not_grow_with_the_sealed_history_be
         few.bytes_written,
         many.bytes_written
     );
+}
+
+/// The limits of a test engine that cuts on its own every `every` commands.
+fn cutting(every: u64) -> sp_storage::engine::Limits {
+    let mut config = limits();
+    config.cut_commands = every;
+    config
+}
+
+// obligation: I-meta-19
+#[test]
+fn a_rowless_workload_cuts_without_segment_files_and_the_seal_survives_a_restart() {
+    let rig = Rig::new(210);
+    let t = Tenant::new();
+    let s = slot(25);
+    let engine = rig.open(&[25], cutting(8), 1);
+    // one batch makes the only row; sixty replays of it make none
+    let first = one(&t, s, 1, 0, 1_000, 1);
+    let receipt = applied(engine.append(&ctx(), &t.scope(), &first));
+    for _ in 0..60 {
+        assert_eq!(applied(engine.append(&ctx(), &t.scope(), &first)), receipt);
+    }
+    engine.flush(&ctx()).expect("flush");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !engine.cuts().iter().any(|(_, report)| report.cut >= 50) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let cuts = engine.cuts();
+    let rowless: Vec<_> = cuts
+        .iter()
+        .map(|(_, report)| report)
+        .filter(|report| report.cut > 8)
+        .collect();
+    assert!(
+        rowless.len() >= 4,
+        "the windows of the replays were sealed: {cuts:?}"
+    );
+    for report in &rowless {
+        assert!(report.files.is_empty(), "{report:?}");
+        assert_eq!(report.frames_read, 0, "{report:?}");
+        assert_eq!(report.merge_error, None, "{report:?}");
+    }
+    // the generations are published in order, each above the one before
+    assert!(
+        cuts.windows(2)
+            .all(|w| w[0].1.generation < w[1].1.generation && w[0].1.cut < w[1].1.cut),
+        "{cuts:?}"
+    );
+    engine.close().expect("close");
+
+    // a restart finds the identity and the receipt, and the group takes the next batch
+    let engine = rig.open(&[25], cutting(8), 2);
+    assert_eq!(
+        engine
+            .lookup_receipt(&ctx(), &t.scope(), &request(&t, &first))
+            .expect("the receipt"),
+        receipt
+    );
+    let next = applied(engine.append(&ctx(), &t.scope(), &one(&t, s, 2, 1, 1_001, 2)));
+    assert!(next.cursor.index > receipt.cursor.index);
+    engine.close().expect("close");
+}
+
+// obligation: I-fs-24
+#[test]
+fn over_two_hundred_cuts_the_manifest_stays_bounded_and_every_cut_and_merge_is_within_its_figure() {
+    let rig = Rig::new(211);
+    let t = Tenant::new();
+    let s = slot(26);
+    let engine = rig.open(&[26], limits(), 1);
+    let day = 86_400_000_000_000i64;
+    let (mut no, mut most_segments, mut merges, mut most_merge, mut most_cut) =
+        (0u64, 0usize, 0u32, 0u64, 0u64);
+    for g in 0..200u64 {
+        for _ in 0..3 {
+            let b = one(
+                &t,
+                s,
+                no,
+                (no % 8) as usize,
+                day * (g as i64 + 1) + no as i64,
+                no,
+            );
+            applied(engine.append(&ctx(), &t.scope(), &b));
+            no += 1;
+        }
+        let report = engine.cut_now(&ctx(), s).expect("a cut").expect("sealed");
+        assert_eq!(report.merge_error, None, "{report:?}");
+        most_segments = most_segments.max(report.manifest_segments);
+        most_cut = most_cut.max(report.bytes_written);
+        if report.merge_generation.is_some() {
+            merges += 1;
+            most_merge = most_merge.max(report.merge_bytes_written);
+        }
+    }
+    eprintln!(
+        "200 cuts of 3 commands: at most {most_segments} manifest segments, {merges} merges (the largest wrote {most_merge} bytes), the largest cut wrote {most_cut} bytes"
+    );
+    assert!(
+        most_segments <= sp_durablefs::MAX_MANIFEST_SEGMENTS,
+        "{most_segments}"
+    );
+    assert!(merges > 40, "{merges} merges");
+    assert!(
+        most_merge <= sp_durablefs::MERGE_BUDGET_ENTRIES * 128 + 16 * 1024,
+        "a merge wrote {most_merge} bytes"
+    );
+    assert!(
+        most_cut <= TEN_COMMAND_CUT_BYTES,
+        "a cut wrote {most_cut} bytes"
+    );
+    engine.close().expect("close");
 }

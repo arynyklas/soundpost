@@ -61,10 +61,13 @@ fn no_public_function_takes_a_root_together_with_a_disk_or_a_path_for_its_domain
         "discard",
         "encode",
         "into_disk",
+        "merge_manifest",
         "open",
         "open_with_crash",
         "pass_due",
         "pass_step",
+        "path",
+        "pick_merge",
         "sealed_path",
         "stage_file",
     ];

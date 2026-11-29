@@ -23,10 +23,13 @@ use std::time::{Duration, Instant};
 /// The crash points of [`crate::replace_atomically_with`], in the order they are hit.
 pub const REPLACE_POINTS: [&str; 4] = ["temp_written", "temp_synced", "renamed", "dir_synced"];
 
-/// The crash points of [`crate::GenerationRoot::commit`], in the order they are hit.
-pub const GENERATION_POINTS: [&str; 5] = [
+/// The crash points of [`crate::GenerationRoot::commit`] (and of [`crate::GenerationRoot::merge_manifest`]), in the
+/// order they are hit. `manifest_written` is hit after the generation's manifest segment (if it has one) is written and
+/// its directory entry synced.
+pub const GENERATION_POINTS: [&str; 6] = [
     "staged_files_synced",
     "staged_dirs_synced",
+    "manifest_written",
     "root_written",
     "current_replaced",
     "current_dir_synced",
