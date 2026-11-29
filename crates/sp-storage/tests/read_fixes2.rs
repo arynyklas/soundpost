@@ -204,7 +204,13 @@ fn a_feed_exports_no_progress_of_traffic_its_scope_may_not_read() {
     }
     assert!(matches!(poll(&mut feed, &rig), Polled::Idle));
     engine.close().ok();
+}
 
+// obligation: C05-3, O99-1
+#[test]
+fn unrelated_commits_are_no_lag_and_make_no_gap() {
+    let (t, s) = (Tenant::new(), slot(30));
+    let q = neighbour(&t);
     // unrelated commits are not a lag: they cannot make rows the scope may read skipped
     let rig = Rig::new(104);
     let engine = open_reads(&rig, &[30], reads(|r| r.lag_commits = 2), 1);
@@ -220,8 +226,13 @@ fn a_feed_exports_no_progress_of_traffic_its_scope_may_not_read() {
         other => panic!("five commits of another project made a gap: {other:?}"),
     }
     engine.close().ok();
+}
 
-    // nor is the time they sat there: the age of a lag is the age of the first commit the scope may read
+// obligation: C05-3, O99-1
+#[test]
+fn the_age_of_unrelated_traffic_is_no_lag_age() {
+    let (t, s) = (Tenant::new(), slot(30));
+    let q = neighbour(&t);
     let rig = Rig::new(105);
     let engine = open_reads(&rig, &[30], reads(|r| r.lag_age = Duration::from_secs(10)), 1);
     put(&engine, &t, s, 1, 0, 10, 1);
@@ -235,7 +246,12 @@ fn a_feed_exports_no_progress_of_traffic_its_scope_may_not_read() {
         other => panic!("the age of unrelated traffic skipped a fresh row: {other:?}"),
     }
     engine.close().ok();
+}
 
+// obligation: C05-3, D12-3
+#[test]
+fn a_commit_a_deny_hides_is_no_progress() {
+    let (t, s) = (Tenant::new(), slot(30));
     // a commit whose rows a range deny hides is no progress either
     let rig = Rig::new(106);
     let engine = open_reads(&rig, &[30], ReadLimits::default(), 1);
