@@ -27,7 +27,7 @@ mod linux;
 
 pub use crashpoints::{
     CHILD_ENV, CrashPoints, GENERATION_POINTS, HookCrash, KillHarness, NoCrash, REPLACE_POINTS,
-    RESULT_PREFIX, child_scenario, report_result,
+    RESULT_PREFIX, Running, child_scenario, report_result,
 };
 pub use generation::{
     BackgroundPass, CURRENT_FILE, Committed, CorruptKind, Corruption, Error, FULL_PASS_INTERVAL_MS,
@@ -37,7 +37,8 @@ pub use generation::{
 #[cfg(target_os = "linux")]
 pub use linux::{LinuxDisk, LinuxFile};
 
-/// A [`Disk`] whose open handles can be released.
+/// A [`Disk`] with what this crate needs beyond the simulator's primitives: releasing handles, an exclusive lock
+/// that serializes publishers across threads and processes, and two questions about a directory.
 ///
 /// `sp_sim::Disk` has no close: a simulated handle is a plain number. A real file handle holds a file descriptor, so
 /// the code of this crate, which opens many short-lived handles, releases each one through this trait. [`SimDisk`]
@@ -45,20 +46,55 @@ pub use linux::{LinuxDisk, LinuxFile};
 pub trait DurableDisk: Disk {
     /// Releases `file`. A stale or already released handle is ignored.
     fn close(&mut self, file: Self::File);
+
+    /// Takes an exclusive lock on the file at `path` (created if missing), waiting until no other holder is left.
+    /// The holders are other handles of this disk, other disks of this process on the same directory and other
+    /// processes: `LinuxDisk` uses `flock(2)` on its own open file description, so threads and processes exclude
+    /// each other. The lock is held until [`DurableDisk::unlock`]. A [`SimDisk`] is owned by one `&mut` borrow, which
+    /// is already exclusive, so its lock is only a handle.
+    fn lock_exclusive(&mut self, path: &Path) -> DiskResult<Self::File>;
+
+    /// Releases the lock taken by [`DurableDisk::lock_exclusive`].
+    fn unlock(&mut self, lock: Self::File) {
+        self.close(lock);
+    }
+
+    /// The names of the entries of `dir` that are not regular files (directories, symbolic links, devices): what
+    /// [`Disk::list`] leaves out. The simulator has implicit directories and cannot tell; it answers none.
+    fn list_other(&self, dir: &Path) -> DiskResult<Vec<String>> {
+        let _ = dir;
+        Ok(Vec::new())
+    }
+
+    /// A key that names the directory `dir` for every disk of the process that reaches the same files, or `None`
+    /// when the disk is private to its owner (the simulator). A domain whose publication was uncertain is
+    /// quarantined under this key for the rest of the process.
+    fn domain_key(&self, dir: &Path) -> Option<String> {
+        let _ = dir;
+        None
+    }
 }
 
 impl DurableDisk for SimDisk {
     fn close(&mut self, _file: SimFile) {}
+
+    fn lock_exclusive(&mut self, path: &Path) -> DiskResult<SimFile> {
+        match self.open(path) {
+            Err(DiskError::NotFound) => self.create(path),
+            other => other,
+        }
+    }
 }
 
 /// Why [`replace_atomically`] failed, and what is known about the old content.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ReplaceError {
-    /// The target was not touched: the failure came before the rename. The old content (or the absence of the file)
-    /// is what every crash leaves.
+    /// The target was not touched: the failure came before the rename, or the rename said it did nothing (no such
+    /// file, invalid path). The old content (or the absence of the file) is what every crash leaves.
     Unchanged(DiskError),
-    /// The rename was issued and the directory sync failed: a crash may leave the old or the new content, never a
-    /// torn file. The caller must not assume either until it reads the target again after a restart.
+    /// The rename failed with an I/O error, or it was issued and a directory sync failed: a crash may leave the old
+    /// or the new content, never a torn file. The caller must not assume either until it reads the target again
+    /// after a restart.
     Uncertain(DiskError),
 }
 
@@ -149,10 +185,19 @@ pub(crate) fn replace_with_points<D: DurableDisk, C: CrashPoints>(
     disk.close(file);
     synced.map_err(ReplaceError::Unchanged)?;
     hit(points.temp_synced);
-    disk.rename(&temp, &target)
-        .map_err(ReplaceError::Unchanged)?;
+    // Only an error that says nothing was attempted leaves the target alone. Any other failure of `rename` (an I/O
+    // error) is outside the guarantee that a failed rename leaves the destination as it was: the outcome is unknown.
+    disk.rename(&temp, &target).map_err(|e| match e {
+        DiskError::NotFound | DiskError::InvalidPath | DiskError::AlreadyExists => {
+            ReplaceError::Unchanged(e)
+        }
+        other => ReplaceError::Uncertain(other),
+    })?;
     hit(points.renamed);
-    disk.sync_dir(dir).map_err(ReplaceError::Uncertain)?;
+    // The entry of the target in `dir`, and the entry of each directory that may be new in its parent, up to the root
+    // of the disk (which the owner of the disk provisioned durably): a replace into a new directory is not
+    // acknowledged while the directory itself could still vanish.
+    sync_dir_chain(disk, dir).map_err(ReplaceError::Uncertain)?;
     hit(points.dir_synced);
     Ok(())
 }

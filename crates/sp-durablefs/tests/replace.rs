@@ -6,7 +6,7 @@ use std::cell::Cell;
 use std::path::Path;
 use std::rc::Rc;
 
-use common::{Gate, Recorder, bytes, child, scratch};
+use common::{Gate, Recorder, SyncLog, bytes, child, scratch};
 use sp_durablefs::{
     DurableDisk, KillHarness, REPLACE_POINTS, ReplaceError, read_file, replace_atomically,
     replace_atomically_with,
@@ -155,9 +155,13 @@ fn failure_sweep(world: &mut World<()>) -> Result<(), String> {
     );
     prepare(&mut dry, old.as_ref())?;
     dry.begin(usize::MAX);
-    replace_atomically(&mut dry, Path::new(DIR), "f", &new)
+    let recorder = Recorder::new(counter.clone());
+    replace_atomically_with(&mut dry, &recorder, Path::new(DIR), "f", &new)
         .map_err(|e| format!("the dry run failed: {e}"))?;
     let total = counter.get();
+    // From the rename on, a failure is uncertain: an I/O error from `rename` is not covered by the guarantee that a
+    // failed rename leaves the destination alone.
+    let rename_at = recorder.ops_at("renamed") - 1;
 
     for k in 0..total {
         for (i, policy) in POLICIES.into_iter().enumerate() {
@@ -175,9 +179,9 @@ fn failure_sweep(world: &mut World<()>) -> Result<(), String> {
             let got = read_target(&mut sim)?;
             match result {
                 Ok(()) => return Err(format!("{at}: the failed operation was not reported")),
-                // The last operation is the directory sync that follows the rename.
+                // The rename and the directory syncs that follow it.
                 Err(ReplaceError::Uncertain(_)) => {
-                    if k + 1 != total {
+                    if k < rename_at {
                         return Err(format!("{at}: uncertain before the rename was issued"));
                     }
                     if got != old && got.as_ref() != Some(&new) {
@@ -187,7 +191,7 @@ fn failure_sweep(world: &mut World<()>) -> Result<(), String> {
                     }
                 }
                 Err(ReplaceError::Unchanged(_)) => {
-                    if k + 1 == total {
+                    if k >= rename_at {
                         return Err(format!("{at}: unchanged was reported after the rename"));
                     }
                     if got != old {
@@ -245,4 +249,17 @@ fn replace_atomically_after_a_process_kill_leaves_old_or_new_never_torn() {
 #[ignore = "the crash child of the process-kill tests, run by KillHarness"]
 fn crash_child_entry() {
     child::run_from_env();
+}
+
+// obligation: I-fs-9
+#[test]
+fn a_replace_into_a_new_directory_syncs_every_directory_entry_up_to_the_root() {
+    let mut disk = SyncLog::new(SimDisk::standalone(DiskConfig::default(), sp_sim::Seed(3)));
+    replace_atomically(&mut disk, Path::new("a/b/c"), "f", b"x").expect("replace");
+    // The target's directory, then the entry of each directory below its parent, up to the root of the disk.
+    assert_eq!(disk.take_dirs(), ["a/b/c", "a/b", "a", ""]);
+    replace_atomically(&mut disk, Path::new("d"), "f", b"y").expect("replace");
+    assert_eq!(disk.take_dirs(), ["d", ""]);
+    replace_atomically(&mut disk, Path::new(""), "f", b"z").expect("replace in the root");
+    assert_eq!(disk.take_dirs(), [""]);
 }

@@ -15,7 +15,7 @@
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError, mpsc};
 use std::time::{Duration, Instant};
@@ -228,7 +228,31 @@ impl KillHarness {
     /// Starts a fresh child for `scenario`, waits for it to exit and returns the text of its last
     /// [`RESULT_PREFIX`] line. A non-zero exit, or no such line, is an error that carries the output.
     pub fn run(&self, scenario: &str) -> std::io::Result<String> {
-        let output = self.command(scenario).output()?;
+        self.start(scenario)?.finish()
+    }
+
+    /// Starts a fresh child for `scenario` without waiting for it, so that several children run at once (the
+    /// concurrent-publisher tests). [`Running::finish`] collects its answer.
+    pub fn start(&self, scenario: &str) -> std::io::Result<Running> {
+        let child = self
+            .command(scenario)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        Ok(Running { child })
+    }
+}
+
+/// A child started by [`KillHarness::start`].
+pub struct Running {
+    child: Child,
+}
+
+impl Running {
+    /// Waits for the child and returns the text of its last [`RESULT_PREFIX`] line; a non-zero exit, or no such
+    /// line, is an error that carries the output.
+    pub fn finish(self) -> std::io::Result<String> {
+        let output = self.child.wait_with_output()?;
         let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
         let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
         let answer = stdout

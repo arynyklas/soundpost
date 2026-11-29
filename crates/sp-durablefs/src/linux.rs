@@ -9,9 +9,10 @@
 //! directories are implicit: `create` makes the missing parents and `list` of a directory that does not exist is
 //! empty. The root is a trusted tree: a symbolic link inside it is followed.
 
+use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::ErrorKind;
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Component, Path, PathBuf};
 
 use sp_sim::{Disk, DiskError, DiskResult};
@@ -28,8 +29,8 @@ pub struct LinuxFile {
 
 struct Slot {
     file: Option<File>,
-    /// An earlier `sync_data` of this file failed; it is never retried.
-    latched: bool,
+    /// The device and inode of the file: what a failed sync latches, so that reopening the file does not clear it.
+    id: (u64, u64),
     /// Incremented when the slot is released, so that a handle of an earlier occupant is stale.
     serial: u32,
 }
@@ -40,6 +41,11 @@ pub struct LinuxDisk {
     slots: Vec<Slot>,
     free: Vec<u32>,
     submitted: u64,
+    /// The files whose `sync_data` failed, by device and inode. The latch belongs to the file, not to a handle: the
+    /// kernel may have dropped the dirty pages of a file whose writeback failed, so a later successful `fsync`
+    /// through a fresh descriptor would certify nothing. It lasts as long as this disk (the process restart is the
+    /// recovery) and is seen by every handle of it, whatever name opened the file.
+    latched: BTreeSet<(u64, u64)>,
 }
 
 /// What a failed call means for the [`Disk`] contract. An error that no variant names (an I/O error, a full disk, no
@@ -62,12 +68,21 @@ impl LinuxDisk {
     /// A disk rooted at `root` (created if missing). Every path of the [`Disk`] calls is relative to it.
     pub fn new(root: impl Into<PathBuf>) -> std::io::Result<LinuxDisk> {
         let root = root.into();
+        let existed = root.is_dir();
         fs::create_dir_all(&root)?;
+        if !existed {
+            // The disk's own root entry (and any directory made above it) must be durable before anything below it
+            // is acknowledged: an in-disk sync cannot certify its entry in the parent.
+            for ancestor in root.canonicalize()?.ancestors() {
+                File::open(ancestor)?.sync_all()?;
+            }
+        }
         Ok(LinuxDisk {
             root,
             slots: Vec::new(),
             free: Vec::new(),
             submitted: 0,
+            latched: BTreeSet::new(),
         })
     }
 
@@ -97,10 +112,12 @@ impl LinuxDisk {
     }
 
     fn insert(&mut self, file: File) -> DiskResult<LinuxFile> {
+        let meta = file.metadata().map_err(|e| map_io(&e))?;
+        let id = (meta.dev(), meta.ino());
         if let Some(slot) = self.free.pop() {
             let entry = &mut self.slots[slot as usize];
             entry.file = Some(file);
-            entry.latched = false;
+            entry.id = id;
             return Ok(LinuxFile {
                 slot,
                 serial: entry.serial,
@@ -109,7 +126,7 @@ impl LinuxDisk {
         let slot = u32::try_from(self.slots.len()).map_err(|_| DiskError::DiskLost)?;
         self.slots.push(Slot {
             file: Some(file),
-            latched: false,
+            id,
             serial: 0,
         });
         Ok(LinuxFile { slot, serial: 0 })
@@ -168,6 +185,50 @@ impl DurableDisk for LinuxDisk {
         entry.file = None;
         entry.serial = entry.serial.wrapping_add(1);
         self.free.push(file.slot);
+    }
+
+    fn lock_exclusive(&mut self, path: &Path) -> DiskResult<LinuxFile> {
+        let full = self.resolve_file(path)?;
+        if let Some(parent) = full.parent() {
+            fs::create_dir_all(parent).map_err(|e| map_io(&e))?;
+        }
+        // `create(true)` without `create_new`: two processes that race to make the lock file both get it.
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&full)
+            .map_err(|e| map_io(&e))?;
+        // `flock(2)` locks the open file description, so every `File` opened separately, in this process or another,
+        // excludes the others. The call waits; it is released when the descriptor closes (`unlock`, or the process
+        // dying), so a crashed holder never leaves the domain locked.
+        file.lock().map_err(|_| DiskError::DiskLost)?;
+        self.insert(file)
+    }
+
+    fn list_other(&self, dir: &Path) -> DiskResult<Vec<String>> {
+        let full = self.resolve(dir)?;
+        let entries = match fs::read_dir(&full) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(map_io(&e)),
+        };
+        let mut names = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|e| map_io(&e))?;
+            if !entry.file_type().map_err(|e| map_io(&e))?.is_file() {
+                names.push(entry.file_name().to_string_lossy().into_owned());
+            }
+        }
+        names.sort();
+        Ok(names)
+    }
+
+    fn domain_key(&self, dir: &Path) -> Option<String> {
+        let full = self.resolve(dir).ok()?;
+        let full = full.canonicalize().unwrap_or(full);
+        Some(full.to_string_lossy().into_owned())
     }
 }
 
@@ -238,8 +299,9 @@ impl Disk for LinuxDisk {
 
     fn sync_data(&mut self, file: LinuxFile) -> DiskResult<()> {
         self.slot(file)?;
-        let entry = &mut self.slots[file.slot as usize];
-        if entry.latched {
+        let entry = &self.slots[file.slot as usize];
+        let id = entry.id;
+        if self.latched.contains(&id) {
             return Err(DiskError::Latched);
         }
         let synced = entry
@@ -252,7 +314,7 @@ impl Disk for LinuxDisk {
             Err(_) => {
                 // The kernel may have dropped the dirty pages: whether the data reached the medium is unknown,
                 // and a later success would not certify it.
-                entry.latched = true;
+                self.latched.insert(id);
                 Err(DiskError::SyncFailed)
             }
         }

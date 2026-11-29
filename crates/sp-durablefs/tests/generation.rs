@@ -1302,3 +1302,63 @@ fn the_verified_set_record_round_trips_and_refuses_what_it_did_not_write() {
     flipped[10] ^= 1;
     assert_eq!(VerifiedSet::decode(&flipped), Err(FullReason::Corrupt));
 }
+
+// obligation: I-fs-5
+#[test]
+fn a_staged_generation_whose_sync_failed_can_never_be_committed() {
+    // A failure the disk does not latch (the wrapper fails one call): the generation layer remembers it.
+    let counter = Rc::new(Cell::new(0));
+    let mut disk = Gate::new(sim_disk(), counter.clone());
+    generation_one(&mut disk);
+    let mut root = GenerationRoot::new(DOM, DOM);
+    root.current(&mut disk).expect("open");
+    let t = files(&[("t", 3000, 4)]);
+    stage_files(&mut disk, &root, 2, &t).expect("stage");
+    disk.begin_failing(0);
+    let first = root.commit(&mut disk, 2, Some(1), &plain());
+    assert_eq!(first, Err(Error::Disk(DiskError::SyncFailed)));
+    // The injected failure is over: a retry's sync would succeed, and certify nothing.
+    let again = root.commit(&mut disk, 2, Some(1), &plain());
+    assert_eq!(again, Err(Error::StagedSyncFailed { generation: 2 }));
+    assert_eq!(open_ok(&mut disk).generation.generation, 1);
+    // Only discarding and staging new files makes the generation committable again.
+    root.discard(&mut disk, 2).expect("discard");
+    publish(&mut disk, &mut root, 2, Some(1), &t, &plain()).expect("commit new files");
+    assert_eq!(open_ok(&mut disk).generation.generation, 2);
+
+    // A failure the disk latches (the simulator latches the inode): another object cannot commit either.
+    let mut sim = sim_disk();
+    generation_one(&mut sim);
+    let mut root = GenerationRoot::new(DOM, DOM);
+    root.current(&mut sim).expect("open");
+    stage_files(&mut sim, &root, 2, &t).expect("stage");
+    sim.fail_next_sync_data(&dom().join(sealed(2, "t")))
+        .expect("arm");
+    assert_eq!(
+        root.commit(&mut sim, 2, Some(1), &plain()),
+        Err(Error::Disk(DiskError::SyncFailed))
+    );
+    let mut other = GenerationRoot::new(DOM, DOM);
+    other.current(&mut sim).expect("open");
+    let refused = other.commit(&mut sim, 2, Some(1), &plain());
+    assert!(refused.is_err(), "{refused:?}");
+    assert_eq!(open_ok(&mut sim).generation.generation, 1);
+}
+
+// obligation: I-fs-8
+#[test]
+fn only_plain_file_names_can_be_staged() {
+    let mut disk = sim_disk();
+    let root = GenerationRoot::new(DOM, DOM);
+    for name in ["", ".", "..", "a/b", "/abs", "sub/"] {
+        let refused = root.stage_file(&mut disk, 1, name, b"x");
+        assert!(
+            matches!(refused, Err(Error::Invalid(_))),
+            "{name:?}: {refused:?}"
+        );
+    }
+    assert_eq!(disk.list(&root.stage(1)), Ok(vec![]), "nothing was created");
+    root.stage_file(&mut disk, 1, "seg", b"data")
+        .expect("a plain name");
+    assert_eq!(disk.list(&root.stage(1)), Ok(vec!["seg".to_owned()]));
+}

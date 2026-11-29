@@ -144,6 +144,79 @@ fn generation_check(root: &str) -> Result<String, String> {
     Ok(format!("generation={n} ok"))
 }
 
+/// Generation 1 of the race domain.
+fn race_setup(root: &str) -> Result<(), String> {
+    let mut disk = LinuxDisk::new(root).map_err(|e| e.to_string())?;
+    let mut domain = GenerationRoot::new("dom", "dom");
+    domain.current(&mut disk).map_err(|e| e.to_string())?;
+    domain
+        .stage_file(&mut disk, 1, "seg", &pattern(5, 4000))
+        .map_err(|e| e.to_string())?;
+    domain
+        .commit(&mut disk, 1, None, &Publication::default())
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// A hook that makes concurrent publishers overlap: at `staged_dirs_synced` (after a publisher passed its
+/// compare-and-swap check, before it replaces `CURRENT`) it leaves a marker file and waits up to two seconds until
+/// both publishers' markers exist. Unserialized publishers meet there; serialized ones never do, and the second
+/// one is still waiting for the lock.
+struct FileRendezvous {
+    root: std::path::PathBuf,
+    name: String,
+}
+
+impl sp_durablefs::CrashPoints for FileRendezvous {
+    fn hit(&self, point: &'static str) {
+        if point != "staged_dirs_synced" {
+            return;
+        }
+        let _ = std::fs::write(self.root.join(format!("arrived-{}", self.name)), b"");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            let arrived = std::fs::read_dir(&self.root)
+                .map(|entries| {
+                    entries
+                        .filter_map(Result::ok)
+                        .filter(|e| e.file_name().to_string_lossy().starts_with("arrived-"))
+                        .count()
+                })
+                .unwrap_or(0);
+            if arrived >= 2 {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+}
+
+/// Opens the race domain at generation 1, stages generation `n` and commits it expecting generation 1. Answers `ok`,
+/// `stale` (the compare-and-swap refused) or the error.
+fn race(root: &str, n: &str, name: &str) -> String {
+    let run = || -> Result<String, String> {
+        let n: u64 = n.parse().map_err(|_| "bad generation".to_owned())?;
+        let mut disk = LinuxDisk::new(root).map_err(|e| e.to_string())?;
+        let hook = FileRendezvous {
+            root: std::path::PathBuf::from(root),
+            name: name.to_owned(),
+        };
+        let mut domain = GenerationRoot::with_crash("dom", "dom", hook);
+        domain.current(&mut disk).map_err(|e| e.to_string())?;
+        domain
+            .stage_file(&mut disk, n, name, &pattern(7, 3000))
+            .map_err(|e| e.to_string())?;
+        Ok(
+            match domain.commit(&mut disk, n, Some(1), &Publication::default()) {
+                Ok(_) => "ok".to_owned(),
+                Err(sp_durablefs::Error::Stale { .. }) => "stale".to_owned(),
+                Err(e) => format!("error: {e}"),
+            },
+        )
+    };
+    run().unwrap_or_else(|e| format!("error: {e}"))
+}
+
 /// Runs the scenario the environment names; does nothing when it names none (a normal test run).
 pub fn run_from_env() {
     let Some(scenario) = child_scenario() else {
@@ -159,6 +232,11 @@ pub fn run_from_env() {
         }
         ["replace-check", root] => report_result(&replace_check(root).expect("check")),
         ["generation-check", root] => report_result(&generation_check(root).expect("check")),
+        ["race-setup", root] => {
+            race_setup(root).expect("setup");
+            report_result("ok");
+        }
+        ["race", root, n, name] => report_result(&race(root, n, name)),
         _ => panic!("unknown crash-child scenario {scenario:?}"),
     }
 }
