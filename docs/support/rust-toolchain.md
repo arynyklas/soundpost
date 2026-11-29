@@ -66,7 +66,7 @@ Not part of any shipped build. Archives are fetched on a VM with egress, kept in
 
 Install steps (no root, no network on the build VM):
 
-- **Java and TLA+.** `mkdir -p ~/opt && tar -xzf ~/dist/tools/jdk/OpenJDK21U-jdk_x64_linux_hotspot_21.0.13.1_2.tar.gz -C ~/opt`, then run `~/opt/jdk-21.0.13.1+2/bin/java -cp ~/dist/tools/tla/tla2tools.jar tlc2.TLC <spec>` (SANY: `tla2sany.SANY`). Verify the sha256 of both files against this table first.
+- **Java and TLA+.** `mkdir -p ~/opt && tar -xzf ~/dist/tools/jdk/OpenJDK21U-jdk_x64_linux_hotspot_21.0.13.1_2.tar.gz -C ~/opt`, then run `~/opt/jdk-21.0.13.1+2/bin/java -cp ~/dist/tools/tla/tla2tools.jar tlc2.TLC <spec>` (SANY: `tla2sany.SANY`). Verify the sha256 of both files against this table first. `cargo xtask models check` (Task 0.10, [models/README.md](../models/README.md)) installs nothing: it takes the JDK from `~/opt/jdk-<version>/bin/java` (the version of the table's Java row, `SP_TLA_JAVA` names another `java`) and the jar from `~/dist/tools/tla/tla2tools.jar` (`SP_TLA2TOOLS`), verifies the jar's sha256 against the table and the JDK's `release` file against its version, and refuses to run otherwise.
 - **Cargo tools.** Their dependencies are vendored on the egress VM from the verified `.crate` (`tar -xzf <crate>`, then `cargo vendor --locked vendor` inside it, using that crate's own `Cargo.lock`) and tarred as `~/dist/tools/crates/<name>-<version>-vendored-src.tar.gz` (the tar itself is not reproducible; the `.crate` checksum above is what is pinned). On a build VM:
 
 ```

@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "name": "tail_as_torn",
+  "model": "models/wal/WalApplyAck.tla",
+  "config": "tail_as_torn",
+  "violates": "RecoveryNeverDropsAProvenDurableFrame",
+  "constants": {"Batches": ["b1", "b2"], "MaxIdx": 2, "SegSize": 1},
+  "events": [
+    {"ev": "propose", "batch": "b1"},
+    {"ev": "wal_write", "gen": 0, "index": 1, "ok": true},
+    {"ev": "wal_sync", "ok": true},
+    {"ev": "frontier_write", "gen": 0, "ok": true, "seq": 2, "slot": 0},
+    {"ev": "frontier_sync", "ok": true},
+    {"ev": "crash", "survive": []},
+    {"ev": "damage", "file": "wal", "gen": 0, "n": 1},
+    {"ev": "reopen"}
+  ]
+}

@@ -28,7 +28,8 @@
 //! `check` runs on every commit and covers the rows of landed tasks (README: `Landed tasks`). `run --phase N` is the
 //! phase gate: every row owned by phase N or earlier must be itemized and cited, and every cited test is executed
 //! through the runner registered for its evidence kind. A kind without a registered runner fails with
-//! `runner not available`; task 0.10 registers the `model` runner and task 1.9 the `qualification` runner.
+//! `runner not available`; the `model` runner (task 0.10) judges the record `cargo xtask models check` left, and
+//! task 1.9 registers the `qualification` runner.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -1537,14 +1538,38 @@ trait Runner {
     fn run(&self, root: &Path, jobs: &[Job], digest: &str) -> Vec<Outcome>;
 }
 
-/// The runners by evidence kind. A kind without a runner fails the gate with `runner not available`: task 0.10
-/// registers `model` (TLC through `xtask models check`), task 1.9 registers `qualification` (drills by result file).
+/// The runners by evidence kind. A kind without a runner fails the gate with `runner not available`: task 1.9
+/// registers `qualification` (drills by result file). `model` evidence is the record of `xtask models check` (TLC on
+/// a lab VM with the pinned tools), judged per invariant.
 fn registry() -> BTreeMap<Kind, Box<dyn Runner>> {
     let mut runners: BTreeMap<Kind, Box<dyn Runner>> = BTreeMap::new();
     for kind in [Kind::Sim, Kind::ProcessKill, Kind::Production] {
         runners.insert(kind, Box::new(CargoRunner));
     }
+    runners.insert(Kind::Model, Box::new(ModelRunner));
     runners
+}
+
+/// Judges each cited TLA+ invariant by the recorded TLC run (`target/models/result.json`): the run must be complete,
+/// bound to the gate's build digest and to the model files as they are, match every expectation of every
+/// configuration, and its `correct` configuration must have checked the invariant.
+struct ModelRunner;
+
+impl Runner for ModelRunner {
+    fn name(&self) -> &'static str {
+        "tlc"
+    }
+
+    fn run(&self, root: &Path, jobs: &[Job], digest: &str) -> Vec<Outcome> {
+        jobs.iter()
+            .map(
+                |job| match crate::models::judge(root, &job.file, &job.path, digest) {
+                    Ok(()) => Outcome::pass(),
+                    Err((result, detail)) => Outcome::fail(result, detail),
+                },
+            )
+            .collect()
+    }
 }
 
 /// Runs cited Rust tests with `cargo test`, one invocation per test target, each test by its exact libtest path.

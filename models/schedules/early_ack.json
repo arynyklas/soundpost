@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "name": "early_ack",
+  "model": "models/wal/WalApplyAck.tla",
+  "config": "early_ack",
+  "violates": "NoReleaseBeforeSync",
+  "constants": {"Batches": ["b1", "b2"], "MaxIdx": 2, "SegSize": 1},
+  "events": [
+    {"ev": "propose", "batch": "b1"},
+    {"ev": "wal_write", "gen": 0, "index": 1, "ok": true},
+    {"ev": "wal_sync", "ok": true},
+    {"ev": "meta_commit", "cut": 1, "durable": true, "ok": true}
+  ]
+}

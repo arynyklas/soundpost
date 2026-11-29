@@ -1549,23 +1549,15 @@ mod gate {
     #[test]
     fn an_unregistered_runner_fails_with_runner_not_available() {
         let gate = Gate::new("gate-runner", "0.2, 0.7", 0);
-        gate.tree.ledger(&[
-            row("I-x-1", "model", "0.2", "models/m/M.tla::Inv"),
-            row("I-x-2", "qualification", "0.2", &format!("{T}::drill")),
-        ]);
         gate.tree
-            .write("models/m/M.tla", "\\* obligation: I-x-1\nInv == TRUE\n");
+            .ledger(&[row("I-x-2", "qualification", "0.2", &format!("{T}::drill"))]);
         gate.tree.tests(&[("I-x-2 kind=qualification", "drill")]);
 
-        // The ledger itself is consistent: the TLA+ citation and the qualification citation both count.
+        // The ledger itself is consistent: the qualification citation counts.
         assert_passes(gate.tree.check());
 
         let (ok, text) = gate.run(&["--phase", "0"]);
         assert!(!ok, "{text}");
-        assert!(
-            text.contains("I-x-1: models/m/M.tla::Inv (model): runner not available"),
-            "{text}"
-        );
         assert!(
             text.contains(
                 "I-x-2: crates/x/tests/t.rs::drill (qualification): runner not available"
@@ -1583,6 +1575,258 @@ mod gate {
             "",
             "no cargo invocation for kinds without a runner"
         );
+    }
+
+    /// What the fake JDK's `java` prints for the configurations of the model fixture: `mode` (the file `java.mode`
+    /// next to it) is `ok`, `mutant-passes` (the mutant shows no violation) or `correct-violates`.
+    const FAKE_JAVA: &str = r##"#!/bin/sh
+cfg=
+while [ $# -gt 0 ]; do
+  if [ "$1" = -config ]; then cfg=$(basename "$2"); fi
+  shift
+done
+mode=$(cat "$0.mode")
+ok() { printf '%s\n' 'Model checking completed. No error has been found.' "$1 states generated, 60 distinct states found, 0 states left on queue." 'The depth of the complete state graph search is 5.'; }
+bad() { printf '%s\n' "Error: Invariant $1 is violated." 'Error: The behavior up to this point is:' 'State 1: <Initial predicate>' '/\ sched = <<>>' 'State 2: <Propose line 1, col 1 to line 2, col 2 of module WalApplyAck>' '/\ sched = <<[ev |-> "propose", batch |-> b1]>>' '7 states generated, 4 distinct states found, 1 states left on queue.'; }
+case "$cfg:$mode" in
+  correct.cfg:correct-violates) bad Inv ;;
+  correct.cfg:*) ok 180 ;;
+  bad.cfg:mutant-passes) ok 9 ;;
+  bad.cfg:*) bad Other ;;
+esac
+"##;
+
+    const FIXTURE_FLAGS: &str = "    Batches = {b1, b2}\n    MaxIdx = 2\n    SegSize = 1\n    EarlyAck = FALSE\n    ApplyBeforeSync = FALSE\n    TailAsTorn = FALSE\n    ServeBeforeCurrentSynced = FALSE\n";
+
+    impl Gate {
+        /// The model fixture: a specification citing two invariants, `correct.cfg` checking both and `bad.cfg`
+        /// (a mutant that must violate `Other`), the support document with the pins and a fake JDK and jar.
+        fn model_fixture(&self) {
+            let t = &self.tree;
+            t.ledger(&[
+                row("I-x-1", "model", "0.2", "models/wal/WalApplyAck.tla::Inv"),
+                row("I-x-2", "model", "0.2", "models/wal/WalApplyAck.tla::Other"),
+            ]);
+            t.write(
+                "models/wal/WalApplyAck.tla",
+                "\\* obligation: I-x-1\nInv == TRUE\n\\* obligation: I-x-2\nOther == TRUE\n",
+            );
+            t.write(
+                "models/wal/correct.cfg",
+                &format!("\\* expect: pass\nSPECIFICATION Spec\nCONSTANTS\n{FIXTURE_FLAGS}    Record = FALSE\nINVARIANTS\n    Inv\n    Other\n"),
+            );
+            t.write(
+                "models/wal/bad.cfg",
+                &format!("\\* expect: violates Other\nSPECIFICATION Spec\nCONSTANTS\n{}    Record = TRUE\nINVARIANTS\n    Other\n", FIXTURE_FLAGS.replace("EarlyAck = FALSE", "EarlyAck = TRUE")),
+            );
+            t.write(
+                "docs/support/rust-toolchain.md",
+                "| Tool | Version | Source | sha256 |\n|---|---|---|---|\n| Java runtime (Eclipse Temurin JDK, for TLA+) | 21.0.13.1+2 | `https://example/jdk` | `bb8a93f9ae6e7a693b2b721e85dbeff26ae1a77447985a8d7afcdd9c7cf6222e` |\n| TLA+ tools jar | v1.7.4 | `https://example/jar` | `ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad` |\n",
+            );
+            t.write("tools/tla2tools.jar", "abc");
+            t.write("tools/jdk/release", "JAVA_VERSION=\"21.0.13.1\"\n");
+            t.write("tools/jdk/bin/java", FAKE_JAVA);
+            fs::set_permissions(
+                t.dir.join("tools/jdk/bin/java"),
+                fs::Permissions::from_mode(0o755),
+            )
+            .expect("chmod fake java");
+        }
+
+        /// `xtask models <args>` on the fixture with the fake tools, java printing the verdicts of `mode`.
+        fn models(&self, mode: &str, args: &[&str]) -> (bool, String) {
+            self.tree.write("tools/jdk/bin/java.mode", mode);
+            let out = Command::new(env!("CARGO_BIN_EXE_xtask"))
+                .arg("models")
+                .args(args)
+                .arg("--root")
+                .arg(&self.tree.dir)
+                .env("SP_TLA_JAVA", self.tree.dir.join("tools/jdk/bin/java"))
+                .env("SP_TLA2TOOLS", self.tree.dir.join("tools/tla2tools.jar"))
+                .env_remove("SP_BUILD_DIGEST")
+                .output()
+                .expect("run xtask");
+            let text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            (out.status.success(), text)
+        }
+    }
+
+    // obligation: I-model-10
+    #[test]
+    fn a_recorded_tlc_run_is_the_model_evidence_of_each_cited_invariant() {
+        let gate = Gate::new("gate-model", "0.2, 0.7", 0);
+        gate.model_fixture();
+        assert_passes(gate.tree.check());
+        let (ok, text) = gate.models("ok", &["check", "--build-digest", DIGEST]);
+        assert!(ok, "{text}");
+        let (ok, text) = gate.run(&["--phase", "0"]);
+        assert!(ok, "{text}");
+        assert!(text.contains("2 cited tests passed"), "{text}");
+        let json = gate.result_file(0);
+        assert!(json.contains("\"runner\": \"tlc\""), "{json}");
+        assert_eq!(
+            gate.cargo_log(),
+            "",
+            "no cargo invocation for model evidence"
+        );
+    }
+
+    // obligation: I-model-10
+    #[test]
+    fn a_model_result_that_is_missing_partial_stale_unbound_or_unmet_is_no_evidence() {
+        let gate = Gate::new("gate-model-neg", "0.2, 0.7", 0);
+        gate.model_fixture();
+        let refused = |gate: &Gate, why: &str| {
+            let (ok, text) = gate.run(&["--phase", "0"]);
+            assert!(!ok, "{why}: {text}");
+            assert!(text.contains(why), "expected `{why}` in {text}");
+        };
+        refused(&gate, "no model result");
+
+        let (ok, text) = gate.models("ok", &["check", "--only", "bad", "--build-digest", DIGEST]);
+        assert!(ok, "{text}");
+        refused(&gate, "partial run");
+
+        let (ok, text) = gate.models("ok", &["check"]);
+        assert!(ok, "{text}");
+        refused(&gate, "not bound to a build digest");
+
+        let other = "f".repeat(64);
+        let (ok, text) = gate.models("ok", &["check", "--build-digest", &other]);
+        assert!(ok, "{text}");
+        refused(&gate, "bound to build digest");
+
+        let (ok, text) = gate.models("ok", &["check", "--build-digest", DIGEST]);
+        assert!(ok, "{text}");
+        let spec =
+            fs::read_to_string(gate.tree.dir.join("models/wal/WalApplyAck.tla")).expect("spec");
+        gate.tree
+            .write("models/wal/WalApplyAck.tla", &format!("{spec}\\* edited\n"));
+        refused(&gate, "WalApplyAck.tla changed since the model run");
+        gate.tree.write("models/wal/WalApplyAck.tla", &spec);
+
+        let (ok, text) = gate.models("mutant-passes", &["check", "--build-digest", DIGEST]);
+        assert!(
+            !ok,
+            "a mutant that shows no violation fails the check: {text}"
+        );
+        refused(&gate, "configuration bad did not meet its expectation");
+
+        // `correct` no longer checks `Other`: the record is complete and true, but it is no evidence for it.
+        let cfg = fs::read_to_string(gate.tree.dir.join("models/wal/correct.cfg")).expect("cfg");
+        gate.tree
+            .write("models/wal/correct.cfg", &cfg.replace("    Other\n", ""));
+        let (ok, text) = gate.models("ok", &["check", "--build-digest", DIGEST]);
+        assert!(ok, "{text}");
+        let (ok, text) = gate.run(&["--phase", "0"]);
+        assert!(!ok, "{text}");
+        assert!(
+            text.contains("the `correct` configuration does not check invariant Other"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("I-x-1: models/wal/WalApplyAck.tla::Inv"),
+            "{text}"
+        );
+    }
+
+    // obligation: I-model-7
+    #[test]
+    fn models_check_fails_when_a_mutant_shows_no_violation_or_correct_shows_one() {
+        let gate = Gate::new("models-check", "0.2, 0.7", 0);
+        gate.model_fixture();
+        let (ok, text) = gate.models("ok", &["check", "--build-digest", DIGEST]);
+        assert!(ok, "{text}");
+        assert!(
+            text.contains("correct") && text.contains("bad") && text.contains("60 distinct"),
+            "{text}"
+        );
+        let record =
+            fs::read_to_string(gate.tree.dir.join("target/models/result.json")).expect("record");
+        for field in [
+            "\"complete\": true",
+            "\"distinct_states\": 60",
+            "\"millis\"",
+            "\"spec_sha256\"",
+            "\"tla2tools_sha256\": \"ba7816bf",
+        ] {
+            assert!(record.contains(field), "{field} missing from {record}");
+        }
+        assert!(gate.tree.dir.join("target/models/bad.trace.txt").is_file());
+        assert!(
+            !gate
+                .tree
+                .dir
+                .join("target/models/correct.trace.txt")
+                .exists()
+        );
+
+        let (ok, text) = gate.models("mutant-passes", &["check"]);
+        assert!(!ok, "{text}");
+        assert!(
+            text.contains("bad: expected violates Other, TLC reported no violation"),
+            "{text}"
+        );
+
+        let (ok, text) = gate.models("correct-violates", &["check"]);
+        assert!(!ok, "{text}");
+        assert!(
+            text.contains("correct: expected pass, TLC reported a violation of Inv"),
+            "{text}"
+        );
+
+        let (ok, text) = gate.models("ok", &["check", "--only", "nothing"]);
+        assert!(!ok && text.contains("no configuration nothing"), "{text}");
+    }
+
+    // obligation: I-model-9
+    #[test]
+    fn models_check_refuses_a_jar_whose_sha256_is_not_the_pinned_one() {
+        let gate = Gate::new("models-jar", "0.2, 0.7", 0);
+        gate.model_fixture();
+        gate.tree.write("tools/tla2tools.jar", "not the pinned jar");
+        let (ok, text) = gate.models("ok", &["check"]);
+        assert!(!ok, "{text}");
+        assert!(text.contains("pins ba7816bf"), "{text}");
+        assert!(
+            !gate.tree.dir.join("target/models/result.json").exists(),
+            "nothing ran"
+        );
+    }
+
+    // obligation: I-model-8
+    #[test]
+    fn models_export_turns_the_trace_of_a_violating_run_into_a_schedule() {
+        let gate = Gate::new("models-export", "0.2, 0.7", 0);
+        gate.model_fixture();
+        let (ok, text) = gate.models("ok", &["export", "bad"]);
+        assert!(
+            !ok && text.contains("run `cargo xtask models check --only bad` first"),
+            "{text}"
+        );
+        let (ok, text) = gate.models("ok", &["check"]);
+        assert!(ok, "{text}");
+        let out = gate.tree.dir.join("out/bad.json");
+        let (ok, text) = gate.models(
+            "ok",
+            &["export", "bad", "--out", out.to_str().expect("utf-8 path")],
+        );
+        assert!(ok, "{text}");
+        let json = fs::read_to_string(&out).expect("schedule");
+        for part in [
+            "\"version\": 1",
+            "\"violates\": \"Other\"",
+            "{\"ev\": \"propose\", \"batch\": \"b1\"}",
+            "\"constants\": {\"Batches\": [\"b1\", \"b2\"], \"MaxIdx\": 2, \"SegSize\": 1}",
+        ] {
+            assert!(json.contains(part), "{part} missing from {json}");
+        }
+        let (ok, text) = gate.models("ok", &["export", "correct"]);
+        assert!(!ok && text.contains("nothing to export"), "{text}");
     }
 
     // obligation: I-oblig-9
