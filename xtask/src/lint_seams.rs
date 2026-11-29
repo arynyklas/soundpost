@@ -30,10 +30,11 @@ use std::path::{Path, PathBuf};
 
 /// The crates whose `src` tree must stay free of ambient I/O, with the host-side files (relative to `src`) that are
 /// exempt.
-const CORES: [(&str, &[&str]); 3] = [
+const CORES: [(&str, &[&str]); 4] = [
     ("sp-sim", &["harness.rs"]),
     ("sp-model", &[]),
     ("sp-auth", &[]),
+    ("sp-storage", &[]),
 ];
 
 const USAGE: &str = "usage: cargo xtask lint-seams [--root DIR]";

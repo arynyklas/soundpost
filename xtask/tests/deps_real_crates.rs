@@ -58,7 +58,13 @@ impl Repo {
             );
         }
         repo.write("xtask/src/main.rs", "fn main() {}\n");
-        for krate in ["sp-sim", "sp-model", "sp-auth", "sp-durablefs"] {
+        for krate in [
+            "sp-sim",
+            "sp-model",
+            "sp-auth",
+            "sp-durablefs",
+            "sp-storage",
+        ] {
             copy_tree(
                 &root.join("crates").join(krate),
                 &repo.dir.join("crates").join(krate),

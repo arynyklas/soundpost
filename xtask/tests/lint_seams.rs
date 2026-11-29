@@ -10,8 +10,8 @@ struct Tree {
 }
 
 impl Tree {
-    /// A repository whose core crate `sp-sim` has the given `src/lib.rs` (and whose other cores, `sp-model` and
-    /// `sp-auth`, are clean).
+    /// A repository whose core crate `sp-sim` has the given `src/lib.rs` (and whose other cores, `sp-model`,
+    /// `sp-auth` and `sp-storage`, are clean).
     fn new(name: &str, lib: &str) -> Tree {
         let dir = std::env::temp_dir().join(format!("xtask-seams-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -19,6 +19,7 @@ impl Tree {
         tree.write("crates/sp-sim/src/lib.rs", lib);
         tree.write("crates/sp-model/src/lib.rs", "pub fn model() {}\n");
         tree.write("crates/sp-auth/src/lib.rs", "pub fn auth() {}\n");
+        tree.write("crates/sp-storage/src/lib.rs", "pub fn storage() {}\n");
         tree
     }
 

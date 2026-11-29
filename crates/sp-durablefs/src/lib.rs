@@ -24,6 +24,7 @@ mod crashpoints;
 mod generation;
 #[cfg(target_os = "linux")]
 mod linux;
+mod uncertain;
 
 pub use crashpoints::{
     CHILD_ENV, CrashPoints, GENERATION_POINTS, HookCrash, KillHarness, NoCrash, REPLACE_POINTS,
@@ -36,6 +37,7 @@ pub use generation::{
 };
 #[cfg(target_os = "linux")]
 pub use linux::{LinuxDisk, LinuxFile};
+pub use uncertain::{UncertainError, check_uncertain, clear_uncertain, mark_uncertain};
 
 /// A held lock: dropping it releases the lock (and, for a process that dies, the system does).
 pub struct Owner {
@@ -83,6 +85,16 @@ pub trait DurableDisk: Disk {
         let _ = dir;
         None
     }
+
+    /// The unit in which the device under `dir` writes atomically, in bytes: its logical block size, as far as the
+    /// disk can determine it (a power of two, 512 to 4096 on every device the system supports). A disk that cannot
+    /// determine it answers the documented fallback of 4096. A WAL records the value it probed at creation and
+    /// sizes its frontier slots by it (`docs/storage/format-v1.md`); a value above 4096 is answered as it is, so
+    /// that the creator can refuse such a device. [`SimDisk`] answers its configured sector size.
+    fn atomic_write_unit(&self, dir: &Path) -> DiskResult<u32> {
+        let _ = dir;
+        Ok(4096)
+    }
 }
 
 impl DurableDisk for SimDisk {
@@ -91,6 +103,11 @@ impl DurableDisk for SimDisk {
     fn lock_owner(&mut self, path: &Path) -> DiskResult<Option<Owner>> {
         let _ = path;
         Ok(Some(Owner::new(())))
+    }
+
+    fn atomic_write_unit(&self, dir: &Path) -> DiskResult<u32> {
+        let _ = dir;
+        u32::try_from(self.sector_size()).map_err(|_| DiskError::DiskLost)
     }
 }
 

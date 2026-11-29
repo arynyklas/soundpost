@@ -1,0 +1,13 @@
+[package]
+name = "sp-storage"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+sp-sim = { version = "0.0.0", path = "../sp-sim" }
+sp-durablefs = { version = "0.0.0", path = "../sp-durablefs" }

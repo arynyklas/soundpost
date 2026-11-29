@@ -698,7 +698,7 @@ pub struct GenerationRoot<D: DurableDisk, C: CrashPoints = NoCrash> {
 /// could not be written (the disk is failing). An entry stays until [`GenerationRoot::acknowledge_uncertain`].
 static UNCERTAIN_DOMAINS: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 
-fn check_quarantine<D: DurableDisk>(disk: &D, dir: &Path) -> Result<(), Error> {
+pub(crate) fn check_quarantine<D: DurableDisk>(disk: &D, dir: &Path) -> Result<(), Error> {
     let quarantined = disk.domain_key(dir).is_some_and(|key| {
         UNCERTAIN_DOMAINS
             .lock()
@@ -712,7 +712,7 @@ fn check_quarantine<D: DurableDisk>(disk: &D, dir: &Path) -> Result<(), Error> {
     }
 }
 
-fn quarantine<D: DurableDisk>(disk: &D, dir: &Path) {
+pub(crate) fn quarantine<D: DurableDisk>(disk: &D, dir: &Path) {
     if let Some(key) = disk.domain_key(dir) {
         UNCERTAIN_DOMAINS
             .lock()
@@ -721,7 +721,7 @@ fn quarantine<D: DurableDisk>(disk: &D, dir: &Path) {
     }
 }
 
-fn unquarantine<D: DurableDisk>(disk: &D, dir: &Path) {
+pub(crate) fn unquarantine<D: DurableDisk>(disk: &D, dir: &Path) {
     if let Some(key) = disk.domain_key(dir) {
         UNCERTAIN_DOMAINS
             .lock()

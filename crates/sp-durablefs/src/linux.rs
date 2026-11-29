@@ -64,6 +64,30 @@ fn map_io(e: &std::io::Error) -> DiskError {
     }
 }
 
+/// The atomic write unit assumed when the device cannot be determined (a file system on an anonymous device such as
+/// tmpfs or an overlay, a container without `/sys`): the largest unit a WAL accepts, so that no slot is smaller than
+/// the real unit of any device it could be on. The Phase 8 power-cut drill qualifies the hardware.
+const FALLBACK_UNIT: u32 = 4096;
+
+/// The logical block size of the block device `dev` (a `st_dev`), from sysfs: `/sys/dev/block/<major>:<minor>/queue`,
+/// or the queue of the whole disk for a partition (`../queue`). `None` when the device is anonymous (major 0) or sysfs
+/// does not say. A value is returned as reported, even one above 4096, so that the caller can refuse it.
+fn logical_block_size(dev: u64) -> Option<u32> {
+    // The glibc `major()` and `minor()` of a 64-bit `dev_t`.
+    let major = ((dev >> 8) & 0xfff) | ((dev >> 32) & !0xfff);
+    let minor = (dev & 0xff) | ((dev >> 12) & !0xff);
+    if major == 0 {
+        return None;
+    }
+    let device = PathBuf::from(format!("/sys/dev/block/{major}:{minor}"));
+    [device.join("queue"), device.join("../queue")]
+        .iter()
+        .find_map(|queue| {
+            let text = fs::read_to_string(queue.join("logical_block_size")).ok()?;
+            text.trim().parse::<u32>().ok()
+        })
+}
+
 impl LinuxDisk {
     /// A disk rooted at `root` (created if missing). Every path of the [`Disk`] calls is relative to it. The root is
     /// resolved to an absolute canonical path here, once (a root that cannot be resolved is refused), and every later
@@ -235,6 +259,21 @@ impl DurableDisk for LinuxDisk {
         let full = self.resolve(dir).ok()?;
         let full = full.canonicalize().unwrap_or(full);
         Some(full.to_string_lossy().into_owned())
+    }
+
+    fn atomic_write_unit(&self, dir: &Path) -> DiskResult<u32> {
+        // The device of the nearest directory of the path that exists.
+        let mut path = self.resolve(dir)?;
+        let meta = loop {
+            match fs::metadata(&path) {
+                Ok(meta) => break meta,
+                Err(e) if e.kind() == ErrorKind::NotFound && path != self.root => {
+                    path.pop();
+                }
+                Err(e) => return Err(map_io(&e)),
+            }
+        };
+        Ok(logical_block_size(meta.dev()).unwrap_or(FALLBACK_UNIT))
     }
 }
 

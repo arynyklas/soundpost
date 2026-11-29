@@ -19,6 +19,9 @@ Registration is bound to execution: a `sim` test runs its suite through `sp_sim:
 | durablefs-generation-sim | sim | sp-durablefs | 32 |
 | durablefs-ack-sim | sim | sp-durablefs | 16 |
 | durablefs-generation-kill | process-kill | sp-durablefs | — |
+| wal-crash-sim | sim | sp-storage | 16 |
+| wal-order-sim | sim | sp-storage | 8 |
+| wal-kill | process-kill | sp-storage | — |
 
 | suite | test |
 |---|---|
@@ -28,3 +31,6 @@ Registration is bound to execution: a `sim` test runs its suite through `sp_sim:
 | durablefs-generation-sim | crates/sp-durablefs/tests/generation.rs::a_generation_commit_is_all_or_nothing |
 | durablefs-generation-kill | crates/sp-durablefs/tests/generation.rs::a_generation_commit_after_a_process_kill_is_old_or_new_with_all_its_files |
 | durablefs-ack-sim | crates/sp-durablefs/tests/generation.rs::the_acknowledgement_deletes_the_failed_stage_durably_before_it_removes_the_marker |
+| wal-crash-sim | crates/sp-storage/tests/wal.rs::every_certified_frame_survives_a_crash_at_any_operation |
+| wal-order-sim | crates/sp-storage/tests/wal.rs::a_batch_is_certified_only_after_its_frames_frontier_and_new_segments_are_durable |
+| wal-kill | crates/sp-storage/tests/wal.rs::every_frame_certified_before_the_kill_reads_back |

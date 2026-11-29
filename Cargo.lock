@@ -169,6 +169,14 @@ name = "sp-sim"
 version = "0.0.0"
 
 [[package]]
+name = "sp-storage"
+version = "0.0.0"
+dependencies = [
+ "sp-durablefs",
+ "sp-sim",
+]
+
+[[package]]
 name = "syn"
 version = "3.0.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
