@@ -10,8 +10,7 @@
     {"ev": "wal_write", "gen": 0, "index": 1, "ok": true},
     {"ev": "wal_sync", "ok": true},
     {"ev": "frontier_write", "gen": 0, "ok": true, "seq": 2, "slot": 0},
-    {"ev": "frontier_sync", "ok": true},
-    {"ev": "crash", "survive": []},
+    {"ev": "crash", "survive": [{"kept": "unsynced", "sector": {"file": "frontier", "gen": 0, "n": 0}, "version": {"bad": false, "fb": "b1", "idx": 1, "inc": 0, "seq": 2}}]},
     {"ev": "damage", "file": "wal", "gen": 0, "n": 1},
     {"ev": "reopen"}
   ]

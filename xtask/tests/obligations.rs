@@ -1577,48 +1577,227 @@ mod gate {
         );
     }
 
-    /// What the fake JDK's `java` prints for the configurations of the model fixture: `mode` (the file `java.mode`
-    /// next to it) is `ok`, `mutant-passes` (the mutant shows no violation) or `correct-violates`.
+    /// The matrix `xtask/src/models.rs` pins (`REQUIRED`), restated: configuration, expectation.
+    const MATRIX: [(&str, &str); 18] = [
+        ("correct", "pass"),
+        ("early_ack", "violates NoReleaseBeforeSync"),
+        ("apply_before_sync", "violates ReleasedIsDurable"),
+        (
+            "tail_as_torn",
+            "violates RecoveryNeverDropsAProvenDurableFrame",
+        ),
+        (
+            "tail_as_torn_slot",
+            "violates RecoveryNeverDropsAProvenDurableFrame",
+        ),
+        (
+            "ignore_older_bad_slot",
+            "violates RecoveryNeverDropsAProvenDurableFrame",
+        ),
+        (
+            "serve_before_current_synced",
+            "violates OnlyCurrentGenerationServed",
+        ),
+        ("root_not_synced", "violates OnlyCurrentGenerationServed"),
+        (
+            "reach_release_after_live_sync",
+            "reaches Unreachable_ReleaseAfterLiveSync",
+        ),
+        (
+            "reach_release_after_recovery_proof",
+            "reaches Unreachable_ReleaseAfterRecoveryProof",
+        ),
+        (
+            "reach_replay_after_crash",
+            "reaches Unreachable_ReplayAfterCrash",
+        ),
+        (
+            "reach_recovery_truncates_tail",
+            "reaches Unreachable_RecoveryTruncatesTail",
+        ),
+        ("reach_slot_reuse", "reaches Unreachable_SlotReuse"),
+        (
+            "reach_generation_switch_completes",
+            "reaches Unreachable_GenerationSwitchCompletes",
+        ),
+        (
+            "reach_recovery_on_new_generation",
+            "reaches Unreachable_RecoveryOnNewGeneration",
+        ),
+        (
+            "reach_refusal_after_damage",
+            "reaches Unreachable_RefusalAfterDamage",
+        ),
+        (
+            "reach_recovery_proof_after_failed_frontier_write",
+            "reaches Unreachable_RecoveryProofAfterFailedFrontierWrite",
+        ),
+        (
+            "reach_recovery_proof_after_failed_frontier_sync",
+            "reaches Unreachable_RecoveryProofAfterFailedFrontierSync",
+        ),
+    ];
+    const MUTANT_FLAGS: [(&str, &str); 7] = [
+        ("early_ack", "EarlyAck"),
+        ("apply_before_sync", "ApplyBeforeSync"),
+        ("tail_as_torn", "TailAsTorn"),
+        ("tail_as_torn_slot", "TailAsTorn"),
+        ("ignore_older_bad_slot", "IgnoreOlderBadSlot"),
+        ("serve_before_current_synced", "ServeBeforeCurrentSynced"),
+        ("root_not_synced", "RootNotSynced"),
+    ];
+    const CORRECT_INVARIANTS: [&str; 9] = [
+        "TypeOK",
+        "NoReleaseBeforeSync",
+        "RecoveryProofOnlyAfterPowerLoss",
+        "NoReleaseBeforeApplyCut",
+        "ReleasedIsDurable",
+        "RecoveryNeverDropsAProvenDurableFrame",
+        "ReceiptStable",
+        "OnlyCurrentGenerationServed",
+        "ScheduleExogenousOnly",
+    ];
+
+    /// The fake JDK's `java`: prints the output and exits with the status the test stored for the configuration.
     const FAKE_JAVA: &str = r##"#!/bin/sh
 cfg=
 while [ $# -gt 0 ]; do
-  if [ "$1" = -config ]; then cfg=$(basename "$2"); fi
+  if [ "$1" = -config ]; then cfg=$(basename "$2" .cfg); fi
   shift
 done
-mode=$(cat "$0.mode")
-ok() { printf '%s\n' 'Model checking completed. No error has been found.' "$1 states generated, 60 distinct states found, 0 states left on queue." 'The depth of the complete state graph search is 5.'; }
-bad() { printf '%s\n' "Error: Invariant $1 is violated." 'Error: The behavior up to this point is:' 'State 1: <Initial predicate>' '/\ sched = <<>>' 'State 2: <Propose line 1, col 1 to line 2, col 2 of module WalApplyAck>' '/\ sched = <<[ev |-> "propose", batch |-> b1]>>' '7 states generated, 4 distinct states found, 1 states left on queue.'; }
-case "$cfg:$mode" in
-  correct.cfg:correct-violates) bad Inv ;;
-  correct.cfg:*) ok 180 ;;
-  bad.cfg:mutant-passes) ok 9 ;;
-  bad.cfg:*) bad Other ;;
-esac
+cat "$0.d/$cfg.out"
+exit "$(cat "$0.d/$cfg.code")"
 "##;
 
-    const FIXTURE_FLAGS: &str = "    Batches = {b1, b2}\n    MaxIdx = 2\n    SegSize = 1\n    EarlyAck = FALSE\n    ApplyBeforeSync = FALSE\n    TailAsTorn = FALSE\n    ServeBeforeCurrentSynced = FALSE\n";
+    const TRACE: &str = "Error: The behavior up to this point is:\nState 1: <Initial predicate>\n/\\ sched = <<>>\nState 2: <Propose line 1, col 1 to line 2, col 2 of module WalApplyAck>\n/\\ sched = <<[ev |-> \"propose\", batch |-> b1]>>\n7 states generated, 4 distinct states found, 1 states left on queue.\n";
+    const PASSED: &str = "Model checking completed. No error has been found.\n3000000 states generated, 2000000 distinct states found, 0 states left on queue.\nThe depth of the complete state graph search is 5.\n";
+
+    fn violation(what: &str, name: &str, code: i32) -> (String, i32) {
+        (format!("Error: {what} {name} is violated.\n{TRACE}"), code)
+    }
+
+    /// What the fake TLC prints for configuration `name` that expects `expect`, in test `mode`.
+    fn tlc_output(name: &str, expect: &str, mode: &str) -> (String, i32) {
+        let words: Vec<&str> = expect.split_whitespace().collect();
+        match (mode, name, words.as_slice()) {
+            ("mutant-passes", "apply_before_sync", _)
+            | ("witness-passes", "reach_slot_reuse", _) => (PASSED.to_owned(), 0),
+            ("correct-violates", "correct", _) => violation("Invariant", "NoReleaseBeforeSync", 12),
+            ("zero-exit", "early_ack", ["violates", inv]) => violation("Invariant", inv, 0),
+            ("no-trace", "ignore_older_bad_slot", ["violates", inv]) => {
+                (format!("Error: Invariant {inv} is violated.\n"), 12)
+            }
+            ("tiny-correct", "correct", _) => {
+                (PASSED.replace("2000000 distinct", "10 distinct"), 0)
+            }
+            ("error-after-pass", "correct", _) => (format!("{PASSED}Error: Out of memory.\n"), 0),
+            (_, _, ["pass"]) => (PASSED.to_owned(), 0),
+            (_, _, ["violates", inv]) => violation("Invariant", inv, 12),
+            (_, _, ["reaches", prop]) => violation("Action property", prop, 13),
+            _ => panic!("no output for {name}"),
+        }
+    }
+
+    fn cfg_text(name: &str, expect: &str) -> String {
+        let mut c = format!(
+            "\\* expect: {expect}\nSPECIFICATION Spec\nCHECK_DEADLOCK FALSE\nCONSTANTS\n    Batches = {{b1, b2, b3}}\n    MaxIdx = 3\n    SegSize = 1\n    MaxCrashes = 2\n    MaxFails = 1\n    MaxDamage = 1\n    MaxSwitches = 1\n    DamageFrames = TRUE\n    DamageSlots = TRUE\n    DamageRoots = TRUE\n"
+        );
+        let flag = MUTANT_FLAGS
+            .iter()
+            .find(|(n, _)| *n == name)
+            .map(|(_, f)| *f);
+        for m in [
+            "EarlyAck",
+            "ApplyBeforeSync",
+            "TailAsTorn",
+            "IgnoreOlderBadSlot",
+            "ServeBeforeCurrentSynced",
+            "RootNotSynced",
+        ] {
+            c.push_str(&format!(
+                "    {m} = {}\n",
+                if flag == Some(m) { "TRUE" } else { "FALSE" }
+            ));
+        }
+        c.push_str(&format!(
+            "    Record = {}\n    Zero = Zero\n    Bad = Bad\n",
+            if flag.is_some() { "TRUE" } else { "FALSE" }
+        ));
+        let words: Vec<&str> = expect.split_whitespace().collect();
+        match words.as_slice() {
+            ["pass"] => {
+                c.push_str("INVARIANTS\n");
+                for inv in CORRECT_INVARIANTS {
+                    c.push_str(&format!("    {inv}\n"));
+                }
+            }
+            ["violates", inv] => c.push_str(&format!("INVARIANTS\n    {inv}\n")),
+            ["reaches", prop] => c.push_str(&format!("PROPERTY\n    {prop}\n")),
+            _ => panic!("expectation {expect}"),
+        }
+        c
+    }
 
     impl Gate {
-        /// The model fixture: a specification citing two invariants, `correct.cfg` checking both and `bad.cfg`
-        /// (a mutant that must violate `Other`), the support document with the pins and a fake JDK and jar.
+        /// The model fixture: the pinned matrix of configurations, a specification defining every name they use and
+        /// citing three invariants, the support document with the pins and a fake JDK and jar.
         fn model_fixture(&self) {
             let t = &self.tree;
             t.ledger(&[
-                row("I-x-1", "model", "0.2", "models/wal/WalApplyAck.tla::Inv"),
-                row("I-x-2", "model", "0.2", "models/wal/WalApplyAck.tla::Other"),
+                row(
+                    "I-x-1",
+                    "model",
+                    "0.2",
+                    "models/wal/WalApplyAck.tla::NoReleaseBeforeSync",
+                ),
+                row(
+                    "I-x-2",
+                    "model",
+                    "0.2",
+                    "models/wal/WalApplyAck.tla::OnlyCurrentGenerationServed",
+                ),
+                row(
+                    "I-x-3",
+                    "model",
+                    "0.2",
+                    "models/wal/WalApplyAck.tla::ScheduleExogenousOnly",
+                ),
+                row(
+                    "I-x-4",
+                    "model",
+                    "0.2",
+                    "models/wal/WalApplyAck.tla::Unreachable_SlotReuse",
+                ),
             ]);
-            t.write(
-                "models/wal/WalApplyAck.tla",
-                "\\* obligation: I-x-1\nInv == TRUE\n\\* obligation: I-x-2\nOther == TRUE\n",
+            let mut spec = String::from(
+                "\\* obligation: I-x-1\nNoReleaseBeforeSync == TRUE\n\\* obligation: I-x-2\nOnlyCurrentGenerationServed == TRUE\n\\* obligation: I-x-3\nScheduleExogenousOnly == TRUE\n",
             );
-            t.write(
-                "models/wal/correct.cfg",
-                &format!("\\* expect: pass\nSPECIFICATION Spec\nCONSTANTS\n{FIXTURE_FLAGS}    Record = FALSE\nINVARIANTS\n    Inv\n    Other\n"),
-            );
-            t.write(
-                "models/wal/bad.cfg",
-                &format!("\\* expect: violates Other\nSPECIFICATION Spec\nCONSTANTS\n{}    Record = TRUE\nINVARIANTS\n    Other\n", FIXTURE_FLAGS.replace("EarlyAck = FALSE", "EarlyAck = TRUE")),
-            );
+            for inv in CORRECT_INVARIANTS {
+                if ![
+                    "NoReleaseBeforeSync",
+                    "OnlyCurrentGenerationServed",
+                    "ScheduleExogenousOnly",
+                ]
+                .contains(&inv)
+                {
+                    spec.push_str(&format!("{inv} == TRUE\n"));
+                }
+            }
+            for (_, expect) in MATRIX {
+                if let Some(prop) = expect.strip_prefix("reaches ") {
+                    let cite = if prop == "Unreachable_SlotReuse" {
+                        "\\* obligation: I-x-4\n"
+                    } else {
+                        ""
+                    };
+                    spec.push_str(cite);
+                    spec.push_str(&format!("{prop} == TRUE\n"));
+                }
+            }
+            t.write("models/wal/WalApplyAck.tla", &spec);
+            for (name, expect) in MATRIX {
+                t.write(&format!("models/wal/{name}.cfg"), &cfg_text(name, expect));
+            }
             t.write(
                 "docs/support/rust-toolchain.md",
                 "| Tool | Version | Source | sha256 |\n|---|---|---|---|\n| Java runtime (Eclipse Temurin JDK, for TLA+) | 21.0.13.1+2 | `https://example/jdk` | `bb8a93f9ae6e7a693b2b721e85dbeff26ae1a77447985a8d7afcdd9c7cf6222e` |\n| TLA+ tools jar | v1.7.4 | `https://example/jar` | `ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad` |\n",
@@ -1633,9 +1812,17 @@ esac
             .expect("chmod fake java");
         }
 
-        /// `xtask models <args>` on the fixture with the fake tools, java printing the verdicts of `mode`.
+        /// `xtask models <args>` on the fixture with the fake tools, whose TLC behaves as `mode` says.
         fn models(&self, mode: &str, args: &[&str]) -> (bool, String) {
-            self.tree.write("tools/jdk/bin/java.mode", mode);
+            for (name, expect) in MATRIX {
+                let (out, code) = tlc_output(name, expect, mode);
+                self.tree
+                    .write(&format!("tools/jdk/bin/java.d/{name}.out"), &out);
+                self.tree.write(
+                    &format!("tools/jdk/bin/java.d/{name}.code"),
+                    &code.to_string(),
+                );
+            }
             let out = Command::new(env!("CARGO_BIN_EXE_xtask"))
                 .arg("models")
                 .args(args)
@@ -1653,6 +1840,19 @@ esac
             );
             (out.status.success(), text)
         }
+
+        /// A complete, successful `models check` bound to `digest`: the required schedules are exported from the
+        /// counterexamples first (a check without them fails).
+        fn model_check(&self, digest: &str) {
+            let (ok, text) = self.models("ok", &["check", "--build-digest", digest]);
+            assert!(!ok && text.contains("the required schedule"), "{text}");
+            for name in ["early_ack", "tail_as_torn"] {
+                let (ok, text) = self.models("ok", &["export", name]);
+                assert!(ok, "{text}");
+            }
+            let (ok, text) = self.models("ok", &["check", "--build-digest", digest]);
+            assert!(ok, "{text}");
+        }
     }
 
     // obligation: I-model-10
@@ -1661,11 +1861,10 @@ esac
         let gate = Gate::new("gate-model", "0.2, 0.7", 0);
         gate.model_fixture();
         assert_passes(gate.tree.check());
-        let (ok, text) = gate.models("ok", &["check", "--build-digest", DIGEST]);
-        assert!(ok, "{text}");
+        gate.model_check(DIGEST);
         let (ok, text) = gate.run(&["--phase", "0"]);
         assert!(ok, "{text}");
-        assert!(text.contains("2 cited tests passed"), "{text}");
+        assert!(text.contains("4 cited tests passed"), "{text}");
         let json = gate.result_file(0);
         assert!(json.contains("\"runner\": \"tlc\""), "{json}");
         assert_eq!(
@@ -1687,7 +1886,11 @@ esac
         };
         refused(&gate, "no model result");
 
-        let (ok, text) = gate.models("ok", &["check", "--only", "bad", "--build-digest", DIGEST]);
+        gate.model_check("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
+        let (ok, text) = gate.models(
+            "ok",
+            &["check", "--only", "early_ack", "--build-digest", DIGEST],
+        );
         assert!(ok, "{text}");
         refused(&gate, "partial run");
 
@@ -1709,54 +1912,71 @@ esac
         refused(&gate, "WalApplyAck.tla changed since the model run");
         gate.tree.write("models/wal/WalApplyAck.tla", &spec);
 
+        // A required configuration deleted after the run: the gate cannot read it any more.
+        let cfg = fs::read_to_string(gate.tree.dir.join("models/wal/apply_before_sync.cfg"))
+            .expect("cfg");
+        fs::remove_file(gate.tree.dir.join("models/wal/apply_before_sync.cfg")).expect("remove");
+        refused(&gate, "apply_before_sync.cfg");
+        gate.tree.write("models/wal/apply_before_sync.cfg", &cfg);
+
         let (ok, text) = gate.models("mutant-passes", &["check", "--build-digest", DIGEST]);
         assert!(
             !ok,
             "a mutant that shows no violation fails the check: {text}"
         );
-        refused(&gate, "configuration bad did not meet its expectation");
+        refused(
+            &gate,
+            "configuration apply_before_sync did not meet its expectation",
+        );
 
-        // `correct` no longer checks `Other`: the record is complete and true, but it is no evidence for it.
+        // `correct` no longer checks `ScheduleExogenousOnly` (not a pinned invariant): the record is complete and
+        // true, but it is no evidence for that invariant; the others are still credited.
         let cfg = fs::read_to_string(gate.tree.dir.join("models/wal/correct.cfg")).expect("cfg");
-        gate.tree
-            .write("models/wal/correct.cfg", &cfg.replace("    Other\n", ""));
+        gate.tree.write(
+            "models/wal/correct.cfg",
+            &cfg.replace("    ScheduleExogenousOnly\n", ""),
+        );
         let (ok, text) = gate.models("ok", &["check", "--build-digest", DIGEST]);
         assert!(ok, "{text}");
         let (ok, text) = gate.run(&["--phase", "0"]);
         assert!(!ok, "{text}");
         assert!(
-            text.contains("the `correct` configuration does not check invariant Other"),
+            text.contains(
+                "the `correct` configuration does not check invariant ScheduleExogenousOnly"
+            ),
             "{text}"
         );
         assert!(
-            !text.contains("I-x-1: models/wal/WalApplyAck.tla::Inv"),
+            !text.contains("I-x-1: models/wal/WalApplyAck.tla::NoReleaseBeforeSync"),
             "{text}"
         );
     }
 
     // obligation: I-model-7
     #[test]
-    fn models_check_fails_when_a_mutant_shows_no_violation_or_correct_shows_one() {
+    fn models_check_fails_when_a_mutant_a_witness_or_correct_is_not_what_it_must_be() {
         let gate = Gate::new("models-check", "0.2, 0.7", 0);
         gate.model_fixture();
-        let (ok, text) = gate.models("ok", &["check", "--build-digest", DIGEST]);
-        assert!(ok, "{text}");
-        assert!(
-            text.contains("correct") && text.contains("bad") && text.contains("60 distinct"),
-            "{text}"
-        );
+        gate.model_check(DIGEST);
         let record =
             fs::read_to_string(gate.tree.dir.join("target/models/result.json")).expect("record");
         for field in [
             "\"complete\": true",
-            "\"distinct_states\": 60",
+            "\"distinct_states\": 2000000",
+            "\"exit_code\": 13",
             "\"millis\"",
             "\"spec_sha256\"",
             "\"tla2tools_sha256\": \"ba7816bf",
+            "\"schedule\": \"current\"",
         ] {
             assert!(record.contains(field), "{field} missing from {record}");
         }
-        assert!(gate.tree.dir.join("target/models/bad.trace.txt").is_file());
+        assert!(
+            gate.tree
+                .dir
+                .join("target/models/early_ack.trace.txt")
+                .is_file()
+        );
         assert!(
             !gate
                 .tree
@@ -1765,22 +1985,120 @@ esac
                 .exists()
         );
 
-        let (ok, text) = gate.models("mutant-passes", &["check"]);
-        assert!(!ok, "{text}");
-        assert!(
-            text.contains("bad: expected violates Other, TLC reported no violation"),
-            "{text}"
-        );
-
-        let (ok, text) = gate.models("correct-violates", &["check"]);
-        assert!(!ok, "{text}");
-        assert!(
-            text.contains("correct: expected pass, TLC reported a violation of Inv"),
-            "{text}"
-        );
+        for (mode, expected) in [
+            (
+                "mutant-passes",
+                "apply_before_sync: expected violates ReleasedIsDurable, TLC reported no violation",
+            ),
+            (
+                "correct-violates",
+                "correct: expected pass, TLC reported a violation of NoReleaseBeforeSync",
+            ),
+            (
+                "witness-passes",
+                "reach_slot_reuse: expected reaches Unreachable_SlotReuse, TLC reported no violation",
+            ),
+            (
+                "zero-exit",
+                "early_ack: TLC exited with Some(0) after reporting a violation",
+            ),
+            (
+                "no-trace",
+                "ignore_older_bad_slot: the counterexample has no step",
+            ),
+            (
+                "tiny-correct",
+                "correct: `correct` searched 10 distinct states",
+            ),
+            (
+                "error-after-pass",
+                "correct: expected pass, TLC reported Error: Out of memory.",
+            ),
+        ] {
+            let (ok, text) = gate.models(mode, &["check"]);
+            assert!(!ok, "{mode}: {text}");
+            assert!(
+                text.contains(expected),
+                "{mode}: expected `{expected}` in {text}"
+            );
+        }
 
         let (ok, text) = gate.models("ok", &["check", "--only", "nothing"]);
         assert!(!ok && text.contains("no configuration nothing"), "{text}");
+    }
+
+    // obligation: I-model-7
+    #[test]
+    fn models_check_refuses_a_missing_extra_or_reshaped_configuration_and_a_missing_schedule() {
+        let gate = Gate::new("models-matrix", "0.2, 0.7", 0);
+        gate.model_fixture();
+        gate.model_check(DIGEST);
+        let (ok, _) = gate.models("ok", &["check", "--mutants"]);
+        assert!(ok);
+
+        // A required schedule removed: the check names it.
+        let schedule = fs::read_to_string(gate.tree.dir.join("models/schedules/early_ack.json"))
+            .expect("schedule");
+        fs::remove_file(gate.tree.dir.join("models/schedules/early_ack.json")).expect("remove");
+        let (ok, text) = gate.models("ok", &["check", "--only", "early_ack"]);
+        assert!(!ok && text.contains("the required schedule"), "{text}");
+        gate.tree
+            .write("models/schedules/early_ack.json", &schedule);
+
+        // A required configuration removed (the apply-before-sync mutant, which has no schedule to miss).
+        let path = gate.tree.dir.join("models/wal/apply_before_sync.cfg");
+        let cfg = fs::read_to_string(&path).expect("cfg");
+        fs::remove_file(&path).expect("remove");
+        for args in [&["check"][..], &["check", "--mutants"]] {
+            let (ok, text) = gate.models("ok", args);
+            assert!(
+                !ok && text
+                    .contains("required configuration models/wal/apply_before_sync.cfg is missing"),
+                "{text}"
+            );
+        }
+        gate.tree.write("models/wal/apply_before_sync.cfg", &cfg);
+
+        // An extra configuration, one that expects something else, and a graph directive of its own.
+        gate.tree.write(
+            "models/wal/extra.cfg",
+            &cfg_text("early_ack", "violates NoReleaseBeforeSync"),
+        );
+        let (ok, text) = gate.models("ok", &["check"]);
+        assert!(
+            !ok && text.contains("extra.cfg is not in the matrix"),
+            "{text}"
+        );
+        fs::remove_file(gate.tree.dir.join("models/wal/extra.cfg")).expect("remove");
+
+        gate.tree.write(
+            "models/wal/early_ack.cfg",
+            &cfg_text("early_ack", "violates ReceiptStable"),
+        );
+        let (ok, text) = gate.models("ok", &["check"]);
+        assert!(!ok, "{text}");
+        gate.tree.write(
+            "models/wal/early_ack.cfg",
+            &cfg_text("early_ack", "violates NoReleaseBeforeSync"),
+        );
+
+        let correct =
+            fs::read_to_string(gate.tree.dir.join("models/wal/correct.cfg")).expect("cfg");
+        gate.tree.write(
+            "models/wal/correct.cfg",
+            &format!("{correct}CONSTRAINT Quiescent\n"),
+        );
+        let (ok, text) = gate.models("ok", &["check"]);
+        assert!(
+            !ok && text.contains("directive `CONSTRAINT Quiescent` is not allowed"),
+            "{text}"
+        );
+        gate.tree.write(
+            "models/wal/correct.cfg",
+            &correct.replace("MaxIdx = 3", "MaxIdx = 2"),
+        );
+        let (ok, text) = gate.models("ok", &["check"]);
+        assert!(!ok && text.contains("MaxIdx must be at least 3"), "{text}");
     }
 
     // obligation: I-model-9
@@ -1803,30 +2121,38 @@ esac
     fn models_export_turns_the_trace_of_a_violating_run_into_a_schedule() {
         let gate = Gate::new("models-export", "0.2, 0.7", 0);
         gate.model_fixture();
-        let (ok, text) = gate.models("ok", &["export", "bad"]);
+        let (ok, text) = gate.models("ok", &["export", "early_ack"]);
         assert!(
-            !ok && text.contains("run `cargo xtask models check --only bad` first"),
+            !ok && text.contains("run `cargo xtask models check --only early_ack` first"),
             "{text}"
         );
-        let (ok, text) = gate.models("ok", &["check"]);
-        assert!(ok, "{text}");
-        let out = gate.tree.dir.join("out/bad.json");
+        // The check fails (the required schedule is not there yet) but leaves the counterexample to export.
+        let (ok, text) = gate.models("ok", &["check", "--only", "early_ack"]);
+        assert!(!ok && text.contains("the required schedule"), "{text}");
+        let out = gate.tree.dir.join("out/early_ack.json");
         let (ok, text) = gate.models(
             "ok",
-            &["export", "bad", "--out", out.to_str().expect("utf-8 path")],
+            &[
+                "export",
+                "early_ack",
+                "--out",
+                out.to_str().expect("utf-8 path"),
+            ],
         );
         assert!(ok, "{text}");
         let json = fs::read_to_string(&out).expect("schedule");
         for part in [
             "\"version\": 1",
-            "\"violates\": \"Other\"",
+            "\"violates\": \"NoReleaseBeforeSync\"",
             "{\"ev\": \"propose\", \"batch\": \"b1\"}",
-            "\"constants\": {\"Batches\": [\"b1\", \"b2\"], \"MaxIdx\": 2, \"SegSize\": 1}",
+            "\"constants\": {\"Batches\": [\"b1\", \"b2\", \"b3\"], \"MaxIdx\": 3, \"SegSize\": 1}",
         ] {
             assert!(json.contains(part), "{part} missing from {json}");
         }
-        let (ok, text) = gate.models("ok", &["export", "correct"]);
-        assert!(!ok && text.contains("nothing to export"), "{text}");
+        for name in ["correct", "reach_slot_reuse"] {
+            let (ok, text) = gate.models("ok", &["export", name]);
+            assert!(!ok && text.contains("nothing to export"), "{name}: {text}");
+        }
     }
 
     // obligation: I-oblig-9

@@ -27,12 +27,94 @@ const RESULT_FILE: &str = "target/models/result.json";
 const TOOLS_DOC: &str = "docs/support/rust-toolchain.md";
 const FORMAT_VERSION: i64 = 1;
 /// The constants of the specification that each enable one wrong transition.
-const MUTATIONS: [&str; 4] = [
+const MUTATIONS: [&str; 6] = [
     "EarlyAck",
     "ApplyBeforeSync",
     "TailAsTorn",
+    "IgnoreOlderBadSlot",
     "ServeBeforeCurrentSynced",
+    "RootNotSynced",
 ];
+/// The other switches of a configuration (each TRUE or FALSE).
+const SWITCHES: [&str; 4] = ["Record", "DamageFrames", "DamageSlots", "DamageRoots"];
+/// The matrix of configurations `models check` and the gate require, with the expectation of each. It is pinned
+/// here, not in the files: a configuration that is missing, extra or expects something else is an error, so a green
+/// run cannot leave out a mutant or a witness. A `reach_*` witness expects the violation of its `Unreachable_*`
+/// property: the risky step is reachable in the unmutated model.
+const REQUIRED: [(&str, &str); 18] = [
+    ("correct", "pass"),
+    ("early_ack", "violates NoReleaseBeforeSync"),
+    ("apply_before_sync", "violates ReleasedIsDurable"),
+    (
+        "tail_as_torn",
+        "violates RecoveryNeverDropsAProvenDurableFrame",
+    ),
+    (
+        "tail_as_torn_slot",
+        "violates RecoveryNeverDropsAProvenDurableFrame",
+    ),
+    (
+        "ignore_older_bad_slot",
+        "violates RecoveryNeverDropsAProvenDurableFrame",
+    ),
+    (
+        "serve_before_current_synced",
+        "violates OnlyCurrentGenerationServed",
+    ),
+    ("root_not_synced", "violates OnlyCurrentGenerationServed"),
+    (
+        "reach_release_after_live_sync",
+        "reaches Unreachable_ReleaseAfterLiveSync",
+    ),
+    (
+        "reach_release_after_recovery_proof",
+        "reaches Unreachable_ReleaseAfterRecoveryProof",
+    ),
+    (
+        "reach_replay_after_crash",
+        "reaches Unreachable_ReplayAfterCrash",
+    ),
+    (
+        "reach_recovery_truncates_tail",
+        "reaches Unreachable_RecoveryTruncatesTail",
+    ),
+    ("reach_slot_reuse", "reaches Unreachable_SlotReuse"),
+    (
+        "reach_generation_switch_completes",
+        "reaches Unreachable_GenerationSwitchCompletes",
+    ),
+    (
+        "reach_recovery_on_new_generation",
+        "reaches Unreachable_RecoveryOnNewGeneration",
+    ),
+    (
+        "reach_refusal_after_damage",
+        "reaches Unreachable_RefusalAfterDamage",
+    ),
+    (
+        "reach_recovery_proof_after_failed_frontier_write",
+        "reaches Unreachable_RecoveryProofAfterFailedFrontierWrite",
+    ),
+    (
+        "reach_recovery_proof_after_failed_frontier_sync",
+        "reaches Unreachable_RecoveryProofAfterFailedFrontierSync",
+    ),
+];
+/// The mutants whose counterexample is a committed schedule fixture: it must exist and be current.
+const REQUIRED_SCHEDULES: [&str; 2] = ["early_ack", "tail_as_torn"];
+/// What `correct` must check, and the least it must search: the invariants, the bounds that make the risky steps
+/// reachable (the witnesses prove they are) and an exhaustive search of at least this many distinct states.
+const CORRECT_INVARIANTS: [&str; 8] = [
+    "TypeOK",
+    "NoReleaseBeforeSync",
+    "RecoveryProofOnlyAfterPowerLoss",
+    "NoReleaseBeforeApplyCut",
+    "ReleasedIsDurable",
+    "RecoveryNeverDropsAProvenDurableFrame",
+    "ReceiptStable",
+    "OnlyCurrentGenerationServed",
+];
+const CORRECT_MIN_DISTINCT: u64 = 1_000_000;
 /// The exogenous events of a schedule and the exact fields of each (`ev` aside).
 const EVENTS: [(&str, &[&str]); 16] = [
     ("propose", &["batch"]),
@@ -567,6 +649,7 @@ fn count(n: u64) -> Value {
 pub enum Expect {
     Pass,
     Violates(String),
+    Reaches(String),
 }
 
 impl Expect {
@@ -574,6 +657,7 @@ impl Expect {
         match self {
             Expect::Pass => "pass".to_owned(),
             Expect::Violates(inv) => format!("violates {inv}"),
+            Expect::Reaches(prop) => format!("reaches {prop}"),
         }
     }
 }
@@ -583,6 +667,9 @@ pub struct Config {
     pub name: String,
     pub expect: Expect,
     pub invariants: Vec<String>,
+    pub properties: Vec<String>,
+    /// The single-line directives (`SPECIFICATION Spec`, `CHECK_DEADLOCK FALSE`, `SYMMETRY ...`).
+    pub directives: Vec<(String, String)>,
     pub constants: Vec<(String, String)>,
 }
 
@@ -593,12 +680,18 @@ impl Config {
             .find(|(k, _)| k == name)
             .map(|(_, v)| v.as_str())
     }
+
+    fn on(&self, name: &str) -> bool {
+        self.constant(name) == Some("TRUE")
+    }
 }
 
 pub fn parse_config(name: &str, source: &str) -> Result<Config, String> {
     let mut expect = None;
     let mut section = "";
     let mut invariants = Vec::new();
+    let mut properties = Vec::new();
+    let mut directives = Vec::new();
     let mut constants = Vec::new();
     for (n, line) in source.lines().enumerate() {
         let at = format!("{CONFIG_DIR}/{name}.cfg:{}", n + 1);
@@ -608,22 +701,43 @@ pub fn parse_config(name: &str, source: &str) -> Result<Config, String> {
             expect = Some(match words.as_slice() {
                 ["pass"] => Expect::Pass,
                 ["violates", inv] => Expect::Violates((*inv).to_owned()),
+                ["reaches", prop] => Expect::Reaches((*prop).to_owned()),
                 _ => {
                     return Err(format!(
-                        "{at}: `\\* expect:` is `pass` or `violates <Invariant>`"
+                        "{at}: `\\* expect:` is `pass`, `violates <Invariant>` or `reaches <Property>`"
                     ));
                 }
             });
         } else if trimmed.is_empty() || trimmed.starts_with("\\*") {
             continue;
         } else if !line.starts_with(' ') {
-            section = match trimmed.split_whitespace().next() {
-                Some("CONSTANTS") => "constants",
-                Some("INVARIANTS") => "invariants",
-                _ => "",
+            let (key, value) = trimmed
+                .split_once(char::is_whitespace)
+                .unwrap_or((trimmed, ""));
+            let value = value.trim();
+            section = match key {
+                "CONSTANTS" => "constants",
+                "INVARIANTS" => "invariants",
+                "PROPERTY" | "PROPERTIES" => "properties",
+                _ => {
+                    directives.push((key.to_owned(), value.to_owned()));
+                    ""
+                }
             };
+            if !value.is_empty() {
+                match section {
+                    "invariants" => invariants.push(value.to_owned()),
+                    "properties" => properties.push(value.to_owned()),
+                    _ if !section.is_empty() => {
+                        return Err(format!("{at}: put the constants on their own lines"));
+                    }
+                    _ => {}
+                }
+            }
         } else if section == "invariants" {
             invariants.push(trimmed.to_owned());
+        } else if section == "properties" {
+            properties.push(trimmed.to_owned());
         } else if section == "constants" {
             let (key, value) = trimmed
                 .split_once('=')
@@ -632,17 +746,19 @@ pub fn parse_config(name: &str, source: &str) -> Result<Config, String> {
         }
     }
     let expect = expect.ok_or_else(|| {
-        format!("{CONFIG_DIR}/{name}.cfg: no `\\* expect: pass` or `\\* expect: violates <Invariant>` line")
+        format!("{CONFIG_DIR}/{name}.cfg: no `\\* expect:` line (`pass`, `violates <Invariant>` or `reaches <Property>`)")
     })?;
     Ok(Config {
         name: name.to_owned(),
         expect,
         invariants,
+        properties,
+        directives,
         constants,
     })
 }
 
-/// The invariants the specification defines (a line `Name ==` at column 0).
+/// The definitions the specification has (a line `Name ==` at column 0).
 fn defined(spec: &str, name: &str) -> bool {
     spec.lines().any(|l| {
         l.strip_prefix(name)
@@ -650,40 +766,104 @@ fn defined(spec: &str, name: &str) -> bool {
     })
 }
 
-/// A configuration is coherent: it lists defined invariants; `correct`-style configurations enable no mutation; a
-/// mutant enables exactly one, records the schedule and lists only the invariant it must violate.
+/// What `correct` must keep: the bounds that make the risky steps reachable and every pinned invariant.
+fn check_correct(config: &Config, at: &str) -> Result<(), String> {
+    let at_least =
+        |name: &str, least: i64| match config.constant(name).and_then(|v| v.parse::<i64>().ok()) {
+            Some(v) if v >= least => Ok(()),
+            _ => Err(format!("{at}: {name} must be at least {least}")),
+        };
+    for (name, least) in [
+        ("MaxIdx", 3),
+        ("MaxCrashes", 2),
+        ("MaxFails", 1),
+        ("MaxDamage", 1),
+        ("MaxSwitches", 1),
+    ] {
+        at_least(name, least)?;
+    }
+    if config.constant("SegSize") != Some("1") {
+        return Err(format!("{at}: SegSize must be 1 (every frame rotates)"));
+    }
+    let batches = config
+        .constant("Batches")
+        .map_or(0, |b| b.split(',').count());
+    if batches < 3 {
+        return Err(format!("{at}: Batches must name at least 3 batches"));
+    }
+    for name in ["DamageFrames", "DamageSlots", "DamageRoots"] {
+        if !config.on(name) {
+            return Err(format!("{at}: {name} must be TRUE"));
+        }
+    }
+    for inv in CORRECT_INVARIANTS {
+        if !config.invariants.iter().any(|i| i == inv) {
+            return Err(format!("{at}: `correct` must check invariant {inv}"));
+        }
+    }
+    Ok(())
+}
+
+/// A configuration is coherent: the graph is the specification's (`SPECIFICATION Spec` and nothing that cuts or
+/// reshapes it), it lists defined invariants or properties, switches are TRUE or FALSE, `correct`-style
+/// configurations enable no mutation, a mutant enables exactly one, records the schedule and lists only the invariant
+/// it must violate, and a witness enables none and lists only the property it expects to be violated.
 pub fn validate_config(config: &Config, spec: &str) -> Result<(), String> {
     let at = format!("{CONFIG_DIR}/{}.cfg", config.name);
-    if config.invariants.is_empty() {
-        return Err(format!("{at}: no INVARIANTS"));
-    }
-    for inv in &config.invariants {
-        if !defined(spec, inv) {
-            return Err(format!("{at}: invariant {inv} is not defined in {SPEC}"));
+    for (key, value) in &config.directives {
+        match (key.as_str(), value.as_str()) {
+            ("SPECIFICATION", "Spec") | ("CHECK_DEADLOCK", "FALSE") => {}
+            ("SYMMETRY", "BatchSymmetry") if config.name == "correct" => {}
+            _ => {
+                return Err(format!(
+                    "{at}: directive `{key} {value}` is not allowed: a configuration selects `SPECIFICATION Spec` and no constraint, view, init or next of its own"
+                ));
+            }
         }
     }
-    for flag in MUTATIONS.iter().chain(&["Record"]) {
-        match config.constant(flag) {
-            Some("TRUE" | "FALSE") => {}
-            _ => return Err(format!("{at}: constant {flag} must be TRUE or FALSE")),
-        }
-    }
-    let enabled: Vec<&str> = MUTATIONS
+    if !config
+        .directives
         .iter()
-        .copied()
-        .filter(|m| config.constant(m) == Some("TRUE"))
-        .collect();
-    let record = config.constant("Record") == Some("TRUE");
+        .any(|(k, v)| k == "SPECIFICATION" && v == "Spec")
+    {
+        return Err(format!("{at}: no `SPECIFICATION Spec`"));
+    }
+    for name in config.invariants.iter().chain(&config.properties) {
+        if !defined(spec, name) {
+            return Err(format!("{at}: {name} is not defined in {SPEC}"));
+        }
+    }
+    for switch in MUTATIONS.iter().chain(&SWITCHES) {
+        match config.constant(switch) {
+            Some("TRUE" | "FALSE") => {}
+            _ => return Err(format!("{at}: constant {switch} must be TRUE or FALSE")),
+        }
+    }
+    let enabled = MUTATIONS.iter().filter(|m| config.on(m)).count();
+    let record = config.on("Record");
     match &config.expect {
-        Expect::Pass if !enabled.is_empty() || record => Err(format!(
-            "{at}: a configuration that must pass enables no mutation and does not record the schedule"
-        )),
+        Expect::Pass => {
+            if config.invariants.is_empty() || !config.properties.is_empty() {
+                return Err(format!(
+                    "{at}: a configuration that must pass lists invariants only"
+                ));
+            }
+            if enabled != 0 || record {
+                return Err(format!(
+                    "{at}: a configuration that must pass enables no mutation and does not record the schedule"
+                ));
+            }
+            if config.name == "correct" {
+                check_correct(config, &at)?;
+            }
+            Ok(())
+        }
         Expect::Violates(inv) => {
-            if enabled.len() != 1 || !record {
+            if enabled != 1 || !record {
                 Err(format!(
                     "{at}: a mutant configuration enables exactly one mutation and records the schedule"
                 ))
-            } else if config.invariants != [inv.clone()] {
+            } else if config.invariants != [inv.clone()] || !config.properties.is_empty() {
                 Err(format!(
                     "{at}: a mutant lists only the invariant it must violate ({inv})"
                 ))
@@ -691,7 +871,21 @@ pub fn validate_config(config: &Config, spec: &str) -> Result<(), String> {
                 Ok(())
             }
         }
-        Expect::Pass => Ok(()),
+        Expect::Reaches(prop) => {
+            if enabled != 0 {
+                Err(format!("{at}: a witness enables no mutation"))
+            } else if !config.invariants.is_empty() || config.properties != [prop.clone()] {
+                Err(format!(
+                    "{at}: a witness lists only the property it expects to be violated ({prop})"
+                ))
+            } else if !prop.starts_with("Unreachable_") {
+                Err(format!(
+                    "{at}: a witness property is named `Unreachable_...`"
+                ))
+            } else {
+                Ok(())
+            }
+        }
     }
 }
 
@@ -699,7 +893,7 @@ fn read(root: &Path, file: &str) -> Result<String, String> {
     fs::read_to_string(root.join(file)).map_err(|e| format!("cannot read {file}: {e}"))
 }
 
-/// Every configuration of `models/wal`, validated, in name order.
+/// Every configuration of `models/wal`, validated, in name order. The set must be exactly the pinned matrix.
 fn load_configs(root: &Path, spec: &str) -> Result<Vec<Config>, String> {
     let dir = root.join(CONFIG_DIR);
     let entries = fs::read_dir(&dir).map_err(|e| format!("cannot read {CONFIG_DIR}: {e}"))?;
@@ -716,8 +910,30 @@ fn load_configs(root: &Path, spec: &str) -> Result<Vec<Config>, String> {
         validate_config(&config, spec)?;
         configs.push(config);
     }
-    if !configs.iter().any(|c| c.name == "correct") {
-        return Err(format!("{CONFIG_DIR} has no correct.cfg"));
+    for (name, want) in REQUIRED {
+        match configs.iter().find(|c| c.name == name) {
+            None => {
+                return Err(format!(
+                    "required configuration {CONFIG_DIR}/{name}.cfg is missing"
+                ));
+            }
+            Some(c) if c.expect.describe() != want => {
+                return Err(format!(
+                    "{CONFIG_DIR}/{name}.cfg must expect `{want}`, it expects `{}`",
+                    c.expect.describe()
+                ));
+            }
+            Some(_) => {}
+        }
+    }
+    if let Some(extra) = configs
+        .iter()
+        .find(|c| !REQUIRED.iter().any(|(name, _)| *name == c.name))
+    {
+        return Err(format!(
+            "{CONFIG_DIR}/{}.cfg is not in the matrix pinned in xtask/src/models.rs (add it there with its expectation)",
+            extra.name
+        ));
     }
     Ok(configs)
 }
@@ -833,6 +1049,7 @@ pub fn locate(
 #[derive(Debug, PartialEq, Eq)]
 pub enum Verdict {
     Pass,
+    /// An invariant or an action property is violated.
     Violation(String),
     Failed(String),
 }
@@ -851,7 +1068,8 @@ fn stats(line: &str) -> Option<(u64, u64)> {
     Some((generated.parse().ok()?, distinct.parse().ok()?))
 }
 
-/// The verdict and the figures of a TLC run, from its output.
+/// The verdict and the figures of a TLC run, from its output. Any error line other than the violation of the
+/// invariant or property and its trace header makes the run `Failed`, whatever else the output says.
 pub fn parse_tlc(output: &str) -> Tlc {
     let (mut pass, mut violated, mut error) = (false, None, None);
     let (mut generated, mut distinct, mut depth) = (0, 0, 0);
@@ -861,6 +1079,7 @@ pub fn parse_tlc(output: &str) -> Tlc {
             pass = true;
         } else if let Some(name) = line
             .strip_prefix("Error: Invariant ")
+            .or_else(|| line.strip_prefix("Error: Action property "))
             .and_then(|r| r.strip_suffix(" is violated."))
         {
             violated.get_or_insert_with(|| name.to_owned());
@@ -878,18 +1097,18 @@ pub fn parse_tlc(output: &str) -> Tlc {
             depth = n.parse().unwrap_or(0);
         }
     }
-    let verdict = if let Some(name) = violated {
+    let verdict = if let Some(why) = error {
+        Verdict::Failed(why)
+    } else if let Some(name) = violated {
         Verdict::Violation(name)
     } else if pass {
         Verdict::Pass
     } else {
-        Verdict::Failed(error.unwrap_or_else(|| {
-            let lines: Vec<&str> = output.lines().collect();
-            format!(
-                "no verdict: {}",
-                lines[lines.len().saturating_sub(3)..].join(" | ")
-            )
-        }))
+        let lines: Vec<&str> = output.lines().collect();
+        Verdict::Failed(format!(
+            "no verdict: {}",
+            lines[lines.len().saturating_sub(3)..].join(" | ")
+        ))
     };
     Tlc {
         verdict,
@@ -902,6 +1121,8 @@ pub fn parse_tlc(output: &str) -> Tlc {
 struct Run {
     output: String,
     millis: u64,
+    /// The exit status of the TLC process (`None` when a signal ended it).
+    code: Option<i32>,
 }
 
 fn run_tlc(tools: &Tools, root: &Path, config: &Config, workers: &str) -> Result<Run, String> {
@@ -937,7 +1158,63 @@ fn run_tlc(tools: &Tools, root: &Path, config: &Config, workers: &str) -> Result
             String::from_utf8_lossy(&output.stderr)
         ),
         millis,
+        code: output.status.code(),
     })
+}
+
+/// Whether a TLC run is what the configuration expects. A pass needs exit status 0, the terminal statistics of an
+/// exhaustive search (and, for `correct`, at least `CORRECT_MIN_DISTINCT` states); a violation needs TLC's violation
+/// status (12 for an invariant, 13 for a property), a counterexample of at least two states and, where the
+/// schedule is recorded, a `sched` that reads back.
+fn judge_run(config: &Config, run: &Run, tlc: &Tlc) -> Result<(), String> {
+    let reported = match &tlc.verdict {
+        Verdict::Pass => "no violation".to_owned(),
+        Verdict::Violation(name) => format!("a violation of {name}"),
+        Verdict::Failed(why) => why.clone(),
+    };
+    match (&config.expect, &tlc.verdict) {
+        (Expect::Pass, Verdict::Pass) => {
+            if run.code != Some(0) {
+                return Err(format!(
+                    "TLC exited with {:?} after reporting a pass",
+                    run.code
+                ));
+            }
+            if tlc.generated == 0 || tlc.distinct == 0 || tlc.depth == 0 {
+                return Err(
+                    "TLC printed no terminal statistics: not an exhaustive search".to_owned(),
+                );
+            }
+            if config.name == "correct" && tlc.distinct < CORRECT_MIN_DISTINCT {
+                return Err(format!(
+                    "`correct` searched {} distinct states, fewer than the {CORRECT_MIN_DISTINCT} that make the search meaningful",
+                    tlc.distinct
+                ));
+            }
+            Ok(())
+        }
+        (Expect::Violates(want) | Expect::Reaches(want), Verdict::Violation(got))
+            if want == got =>
+        {
+            if !matches!(run.code, Some(12 | 13)) {
+                return Err(format!(
+                    "TLC exited with {:?} after reporting a violation (12 or 13 expected)",
+                    run.code
+                ));
+            }
+            if !run.output.lines().any(|l| l.starts_with("State 2:")) {
+                return Err("the counterexample has no step: TLC printed no trace".to_owned());
+            }
+            if config.on("Record") {
+                last_sched(&run.output)?;
+            }
+            Ok(())
+        }
+        _ => Err(format!(
+            "expected {}, TLC reported {reported}",
+            config.expect.describe()
+        )),
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1048,42 +1325,47 @@ fn check(root: &Path, args: &[String]) -> Result<String, String> {
             }
             Verdict::Failed(why) => (format!("error: {why}"), None),
         };
-        let ok = match (&config.expect, &tlc.verdict) {
-            (Expect::Pass, Verdict::Pass) => true,
-            (Expect::Violates(want), Verdict::Violation(got)) => want == got,
-            _ => false,
-        };
-        if !ok {
-            failures.push(format!(
-                "{}: expected {}, TLC reported {}",
-                config.name,
-                config.expect.describe(),
-                match &tlc.verdict {
-                    Verdict::Pass => "no violation".to_owned(),
-                    Verdict::Violation(inv) => format!("a violation of {inv}"),
-                    Verdict::Failed(why) => why.clone(),
-                }
-            ));
+        let verdict_ok = judge_run(config, &run, &tlc);
+        let mut ok = verdict_ok.is_ok();
+        if let Err(why) = verdict_ok {
+            failures.push(format!("{}: {why}", config.name));
         }
-        // A committed schedule of a violating run must be the one this run's counterexample exports.
+        // The committed schedule of a mutant must be the one this run's counterexample exports; the required ones
+        // must exist.
+        let required = REQUIRED_SCHEDULES.contains(&config.name.as_str());
         let schedule_file = root
             .join(SCHEDULE_DIR)
             .join(format!("{}.json", config.name));
-        let schedule = match fs::read_to_string(&schedule_file) {
-            Ok(committed) if ok => {
-                if schedule_from_trace(config, &run.output).is_ok_and(|fresh| fresh == committed) {
-                    "current"
-                } else {
+        let schedule = if !ok {
+            "none"
+        } else {
+            match fs::read_to_string(&schedule_file) {
+                Ok(committed) => {
+                    if schedule_from_trace(config, &run.output)
+                        .is_ok_and(|fresh| fresh == committed)
+                    {
+                        "current"
+                    } else {
+                        failures.push(format!(
+                            "{}: {SCHEDULE_DIR}/{}.json is not the schedule of this counterexample (run `cargo xtask models export {}`)",
+                            config.name, config.name, config.name
+                        ));
+                        "stale"
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound && !required => "none",
+                Err(e) => {
                     failures.push(format!(
-                        "{}: {SCHEDULE_DIR}/{}.json is not the schedule of this counterexample (run `cargo xtask models export {}`)",
-                        config.name, config.name, config.name
+                        "{}: the required schedule {SCHEDULE_DIR}/{}.json cannot be read: {e}",
+                        config.name, config.name
                     ));
-                    "stale"
+                    "missing"
                 }
             }
-            _ => "none",
         };
-        let ok = ok && schedule != "stale";
+        if matches!(schedule, "stale" | "missing") {
+            ok = false;
+        }
         lines.push(format!(
             "{:<28} {:<48} {:>12} states generated {:>11} distinct, depth {:>3}, {:>7.1} s, workers {workers}{}",
             config.name,
@@ -1119,6 +1401,7 @@ fn check(root: &Path, args: &[String]) -> Result<String, String> {
             ),
             ("outcome", text(&outcome)),
             ("violated", violated.map_or_else(|| text(""), Value::Str)),
+            ("exit_code", Value::Int(run.code.map_or(-1, i64::from))),
             ("states_generated", count(tlc.generated)),
             ("distinct_states", count(tlc.distinct)),
             ("depth", count(tlc.depth)),
@@ -1185,6 +1468,35 @@ fn word(event: &Value, key: &str) -> bool {
     matches!(event.get(key), Some(Value::Str(s)) if !s.is_empty())
 }
 
+/// A survivor of a crash: the sector (its file kind, generation and number), the version it keeps (typed by the
+/// file kind) and whether that is the synced one.
+fn survivor_ok(survivor: &Value) -> bool {
+    let Some(sector) = survivor.get("sector") else {
+        return false;
+    };
+    survivor.keys().len() == 3
+        && matches!(
+            survivor.get("kept").and_then(Value::as_str),
+            Some("synced" | "unsynced")
+        )
+        && sector.keys().len() == 3
+        && number(sector, "gen")
+        && number(sector, "n")
+        && match (
+            sector.get("file").and_then(Value::as_str),
+            survivor.get("version"),
+        ) {
+            (Some("wal"), Some(Value::Str(_)))
+            | (Some("frontier" | "root"), Some(Value::Rec(_) | Value::Str(_)))
+            | (Some("sealed"), Some(Value::Seq(_) | Value::Str(_)))
+            | (Some("current"), Some(Value::Int(_))) => true,
+            (Some("segment" | "generation"), Some(Value::Str(v))) => {
+                v == "present" || v == "absent"
+            }
+            _ => false,
+        }
+}
+
 fn check_event(event: &Value, at: &str) -> Result<(), String> {
     let kind = event
         .get("ev")
@@ -1204,18 +1516,13 @@ fn check_event(event: &Value, at: &str) -> Result<(), String> {
     for field in *fields {
         let good = match *field {
             "ok" | "durable" => flag(event, field),
-            "batch" | "file" => word(event, field),
+            "batch" => word(event, field),
+            "file" => matches!(
+                event.get("file").and_then(Value::as_str),
+                Some("wal" | "frontier" | "root" | "sealed")
+            ),
             "survive" => match event.get(field) {
-                Some(Value::Seq(items)) => items.iter().all(|s| {
-                    s.keys().len() == 3
-                        && matches!(
-                            s.get("kept").and_then(Value::as_str),
-                            Some("synced" | "unsynced")
-                        )
-                        && s.get("sector")
-                            .is_some_and(|d| word(d, "file") && number(d, "gen") && number(d, "n"))
-                        && s.get("version").is_some()
-                }),
+                Some(Value::Seq(items)) => items.iter().all(survivor_ok),
                 _ => false,
             },
             _ => number(event, field),
@@ -1247,8 +1554,17 @@ pub fn validate_schedule(source: &str) -> Result<Schedule, String> {
     if name != config {
         return Err("`name` and `config` must agree".to_owned());
     }
-    if !matches!(doc.get("constants"), Some(Value::Rec(_))) {
-        return Err("`constants` must be an object".to_owned());
+    let constants_ok = doc.get("constants").is_some_and(|c| {
+        c.keys().len() == 3
+            && matches!(
+                c.get("Batches"),
+                Some(Value::Seq(b)) if !b.is_empty() && b.iter().all(|x| x.as_str().is_some())
+            )
+            && number(c, "MaxIdx")
+            && number(c, "SegSize")
+    });
+    if !constants_ok {
+        return Err("`constants` must be {Batches, MaxIdx, SegSize}".to_owned());
     }
     let Some(Value::Seq(events)) = doc.get("events") else {
         return Err("`events` must be an array".to_owned());
@@ -1378,8 +1694,11 @@ fn export(root: &Path, args: &[String]) -> Result<String, String> {
         .into_iter()
         .find(|c| c.name == name)
         .ok_or_else(|| format!("no configuration {name} in {CONFIG_DIR}"))?;
-    if config.expect == Expect::Pass {
-        return Err(format!("{name} expects no violation: nothing to export"));
+    if !matches!(config.expect, Expect::Violates(_)) {
+        return Err(format!(
+            "{name} expects `{}` and has no counterexample: nothing to export",
+            config.expect.describe()
+        ));
     }
     let trace = read(root, &format!("{RESULT_DIR}/{name}.trace.txt"))
         .map_err(|e| format!("{e}: run `cargo xtask models check --only {name}` first"))?;
@@ -1464,6 +1783,18 @@ pub fn judge(
                 "{file} changed since the model run: {rerun}"
             )));
         }
+        let pinned = REQUIRED.iter().find(|(n, _)| *n == name).map(|(_, e)| *e);
+        if pinned.is_none() || entry.get("expect").and_then(Value::as_str) != pinned {
+            return Err(fail(format!(
+                "configuration {name} is not in the pinned matrix, or records another expectation than `{}`",
+                pinned.unwrap_or("-")
+            )));
+        }
+        if names.iter().any(|n| n == name) {
+            return Err(fail(format!(
+                "configuration {name} is recorded twice in the model result"
+            )));
+        }
         if entry.get("ok") != Some(&Value::Bool(true)) {
             return Err(fail(format!(
                 "configuration {name} did not meet its expectation ({}): outcome {}",
@@ -1472,6 +1803,13 @@ pub fn judge(
             )));
         }
         names.push(name.to_owned());
+    }
+    for (name, _) in REQUIRED {
+        if !names.iter().any(|n| n == name) {
+            return Err(fail(format!(
+                "required configuration {name} has no record in the model result"
+            )));
+        }
     }
     let on_disk = fs::read_dir(root.join(CONFIG_DIR))
         .map_err(|e| stale(format!("cannot read {CONFIG_DIR}: {e}")))?
@@ -1485,6 +1823,20 @@ pub fn judge(
             names.len()
         )));
     }
+    if invariant.starts_with("Unreachable_") {
+        let wanted = format!("reaches {invariant}");
+        let hit = configs.iter().any(|c| {
+            c.get("expect").and_then(Value::as_str) == Some(wanted.as_str())
+                && c.get("ok") == Some(&Value::Bool(true))
+        });
+        return if hit {
+            Ok(())
+        } else {
+            Err(fail(format!(
+                "no witness configuration shows {invariant} violated (reached)"
+            )))
+        };
+    }
     let correct = configs
         .iter()
         .find(|c| c.get("name").and_then(Value::as_str) == Some("correct"))
@@ -1496,6 +1848,15 @@ pub fn judge(
     if !checked {
         return Err(fail(format!(
             "the `correct` configuration does not check invariant {invariant}"
+        )));
+    }
+    let distinct = correct
+        .get("distinct_states")
+        .and_then(Value::as_int)
+        .unwrap_or(0);
+    if distinct < i64::try_from(CORRECT_MIN_DISTINCT).unwrap_or(i64::MAX) {
+        return Err(fail(format!(
+            "the `correct` configuration searched {distinct} distinct states, fewer than the {CORRECT_MIN_DISTINCT} required"
         )));
     }
     Ok(())
@@ -1684,6 +2045,83 @@ mod tests {
 
     // obligation: I-model-7
     #[test]
+    fn a_property_violation_is_a_violation_and_a_stray_error_is_a_failure() {
+        let witness = "Error: Action property Unreachable_SlotReuse is violated.\nError: The behavior up to this point is:\n10544 states generated, 2439 distinct states found, 490 states left on queue.\n";
+        assert_eq!(
+            parse_tlc(witness).verdict,
+            Verdict::Violation("Unreachable_SlotReuse".to_owned())
+        );
+        let stray = "Error: Invariant X is violated.\nError: Out of memory.\n";
+        assert!(matches!(parse_tlc(stray).verdict, Verdict::Failed(_)));
+        let after_pass = "Model checking completed. No error has been found.\nError: something\n";
+        assert!(matches!(parse_tlc(after_pass).verdict, Verdict::Failed(_)));
+    }
+
+    fn judged(config: &Config, output: &str, code: Option<i32>) -> Result<(), String> {
+        let run = Run {
+            output: output.to_owned(),
+            millis: 1,
+            code,
+        };
+        judge_run(config, &run, &parse_tlc(output))
+    }
+
+    // obligation: I-model-7
+    #[test]
+    fn a_run_is_judged_by_exit_status_statistics_and_trace() {
+        let correct = config("correct");
+        let pass = "Model checking completed. No error has been found.\n9273710 states generated, 9273710 distinct states found, 0 states left on queue.\nThe depth of the complete state graph search is 52.\n";
+        judged(&correct, pass, Some(0)).expect("an exhaustive pass");
+        assert!(
+            judged(&correct, pass, Some(1)).is_err(),
+            "a pass needs exit status 0"
+        );
+        assert!(
+            judged(
+                &correct,
+                &pass.replace("9273710 distinct", "10 distinct"),
+                Some(0)
+            )
+            .is_err(),
+            "a search below the floor proves little"
+        );
+        assert!(
+            judged(
+                &correct,
+                "Model checking completed. No error has been found.\n",
+                Some(0)
+            )
+            .is_err(),
+            "no terminal statistics"
+        );
+
+        let witness = config("reach_slot_reuse");
+        let hit = "Error: Action property Unreachable_SlotReuse is violated.\nError: The behavior up to this point is:\nState 1: <Initial predicate>\nState 2: <WriteFrontier line 1>\n5 states generated, 4 distinct states found, 1 states left on queue.\n";
+        judged(&witness, hit, Some(13)).expect("a reached witness");
+        assert!(
+            judged(&witness, hit, Some(0)).is_err(),
+            "a violation has a violation status"
+        );
+        assert!(
+            judged(&witness, &hit.replace("State 2:", "Stage 2:"), Some(13)).is_err(),
+            "a counterexample has steps"
+        );
+        assert!(
+            judged(&witness, pass, Some(0)).is_err(),
+            "an unreachable step is no witness"
+        );
+
+        let early = config("early_ack");
+        judged(&early, TRACE, Some(12)).expect("a mutant counterexample");
+        let torn = TRACE.replace("   [ev |-> \"reopen\"]>>", "   [ev |-> ");
+        assert!(
+            judged(&early, &torn, Some(12)).is_err(),
+            "a recorded schedule must read back"
+        );
+    }
+
+    // obligation: I-model-7, I-model-12
+    #[test]
     fn every_configuration_is_coherent_and_each_mutant_names_a_cited_invariant() {
         let spec = spec();
         let cited = cited(&spec);
@@ -1700,25 +2138,44 @@ mod tests {
             .find(|c| c.name == "correct")
             .expect("correct");
         assert_eq!(correct.expect, Expect::Pass);
-        for (name, _) in &cited {
-            assert!(
-                correct.invariants.contains(name),
-                "`correct` must check the cited invariant {name}"
-            );
+        for (name, rows) in &cited {
+            if name.starts_with("Unreachable_") {
+                assert!(
+                    rows.iter().any(|r| r == "I-model-12"),
+                    "{name} must cite I-model-12"
+                );
+                assert!(
+                    configs
+                        .iter()
+                        .any(|c| c.expect == Expect::Reaches(name.clone())),
+                    "{name} has no witness configuration"
+                );
+            } else {
+                assert!(
+                    correct.invariants.contains(name),
+                    "`correct` must check the cited invariant {name}"
+                );
+            }
         }
         for mutant in configs.iter().filter(|c| c.name != "correct") {
-            let Expect::Violates(inv) = &mutant.expect else {
-                panic!("{} is neither correct nor a mutant", mutant.name);
-            };
-            let rows = cited
-                .iter()
-                .find(|(n, _)| n == inv)
-                .map(|(_, rows)| rows)
-                .unwrap_or_else(|| panic!("{inv} of {} is not cited", mutant.name));
-            assert!(
-                rows.iter().any(|r| r == "I-model-7"),
-                "{inv} must cite I-model-7"
-            );
+            match &mutant.expect {
+                Expect::Violates(inv) => {
+                    let rows = cited
+                        .iter()
+                        .find(|(n, _)| n == inv)
+                        .map(|(_, rows)| rows)
+                        .unwrap_or_else(|| panic!("{inv} of {} is not cited", mutant.name));
+                    assert!(
+                        rows.iter().any(|r| r == "I-model-7"),
+                        "{inv} must cite I-model-7"
+                    );
+                }
+                Expect::Reaches(prop) => {
+                    assert!(mutant.name.starts_with("reach_"), "{}", mutant.name);
+                    assert!(defined(&spec, prop), "{prop} is not defined");
+                }
+                Expect::Pass => panic!("{} is neither correct nor a mutant", mutant.name),
+            }
         }
         // The brief's mapping.
         assert_eq!(
@@ -1768,6 +2225,96 @@ mod tests {
         assert!(validate_config(&parse_config("x", &enabled).expect("parses"), &spec).is_err());
     }
 
+    fn copy_models(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("xtask-models-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join(CONFIG_DIR)).expect("models dir");
+        for entry in fs::read_dir(repo().join(CONFIG_DIR)).expect("the configurations") {
+            let path = entry.expect("entry").path();
+            if let Some(file) = path.file_name() {
+                fs::copy(&path, root.join(CONFIG_DIR).join(file)).expect("copy");
+            }
+        }
+        root
+    }
+
+    // obligation: I-model-7
+    #[test]
+    fn a_missing_extra_or_reexpecting_configuration_is_refused_and_correct_cannot_shrink() {
+        let spec = spec();
+        let root = copy_models("matrix");
+        load_configs(&root, &spec).expect("the committed matrix");
+        let cfg = |name: &str| root.join(CONFIG_DIR).join(format!("{name}.cfg"));
+
+        let apply = fs::read_to_string(cfg("apply_before_sync")).expect("cfg");
+        fs::remove_file(cfg("apply_before_sync")).expect("remove");
+        let err = load_configs(&root, &spec).expect_err("a missing mutant");
+        assert!(
+            err.contains("required configuration models/wal/apply_before_sync.cfg is missing"),
+            "{err}"
+        );
+        fs::write(cfg("apply_before_sync"), &apply).expect("restore");
+
+        fs::write(cfg("extra"), &apply).expect("extra");
+        let err = load_configs(&root, &spec).expect_err("an extra configuration");
+        assert!(err.contains("extra.cfg is not in the matrix"), "{err}");
+        fs::remove_file(cfg("extra")).expect("remove");
+
+        fs::write(
+            cfg("apply_before_sync"),
+            apply.replace("violates ReleasedIsDurable", "pass"),
+        )
+        .expect("edit");
+        assert!(load_configs(&root, &spec).is_err(), "another expectation");
+        fs::write(cfg("apply_before_sync"), &apply).expect("restore");
+        let _ = fs::remove_dir_all(&root);
+
+        let correct = fs::read_to_string(repo().join("models/wal/correct.cfg")).expect("cfg");
+        let check = |text: &str| {
+            let parsed = parse_config("correct", text).expect("parses");
+            validate_config(&parsed, &spec)
+        };
+        check(&correct).expect("the committed correct");
+        for extra in [
+            "CONSTRAINT Quiescent\n",
+            "ACTION_CONSTRAINT Quiescent\n",
+            "INIT Init\n",
+            "NEXT Next\n",
+            "VIEW hist\n",
+            "ALIAS hist\n",
+        ] {
+            let err = check(&format!("{correct}{extra}")).expect_err(extra);
+            assert!(err.contains("is not allowed"), "{extra}: {err}");
+        }
+        for (from, to, why) in [
+            ("MaxIdx = 3", "MaxIdx = 2", "MaxIdx must be at least 3"),
+            (
+                "MaxCrashes = 2",
+                "MaxCrashes = 1",
+                "MaxCrashes must be at least 2",
+            ),
+            ("SegSize = 1", "SegSize = 2", "SegSize must be 1"),
+            (
+                "DamageRoots = TRUE",
+                "DamageRoots = FALSE",
+                "DamageRoots must be TRUE",
+            ),
+            (
+                "Batches = {b1, b2, b3}",
+                "Batches = {b1, b2}",
+                "at least 3 batches",
+            ),
+            (
+                "    RecoveryNeverDropsAProvenDurableFrame\n",
+                "",
+                "must check invariant RecoveryNeverDrops",
+            ),
+        ] {
+            let err = check(&correct.replace(from, to)).expect_err(why);
+            assert!(err.contains(why), "{why}: {err}");
+        }
+    }
+
     const TRACE: &str = "Error: Invariant NoReleaseBeforeSync is violated.\nError: The behavior up to this point is:\nState 1: <Initial predicate>\n/\\ st = \"up\"\n/\\ sched = <<>>\nState 2: <Propose line 1, col 1 to line 2, col 2 of module WalApplyAck>\n/\\ st = \"up\"\n/\\ sched = <<[ev |-> \"propose\", batch |-> b1]>>\nState 3: <Crash line 3, col 5 to line 4, col 6 of module WalApplyAck>\n/\\ st = \"down\"\n/\\ sched = <<[ev |-> \"propose\", batch |-> b1],\n   [ ev |-> \"crash\",\n     survive |-> { [ version |-> [seq |-> 2, fb |-> b1, idx |-> 1],\n                     sector |-> [n |-> 0, gen |-> 0, file |-> \"frontier\"],\n                     kept |-> \"unsynced\" ] } ],\n   [ev |-> \"reopen\"]>>\n/\\ crashes = 1\n5615 states generated, 2458 distinct states found, 887 states left on queue.\n";
 
     // obligation: I-model-8
@@ -1810,7 +2357,7 @@ mod tests {
     // obligation: I-model-8
     #[test]
     fn a_schedule_may_hold_exogenous_events_only() {
-        let good = "{\n  \"version\": 1,\n  \"name\": \"early_ack\",\n  \"model\": \"models/wal/WalApplyAck.tla\",\n  \"config\": \"early_ack\",\n  \"violates\": \"NoReleaseBeforeSync\",\n  \"constants\": {},\n  \"events\": [{\"ev\": \"wal_sync\", \"ok\": true}]\n}\n";
+        let good = "{\n  \"version\": 1,\n  \"name\": \"early_ack\",\n  \"model\": \"models/wal/WalApplyAck.tla\",\n  \"config\": \"early_ack\",\n  \"violates\": \"NoReleaseBeforeSync\",\n  \"constants\": {\"Batches\": [\"b1\"], \"MaxIdx\": 1, \"SegSize\": 1},\n  \"events\": [{\"ev\": \"wal_sync\", \"ok\": true}]\n}\n";
         validate_schedule(good).expect("valid");
         for (from, to, why) in [
             ("wal_sync", "release", "internal event"),
@@ -1818,6 +2365,31 @@ mod tests {
             ("\"ok\": true", "\"ok\": true, \"x\": 1", "extra field"),
             ("\"version\": 1", "\"version\": 2", "version"),
             ("[{\"ev\": \"wal_sync\", \"ok\": true}]", "[]", "empty"),
+            (
+                "\"Batches\": [\"b1\"], ",
+                "",
+                "constants without the batches",
+            ),
+            (
+                "\"SegSize\": 1",
+                "\"SegSize\": \"1\"",
+                "constants of the wrong type",
+            ),
+            (
+                "{\"ev\": \"wal_sync\", \"ok\": true}",
+                "{\"ev\": \"damage\", \"file\": \"segment\", \"gen\": 0, \"n\": 1}",
+                "damage of a file kind the model does not damage",
+            ),
+            (
+                "{\"ev\": \"wal_sync\", \"ok\": true}",
+                "{\"ev\": \"crash\", \"survive\": [{\"kept\": \"synced\", \"sector\": {\"file\": \"current\", \"gen\": 0, \"n\": 0}, \"version\": \"zero\"}]}",
+                "a survivor version of the wrong type for its file",
+            ),
+            (
+                "{\"ev\": \"wal_sync\", \"ok\": true}",
+                "{\"ev\": \"crash\", \"survive\": [{\"kept\": \"maybe\", \"sector\": {\"file\": \"wal\", \"gen\": 0, \"n\": 1}, \"version\": \"b1\"}]}",
+                "a survivor that is neither synced nor unsynced",
+            ),
         ] {
             assert!(validate_schedule(&good.replace(from, to)).is_err(), "{why}");
         }
@@ -1836,7 +2408,7 @@ mod tests {
             (
                 "tail_as_torn",
                 "RecoveryNeverDropsAProvenDurableFrame",
-                "frontier_sync",
+                "frontier_write",
                 "",
             ),
         ] {
@@ -1873,7 +2445,7 @@ mod tests {
             .collect();
         let at = |k: &str| kinds.iter().position(|x| x == k);
         assert!(
-            at("frontier_sync") < at("crash")
+            at("frontier_write") < at("crash")
                 && at("crash") < at("damage")
                 && at("damage") < at("reopen")
         );
