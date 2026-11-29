@@ -798,3 +798,133 @@ fn bytes_submitted_counts_every_byte_handed_to_the_disk() {
     let _ = d.write_all_at(f, 0, &[0u8; 50]);
     assert_eq!(d.bytes_submitted(), 10 + SS as u64 + 300);
 }
+
+/// `a/x` ("one") is renamed to `b/x`, then a new `a/x` ("two") is created and its data synced; nothing else is.
+fn name_reuse(policy_seed: u64) -> SimDisk {
+    let mut d = disk(policy_seed);
+    let f = d.create(p("a/x")).expect("create");
+    d.write_all_at(f, 0, b"one").expect("write");
+    d.sync_data(f).expect("sync");
+    d.sync_dir(p("a")).expect("sync dir");
+    d.rename(p("a/x"), p("b/x")).expect("rename");
+    let g = d.create(p("a/x")).expect("create again");
+    d.write_all_at(g, 0, b"two").expect("write");
+    d.sync_data(g).expect("sync");
+    d
+}
+
+fn content(d: &mut SimDisk, path: &str) -> Option<Vec<u8>> {
+    let f = d.open(p(path)).ok()?;
+    let len = d.len(f).expect("len") as usize;
+    Some(read(d, f, 0, len))
+}
+
+// obligation: I-sim-3
+#[test]
+fn syncing_both_parents_makes_a_rename_and_the_name_reused_after_it_durable_in_either_order() {
+    for order in [["a", "b"], ["b", "a"]] {
+        for policy in POLICIES {
+            for seed in 0..16 {
+                let mut d = name_reuse(seed);
+                for dir in order {
+                    d.sync_dir(p(dir)).expect("sync dir");
+                }
+                d.crash(policy);
+                assert_eq!(
+                    content(&mut d, "a/x").as_deref(),
+                    Some(&b"two"[..]),
+                    "{order:?} {policy:?} seed {seed}: the new a/x is durable once both parents are synced"
+                );
+                assert_eq!(
+                    content(&mut d, "b/x").as_deref(),
+                    Some(&b"one"[..]),
+                    "{order:?} {policy:?} seed {seed}"
+                );
+            }
+        }
+    }
+}
+
+// obligation: I-sim-3
+#[test]
+fn a_namespace_change_that_depends_on_an_unsynced_one_is_not_made_durable_alone() {
+    // Only `a` is synced: the rename (which also needs `b`) is still pending, and the create of the reused name
+    // depends on it, so a crash that loses the pending operations shows the old file under the old name.
+    let mut d = name_reuse(0);
+    d.sync_dir(p("a")).expect("sync dir");
+    d.crash(CrashPolicy::Lose);
+    assert_eq!(content(&mut d, "a/x").as_deref(), Some(&b"one"[..]));
+    assert_eq!(content(&mut d, "b/x"), None);
+
+    let mut d = name_reuse(0);
+    d.sync_dir(p("a")).expect("sync dir");
+    d.crash(CrashPolicy::Keep);
+    assert_eq!(content(&mut d, "a/x").as_deref(), Some(&b"two"[..]));
+    assert_eq!(content(&mut d, "b/x").as_deref(), Some(&b"one"[..]));
+
+    // Any subset is one of the coherent states, and every one of them shows up.
+    let mut seen = BTreeSet::new();
+    for seed in 0..200 {
+        let mut d = name_reuse(seed);
+        d.sync_dir(p("a")).expect("sync dir");
+        d.crash(CrashPolicy::Subset);
+        seen.insert((content(&mut d, "a/x"), content(&mut d, "b/x")));
+    }
+    let one = Some(b"one".to_vec());
+    let two = Some(b"two".to_vec());
+    assert_eq!(
+        seen,
+        BTreeSet::from([(one.clone(), None), (None, one.clone()), (two, one),])
+    );
+}
+
+// obligation: I-sim-5
+#[test]
+fn a_bit_flipped_in_an_extended_zero_sector_is_media_damage_once_the_extension_survives() {
+    let build = || {
+        let mut d = disk(0);
+        let f = d.create(p("x")).expect("create");
+        d.sync_dir(p("")).expect("sync dir");
+        d.set_len(f, SS as u64).expect("extend");
+        d.flip_bit(p("x"), 10, 3).expect("flip");
+        (d, f)
+    };
+    // The extension is kept: so is the damage in it.
+    let (mut d, _) = build();
+    d.crash(CrashPolicy::Keep);
+    let f = d.open(p("x")).expect("open");
+    assert_eq!(read(&mut d, f, 10, 1), [0b1000]);
+    // Synced after the flip: it is on the medium and outlives a crash that loses everything unsynced.
+    let (mut d, f) = build();
+    d.sync_data(f).expect("sync");
+    d.crash(CrashPolicy::Lose);
+    let f = d.open(p("x")).expect("open");
+    assert_eq!(d.len(f).expect("len"), SS as u64);
+    assert_eq!(read(&mut d, f, 10, 1), [0b1000]);
+}
+
+// obligation: I-sim-1
+#[test]
+fn many_unsynced_overwrites_of_one_sector_keep_every_intermediate_outcome_possible() {
+    // A frontier slot rewritten many times between syncs: a crash may leave the synced content or any write.
+    let mut seen = BTreeSet::new();
+    for seed in 0..600 {
+        let mut d = disk(seed);
+        let f = d.create(p("slot")).expect("create");
+        d.write_all_at(f, 0, &vec![0u8; SS]).expect("write");
+        d.sync_data(f).expect("sync");
+        d.sync_dir(p("")).expect("sync dir");
+        for v in 1..=40u8 {
+            d.write_all_at(f, 0, &vec![v; SS]).expect("overwrite");
+        }
+        d.crash(CrashPolicy::Subset);
+        let f = d.open(p("slot")).expect("open");
+        seen.insert(uniform(&read(&mut d, f, 0, SS)).expect("atomic sector"));
+    }
+    for v in [0u8, 1, 2, 20, 39, 40] {
+        assert!(
+            seen.contains(&v),
+            "the outcome {v} was never possible: {seen:?}"
+        );
+    }
+}

@@ -12,19 +12,28 @@
 //! picks the surviving state from those versions:
 //!
 //! * **Data.** Each sector that was written and not synced independently becomes any version it had since the last
-//!   sync, or the synced content (data lost, kept, or kept per sector in any subset). The file length is any length
-//!   it had since the last sync. Sectors of a preallocated or extended file that were never written read as zeros.
-//!   A sector is the unit of atomicity: one aligned sector write is atomic, a multi-sector write is not, and a
-//!   write inside a sector is atomic as the merged sector. [`DiskConfig::tear_within_sector`] relaxes this for
-//!   negative tests: a crashed sector may then hold a prefix of one version and the rest of another.
-//! * **Names.** A create, rename or remove is durable only once `sync_dir` of every directory it touches has
-//!   returned. Until then a crash may undo it, independently of the other unsynced directory operations (harsher
-//!   than a journalling file system, which keeps a prefix).
+//!   sync (up to [`DiskConfig::max_versions`]), or the synced content (data lost, kept, or kept per sector in any
+//!   subset). The file length is chosen independently of the data: any length it had since the last sync, so after
+//!   an unsynced truncate and re-extension a crash may keep the new length and resurrect old sectors (an adversarial
+//!   assumption; a core must not infer from the length which incarnation of the contents survived). Sectors of a
+//!   preallocated or extended file that were never written read as zeros; `set_len` is logical zero-fill, not an
+//!   allocation (no ENOSPC). A sector is the unit of atomicity: one aligned sector write is atomic, a multi-sector
+//!   write is not, and a write inside a sector is atomic as the merged sector. That is atomicity of the model; on
+//!   real hardware it holds only for the filesystem and device stack that was qualified for it.
+//!   [`DiskConfig::tear_within_sector`] relaxes it for negative tests: a crashed sector may then hold a prefix of
+//!   one version and the rest of another.
+//! * **Names.** A create, rename or remove is durable once `sync_dir` of every directory it touches has returned
+//!   and every earlier operation it depends on (one that names the same path or file) is durable too; until then a
+//!   crash may undo it. A crash replays the pending operations in order, each kept or lost independently, except
+//!   that one that depends on a lost operation is lost with it (harsher than a journalling file system, which keeps
+//!   a prefix, but always a coherent namespace). `sync_dir` does not fail except with the disk.
 //! * **`sync_data` errors.** A failed sync covers nothing: the data stays unsynced and a crash may leave any of the
 //!   states above. The file is latched: every later `sync_data` on it fails, so a failed write is never certified by
 //!   a later success. A restart (a crash) clears the latch.
-//! * **Seeded faults** ([`Faults`]): short writes, read errors, bit flips (media damage that outlives crashes) and
-//!   misdirected writes (acknowledged, but stored at another offset of the file).
+//! * **Seeded faults** ([`Faults`]): short writes, read errors, bit flips and misdirected writes (acknowledged, but
+//!   stored at another sector-aligned offset of the same file; not another file, and not damage that only appears
+//!   after a restart). A bit flip is media damage: it is in the synced image and in every kept version of its
+//!   sector, and a flip in a never-written extension is kept with the extension.
 //! * **The whole disk** can be lost and replaced by an empty one.
 //!
 //! Directories are implicit: a path's parent is the part before its last `/`, the root is the empty path, and a
@@ -36,7 +45,7 @@ use std::path::{Component, Path};
 
 use crate::clock::{DEFAULT_WALL_BASE, SimClock};
 use crate::rng::{Rng, SimRng};
-use crate::seed::Seed;
+use crate::seed::{Seed, fnv1a};
 use crate::trace::Trace;
 
 /// Why a disk call failed.
@@ -131,6 +140,10 @@ pub struct DiskConfig {
     pub sector_size: usize,
     /// Lets a crash tear inside a sector (negative tests of code that must not rely on sector atomicity).
     pub tear_within_sector: bool,
+    /// How many versions of one sector, and how many lengths, are kept since the last sync. A crash can show the
+    /// synced content or any kept version; older intermediate versions beyond this are dropped (a bound on memory,
+    /// not a claim that they cannot happen). Must be at least 1.
+    pub max_versions: usize,
     pub faults: Faults,
 }
 
@@ -139,6 +152,7 @@ impl Default for DiskConfig {
         DiskConfig {
             sector_size: 4096,
             tear_within_sector: false,
+            max_versions: 64,
             faults: Faults::default(),
         }
     }
@@ -162,11 +176,10 @@ pub struct SimFile {
     epoch: u64,
 }
 
-/// Versions of one sector kept since the last sync; older ones are dropped beyond this.
-const MAX_VERSIONS: usize = 16;
-
 #[derive(Debug, Default)]
 struct Inode {
+    /// How many versions to keep per sector and for the length (`DiskConfig::max_versions`).
+    limit: usize,
     /// What the process sees.
     data: Vec<u8>,
     /// What a crash that loses everything unsynced leaves.
@@ -199,14 +212,14 @@ impl Inode {
         let version = sector_of(&self.data, s, ss);
         let versions = self.pending.entry(s).or_default();
         versions.push(version);
-        if versions.len() > MAX_VERSIONS {
+        if versions.len() > self.limit {
             versions.remove(0);
         }
     }
 
     fn note_length(&mut self) {
         self.lengths.push(self.data.len() as u64);
-        if self.lengths.len() > MAX_VERSIONS {
+        if self.lengths.len() > self.limit {
             self.lengths.remove(0);
         }
     }
@@ -323,17 +336,24 @@ impl Inode {
         self.misdirect = None;
     }
 
-    /// Damages the medium: flips a bit in the content, the synced image and every version of its sector.
+    /// Damages the medium: flips a bit in the content, the synced image and every version of its sector. A flip in
+    /// a sector no synced image covers (an extension never written) is recorded as a version of that sector, so it
+    /// is on the medium wherever the extension survives or is synced.
     fn flip(&mut self, offset: usize, bit: u8, ss: usize) {
         let mask = 1u8 << (bit % 8);
         self.data[offset] ^= mask;
         if offset < self.durable.len() {
             self.durable[offset] ^= mask;
         }
-        if let Some(versions) = self.pending.get_mut(&((offset / ss) as u64)) {
-            for version in versions {
-                version[offset % ss] ^= mask;
+        let sector = (offset / ss) as u64;
+        match self.pending.get_mut(&sector) {
+            Some(versions) => {
+                for version in versions {
+                    version[offset % ss] ^= mask;
+                }
             }
+            None if offset >= self.durable.len() => self.record(sector, ss),
+            None => {}
         }
     }
 }
@@ -356,6 +376,18 @@ enum NameOp {
 }
 
 impl NameOp {
+    /// What this operation depends on: the paths and the inode it names. Two operations that share one are ordered.
+    fn touches(&self) -> Vec<String> {
+        match self {
+            NameOp::Create { path, inode } | NameOp::Remove { path, inode } => {
+                vec![format!("p:{path}"), format!("i:{inode}")]
+            }
+            NameOp::Rename { from, to, inode } => {
+                vec![format!("p:{from}"), format!("p:{to}"), format!("i:{inode}")]
+            }
+        }
+    }
+
     /// Applies the operation to a namespace; an operation whose precondition no longer holds is skipped.
     fn apply(&self, names: &mut BTreeMap<String, u64>) {
         match self {
@@ -436,6 +468,7 @@ impl SimDisk {
             "the sector size {} is not a power of two",
             config.sector_size
         );
+        assert!(config.max_versions >= 1, "max_versions must be at least 1");
         SimDisk {
             config,
             rng: seed.fork("disk").rng(),
@@ -508,14 +541,20 @@ impl SimDisk {
             return;
         }
         let mut names = self.durable_names.clone();
+        // Operations are replayed in order; one that depends on a dropped earlier operation is dropped with it, so
+        // the survivors are a coherent namespace.
+        let mut dropped: BTreeSet<String> = BTreeSet::new();
         for pending in std::mem::take(&mut self.pending_names) {
-            let kept = match policy {
+            let draw = match policy {
                 CrashPolicy::Lose => false,
                 CrashPolicy::Keep => true,
                 CrashPolicy::Subset => self.rng.chance_ppm(500_000),
             };
-            if kept {
+            let touches = pending.op.touches();
+            if draw && !touches.iter().any(|k| dropped.contains(k)) {
                 pending.op.apply(&mut names);
+            } else {
+                dropped.extend(touches);
             }
         }
         let live: BTreeSet<u64> = names.values().copied().collect();
@@ -528,8 +567,9 @@ impl SimDisk {
             self.trace.event(
                 "disk",
                 format_args!(
-                    "crash-file inode={id} len={} (was {} with {} dirty sectors)",
+                    "crash-file inode={id} len={} hash={:016x} (was {} with {} dirty sectors)",
                     inode.data.len(),
+                    fnv1a(&inode.data),
                     before.0,
                     before.1
                 ),
@@ -623,7 +663,13 @@ impl Disk for SimDisk {
         }
         let inode = self.next_inode;
         self.next_inode += 1;
-        self.inodes.insert(inode, Inode::default());
+        self.inodes.insert(
+            inode,
+            Inode {
+                limit: self.config.max_versions,
+                ..Inode::default()
+            },
+        );
         self.names.insert(key.clone(), inode);
         let dir = parent_of(&key);
         self.trace
@@ -788,21 +834,23 @@ impl Disk for SimDisk {
     fn sync_dir(&mut self, dir: &Path) -> DiskResult<()> {
         self.live()?;
         let key = key_of(dir)?;
-        let mut done = Vec::new();
+        // An operation becomes durable once every directory it touches is synced and every earlier operation it
+        // depends on (one sharing a path or the inode) is durable. The others stay pending, in order.
+        let mut blocked: BTreeSet<String> = BTreeSet::new();
         let mut waiting = Vec::new();
+        let mut applied = 0;
         for mut pending in std::mem::take(&mut self.pending_names) {
             pending.waiting.remove(&key);
-            if pending.waiting.is_empty() {
-                done.push(pending.op);
+            let touches = pending.op.touches();
+            if pending.waiting.is_empty() && !touches.iter().any(|k| blocked.contains(k)) {
+                pending.op.apply(&mut self.durable_names);
+                applied += 1;
             } else {
+                blocked.extend(touches);
                 waiting.push(pending);
             }
         }
         self.pending_names = waiting;
-        let applied = done.len();
-        for op in done {
-            op.apply(&mut self.durable_names);
-        }
         self.trace
             .event("disk", format_args!("sync_dir {key:?} applied={applied}"));
         Ok(())

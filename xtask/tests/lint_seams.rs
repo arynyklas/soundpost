@@ -201,3 +201,140 @@ fn a_listed_core_without_a_source_directory_is_an_error() {
         "core crate sp-sim has no source directory crates/sp-sim/src",
     );
 }
+
+// obligation: I-lint-1
+#[test]
+fn an_alias_or_a_glob_of_std_cannot_hide_a_seam() {
+    for (name, code, needle) in [
+        (
+            "use-alias",
+            "use std as ambient;\npub fn f() { let _ = ambient::fs::read(\"x\"); }\n",
+            "crates/sp-sim/src/lib.rs:1: alias of std",
+        ),
+        (
+            "extern-alias",
+            "extern crate std as ambient;\n",
+            "crates/sp-sim/src/lib.rs:1: alias of std",
+        ),
+        (
+            "glob",
+            "use std::*;\npub fn f() { let _ = fs::read(\"x\"); }\n",
+            "crates/sp-sim/src/lib.rs:1: glob import of std",
+        ),
+        (
+            "glob-group",
+            "use std::{collections::BTreeMap, *};\n",
+            "crates/sp-sim/src/lib.rs:1: glob import of std",
+        ),
+    ] {
+        let tree = Tree::new(&format!("alias-{name}"), code);
+        assert_fails(tree.lint(), needle);
+    }
+    // Importing std modules that are not seams, by name or through a group, is fine.
+    let tree = Tree::new(
+        "alias-ok",
+        "use std::{fmt, collections::*};\nuse core as c;\n",
+    );
+    assert_passes(tree.lint());
+}
+
+// obligation: I-lint-1
+#[test]
+fn threads_and_processes_are_ambient_too() {
+    for (name, code, needle) in [
+        (
+            "thread",
+            "pub fn f() { std::thread::spawn(|| ()); }\n",
+            "crates/sp-sim/src/lib.rs:1: std::thread",
+        ),
+        (
+            "process",
+            "use std::process::Command;\n",
+            "crates/sp-sim/src/lib.rs:1: std::process",
+        ),
+    ] {
+        let tree = Tree::new(&format!("ambient-{name}"), code);
+        assert_fails(tree.lint(), needle);
+    }
+}
+
+// obligation: I-lint-1
+#[test]
+fn sources_from_outside_the_scanned_tree_are_rejected_not_skipped() {
+    for (name, code, needle) in [
+        (
+            "path-attribute",
+            "#[path = \"../../elsewhere.rs\"]\nmod elsewhere;\n",
+            "crates/sp-sim/src/lib.rs:1: #[path]",
+        ),
+        (
+            "include",
+            "pub const X: &str = include_str!(\"../../x.txt\");\n",
+            "crates/sp-sim/src/lib.rs:1: include_str!",
+        ),
+        (
+            "include-code",
+            "include!(concat!(env!(\"OUT_DIR\"), \"/gen.rs\"));\n",
+            "crates/sp-sim/src/lib.rs:1: include!",
+        ),
+    ] {
+        let tree = Tree::new(&format!("outside-{name}"), code);
+        assert_fails(tree.lint(), needle);
+    }
+
+    // A build script generates code the scan cannot see; a custom target path hides a source tree.
+    let tree = Tree::new("outside-build", "");
+    tree.write("crates/sp-sim/build.rs", "fn main() {}\n");
+    assert_fails(tree.lint(), "crates/sp-sim has a build script");
+
+    let tree = Tree::new("outside-target", "");
+    tree.write(
+        "crates/sp-sim/Cargo.toml",
+        "[package]\nname = \"sp-sim\"\n\n[lib]\npath = \"other/lib.rs\"\n",
+    );
+    assert_fails(
+        tree.lint(),
+        "crates/sp-sim/Cargo.toml:5: a target with a custom path",
+    );
+    // A dependency on a path is not a target path.
+    let tree = Tree::new("outside-dependency", "");
+    tree.write(
+        "crates/sp-sim/Cargo.toml",
+        "[package]\nname = \"sp-sim\"\n\n[dependencies]\nsp-model = { path = \"../sp-model\" }\n",
+    );
+    assert_passes(tree.lint());
+}
+
+// obligation: I-lint-1
+#[cfg(unix)]
+#[test]
+fn a_symlink_below_a_core_is_rejected_not_followed() {
+    let tree = Tree::new("symlink", "pub mod sub;\n");
+    tree.write(
+        "elsewhere/mod.rs",
+        "pub fn x() { let _ = std::fs::read(\"x\"); }\n",
+    );
+    std::os::unix::fs::symlink(
+        tree.dir.join("elsewhere"),
+        tree.dir.join("crates/sp-sim/src/sub"),
+    )
+    .expect("symlink");
+    assert_fails(tree.lint(), "crates/sp-sim/src/sub is a symbolic link");
+}
+
+// obligation: I-lint-1
+#[test]
+fn the_host_side_harness_file_is_the_one_exemption_and_a_named_one() {
+    let tree = Tree::new("harness", "mod harness;\n");
+    tree.write(
+        "crates/sp-sim/src/harness.rs",
+        "pub fn record() { let _ = std::fs::OpenOptions::new(); }\n",
+    );
+    assert_passes(tree.lint());
+    // Any other file is still scanned.
+    tree.write(
+        "crates/sp-sim/src/other.rs",
+        "pub fn record() { let _ = std::fs::OpenOptions::new(); }\n",
+    );
+    assert_fails(tree.lint(), "crates/sp-sim/src/other.rs:1: std::fs");
+}

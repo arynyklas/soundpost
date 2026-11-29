@@ -64,7 +64,7 @@ fn stale_completion(w: &mut World<&'static str>) -> Result<(), String> {
 #[test]
 fn a_completion_from_a_previous_incarnation_is_delivered_and_identifiable() {
     let suite = Suite::new("stale-completion", stale_completion);
-    for seed in 0..50 {
+    for seed in sim::seeds(suite.name(), 0..50) {
         sim::run(seed, &suite).assert_ok();
     }
 }
@@ -240,7 +240,7 @@ fn workload_suite() -> Suite<u64> {
 #[test]
 fn the_same_seed_gives_the_same_trace() {
     let suite = workload_suite();
-    for seed in 0..1000 {
+    for seed in sim::seeds(suite.name(), 0..1000) {
         let first = sim::run(seed, &suite);
         let second = sim::run(seed, &suite);
         first.assert_ok();
@@ -299,7 +299,22 @@ fn panicking(w: &mut World<()>) -> Result<(), String> {
 #[test]
 fn a_failure_prints_the_seed_the_suite_and_the_build_digest() {
     let suite = Suite::new("failing-suite", failing);
-    let out = sim::run(4, &suite);
+    let mut printed = Vec::new();
+    let out = sim::run_reporting(4, &suite, &mut |report| printed.push(report.to_owned()));
+    assert_eq!(printed.len(), 1, "a failure is reported exactly once");
+    let line = format!(
+        "SP_SIM_SEED=4 SP_SIM_SUITE=failing-suite SP_BUILD_DIGEST={}",
+        sim::build_digest()
+    );
+    assert!(printed[0].contains(&line), "{}", printed[0]);
+    assert!(
+        printed[0].contains("invariant broken at seed 4"),
+        "{}",
+        printed[0]
+    );
+    let mut quiet = Vec::new();
+    sim::run_reporting(5, &suite, &mut |report| quiet.push(report.to_owned()));
+    assert!(quiet.is_empty(), "a passing run prints nothing");
     assert_eq!(out.failure.as_deref(), Some("invariant broken at seed 4"));
     assert_eq!(
         out.repro_line("deadbeef"),
@@ -428,4 +443,134 @@ fn the_world_clock_is_the_clock_trait() {
     }
     let w = World::<()>::new(Seed(1), WorldConfig::default());
     assert_eq!(now(w.clock()), 0);
+}
+
+fn quiet(_: &mut World<()>) -> Result<(), String> {
+    Ok(())
+}
+
+// obligation: I-sim-8
+#[test]
+fn a_world_that_cannot_be_built_is_a_failure_with_a_repro_line() {
+    let suite = Suite::new("bad-config", quiet).with_config(WorldConfig {
+        disk: DiskConfig {
+            sector_size: 3,
+            ..DiskConfig::default()
+        },
+        ..WorldConfig::default()
+    });
+    let mut printed = Vec::new();
+    let out = sim::run_reporting(9, &suite, &mut |report| printed.push(report.to_owned()));
+    let failure = out.failure.expect("an invalid sector size fails the run");
+    assert!(failure.contains("building the world"), "{failure}");
+    assert!(failure.contains("not a power of two"), "{failure}");
+    assert!(
+        printed[0].contains("SP_SIM_SEED=9 SP_SIM_SUITE=bad-config"),
+        "{}",
+        printed[0]
+    );
+}
+
+// obligation: I-sim-8
+#[test]
+fn evidence_needs_seeds_and_runs_all_of_them() {
+    assert_eq!(sim::evidence(&Suite::new("quiet-suite", quiet), 0..7), 7);
+    let empty = std::panic::catch_unwind(|| sim::evidence(&Suite::new("quiet-suite", quiet), 5..5));
+    assert!(
+        empty.is_err(),
+        "an evidence campaign without seeds is a failure, not a pass"
+    );
+    let failed =
+        std::panic::catch_unwind(|| sim::evidence(&Suite::new("failing-suite", failing), 0..4));
+    assert!(failed.is_err());
+}
+
+/// The child of the process tests below: does nothing unless `SP_PROBE` says what to run.
+// obligation: I-sim-8
+#[test]
+fn child_probe() {
+    match std::env::var("SP_PROBE").as_deref() {
+        Ok("fail") => {
+            sim::assert_campaign(&Suite::new("failing-suite", failing), 0..10);
+        }
+        Ok("evidence") => {
+            sim::evidence(&Suite::new("ok-suite", quiet), 0..7);
+        }
+        _ => {}
+    }
+}
+
+/// Runs `child_probe` in a child process of this test binary with exactly the given `SP_*` environment.
+fn probe(env: &[(&str, &str)]) -> (bool, String) {
+    let mut command = std::process::Command::new(std::env::current_exe().expect("current exe"));
+    command.args(["--exact", "child_probe", "--nocapture", "--test-threads=1"]);
+    for var in [
+        "SP_PROBE",
+        "SP_SIM_SEED",
+        "SP_SIM_SUITE",
+        "SP_SIM_EVIDENCE",
+        "SP_BUILD_DIGEST",
+    ] {
+        command.env_remove(var);
+    }
+    for (key, value) in env {
+        command.env(key, value);
+    }
+    let out = command.output().expect("run the probe");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    (out.status.success(), text)
+}
+
+// obligation: I-sim-8
+#[test]
+fn a_failing_run_prints_its_repro_and_the_printed_values_replay_it_through_the_environment() {
+    let (ok, text) = probe(&[("SP_PROBE", "fail"), ("SP_BUILD_DIGEST", "abc123")]);
+    assert!(!ok, "{text}");
+    assert!(
+        text.contains("SP_SIM_SEED=0 SP_SIM_SUITE=failing-suite SP_BUILD_DIGEST=abc123"),
+        "{text}"
+    );
+
+    // The printed values replay exactly that run.
+    let (ok, text) = probe(&[
+        ("SP_PROBE", "fail"),
+        ("SP_BUILD_DIGEST", "abc123"),
+        ("SP_SIM_SEED", "4"),
+        ("SP_SIM_SUITE", "failing-suite"),
+    ]);
+    assert!(!ok, "{text}");
+    assert!(
+        text.contains("SP_SIM_SEED=4 SP_SIM_SUITE=failing-suite"),
+        "{text}"
+    );
+    // A seed that passes replays as a single passing run: the budget was narrowed by the environment.
+    let (ok, text) = probe(&[
+        ("SP_PROBE", "fail"),
+        ("SP_SIM_SEED", "1"),
+        ("SP_SIM_SUITE", "failing-suite"),
+    ]);
+    assert!(ok, "{text}");
+    assert!(!text.contains("repro:"), "{text}");
+}
+
+// obligation: I-sim-8
+#[test]
+fn an_evidence_campaign_is_recorded_for_the_gate_and_ignores_the_replay_environment() {
+    let file = std::env::temp_dir().join(format!("sp-sim-evidence-{}", std::process::id()));
+    let _ = std::fs::remove_file(&file);
+    let path = file.to_string_lossy().into_owned();
+    let (ok, text) = probe(&[
+        ("SP_PROBE", "evidence"),
+        ("SP_SIM_EVIDENCE", &path),
+        ("SP_SIM_SEED", "3"),
+        ("SP_SIM_SUITE", "some-other-suite"),
+    ]);
+    assert!(ok, "{text}");
+    let record = std::fs::read_to_string(&file).expect("the evidence record");
+    let _ = std::fs::remove_file(&file);
+    assert_eq!(record, "suite=ok-suite runs=7 seeds=0..7\n");
 }

@@ -1482,6 +1482,8 @@ struct Job {
     kind: Kind,
     file: String,
     path: String,
+    /// The suite the citation names (`suite=`), for `sim` and `process-kill` tests.
+    suite: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -1512,7 +1514,7 @@ impl Outcome {
 /// Runs the cited tests of one evidence kind.
 trait Runner {
     fn name(&self) -> &'static str;
-    fn run(&self, root: &Path, jobs: &[Job]) -> Vec<Outcome>;
+    fn run(&self, root: &Path, jobs: &[Job], digest: &str) -> Vec<Outcome>;
 }
 
 /// The runners by evidence kind. A kind without a runner fails the gate with `runner not available`: task 0.10
@@ -1565,6 +1567,49 @@ fn judge(full: &str, results: &[(&str, &str)], cargo_succeeded: bool, stderr: &s
     }
 }
 
+/// The suites that ran a non-empty campaign, from the records `sp_sim::sim::evidence` appended to the evidence file
+/// (`suite=<name> runs=<n> seeds=<a>..<b>` per line).
+fn campaigns_run(records: &str) -> BTreeSet<String> {
+    let mut suites = BTreeSet::new();
+    for line in records.lines() {
+        let mut suite = None;
+        let mut runs = 0u64;
+        for field in line.split_whitespace() {
+            if let Some(name) = field.strip_prefix("suite=") {
+                suite = Some(name);
+            } else if let Some(n) = field.strip_prefix("runs=") {
+                runs = n.parse().unwrap_or(0);
+            }
+        }
+        if let Some(name) = suite
+            && runs > 0
+        {
+            suites.insert(name.to_owned());
+        }
+    }
+    suites
+}
+
+/// A `sim` test that passed is credited only if a campaign of the suite its citation names ran: the registry says
+/// which suite the test belongs to, and this says that the suite really ran (a registered test that runs another
+/// suite, or none, or an empty campaign, proves nothing). The evidence is per suite of the run, not per test.
+fn require_campaign(
+    job: &Job,
+    full: &str,
+    outcome: Outcome,
+    campaigns: &BTreeSet<String>,
+) -> Outcome {
+    match (&job.suite, job.kind) {
+        (Some(suite), Kind::Sim) if outcome.pass && !campaigns.contains(suite) => Outcome::fail(
+            "fail",
+            format!(
+                "`{full}` passed but recorded no campaign of suite {suite}: a sim test must run its registered suite through `sp_sim::sim::evidence` over a non-empty seed budget"
+            ),
+        ),
+        _ => outcome,
+    }
+}
+
 /// The tests a target compiles: `cargo test -- --list` prints `path: test` for each.
 fn list_tests(
     cargo: &std::ffi::OsStr,
@@ -1598,7 +1643,7 @@ impl Runner for CargoRunner {
         "cargo"
     }
 
-    fn run(&self, root: &Path, jobs: &[Job]) -> Vec<Outcome> {
+    fn run(&self, root: &Path, jobs: &[Job], digest: &str) -> Vec<Outcome> {
         let cargo = cargo_program();
         let mut outcomes: Vec<Option<Outcome>> = vec![None; jobs.len()];
         let targets = match cargo_targets::load(root, &cargo) {
@@ -1625,7 +1670,7 @@ impl Runner for CargoRunner {
                 Err(e) => outcomes[i] = Some(Outcome::fail("fail", e)),
             }
         }
-        for ((package, selector), members) in groups {
+        for (group_index, ((package, selector), members)) in groups.into_iter().enumerate() {
             // Only a test that the target really compiled is credited: `-- --list` names every compiled test, so a
             // cfg-disabled item or a test of another source file with the same path never matches.
             let listed = match list_tests(&cargo, root, &package, &selector) {
@@ -1653,13 +1698,28 @@ impl Runner for CargoRunner {
                 continue;
             }
             let paths: BTreeSet<&str> = members.iter().map(|(_, p)| p.as_str()).collect();
+            // The evidence run is not a replay: the digest of the evaluated build is exported, a developer's
+            // `SP_SIM_SEED` and `SP_SIM_SUITE` are removed, and the campaigns that run are recorded in a file.
+            let evidence_dir = std::path::absolute(root)
+                .unwrap_or_else(|_| root.to_path_buf())
+                .join("target");
+            let evidence_file = evidence_dir.join(format!(
+                "sp-sim-evidence-{}-{group_index}.txt",
+                std::process::id()
+            ));
+            let _ = fs::create_dir_all(&evidence_dir);
+            let _ = fs::remove_file(&evidence_file);
             let mut command = Command::new(&cargo);
             command
                 .current_dir(root)
                 .args(["test", "--locked", "--offline", "-p", package.as_str()])
                 .args(&selector)
                 .args(["--", "--exact"])
-                .args(&paths);
+                .args(&paths)
+                .env("SP_BUILD_DIGEST", digest)
+                .env("SP_SIM_EVIDENCE", &evidence_file)
+                .env_remove("SP_SIM_SEED")
+                .env_remove("SP_SIM_SUITE");
             let output = match command.output() {
                 Ok(o) => o,
                 Err(e) => {
@@ -1682,9 +1742,14 @@ impl Runner for CargoRunner {
                 }
             }
             let succeeded = output.status.success();
+            let campaigns = campaigns_run(&fs::read_to_string(&evidence_file).unwrap_or_default());
+            let _ = fs::remove_file(&evidence_file);
             let judged: Vec<(usize, Outcome)> = members
                 .iter()
-                .map(|(i, full)| (*i, judge(full, &results, succeeded, &stderr)))
+                .map(|(i, full)| {
+                    let outcome = judge(full, &results, succeeded, &stderr);
+                    (*i, require_campaign(&jobs[*i], full, outcome, &campaigns))
+                })
                 .collect();
             // A non-zero exit that no judged test explains (a failing sibling, a missing line) is itself a failure.
             let explained = judged.iter().any(|(_, o)| !o.pass);
@@ -1871,6 +1936,7 @@ fn run_phase(root: &Path, args: &[String]) -> Result<String, String> {
                         kind: c.kind,
                         file: c.file.clone(),
                         path: c.path(),
+                        suite: c.suite.clone(),
                     });
                 }
             }
@@ -1890,7 +1956,7 @@ fn run_phase(root: &Path, args: &[String]) -> Result<String, String> {
             continue;
         }
         let results = match runners.get(&kind) {
-            Some(runner) => runner.run(root, &batch),
+            Some(runner) => runner.run(root, &batch, &digest),
             None => batch
                 .iter()
                 .map(|_| {
@@ -1918,6 +1984,7 @@ fn run_phase(root: &Path, args: &[String]) -> Result<String, String> {
                 kind: c.kind,
                 file: c.file.clone(),
                 path: c.path(),
+                suite: c.suite.clone(),
             };
             let outcome = outcomes
                 .get(&job)

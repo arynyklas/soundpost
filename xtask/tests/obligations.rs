@@ -1136,7 +1136,7 @@ mod gate {
     // A freshly written script must not be exec'd while another test thread is forking with its write fd open.
     static SERIAL: Mutex<()> = Mutex::new(());
 
-    const FAKE_CARGO: &str = "#!/bin/sh\nif [ \"$1\" = metadata ]; then exec \"$SP_REAL_CARGO\" \"$@\"; fi\necho \"$@\" >> \"$0.log\"\nfor a in \"$@\"; do\n  if [ \"$a\" = \"--list\" ]; then\n    while read -r t || [ -n \"$t\" ]; do echo \"$t: test\"; done < \"$0.tests\"\n    exit 0\n  fi\ndone\nseen=0\nfor a in \"$@\"; do\n  if [ \"$seen\" = 1 ] && [ \"$a\" != \"--exact\" ]; then\n    if grep -qx \"$a\" \"$0.tests\"; then\n      case \"$a\" in\n        *failing_*) echo \"test $a ... FAILED\" ;;\n        *ignored_*) echo \"test $a ... ignored, not run\" ;;\n        *) echo \"test $a ... ok\" ;;\n      esac\n    fi\n  fi\n  if [ \"$a\" = \"--\" ]; then seen=1; fi\ndone\nif [ -f \"$0.exit\" ]; then exit \"$(cat \"$0.exit\")\"; fi\nexit 0\n";
+    const FAKE_CARGO: &str = "#!/bin/sh\nif [ \"$1\" = metadata ]; then exec \"$SP_REAL_CARGO\" \"$@\"; fi\necho \"$@\" >> \"$0.log\"\nfor a in \"$@\"; do\n  if [ \"$a\" = \"--list\" ]; then\n    while read -r t || [ -n \"$t\" ]; do echo \"$t: test\"; done < \"$0.tests\"\n    exit 0\n  fi\ndone\necho \"digest=${SP_BUILD_DIGEST-unset} seed=${SP_SIM_SEED-unset} suite=${SP_SIM_SUITE-unset}\" >> \"$0.env\"\nif [ -n \"$SP_SIM_EVIDENCE\" ] && [ -f \"$0.evidence\" ]; then cat \"$0.evidence\" >> \"$SP_SIM_EVIDENCE\"; fi\nseen=0\nfor a in \"$@\"; do\n  if [ \"$seen\" = 1 ] && [ \"$a\" != \"--exact\" ]; then\n    if grep -qx \"$a\" \"$0.tests\"; then\n      case \"$a\" in\n        *failing_*) echo \"test $a ... FAILED\" ;;\n        *ignored_*) echo \"test $a ... ignored, not run\" ;;\n        *) echo \"test $a ... ok\" ;;\n      esac\n    fi\n  fi\n  if [ \"$a\" = \"--\" ]; then seen=1; fi\ndone\nif [ -f \"$0.exit\" ]; then exit \"$(cat \"$0.exit\")\"; fi\nexit 0\n";
 
     struct Gate {
         tree: Tree,
@@ -1166,6 +1166,16 @@ mod gate {
             self.tree.write("cargo.tests", &paths.join("\n"));
         }
 
+        /// What the fake harness reports as the campaigns that ran (lines of `SP_SIM_EVIDENCE`).
+        fn evidence(&self, records: &str) {
+            self.tree.write("cargo.evidence", records);
+        }
+
+        /// The environment of each test run of the fake cargo: digest and replay variables as it saw them.
+        fn env_log(&self) -> String {
+            fs::read_to_string(self.tree.dir.join("cargo.env")).unwrap_or_default()
+        }
+
         fn run_raw(&self, args: &[&str]) -> (bool, String) {
             let out = Command::new(env!("CARGO_BIN_EXE_xtask"))
                 .args(["obligations", "run"])
@@ -1178,6 +1188,9 @@ mod gate {
                     std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()),
                 )
                 .env_remove("SP_BUILD_DIGEST")
+                // A developer's replay variables must not reach the evidence runs.
+                .env("SP_SIM_SEED", "5")
+                .env("SP_SIM_SUITE", "s1")
                 .output()
                 .expect("run xtask");
             let text = format!(
@@ -1588,8 +1601,58 @@ mod gate {
             ("I-x-1", "a_plain"),
         ]);
         gate.exists(&["a_sim", "a_kill", "a_plain"]);
+        gate.evidence("suite=s1 runs=3 seeds=0..3\n");
         let (ok, text) = gate.run(&["--phase", "0"]);
         assert!(ok, "{text}");
         assert!(text.contains("3 cited tests passed"), "{text}");
+    }
+
+    // obligation: I-sim-11
+    #[test]
+    fn the_gate_exports_the_digest_and_keeps_replay_variables_out_of_the_evidence_runs() {
+        let gate = Gate::new("gate-env", "0.2, 0.7", 0);
+        gate.tree.ledger(&[row(
+            "I-x-1",
+            "production test",
+            "0.2",
+            &format!("{T}::a_plain"),
+        )]);
+        gate.tree.tests(&[("I-x-1", "a_plain")]);
+        gate.exists(&["a_plain"]);
+        let (ok, text) = gate.run(&["--phase", "0"]);
+        assert!(ok, "{text}");
+        assert_eq!(
+            gate.env_log(),
+            format!("digest={DIGEST} seed=unset suite=unset\n"),
+            "the child sees the resolved digest and no SP_SIM_SEED or SP_SIM_SUITE"
+        );
+    }
+
+    // obligation: I-sim-11
+    #[test]
+    fn a_sim_test_is_credited_only_when_a_campaign_of_its_registered_suite_ran() {
+        let gate = Gate::new("gate-evidence", "0.2, 0.7", 0);
+        gate.tree
+            .ledger(&[row("I-x-1", "sim", "0.2", &format!("{T}::a_sim"))]);
+        gate.tree.tests(&[("I-x-1 kind=sim suite=s1", "a_sim")]);
+        gate.exists(&["a_sim"]);
+
+        // The test passed but nothing recorded that its suite ran.
+        let (ok, text) = gate.run(&["--phase", "0"]);
+        assert!(!ok, "{text}");
+        assert!(text.contains("recorded no campaign of suite s1"), "{text}");
+        // A campaign of another suite does not stand in for it, nor does an empty one.
+        gate.evidence("suite=s2 runs=3 seeds=0..3\n");
+        let (ok, text) = gate.run(&["--phase", "0"]);
+        assert!(!ok, "{text}");
+        assert!(text.contains("recorded no campaign of suite s1"), "{text}");
+        gate.evidence("suite=s1 runs=0 seeds=0..0\n");
+        let (ok, text) = gate.run(&["--phase", "0"]);
+        assert!(!ok, "{text}");
+        assert!(text.contains("recorded no campaign of suite s1"), "{text}");
+        // The registered suite ran a non-empty campaign.
+        gate.evidence("suite=s1 runs=3 seeds=0..3\n");
+        let (ok, text) = gate.run(&["--phase", "0"]);
+        assert!(ok, "{text}");
     }
 }

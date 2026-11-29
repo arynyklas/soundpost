@@ -1,32 +1,45 @@
 //! `cargo xtask lint-seams`: no core reaches the ambient world.
 //!
 //! A core is a crate whose logic consumes events and emits actions (plan, Global Constraints, "Determinism"): it never
-//! reads the clock, draws ambient randomness, touches the file system or opens a socket, so that the simulator can run
-//! it under a virtual clock, a seeded generator, a simulated disk and a simulated network. The command fails on
-//! `std::time`, `rand::thread_rng`, `std::fs` and `std::net` anywhere in the `src` tree of a listed core crate, in any
-//! spelling that names the path: `std::fs::read`, `::std::fs`, `std :: fs`, `use std::{io, fs}`,
-//! `use std::fs as disk` and a bare `thread_rng` import. Comments, doc comments, string literals, raw strings and
-//! character literals are not code and are skipped.
+//! reads the clock, draws ambient randomness, touches the file system, opens a socket, spawns a thread or a process,
+//! so that the simulator can run it under a virtual clock, a seeded generator, a simulated disk and a simulated
+//! network. The command fails on `std::time`, `rand::thread_rng`, `std::fs` and `std::net` (the plan's four) and on
+//! `std::thread` and `std::process` anywhere in the `src` tree of a listed core crate, in any spelling that names the
+//! path: `std::fs::read`, `::std::fs`, `std :: fs`, `use std::{io, fs}`, `use std::fs as disk` and a bare
+//! `thread_rng` import. Comments, doc comments, string literals, raw strings and character literals are not code and
+//! are skipped.
+//!
+//! It is a scan of the spelling, not a proof of the dependency boundary, so it also refuses what would let a seam
+//! hide from it, instead of skipping it: an alias or a glob of the whole of `std` (`use std as a`,
+//! `extern crate std as a`, `use std::*`), a `#[path]` attribute, `include!`, `include_str!` and `include_bytes!`
+//! (sources outside the scanned tree), a symbolic link below `src`, a build script, and a Cargo target with a custom
+//! `path`. Code a macro generates is not scanned; cores stay free of macros that expand to I/O.
 //!
 //! The pure value type `core::time::Duration` is not a clock and is allowed; so are a core's `tests` and `benches`
-//! targets and every crate that is not listed here (drivers and adapters own the production I/O).
+//! targets and every crate that is not listed here (drivers and adapters own the production I/O). A core may name
+//! host-side files, which are exempt and not part of its simulated paths: `sp-sim`'s `harness.rs` writes the
+//! campaign evidence records the phase gate reads.
 //!
-//! Each core task adds its crate to [`CORES`]. `sp-sim` is listed from the start: its simulated paths are the whole
-//! `src` tree; its seeded stand-ins (`SimClock`, `SimRng`, `SimDisk`, `SimNet`) are what cores run against.
+//! Each core task adds its crate to [`CORES`]. `sp-sim` is listed from the start: its simulated paths are its `src`
+//! tree; its seeded stand-ins (`SimClock`, `SimRng`, `SimDisk`, `SimNet`) are what cores run against.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// The crates whose `src` tree must stay free of ambient I/O.
-const CORES: [&str; 1] = ["sp-sim"];
+/// The crates whose `src` tree must stay free of ambient I/O, with the host-side files (relative to `src`) that are
+/// exempt.
+const CORES: [(&str, &[&str]); 1] = [("sp-sim", &["harness.rs"])];
 
 const USAGE: &str = "usage: cargo xtask lint-seams [--root DIR]";
 
 /// Standard-library modules a core must not use.
-const FORBIDDEN_STD: [&str; 3] = ["time", "fs", "net"];
+const FORBIDDEN_STD: [&str; 5] = ["time", "fs", "net", "thread", "process"];
 
 /// Identifiers that are not path roots when they precede `::std`.
 const KEYWORDS: [&str; 5] = ["use", "pub", "as", "in", "return"];
+
+/// Macros that pull in source or data from outside the scanned tree.
+const INCLUDES: [&str; 3] = ["include", "include_str", "include_bytes"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Tok {
@@ -35,7 +48,7 @@ enum Tok {
     Open,
     Close,
     Comma,
-    Other,
+    Other(char),
 }
 
 #[derive(Debug)]
@@ -94,8 +107,8 @@ fn skip_raw(chars: &[char], i: usize, line: &mut usize) -> Option<usize> {
     Some(j)
 }
 
-/// Splits Rust source into the tokens the check needs: identifiers, `::`, braces, commas and everything else as one
-/// opaque token. Comments and literals produce no tokens.
+/// Splits Rust source into the tokens the check needs: identifiers, `::`, braces, commas and every other character as
+/// one token. Comments and literals produce no tokens.
 fn tokenize(text: &str) -> Vec<Token> {
     let chars: Vec<char> = text.chars().collect();
     let mut out = Vec::new();
@@ -174,7 +187,7 @@ fn tokenize(text: &str) -> Vec<Token> {
                 '{' => (Tok::Open, 1),
                 '}' => (Tok::Close, 1),
                 ',' => (Tok::Comma, 1),
-                _ => (Tok::Other, 1),
+                other => (Tok::Other(other), 1),
             };
             out.push(Token { tok, line });
             i += width;
@@ -193,23 +206,43 @@ fn ident(tokens: &[Token], at: usize) -> Option<&str> {
     }
 }
 
+fn is(tokens: &[Token], at: usize, tok: &Tok) -> bool {
+    tokens.get(at).is_some_and(|t| &t.tok == tok)
+}
+
 fn forbidden_std(name: &str) -> bool {
     FORBIDDEN_STD.contains(&name)
 }
 
-/// Every violation of one source text: `(line, pattern)`.
+/// Every violation of one source text: `(line, what)`.
 fn violations(text: &str) -> Vec<(usize, String)> {
     let tokens = tokenize(text);
     let mut found: Vec<(usize, String)> = Vec::new();
     for (k, token) in tokens.iter().enumerate() {
         let Tok::Ident(name) = &token.tok else {
+            if token.tok == Tok::Other('#')
+                && is(&tokens, k + 1, &Tok::Other('['))
+                && ident(&tokens, k + 2) == Some("path")
+            {
+                found.push((
+                    token.line,
+                    "#[path] (a source outside the scanned tree)".to_owned(),
+                ));
+            }
             continue;
         };
         if name == "thread_rng" {
             found.push((token.line, "rand::thread_rng".to_owned()));
             continue;
         }
-        if name != "std" || tokens.get(k + 1).map(|t| &t.tok) != Some(&Tok::PathSep) {
+        if INCLUDES.contains(&name.as_str()) && is(&tokens, k + 1, &Tok::Other('!')) {
+            found.push((
+                token.line,
+                format!("{name}! (a source outside the scanned tree)"),
+            ));
+            continue;
+        }
+        if name != "std" {
             continue;
         }
         // `std` starts a path unless it follows `something::`.
@@ -219,9 +252,25 @@ fn violations(text: &str) -> Vec<(usize, String)> {
         if follows_path {
             continue;
         }
+        if ident(&tokens, k + 1) == Some("as") {
+            found.push((
+                token.line,
+                "alias of std (it would hide std::time, std::fs and std::net)".to_owned(),
+            ));
+            continue;
+        }
+        if !is(&tokens, k + 1, &Tok::PathSep) {
+            continue;
+        }
         match tokens.get(k + 2).map(|t| &t.tok) {
             Some(Tok::Ident(module)) if forbidden_std(module) => {
                 found.push((tokens[k + 2].line, format!("std::{module}")));
+            }
+            Some(Tok::Other('*')) => {
+                found.push((
+                    tokens[k + 2].line,
+                    "glob import of std (it would hide std::time, std::fs and std::net)".to_owned(),
+                ));
             }
             Some(Tok::Open) => {
                 // `std::{a, b::{c}, d}`: the first segment of each top-level item of the group.
@@ -233,6 +282,14 @@ fn violations(text: &str) -> Vec<(usize, String)> {
                         Tok::Open => depth += 1,
                         Tok::Close => depth -= 1,
                         Tok::Comma if depth == 1 => item_start = true,
+                        Tok::Other('*') if depth == 1 && item_start => {
+                            item_start = false;
+                            found.push((
+                                tokens[j].line,
+                                "glob import of std (it would hide std::time, std::fs and std::net)"
+                                    .to_owned(),
+                            ));
+                        }
                         Tok::Ident(module) if depth == 1 && item_start => {
                             item_start = false;
                             if forbidden_std(module) {
@@ -252,22 +309,35 @@ fn violations(text: &str) -> Vec<(usize, String)> {
     found
 }
 
-/// The `.rs` files below `dir`, as paths relative to `root` with `/` separators, in a stable order.
-fn rust_files(root: &Path, rel: &str, out: &mut Vec<String>) -> Result<(), String> {
+/// The `.rs` files below `rel`, as paths relative to `root` with `/` separators, in a stable order. A symbolic link
+/// and an unreadable entry are errors: what cannot be scanned must not pass.
+fn rust_files(
+    root: &Path,
+    rel: &str,
+    out: &mut Vec<String>,
+    errors: &mut Vec<String>,
+) -> Result<(), String> {
     let dir = root.join(rel);
-    let mut names: Vec<(String, bool)> = fs::read_dir(&dir)
-        .map_err(|e| format!("cannot read {}: {e}", dir.display()))?
-        .filter_map(Result::ok)
-        .map(|entry| {
-            let is_dir = entry.file_type().is_ok_and(|t| t.is_dir());
-            (entry.file_name().to_string_lossy().into_owned(), is_dir)
-        })
-        .collect();
+    let mut names: Vec<(String, bool)> = Vec::new();
+    for entry in fs::read_dir(&dir).map_err(|e| format!("cannot read {}: {e}", dir.display()))? {
+        let entry = entry.map_err(|e| format!("cannot read an entry of {}: {e}", dir.display()))?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let kind = fs::symlink_metadata(entry.path())
+            .map_err(|e| format!("cannot stat {rel}/{name}: {e}"))?
+            .file_type();
+        if kind.is_symlink() {
+            errors.push(format!(
+                "{rel}/{name} is a symbolic link: a core's sources must be in its own tree, not behind a link"
+            ));
+            continue;
+        }
+        names.push((name, kind.is_dir()));
+    }
     names.sort();
     for (name, is_dir) in names {
         let child = format!("{rel}/{name}");
         if is_dir {
-            rust_files(root, &child, out)?;
+            rust_files(root, &child, out, errors)?;
         } else if name.ends_with(".rs") {
             out.push(child);
         }
@@ -275,10 +345,48 @@ fn rust_files(root: &Path, rel: &str, out: &mut Vec<String>) -> Result<(), Strin
     Ok(())
 }
 
+/// What the manifest of a core must not say: a build script, or a target with a custom `path`. Both put sources
+/// where the scan of `src` does not look.
+fn manifest_problems(core: &str, root: &Path) -> Vec<String> {
+    let mut problems = Vec::new();
+    let krate = format!("crates/{core}");
+    if root.join(&krate).join("build.rs").exists() {
+        problems.push(format!(
+            "{krate} has a build script: generated code is not scanned"
+        ));
+    }
+    let Ok(text) = fs::read_to_string(root.join(&krate).join("Cargo.toml")) else {
+        return problems;
+    };
+    let mut table = String::new();
+    for (i, line) in text.lines().enumerate() {
+        let t = line.trim();
+        if t.starts_with('[') {
+            table = t.trim_matches(|c| c == '[' || c == ']').trim().to_owned();
+            continue;
+        }
+        let key = t.split('=').next().unwrap_or("").trim();
+        let target_table = ["lib", "bin", "example", "test", "bench"].contains(&table.as_str());
+        if target_table && key == "path" {
+            problems.push(format!(
+                "{krate}/Cargo.toml:{}: a target with a custom path: its sources may lie outside `src`",
+                i + 1
+            ));
+        }
+        if table == "package" && key == "build" && !t.replace(' ', "").ends_with("=false") {
+            problems.push(format!(
+                "{krate}/Cargo.toml:{}: a build script: generated code is not scanned",
+                i + 1
+            ));
+        }
+    }
+    problems
+}
+
 fn lint(root: &Path) -> Result<String, String> {
     let mut errors = Vec::new();
     let mut scanned = 0usize;
-    for core in CORES {
+    for (core, exempt) in CORES {
         let src = format!("crates/{core}/src");
         if !root.join(&src).is_dir() {
             errors.push(format!(
@@ -286,12 +394,16 @@ fn lint(root: &Path) -> Result<String, String> {
             ));
             continue;
         }
+        errors.extend(manifest_problems(core, root));
         let mut files = Vec::new();
-        if let Err(e) = rust_files(root, &src, &mut files) {
+        if let Err(e) = rust_files(root, &src, &mut files, &mut errors) {
             errors.push(e);
             continue;
         }
         for file in files {
+            if exempt.iter().any(|name| file == format!("{src}/{name}")) {
+                continue;
+            }
             let text = match fs::read_to_string(root.join(&file)) {
                 Ok(t) => t,
                 Err(e) => {
@@ -302,14 +414,14 @@ fn lint(root: &Path) -> Result<String, String> {
             scanned += 1;
             for (line, pattern) in violations(&text) {
                 errors.push(format!(
-                    "{file}:{line}: {pattern} in core crate {core}: a core consumes events and emits actions; the driver owns the clock, randomness, files and sockets"
+                    "{file}:{line}: {pattern} in core crate {core}: a core consumes events and emits actions; the driver owns the clock, randomness, files, sockets, threads and processes"
                 ));
             }
         }
     }
     if errors.is_empty() {
         Ok(format!(
-            "ok {} core crate(s), {scanned} source file(s) free of std::time, rand::thread_rng, std::fs and std::net",
+            "ok {} core crate(s), {scanned} source file(s) free of std::time, rand::thread_rng, std::fs, std::net, std::thread and std::process",
             CORES.len()
         ))
     } else {

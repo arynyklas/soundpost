@@ -227,3 +227,23 @@ fn the_same_seed_gives_the_same_deliveries() {
     assert_eq!(run(11), run(11));
     assert_ne!(run(11), run(12));
 }
+
+// obligation: I-sim-9
+#[test]
+fn cutting_a_link_loses_what_is_in_flight_on_it_even_if_it_is_healed_at_once() {
+    let cfg = NetConfig {
+        min_delay_ns: 5_000_000,
+        ..NetConfig::default()
+    };
+    let (mut net, clock) = make_net(cfg, 1);
+    net.send(1, 2, b"cut".to_vec());
+    net.send(1, 3, b"kept".to_vec());
+    net.cut(1, 2);
+    net.heal(1, 2);
+    let got = drain(&mut net, &clock);
+    assert_eq!(got.iter().map(route).collect::<Vec<_>>(), [(1, 3)]);
+
+    // Messages sent after the heal travel again.
+    net.send(1, 2, b"after".to_vec());
+    assert_eq!(drain(&mut net, &clock).len(), 1);
+}

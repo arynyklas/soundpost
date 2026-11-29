@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::clock::{Clock, Mono, SimClock};
 use crate::rng::{Rng, SimRng};
-use crate::seed::Seed;
+use crate::seed::{Seed, fnv1a};
 use crate::trace::Trace;
 
 /// A node of the simulated network.
@@ -73,10 +73,20 @@ impl SimNet {
         self.links.insert((from, to), config);
     }
 
-    /// Cuts the directed link `from -> to`; the reverse direction is untouched (an asymmetric partition).
+    /// Cuts the directed link `from -> to`; the reverse direction is untouched (an asymmetric partition). What is
+    /// in flight on the link is lost at once, even if the link is healed before it was due.
     pub fn cut(&mut self, from: NodeId, to: NodeId) {
         self.cut.insert((from, to));
-        self.trace.event("net", format_args!("cut {from}->{to}"));
+        let before = self.queue.len();
+        self.queue
+            .retain(|_, delivery| !(delivery.from == from && delivery.to == to));
+        self.trace.event(
+            "net",
+            format_args!(
+                "cut {from}->{to} lost_in_flight={}",
+                before - self.queue.len()
+            ),
+        );
     }
 
     /// Restores the directed link `from -> to`.
@@ -106,7 +116,11 @@ impl SimNet {
         let cfg = self.links.get(&(from, to)).unwrap_or(&self.default).clone();
         self.trace.event(
             "net",
-            format_args!("send {from}->{to} len={}", payload.len()),
+            format_args!(
+                "send {from}->{to} len={} hash={:016x}",
+                payload.len(),
+                fnv1a(&payload)
+            ),
         );
         let lost = self.rng.chance_ppm(cfg.drop_ppm);
         let doubled = self.rng.chance_ppm(cfg.duplicate_ppm);
@@ -149,34 +163,24 @@ impl SimNet {
         }
     }
 
-    /// The due time of the next message that will arrive. Messages in flight on a link that is now cut are dropped
-    /// here.
-    pub fn next_due(&mut self) -> Option<Mono> {
-        while let Some((key, delivery)) = self.queue.first_key_value() {
-            if self.cut.contains(&(delivery.from, delivery.to)) {
-                let (from, to) = (delivery.from, delivery.to);
-                let key = *key;
-                self.queue.remove(&key);
-                self.trace
-                    .event("net", format_args!("drop in-flight {from}->{to}"));
-                continue;
-            }
-            return Some(delivery.due);
-        }
-        None
+    /// The due time of the next message that will arrive.
+    pub fn next_due(&self) -> Option<Mono> {
+        self.queue
+            .first_key_value()
+            .map(|(_, delivery)| delivery.due)
     }
 
     /// The next message in delivery order. The caller moves the clock to `due` before handing it to its node.
     pub fn pop_next(&mut self) -> Option<Delivery> {
-        self.next_due()?;
         let (_, delivery) = self.queue.pop_first()?;
         self.trace.event(
             "net",
             format_args!(
-                "deliver {}->{} len={} due={}",
+                "deliver {}->{} len={} hash={:016x} due={}",
                 delivery.from,
                 delivery.to,
                 delivery.payload.len(),
+                fnv1a(&delivery.payload),
                 delivery.due.as_nanos()
             ),
         );

@@ -6,6 +6,14 @@
 //! event over. Nothing waits and nothing runs concurrently, so a run is a pure function of its seed: [`run`] with the
 //! same seed and suite yields the same trace, byte for byte.
 //!
+//! # The determinism contract
+//!
+//! The trace records each completion's result with `Debug`. A result type whose `Debug` output is not a function of
+//! its value (a raw pointer, an unordered map, an address) makes traces differ between runs of one seed; use plain
+//! data. Disk paths are `/`-separated names; a path component that is not UTF-8 is converted lossily, so keep
+//! simulated paths UTF-8. The disk trace carries the length and a hash of every recovered file and the network trace
+//! a hash of every payload, so two runs that recover or deliver different bytes of equal length differ in the trace.
+//!
 //! # Completions
 //!
 //! A driver feeds the result of an action back to its core as a [`Completion`] carrying the identity of the
@@ -376,25 +384,43 @@ fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
     }
 }
 
-/// Runs `suite` once with `seed`. A failure, or a panic, is reported with its repro line on standard error and in
-/// the [`Outcome`].
+/// Runs `suite` once with `seed`. A failure, or a panic (also while building the world), is reported with its repro
+/// line on standard error and in the [`Outcome`].
 pub fn run<R: Debug>(seed: u64, suite: &Suite<R>) -> Outcome {
-    let mut world = World::new(Seed(seed), suite.config.clone());
-    let body = suite.body;
-    let result = panic::catch_unwind(AssertUnwindSafe(|| body(&mut world)));
-    let failure = match result {
-        Ok(Ok(())) => None,
-        Ok(Err(message)) => Some(message),
-        Err(payload) => Some(format!("panicked: {}", panic_text(payload.as_ref()))),
+    run_reporting(seed, suite, &mut |report| eprintln!("{report}"))
+}
+
+/// [`run`] with the failure report handed to `sink` instead of standard error.
+pub fn run_reporting<R: Debug>(seed: u64, suite: &Suite<R>, sink: &mut dyn FnMut(&str)) -> Outcome {
+    let config = suite.config.clone();
+    let built = panic::catch_unwind(AssertUnwindSafe(|| World::new(Seed(seed), config)));
+    let (failure, trace) = match built {
+        Err(payload) => (
+            Some(format!(
+                "panicked while building the world: {}",
+                panic_text(payload.as_ref())
+            )),
+            Vec::new(),
+        ),
+        Ok(mut world) => {
+            let body = suite.body;
+            let result = panic::catch_unwind(AssertUnwindSafe(|| body(&mut world)));
+            let failure = match result {
+                Ok(Ok(())) => None,
+                Ok(Err(message)) => Some(message),
+                Err(payload) => Some(format!("panicked: {}", panic_text(payload.as_ref()))),
+            };
+            (failure, world.trace.bytes())
+        }
     };
     let outcome = Outcome {
         seed,
         suite: suite.name.to_owned(),
         failure,
-        trace: world.trace.bytes(),
+        trace,
     };
     if let Some(report) = outcome.failure_report(&build_digest()) {
-        eprintln!("{report}");
+        sink(&report);
     }
     outcome
 }
@@ -418,6 +444,24 @@ impl Replay {
                 .filter(|suite| !suite.is_empty()),
         }
     }
+
+    /// The seeds a suite named `suite` runs under this replay: its `budget`, or only the replayed seed, or nothing
+    /// when the replay names another suite.
+    pub fn seeds(&self, suite: &str, budget: Range<u64>) -> Box<dyn Iterator<Item = u64>> {
+        if self.suite.as_deref().is_some_and(|wanted| wanted != suite) {
+            return Box::new(core::iter::empty());
+        }
+        match self.seed {
+            Some(seed) => Box::new(core::iter::once(seed)),
+            None => Box::new(budget),
+        }
+    }
+}
+
+/// The seeds of `suite` over `budget`, narrowed by `SP_SIM_SEED` and `SP_SIM_SUITE` when the environment replays a
+/// failure. Tests that loop over seeds themselves use this so that a printed repro line replays them.
+pub fn seeds(suite: &str, budget: Range<u64>) -> Box<dyn Iterator<Item = u64>> {
+    Replay::from_env().seeds(suite, budget)
 }
 
 /// Runs `suite` over `seeds`, or over the one seed `replay` names (nothing, if it names another suite). Stops at the
@@ -427,20 +471,9 @@ pub fn campaign_over<R: Debug>(
     seeds: Range<u64>,
     replay: &Replay,
 ) -> Result<u64, String> {
-    if replay
-        .suite
-        .as_deref()
-        .is_some_and(|wanted| wanted != suite.name)
-    {
-        return Ok(0);
-    }
-    let seeds: Box<dyn Iterator<Item = u64>> = match replay.seed {
-        Some(seed) => Box::new(core::iter::once(seed)),
-        None => Box::new(seeds),
-    };
     let digest = build_digest();
     let mut runs = 0;
-    for seed in seeds {
+    for seed in replay.seeds(suite.name, seeds) {
         let outcome = run(seed, suite);
         runs += 1;
         if let Some(report) = outcome.failure_report(&digest) {
@@ -450,7 +483,8 @@ pub fn campaign_over<R: Debug>(
     Ok(runs)
 }
 
-/// [`campaign_over`] with the replay the environment asks for.
+/// [`campaign_over`] with the replay the environment asks for. This is the developer's loop (replay a failure with
+/// `SP_SIM_SEED` and `SP_SIM_SUITE`); evidence uses [`evidence`].
 pub fn campaign<R: Debug>(suite: &Suite<R>, seeds: Range<u64>) -> Result<u64, String> {
     campaign_over(suite, seeds, &Replay::from_env())
 }
@@ -458,4 +492,22 @@ pub fn campaign<R: Debug>(suite: &Suite<R>, seeds: Range<u64>) -> Result<u64, St
 /// Runs the campaign and panics with the report of the first failure.
 pub fn assert_campaign<R: Debug>(suite: &Suite<R>, seeds: Range<u64>) -> u64 {
     campaign(suite, seeds).unwrap_or_else(|report| panic!("{report}"))
+}
+
+/// The campaign a `sim` test cites as evidence: every seed of `seeds`, whatever `SP_SIM_SEED` and `SP_SIM_SUITE`
+/// say (replay never shrinks evidence), at least one seed, and a record of the suite name and the number of runs
+/// in the file `SP_SIM_EVIDENCE` names, which the phase gate reads to check that the suite the registry lists for the
+/// test really ran. Panics with the report of the first failure. Returns the number of runs.
+pub fn evidence<R: Debug>(suite: &Suite<R>, seeds: Range<u64>) -> u64 {
+    assert!(
+        !seeds.is_empty(),
+        "the evidence campaign of suite {} has no seeds",
+        suite.name
+    );
+    let (first, end) = (seeds.start, seeds.end);
+    let runs =
+        campaign_over(suite, seeds, &Replay::default()).unwrap_or_else(|report| panic!("{report}"));
+    crate::harness::record_evidence(suite.name, runs, first, end)
+        .unwrap_or_else(|e| panic!("cannot record the evidence of suite {}: {e}", suite.name));
+    runs
 }
