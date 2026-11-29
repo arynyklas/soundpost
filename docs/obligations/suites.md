@@ -17,6 +17,7 @@ Registration is bound to execution: a `sim` test runs its suite through `sp_sim:
 | durablefs-replace-sim | sim | sp-durablefs | 64 |
 | durablefs-replace-kill | process-kill | sp-durablefs | — |
 | durablefs-generation-sim | sim | sp-durablefs | 32 |
+| durablefs-ack-sim | sim | sp-durablefs | 16 |
 | durablefs-generation-kill | process-kill | sp-durablefs | — |
 
 | suite | test |
@@ -26,3 +27,4 @@ Registration is bound to execution: a `sim` test runs its suite through `sp_sim:
 | durablefs-replace-kill | crates/sp-durablefs/tests/replace.rs::replace_atomically_after_a_process_kill_leaves_old_or_new_never_torn |
 | durablefs-generation-sim | crates/sp-durablefs/tests/generation.rs::a_generation_commit_is_all_or_nothing |
 | durablefs-generation-kill | crates/sp-durablefs/tests/generation.rs::a_generation_commit_after_a_process_kill_is_old_or_new_with_all_its_files |
+| durablefs-ack-sim | crates/sp-durablefs/tests/generation.rs::the_acknowledgement_deletes_the_failed_stage_durably_before_it_removes_the_marker |

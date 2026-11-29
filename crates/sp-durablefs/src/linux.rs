@@ -65,15 +65,19 @@ fn map_io(e: &std::io::Error) -> DiskError {
 }
 
 impl LinuxDisk {
-    /// A disk rooted at `root` (created if missing). Every path of the [`Disk`] calls is relative to it.
+    /// A disk rooted at `root` (created if missing). Every path of the [`Disk`] calls is relative to it. The root is
+    /// resolved to an absolute canonical path here, once (a root that cannot be resolved is refused), and every later
+    /// call uses that path: a change of the working directory, or a symbolic link retargeted afterwards, cannot
+    /// redirect the disk's I/O, or the domain lock taken through it, away from the directory it was built for.
     pub fn new(root: impl Into<PathBuf>) -> std::io::Result<LinuxDisk> {
         let root = root.into();
         fs::create_dir_all(&root)?;
+        let root = root.canonicalize()?;
         // The disk's own root entry, and the entry of every directory above it, must be durable before anything below
         // is acknowledged: an in-disk sync cannot certify them. They are synced on every open, not only when this call
         // made the directory: that it exists proves nothing about whether another process's `create_dir_all` of it
         // has reached the medium (or failed to), and the sync is cheap. An entry that cannot be synced is an error.
-        for ancestor in root.canonicalize()?.ancestors() {
+        for ancestor in root.ancestors() {
             File::open(ancestor)?.sync_all()?;
         }
         Ok(LinuxDisk {

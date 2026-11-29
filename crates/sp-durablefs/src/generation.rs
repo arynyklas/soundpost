@@ -1415,7 +1415,8 @@ impl<D: DurableDisk, C: CrashPoints> GenerationRoot<D, C> {
     /// Removes every unpublished generation's staged files and root: the stages of this object, the numbers the
     /// `UNCERTAIN` marker names, the burned numbers and every `root-<n>`/`gen-<n>` newer than the current generation
     /// that the disk can list. After an acknowledgement nothing a failed run staged survives to be hashed from
-    /// whatever bytes remained and published. The `BURNED-<n>` records stay.
+    /// whatever bytes remained and published. The `BURNED-<n>` records stay. Every removal is synced (the directory
+    /// it was made in) before this returns, and the caller removes the marker only afterwards.
     fn abandon_unpublished(&mut self) -> Result<(), Error> {
         let floor = match self.read_current() {
             Ok(current) => current.map_or(0, |(generation, _)| generation),
@@ -1437,18 +1438,30 @@ impl<D: DurableDisk, C: CrashPoints> GenerationRoot<D, C> {
         for name in self.disk.list_other(&self.dir).map_err(Error::Disk)? {
             numbers.extend(numbered(&name, "gen-"));
         }
+        let mut removed_a_root = false;
         for n in numbers.into_iter().filter(|n| *n > floor) {
             let staging = self.stage_dir(n);
+            let mut removed_a_stage = false;
             for name in self.disk.list(&staging).map_err(Error::Disk)? {
                 match self.disk.remove(&staging.join(name)) {
-                    Ok(()) | Err(DiskError::NotFound) => {}
+                    Ok(()) => removed_a_stage = true,
+                    Err(DiskError::NotFound) => {}
                     Err(e) => return Err(Error::Disk(e)),
                 }
             }
+            if removed_a_stage {
+                // The removals are durable (the staging directory, and its chain up to the root) before anything else
+                // happens: a crash must not bring the failed stage back once the marker is gone.
+                sync_dir_chain(&mut self.disk, &staging).map_err(Error::Disk)?;
+            }
             match self.disk.remove(&self.dir.join(root_name(n))) {
-                Ok(()) | Err(DiskError::NotFound) => {}
+                Ok(()) => removed_a_root = true,
+                Err(DiskError::NotFound) => {}
                 Err(e) => return Err(Error::Disk(e)),
             }
+        }
+        if removed_a_root {
+            sync_dir_chain(&mut self.disk, &self.dir).map_err(Error::Disk)?;
         }
         self.staged.clear();
         Ok(())

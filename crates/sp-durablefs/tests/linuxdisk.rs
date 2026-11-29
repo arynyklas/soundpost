@@ -374,3 +374,54 @@ fn nested_entries_in_a_staged_generation_are_refused_not_dropped() {
         );
     }
 }
+
+/// Restores the working directory when dropped, whatever the test did.
+struct Cwd(std::path::PathBuf);
+
+impl Drop for Cwd {
+    fn drop(&mut self) {
+        let _ = std::env::set_current_dir(&self.0);
+    }
+}
+
+// obligation: I-fs-17
+#[test]
+fn a_disk_root_is_resolved_at_construction_so_a_chdir_cannot_redirect_its_io() {
+    let _serial = common::serial();
+    let base = scratch("relative-root");
+    let elsewhere = base.join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).expect("mkdir");
+    let _restore = Cwd(std::env::current_dir().expect("cwd"));
+
+    std::env::set_current_dir(&base).expect("chdir");
+    let mut disk = LinuxDisk::new("disk").expect("a disk with a relative root");
+    // The working directory moves: the disk still writes under the directory it was built for.
+    std::env::set_current_dir(&elsewhere).expect("chdir");
+    put(&mut disk, p("a/f"), b"data");
+    assert_eq!(read_file(&mut disk, p("a/f")), Ok(b"data".to_vec()));
+    assert!(
+        base.join("disk").join("a").join("f").exists(),
+        "the file is not under the root the disk was built for"
+    );
+    assert!(
+        !elsewhere.join("disk").exists(),
+        "I/O followed the working directory"
+    );
+    // The domain lock follows the root too: opened after the working directory moved, it is still the lock of the
+    // directory the disk was built for, so an opener that names that directory absolutely is refused.
+    std::env::set_current_dir(&base).expect("chdir");
+    let relative = LinuxDisk::new("disk").expect("a disk");
+    std::env::set_current_dir(&elsewhere).expect("chdir");
+    let a = GenerationRoot::open(relative, "dom", "dom").expect("open");
+    let absolute = LinuxDisk::new(base.join("disk")).expect("a disk");
+    assert!(matches!(
+        GenerationRoot::open(absolute, "dom", "dom"),
+        Err(Error::Owned)
+    ));
+    drop(a);
+
+    // A root that cannot be resolved is refused (here: below a regular file).
+    let file = base.join("not-a-directory");
+    std::fs::write(&file, b"x").expect("write");
+    assert!(LinuxDisk::new(file.join("root")).is_err());
+}

@@ -1577,3 +1577,119 @@ fn only_plain_file_names_can_be_staged() {
         Ok(vec!["seg".to_owned()])
     );
 }
+
+/// A domain whose failed stage of generation 2 is durable on the disk and which carries its `UNCERTAIN` marker: the
+/// state an operator acknowledges after a reboot.
+fn latched_domain_with_a_durable_failed_stage(sim: &Sim) {
+    generation_one(sim.clone());
+    let mut root = open_root(sim.clone());
+    root.current().expect("open");
+    stage_all(&mut root, 2, &files(&[("t", 3000, 4)])).expect("stage");
+    sim.with(|d| d.fail_next_sync_data(&dom().join(sealed(2, "t"))))
+        .expect("arm");
+    assert!(root.commit(2, Some(1), &plain()).is_err());
+    drop(root);
+    assert!(exists(sim, "UNCERTAIN"), "the latch left no marker");
+    sim.with(|d| {
+        for dir in [
+            format!("dom/gen-{:020}", 2),
+            "dom".to_owned(),
+            String::new(),
+        ] {
+            d.sync_dir(Path::new(&dir)).expect("sync");
+        }
+    });
+}
+
+/// A crash at every operation boundary of the acknowledgement, under every crash policy: the marker never goes
+/// before the abandoned stage is gone for good.
+fn acknowledge_sweep(world: &mut World<()>) -> Result<(), String> {
+    let seed = world.seed();
+    let sector = if world.rng().below(2) == 0 { 512 } else { 4096 };
+    let cfg = DiskConfig {
+        sector_size: sector,
+        ..DiskConfig::default()
+    };
+    let staging = dom().join(format!("gen-{:020}", 2));
+
+    // A dry run: how many operations the acknowledgement issues.
+    let ctl = Ctl::new();
+    let sim = sim_with(cfg.clone(), seed.fork("dry"));
+    latched_domain_with_a_durable_failed_stage(&sim);
+    if sim.list(&staging) != Ok(vec!["t".to_owned()]) {
+        return Err("the setup left no staged file to abandon".to_owned());
+    }
+    let mut root = GenerationRoot::open(Gate::new(sim.clone(), &ctl), DOM, DOM)
+        .map_err(|e| format!("dry run: {e}"))?;
+    ctl.begin(usize::MAX);
+    root.acknowledge_uncertain()
+        .map_err(|e| format!("the dry run failed: {e}"))?;
+    drop(root);
+    let total = ctl.count();
+
+    for k in 0..=total {
+        for (i, policy) in [
+            CrashPolicy::Lose,
+            CrashPolicy::Keep,
+            CrashPolicy::Subset,
+            CrashPolicy::Subset,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let at = format!("boundary {k} of {total}, policy {policy:?} #{i}");
+            let ctl = Ctl::new();
+            let sim = sim_with(cfg.clone(), seed.fork(&format!("a{k}p{i}")));
+            latched_domain_with_a_durable_failed_stage(&sim);
+            let mut root = GenerationRoot::open(Gate::new(sim.clone(), &ctl), DOM, DOM)
+                .map_err(|e| format!("{at}: {e}"))?;
+            ctl.begin(k);
+            let result = root.acknowledge_uncertain();
+            drop(root);
+            sim.with(|d| d.crash(policy));
+
+            let marker = exists(&sim, "UNCERTAIN");
+            let staged = sim.list(&staging).map_err(|e| format!("{at}: {e}"))?;
+            if !marker && (!staged.is_empty() || exists(&sim, "root-00000000000000000002")) {
+                return Err(format!(
+                    "{at}: the marker is gone but the failed stage came back: {staged:?}"
+                ));
+            }
+            if k == total && (result.is_err() || marker) {
+                return Err(format!(
+                    "{at}: nothing failed but the acknowledgement left {result:?}, marker {marker}"
+                ));
+            }
+
+            // Whatever the crash left, the domain recovers: acknowledge again if the marker survived.
+            let mut again = GenerationRoot::open(sim.clone(), DOM, DOM)
+                .map_err(|e| format!("{at}: reopen: {e}"))?;
+            if marker {
+                if again.current() != Err(Error::NeedsAcknowledgement) {
+                    return Err(format!("{at}: the marker survived but the domain opened"));
+                }
+                again
+                    .acknowledge_uncertain()
+                    .map_err(|e| format!("{at}: the second acknowledgement failed: {e}"))?;
+            }
+            let generation = again
+                .current()
+                .map_err(|e| format!("{at}: after recovery: {e}"))?
+                .map(|o| o.generation.generation);
+            if generation != Some(1) {
+                return Err(format!("{at}: generation {generation:?} is live"));
+            }
+            if !sim.list(&staging).map_err(|e| e.to_string())?.is_empty() {
+                return Err(format!("{at}: the failed stage survived the recovery"));
+            }
+        }
+    }
+    Ok(())
+}
+
+// obligation: I-fs-16 kind=sim suite=durablefs-ack-sim
+#[test]
+fn the_acknowledgement_deletes_the_failed_stage_durably_before_it_removes_the_marker() {
+    let suite = Suite::new("durablefs-ack-sim", acknowledge_sweep);
+    sim::evidence(&suite, 0..16);
+}
