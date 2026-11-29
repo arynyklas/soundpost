@@ -11,9 +11,10 @@
 //! * [`check_linearizable`] decides whether the client-visible operations (invocations, responses, reads and receipt
 //!   lookups) have a linearization in a [`Model`]: a memoized Wing–Gong search in which a write that never got a
 //!   response (it is *pending*) may take effect at any time after it was invoked, or never.
-//! * [`check_durable`] judges the system-side evidence: an acknowledged write's rows and original receipt are present
-//!   after every supported recovery, nothing becomes visible without commit evidence, an ACK needs a commit before
-//!   it, and a receipt is never recomputed.
+//! * [`check_durable`] judges the system-side evidence: the state of every supported recovery is the state its durable
+//!   outcomes imply (a committed write's row and original receipt are present, with or without an ACK, unless
+//!   superseded, erased or expired, and a removed row never comes back), nothing becomes visible without commit
+//!   evidence, an ACK needs a commit, a release and a send before its observation, and a receipt is never recomputed.
 //!
 //! A violation is a [`Counterexample`]: the violation and the history, which carries the seed of the run that produced
 //! it. [`Counterexample::shrink`] reduces it deterministically to a history that still shows the same violation and
@@ -21,11 +22,19 @@
 //!
 //! # Crash semantics
 //!
-//! [`Event::Crash`] and [`Event::Recovery`] mark a restart of the whole system. A proposal in flight at a restart is
-//! resolved by it: a pending write invoked before the restart takes effect before the restart or never; it cannot
-//! take effect after the operations that started after the restart. Record a crash only when the whole system
-//! restarts (one node of a replicated group failing is not one), and record a pending operation whose response was
-//! lost to a timeout as pending, which stays free to take effect later.
+//! [`Event::Crash`] is a *fenced whole-system restart*, the only cutoff the checkers know. Its conditions: old work is
+//! fenced, every surviving effect is reconstructed before anything is served, and no operation invoked before the
+//! restart executes for the first time after it. Under them a write that was in flight at the restart and has no
+//! durable outcome takes effect before the restart or never; it cannot appear after the operations that started after
+//! the restart. A harness records `Crash` only when it knows those conditions hold. An individual voter failure is
+//! [`Event::NodeFailure`]: it cuts nothing off, a pending write may still be committed by the others and appear
+//! later; a replicated group's own cut (commit and apply evidence, serving boundaries) is the model of Phase 2.
+//! [`Event::Recovery`] only records what a recovery made visible: the snapshot is the whole state after replay.
+//!
+//! Evidence beats the cutoff. A write with a durable outcome is not optional: `Applied` means it took effect, so it
+//! must be linearized whatever the client saw (possibly after the outcome record: the effect may not be published
+//! yet; the fenced restart still ends it); `AppliedRejected` and `NoProposal` mean it had no effect on rows. A
+//! pending write with only `Proposed` or no server-side record may or may not have taken effect.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -185,8 +194,13 @@ pub enum Event {
     Release { op: OpId },
     /// The system sent the response of the operation.
     Sent { op: OpId, reply: Reply },
-    /// The whole system crashed.
+    /// A fenced whole-system restart: the old work is fenced, every effect that survives is reconstructed before
+    /// anything is served, and no work invoked before it executes for the first time after it. It is the cutoff of
+    /// pending writes (see the module documentation).
     Crash,
+    /// An individual voter or node failed or restarted while the service went on. It is no cutoff: the group may
+    /// still commit what the failed node had proposed (the replicated model is Phase 2's).
+    NodeFailure { node: u32 },
     /// A supported recovery completed; the snapshot is what it made visible.
     Recovery { snapshot: Snapshot },
     /// Data was removed on authority (deletion or expiry).
@@ -203,7 +217,10 @@ impl Event {
             | Event::Outcome { op, .. }
             | Event::Release { op }
             | Event::Sent { op, .. } => Some(*op),
-            Event::Crash | Event::Recovery { .. } | Event::Authorized(_) => None,
+            Event::Crash
+            | Event::NodeFailure { .. }
+            | Event::Recovery { .. }
+            | Event::Authorized(_) => None,
         }
     }
 }
@@ -297,9 +314,14 @@ impl History {
         self.events.push(Event::Sent { op, reply });
     }
 
-    /// The whole system crashed.
+    /// A fenced whole-system restart (see the module documentation).
     pub fn crash(&mut self) {
         self.events.push(Event::Crash);
+    }
+
+    /// An individual voter failed or restarted; no cutoff.
+    pub fn node_failure(&mut self, node: u32) {
+        self.events.push(Event::NodeFailure { node });
     }
 
     /// A supported recovery completed and made `snapshot` visible.
@@ -367,7 +389,7 @@ impl History {
             .events
             .iter()
             .enumerate()
-            .filter(|(_, event)| matches!(event, Event::Crash | Event::Recovery { .. }))
+            .filter(|(_, event)| matches!(event, Event::Crash))
             .map(|(at, _)| at)
             .collect();
         let mut views: Vec<OpView> = Vec::new();
@@ -449,7 +471,10 @@ impl History {
                         _ => {}
                     }
                 }
-                Event::Crash | Event::Recovery { .. } | Event::Authorized(_) => {}
+                Event::Crash
+                | Event::NodeFailure { .. }
+                | Event::Recovery { .. }
+                | Event::Authorized(_) => {}
             }
         }
         Ok(views)
@@ -460,6 +485,7 @@ impl History {
         Counterexample {
             violation,
             history: self.clone(),
+            unshrunk: None,
         }
     }
 }
@@ -480,7 +506,7 @@ pub(crate) struct OpView {
     pub outcome: Option<(usize, Outcome)>,
     pub release: Option<usize>,
     pub sent: Option<(usize, Reply)>,
-    /// The first crash or recovery after the invocation: a pending operation is resolved by then.
+    /// The first fenced restart ([`Event::Crash`]) after the invocation: a pending operation is resolved by then.
     pub deadline: Option<usize>,
 }
 
@@ -513,10 +539,13 @@ pub enum Violation {
     /// The bounded search gave up: the history is neither proven linearizable nor refuted.
     SearchBudgetExceeded { budget: u64 },
     /// No linearization exists. `linearized` is the longest prefix the search reached; `blocked` the operations that
-    /// had to take effect and could not.
+    /// had to take effect and could not; `offending` the first of them. `unbacked` says the offending operation
+    /// observed a value or receipt that no write of the history produced (a different failure from a stale answer).
     NotLinearizable {
-        linearized: Vec<Step>,
-        blocked: Vec<Step>,
+        offending: Step,
+        unbacked: bool,
+        linearized: Box<[Step]>,
+        blocked: Box<[Step]>,
     },
     /// The system recorded an event for an operation no client invoked.
     UnknownOp { op: OpId, at: usize },
@@ -525,65 +554,97 @@ pub enum Violation {
     ConflictingEvidence { op: OpId },
     /// Proposal, outcome, release, send and observation are not in that order.
     ResponseOutOfOrder { op: OpId },
+    /// A response of the operation was sent or observed and its own release is not in the log.
+    AckWithoutRelease { op: OpId },
+    /// The client observed a response of the operation and the system's send of it is not in the log.
+    ObservedWithoutSend { op: OpId },
     /// What the client observed is not what the system sent.
     ResponseChanged { op: OpId },
     /// An ACK (released, sent or observed) with no commit evidence before it.
     InventedAck { op: OpId },
     /// A rejection (sent or observed) with no durable rejection before it.
     InventedRejection { op: OpId },
-    /// Something became visible with no commit evidence before it.
-    VisibleWithoutCommit { at: usize, what: Visible },
-    /// A receipt differs from the original one stored at commit: it was recomputed.
+    /// Something became visible with no commit evidence before it; `by` is the operation that saw it (none for a
+    /// recovered snapshot).
+    VisibleWithoutCommit {
+        at: usize,
+        what: Visible,
+        by: Option<OpId>,
+    },
+    /// A receipt differs from the original one stored at commit: it was recomputed; `by` is the operation that saw
+    /// or sent it, if one did.
     ReceiptChanged {
         batch: BatchId,
         expected: Receipt,
         found: Receipt,
         at: usize,
+        by: Option<OpId>,
     },
-    /// The rows of an acknowledged write are missing, older or replaced after the recovery at `snapshot`.
-    AckedRowLost {
+    /// A durable (committed) write is missing or replaced by an older one after the recovery at `snapshot`.
+    CommittedRowLost {
         batch: BatchId,
         key: Key,
         snapshot: usize,
     },
-    /// The original receipt of an acknowledged batch is missing (from a recovery or a lookup) before its expiry.
-    AckedReceiptLost { batch: BatchId, at: usize },
+    /// The original receipt of a committed batch is missing (from a recovery, or from a lookup once published or
+    /// recovered) before its expiry.
+    CommittedReceiptLost { batch: BatchId, at: usize },
+    /// The recovery at `snapshot` holds a row that an authorized erasure or a committed deletion had removed.
+    RowResurrected {
+        batch: BatchId,
+        key: Key,
+        snapshot: usize,
+    },
     /// A recovered row whose batch wrote another key or value.
     RowCorrupt { at: usize, key: Key, batch: BatchId },
 }
 
 impl Violation {
     /// The violation without where in the log it was found (and, for [`Violation::NotLinearizable`], without the
-    /// steps the search reached): what stays the same when events that do not concern it are removed.
+    /// steps the search reached): the kind and the offending operation, key, value, batch or receipt, which stay the
+    /// same when events that do not concern the violation are removed.
     pub fn signature(&self) -> Violation {
         match self.clone() {
-            Violation::NotLinearizable { .. } => Violation::NotLinearizable {
-                linearized: Vec::new(),
-                blocked: Vec::new(),
+            Violation::NotLinearizable {
+                offending,
+                unbacked,
+                ..
+            } => Violation::NotLinearizable {
+                offending,
+                unbacked,
+                linearized: Box::default(),
+                blocked: Box::default(),
             },
             Violation::UnknownOp { op, .. } => Violation::UnknownOp { op, at: 0 },
-            Violation::VisibleWithoutCommit { what, .. } => {
-                Violation::VisibleWithoutCommit { at: 0, what }
+            Violation::VisibleWithoutCommit { what, by, .. } => {
+                Violation::VisibleWithoutCommit { at: 0, what, by }
             }
             Violation::ReceiptChanged {
                 batch,
                 expected,
                 found,
+                by,
                 ..
             } => Violation::ReceiptChanged {
                 batch,
                 expected,
                 found,
                 at: 0,
+                by,
             },
-            Violation::AckedRowLost { batch, key, .. } => Violation::AckedRowLost {
+            Violation::CommittedRowLost { batch, key, .. } => Violation::CommittedRowLost {
                 batch,
                 key,
                 snapshot: 0,
             },
-            Violation::AckedReceiptLost { batch, .. } => {
-                Violation::AckedReceiptLost { batch, at: 0 }
+            Violation::CommittedReceiptLost { batch, .. } => {
+                Violation::CommittedReceiptLost { batch, at: 0 }
             }
+            Violation::RowResurrected { batch, key, .. } => Violation::RowResurrected {
+                batch,
+                key,
+                snapshot: 0,
+            },
             Violation::RowCorrupt { key, batch, .. } => Violation::RowCorrupt { at: 0, key, batch },
             other => other,
         }
@@ -595,6 +656,8 @@ impl Violation {
 pub struct Counterexample {
     pub violation: Violation,
     pub history: History,
+    /// For a shrunk counterexample, the history it was reduced from: the full replay trace.
+    pub unshrunk: Option<Box<History>>,
 }
 
 impl Counterexample {
@@ -603,15 +666,14 @@ impl Counterexample {
         self.history.seed()
     }
 
-    /// Reduces the history deterministically. `check` is the checker that found the violation; the result is a
-    /// history that shows the same violation and from which no single operation, crash, recovery, authorization or
-    /// event can be removed without losing it. The same counterexample always shrinks to the same history. The seed is
-    /// kept: it names the run the unshrunk history came from.
-    ///
-    /// "The same violation" is [`Violation::signature`]: for a durability violation the operation, key, value, batch
-    /// and receipt it names (not where in the log it was found); for [`Violation::NotLinearizable`] only the kind, so
-    /// a shrunk linearizability counterexample is a smallest history that is not linearizable, which need not have
-    /// the cause of the original.
+    /// Reduces the history deterministically. `check` is the checker that found the violation. The result shows a
+    /// violation with the same [`Violation::signature`] (the same kind and the same offending operation, key, value,
+    /// batch or receipt, not where in the log it was found) and no single operation, crash, node failure, recovery,
+    /// authorization or event can be removed from it without losing that: it is 1-minimal for those removals, not
+    /// the globally smallest history. The same counterexample always shrinks to the same history. The seed is kept
+    /// and the unreduced history is kept in [`Counterexample::unshrunk`]: the shrunk history preserves the failure
+    /// class and the offending operation, it is not a diagnosis. If the reduced history no longer fails, the
+    /// unshrunk counterexample is returned as it is.
     pub fn shrink<F>(&self, mut check: F) -> Counterexample
     where
         F: FnMut(&History) -> Result<(), Counterexample>,
@@ -622,8 +684,11 @@ impl Counterexample {
             |candidate| matches!(check(candidate), Err(found) if found.violation.signature() == wanted),
         );
         match check(&shrunk) {
-            Err(found) => found,
-            Ok(()) => self.clone(),
+            Err(mut found) if found.violation.signature() == wanted => {
+                found.unshrunk = Some(Box::new(self.history.clone()));
+                found
+            }
+            _ => self.clone(),
         }
     }
 }
@@ -633,6 +698,13 @@ impl fmt::Display for Counterexample {
         writeln!(f, "violation: {:?}", self.violation)?;
         if let Some(seed) = self.seed() {
             writeln!(f, "reproduce: SP_SIM_SEED={}", seed.0)?;
+        }
+        if let Some(unshrunk) = &self.unshrunk {
+            writeln!(
+                f,
+                "shrunk from {} events (the failure class and the offending operation are kept; this is not a diagnosis)",
+                unshrunk.events().len()
+            )?;
         }
         for (at, event) in self.history.events().iter().enumerate() {
             writeln!(f, "  {at:>3}: {event:?}")?;

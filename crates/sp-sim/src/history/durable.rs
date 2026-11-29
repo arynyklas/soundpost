@@ -1,6 +1,6 @@
-//! The durability checker: what the system promised and what it later made visible.
+//! The durability checker: what the system committed and promised, and what it later made visible.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::{
     Authorization, BatchId, Call, Counterexample, Event, History, Key, OpId, OpView, Outcome,
@@ -16,17 +16,17 @@ struct Commit {
     at: usize,
 }
 
-/// Checks `history` for durability violations and returns the first one found.
-///
-/// * An acknowledged write (its ACK released, sent or observed) has commit evidence before the ACK, and its rows and
-///   original receipt are present in every supported recovery after the ACK. The rows may be replaced by a write that
-///   committed later, or removed by an authorized erasure; the receipt may be removed by its authorized expiry.
-/// * Nothing is visible without commit evidence before it: a value a read returned, a row or receipt a recovery
-///   restored, a receipt a lookup returned. A committed write whose ACK was lost may be visible and may be found by a
-///   receipt lookup: only the missing evidence is a violation, not the missing ACK.
-/// * A receipt (in an ACK, a lookup or a recovery) is the original receipt stored at commit, never a recomputed one.
-/// * A rejection needs a durable rejection before it, the lifecycle events come in order, and what the client
-///   observed is what the system sent.
+impl Commit {
+    /// The key a committed write or deletion changed.
+    fn key(&self) -> Option<Key> {
+        match &self.call {
+            Call::Write { key, .. } | Call::Delete { key, .. } => Some(*key),
+            _ => None,
+        }
+    }
+}
+
+/// Checks `history` for durability violations and returns the first one found; see [`durable_violations`].
 pub fn check_durable(history: &History) -> Result<(), Counterexample> {
     match durable_violations(history).into_iter().next() {
         None => Ok(()),
@@ -36,6 +36,26 @@ pub fn check_durable(history: &History) -> Result<(), Counterexample> {
 
 /// Every durability violation of `history`, in a fixed order: lifecycle evidence per operation in invocation order,
 /// then the visible things and recoveries in log order.
+///
+/// * **Recovery.** A [`Event::Recovery`] snapshot is the whole state after replay. For every key it must hold the
+///   write with the greatest apply index among the commits before it that no authorized erasure removed (a later
+///   committed deletion leaves the key absent), and no row when nothing live remains; every committed batch's
+///   original receipt must be present unless its authorized expiry came first. This holds for every durable
+///   `Applied` outcome, acknowledged or not: a lost ACK does not undo a commit. A row that an erasure or a deletion
+///   removed and a recovery restored is a resurrection.
+/// * **Visibility.** Nothing is visible without commit evidence before it: a value a read returned (and no erasure
+///   of its key between the commit and the invocation of the read), a row or receipt a recovery restored, a receipt
+///   a lookup returned. A committed write whose ACK was lost may be visible and found by a receipt lookup. A lookup
+///   that finds nothing for a committed batch is a violation once the batch was released, sent or observed before
+///   the lookup was invoked, or a recovery completed in between; a lookup before either is not.
+/// * **Responses.** An ACK (released, sent or observed) needs commit evidence before it; a response that is sent or
+///   observed needs the operation's own release before it, and an observed one its own send, in the order proposal,
+///   outcome, release, send, observation (a replay of an applied batch has no proposal or outcome of its own, its
+///   commit evidence is the batch's). A rejection needs a durable rejection before it, what the client observed is
+///   what the system sent, and every receipt is the original one stored at commit, never a recomputed one.
+///
+/// A log that records only part of this lifecycle is judged strictly: missing release or send evidence is a
+/// violation, not a pass.
 pub fn durable_violations(history: &History) -> Vec<Violation> {
     let views = match history.views() {
         Ok(views) => views,
@@ -76,6 +96,7 @@ pub fn durable_violations(history: &History) -> Vec<Violation> {
                         expected: first.receipt,
                         found: commit.receipt,
                         at: commit.at,
+                        by: Some(view.id),
                     });
                 } else if first.index != commit.index {
                     out.push(Violation::ConflictingEvidence { op: view.id });
@@ -84,6 +105,12 @@ pub fn durable_violations(history: &History) -> Vec<Violation> {
                     commits.insert(batch, commit);
                 }
             }
+        }
+    }
+    let mut by_key: BTreeMap<Key, Vec<&Commit>> = BTreeMap::new();
+    for commit in commits.values() {
+        if let Some(key) = commit.key() {
+            by_key.entry(key).or_default().push(commit);
         }
     }
 
@@ -103,6 +130,7 @@ pub fn durable_violations(history: &History) -> Vec<Violation> {
     let by_op: BTreeMap<OpId, &OpView> = views.iter().map(|view| (view.id, view)).collect();
     let mut expiries: BTreeMap<BatchId, Vec<usize>> = BTreeMap::new();
     let mut erasures: BTreeMap<Key, Vec<usize>> = BTreeMap::new();
+    let mut recoveries: Vec<usize> = Vec::new();
     for (at, event) in history.events().iter().enumerate() {
         match event {
             Event::Authorized(Authorization::ExpireReceipt(batch)) => {
@@ -111,6 +139,7 @@ pub fn durable_violations(history: &History) -> Vec<Violation> {
             Event::Authorized(Authorization::EraseKey(key)) => {
                 erasures.entry(*key).or_default().push(at);
             }
+            Event::Recovery { .. } => recoveries.push(at),
             _ => {}
         }
     }
@@ -124,13 +153,17 @@ pub fn durable_violations(history: &History) -> Vec<Violation> {
                 op,
                 reply: Reply::Value(Some(value)),
             } => {
-                let Some(Call::Read { key }) = by_op.get(op).map(|view| &view.call) else {
+                let Some(view) = by_op.get(op) else {
+                    continue;
+                };
+                let Call::Read { key } = &view.call else {
                     continue;
                 };
                 let explained = commits.values().any(|commit| {
                     commit.at < at
                         && matches!(&commit.call, Call::Write { key: k, value: v, .. }
                             if k == key && v == value)
+                        && !between(erasures.get(key), commit.at, view.invoke)
                 });
                 if !explained {
                     out.push(Violation::VisibleWithoutCommit {
@@ -139,6 +172,7 @@ pub fn durable_violations(history: &History) -> Vec<Violation> {
                             key: *key,
                             value: *value,
                         },
+                        by: Some(*op),
                     });
                 }
             }
@@ -161,20 +195,25 @@ pub fn durable_violations(history: &History) -> Vec<Violation> {
                                     expected: commit.receipt,
                                     found: *receipt,
                                     at,
+                                    by: Some(*op),
                                 });
                             }
                         }
                         _ => out.push(Violation::VisibleWithoutCommit {
                             at,
                             what: Visible::Receipt { batch: *batch },
+                            by: Some(*op),
                         }),
                     },
                     None => {
-                        let promised = acked.get(batch).is_some_and(|ack| *ack < view.invoke);
-                        if let (true, Some(commit)) = (promised, commits.get(batch))
-                            && !between(expiries.get(batch), commit.at, at)
-                        {
-                            out.push(Violation::AckedReceiptLost { batch: *batch, at });
+                        if let Some(commit) = commits.get(batch) {
+                            let published = acked.get(batch).is_some_and(|ack| *ack < view.invoke)
+                                || recoveries
+                                    .iter()
+                                    .any(|p| commit.at < *p && *p < view.invoke);
+                            if published && !between(expiries.get(batch), commit.at, at) {
+                                out.push(Violation::CommittedReceiptLost { batch: *batch, at });
+                            }
                         }
                     }
                 }
@@ -198,6 +237,7 @@ pub fn durable_violations(history: &History) -> Vec<Violation> {
                                 key: *key,
                                 batch: row.batch,
                             },
+                            by: None,
                         }),
                     }
                 }
@@ -210,72 +250,77 @@ pub fn durable_violations(history: &History) -> Vec<Violation> {
                                     expected: commit.receipt,
                                     found: *receipt,
                                     at: s,
+                                    by: None,
                                 });
                             }
                         }
                         _ => out.push(Violation::VisibleWithoutCommit {
                             at: s,
                             what: Visible::Receipt { batch: *batch },
+                            by: None,
                         }),
                     }
                 }
 
-                // What the system promised before this recovery must have survived it.
-                let promised: Vec<&Commit> = commits
-                    .values()
-                    .filter(|commit| acked.get(&commit.batch).is_some_and(|ack| *ack < s))
-                    .collect();
-                for commit in &promised {
-                    if between(expiries.get(&commit.batch), commit.at, s) {
-                        continue;
-                    }
-                    match snapshot.receipts.get(&commit.batch) {
-                        None => out.push(Violation::AckedReceiptLost {
+                // What the durable outcomes imply must be what the recovery restored.
+                for commit in commits.values().filter(|commit| commit.at < s) {
+                    if !between(expiries.get(&commit.batch), commit.at, s)
+                        && !snapshot.receipts.contains_key(&commit.batch)
+                    {
+                        out.push(Violation::CommittedReceiptLost {
                             batch: commit.batch,
                             at: s,
-                        }),
-                        Some(found) if *found != commit.receipt => {
-                            // A different receipt was reported when the snapshot's receipts were checked above.
-                        }
-                        Some(_) => {}
-                    }
-                }
-                // Per key, the latest acknowledged mutation that no authorized erasure removed is the floor: the
-                // recovered row is that write or one committed after it (or, above a deletion, absent).
-                let mut floors: BTreeMap<Key, &Commit> = BTreeMap::new();
-                for commit in &promised {
-                    let key = match &commit.call {
-                        Call::Write { key, .. } | Call::Delete { key, .. } => *key,
-                        _ => continue,
-                    };
-                    if between(erasures.get(&key), commit.at, s) {
-                        continue;
-                    }
-                    match floors.get(&key) {
-                        Some(floor) if floor.index >= commit.index => {}
-                        _ => {
-                            floors.insert(key, commit);
-                        }
-                    }
-                }
-                for (key, floor) in floors {
-                    let row_index = snapshot
-                        .rows
-                        .get(&key)
-                        .and_then(|row| commits.get(&row.batch))
-                        .map(|commit| commit.index);
-                    let kept = match (&floor.call, row_index) {
-                        (Call::Write { .. }, Some(index)) => index >= floor.index,
-                        (Call::Delete { .. }, None) => true,
-                        (Call::Delete { .. }, Some(index)) => index > floor.index,
-                        _ => false,
-                    };
-                    if !kept {
-                        out.push(Violation::AckedRowLost {
-                            batch: floor.batch,
-                            key,
-                            snapshot: s,
                         });
+                    }
+                }
+                let mut keys: BTreeSet<Key> = by_key.keys().copied().collect();
+                keys.extend(snapshot.rows.keys().copied());
+                for key in keys {
+                    let erased = |commit: &Commit| between(erasures.get(&key), commit.at, s);
+                    let latest = by_key.get(&key).and_then(|list| {
+                        list.iter()
+                            .copied()
+                            .filter(|commit| commit.at < s && !erased(commit))
+                            .max_by_key(|commit| (commit.index, commit.at))
+                    });
+                    let row = snapshot.rows.get(&key);
+                    // Why a recovered row is not the latest live write: it came back from an erasure or a
+                    // deletion, or it is an older version.
+                    let stale =
+                        |row_batch: BatchId, latest_batch: BatchId| match commits.get(&row_batch) {
+                            Some(commit) if erased(commit) => Violation::RowResurrected {
+                                batch: row_batch,
+                                key,
+                                snapshot: s,
+                            },
+                            _ => Violation::CommittedRowLost {
+                                batch: latest_batch,
+                                key,
+                                snapshot: s,
+                            },
+                        };
+                    match (latest, row) {
+                        (Some(commit), Some(row)) if matches!(commit.call, Call::Write { .. }) => {
+                            if row.batch != commit.batch {
+                                out.push(stale(row.batch, commit.batch));
+                            }
+                        }
+                        (Some(commit), None) if matches!(commit.call, Call::Write { .. }) => {
+                            out.push(Violation::CommittedRowLost {
+                                batch: commit.batch,
+                                key,
+                                snapshot: s,
+                            });
+                        }
+                        // The latest live mutation is a deletion, or nothing is live: no row may remain.
+                        (_, Some(row)) if commits.contains_key(&row.batch) => {
+                            out.push(Violation::RowResurrected {
+                                batch: row.batch,
+                                key,
+                                snapshot: s,
+                            });
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -304,8 +349,9 @@ fn ack_at(view: &OpView) -> Option<usize> {
     [release, sent, observed].into_iter().flatten().min()
 }
 
-/// The lifecycle of one operation: commit evidence before an ACK, a durable rejection before a rejection, the events
-/// in order, the client seeing what was sent, and the original receipt in every ACK.
+/// The lifecycle of one operation: commit evidence before an ACK, a durable rejection before a rejection, its own
+/// release before a response is sent or observed and its own send before an observation, the events in order, the
+/// client seeing what was sent, and the original receipt in every ACK.
 fn lifecycle(view: &OpView, commits: &BTreeMap<BatchId, Commit>, out: &mut Vec<Violation>) {
     let op = view.id;
     if let (Some(batch), Some(ack)) = (view.call.batch(), ack_at(view)) {
@@ -320,6 +366,7 @@ fn lifecycle(view: &OpView, commits: &BTreeMap<BatchId, Commit>, out: &mut Vec<V
                             expected: commit.receipt,
                             found: *receipt,
                             at: *at,
+                            by: Some(op),
                         });
                     }
                 }
@@ -347,6 +394,15 @@ fn lifecycle(view: &OpView, commits: &BTreeMap<BatchId, Commit>, out: &mut Vec<V
         Some((at, Reply::Ack { .. } | Reply::Rejected)) => Some(*at),
         _ => None,
     };
+    if view.call.batch().is_some() {
+        let responded = success(&view.sent).is_some() || success(&view.observed).is_some();
+        if responded && view.release.is_none() {
+            out.push(Violation::AckWithoutRelease { op });
+        }
+        if success(&view.observed).is_some() && success(&view.sent).is_none() {
+            out.push(Violation::ObservedWithoutSend { op });
+        }
+    }
     let chain: Vec<usize> = [
         view.proposed,
         view.outcome.as_ref().map(|(at, _)| *at),
@@ -373,6 +429,7 @@ fn lifecycle(view: &OpView, commits: &BTreeMap<BatchId, Commit>, out: &mut Vec<V
                         expected: *a,
                         found: *b,
                         at: view.observed.as_ref().map_or(0, |(at, _)| *at),
+                        by: Some(op),
                     });
                 }
             }

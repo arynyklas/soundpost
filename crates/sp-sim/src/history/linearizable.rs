@@ -2,7 +2,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::{BatchId, Call, Event, History, Key, OpView, Receipt, Reply, Step, Value, Violation};
+use super::{
+    BatchId, Call, Event, History, Key, OpView, Outcome, Receipt, Reply, Step, Value, Violation,
+};
 
 /// The default bound on the number of distinct (linearized set, model state) pairs one check may explore.
 pub const DEFAULT_BUDGET: u64 = 5_000_000;
@@ -156,13 +158,21 @@ fn entries(history: &History, views: &[OpView]) -> Vec<Entry> {
             Some((at, reply)) if !matches!(reply, Reply::Ambiguous) => {
                 (Some(reply.clone()), true, *at)
             }
-            // No response, or a response that says the outcome is unknown: a write may take effect at any time until
-            // the restart that resolves it, or never; a read or a lookup has no effect and constrains nothing.
+            // No response, or a response that says the outcome is unknown. A read or a lookup has no effect and
+            // constrains nothing. A write follows its evidence: never proposed or durably rejected means no effect on
+            // rows, durably applied means it must take effect, otherwise it may take effect at any time until the
+            // fenced restart that resolves it, or never.
             _ => {
                 if !view.call.is_mutation() {
                     continue;
                 }
-                (None, false, view.deadline.unwrap_or(usize::MAX))
+                let end = view.deadline.unwrap_or(usize::MAX);
+                match &view.outcome {
+                    Some((_, Outcome::AppliedRejected { .. })) => continue,
+                    Some((_, Outcome::Applied { .. })) => (None, true, end),
+                    None if view.no_proposal.is_some() => continue,
+                    None => (None, false, end),
+                }
             }
         };
         out.push(Entry {
@@ -270,10 +280,14 @@ impl<M: Model> Search<'_, M> {
 
 /// Checks that the client-visible part of `history` has a linearization in `model`, exploring at most
 /// [`DEFAULT_BUDGET`] states. Every operation with a response takes effect between its invocation and its response, in
-/// a way the model allows; a pending write (no response, or a response that says the outcome is unknown) takes effect
-/// at any time after its invocation until the next crash or recovery resolves it, or never; reads and lookups that
-/// never got a response and writes that definitely failed are ignored; an authorization takes effect at its position.
-/// The search is over the whole history: nothing is partitioned by key.
+/// a way the model allows. A write with a durable `Applied` outcome takes effect whatever the client saw: it is
+/// required, with no response constraint (its effect may still be unpublished when the outcome is recorded, so
+/// nothing bounds it but the next fenced restart, which reconstructs it before anything is served); a write with
+/// `NoProposal` or a
+/// durable rejection has no effect on rows; any other write with no response, or a response that says the outcome is
+/// unknown, may take effect at any time after its invocation until the next fenced restart ([`Event::Crash`])
+/// resolves it, or never; reads and lookups that never got a response and writes that definitely failed are ignored;
+/// an authorization takes effect at its position. The search is over the whole history: nothing is partitioned by key.
 pub fn check_linearizable<M: Model>(
     history: &History,
     model: &M,
@@ -311,21 +325,41 @@ pub fn check_linearizable_bounded<M: Model>(
             for i in &search.best {
                 taken[*i] = true;
             }
-            let linearized = search
+            let linearized: Vec<Step> = search
                 .best
                 .iter()
                 .map(|i| search.entries[*i].step)
                 .collect();
-            let blocked = search
+            let stuck: Vec<&Entry> = search
                 .entries
                 .iter()
                 .enumerate()
                 .filter(|(i, entry)| entry.required && !taken[*i])
-                .map(|(_, entry)| entry.step)
+                .map(|(_, entry)| entry)
                 .collect();
+            let blocked: Vec<Step> = stuck.iter().map(|entry| entry.step).collect();
+            let unbacked = stuck.first().is_some_and(|entry| {
+                views.iter().all(|view| match (&entry.call, &entry.reply) {
+                    (Call::Read { key }, Some(Reply::Value(Some(seen)))) => !matches!(
+                        &view.call,
+                        Call::Write { key: k, value, .. } if k == key && value == seen
+                    ),
+                    (Call::Lookup { batch }, Some(Reply::Lookup(Some(_)))) => {
+                        view.call.batch() != Some(*batch)
+                    }
+                    _ => true,
+                }) && matches!(
+                    (&entry.call, &entry.reply),
+                    (Call::Read { .. }, Some(Reply::Value(Some(_))))
+                        | (Call::Lookup { .. }, Some(Reply::Lookup(Some(_))))
+                )
+            });
+            let offending = blocked[0];
             Err(history.counterexample(Violation::NotLinearizable {
-                linearized,
-                blocked,
+                offending,
+                unbacked,
+                linearized: linearized.into_boxed_slice(),
+                blocked: blocked.into_boxed_slice(),
             }))
         }
         Err(()) => Err(history.counterexample(Violation::SearchBudgetExceeded { budget })),

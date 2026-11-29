@@ -108,19 +108,46 @@ fn acknowledged(
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// The brute-force reference. It reads the raw events only (no views, no model, no memo, no search order): it
-// enumerates every subset of the pending writes and every permutation of the operations that take effect, and
-// accepts a history when some permutation respects real time and is a legal run of a register per key.
+// The brute-force reference. It reads the raw events only (no views, no model, no memo, no search order, no code of
+// the checker): it enumerates every subset of the optional writes and every permutation of the operations that take
+// effect, and accepts a history when some permutation respects real time and is a legal run of the specification:
+// a register per key, and a table of applied batches with their receipts.
 
 const NEVER: usize = usize::MAX;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Expect {
+    Ack(u64),
+    Rejected,
+    /// A write that took effect and whose response nobody saw.
+    Free,
+    Value(Option<u64>),
+    Found(Option<u64>),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Write,
+    Delete,
+    Read,
+    Lookup,
+}
+
 struct Item {
-    /// A write sets `key` to `value`; a read expects `key` to hold `value`.
-    is_write: bool,
+    kind: Kind,
     key: u32,
-    value: Option<u64>,
+    value: u64,
+    batch: u64,
+    expect: Expect,
     start: usize,
     end: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stored {
+    Absent,
+    Unknown,
+    Known(u64),
 }
 
 fn legal(items: &[Item], order: &[usize]) -> bool {
@@ -132,15 +159,47 @@ fn legal(items: &[Item], order: &[usize]) -> bool {
             }
         }
     }
-    // The registers: three keys, empty at first.
-    let mut registers: [Option<u64>; 3] = [None; 3];
+    let mut rows: [Option<u64>; 3] = [None; 3];
+    let mut stored = [Stored::Absent; 8];
     for &i in order {
         let item = &items[i];
-        let register = &mut registers[item.key as usize];
-        if item.is_write {
-            *register = item.value;
-        } else if *register != item.value {
-            return false;
+        match item.kind {
+            Kind::Write | Kind::Delete => {
+                let slot = &mut stored[item.batch as usize];
+                let first = *slot == Stored::Absent;
+                match (*slot, item.expect) {
+                    (Stored::Absent, Expect::Rejected) => {}
+                    (Stored::Absent, Expect::Ack(r)) => *slot = Stored::Known(r),
+                    (Stored::Absent, Expect::Free) => *slot = Stored::Unknown,
+                    (Stored::Absent, _) => return false,
+                    // A replay of an applied batch changes nothing.
+                    (_, Expect::Rejected | Expect::Free) => {}
+                    (Stored::Known(x), Expect::Ack(r)) if x == r => {}
+                    (Stored::Unknown, Expect::Ack(r)) => *slot = Stored::Known(r),
+                    _ => return false,
+                }
+                if first && item.expect != Expect::Rejected {
+                    rows[item.key as usize] = if item.kind == Kind::Write {
+                        Some(item.value)
+                    } else {
+                        None
+                    };
+                }
+            }
+            Kind::Read => {
+                if item.expect != Expect::Value(rows[item.key as usize]) {
+                    return false;
+                }
+            }
+            Kind::Lookup => {
+                let slot = &mut stored[item.batch as usize];
+                match (*slot, item.expect) {
+                    (Stored::Absent, Expect::Found(None)) => {}
+                    (Stored::Known(x), Expect::Found(Some(r))) if x == r => {}
+                    (Stored::Unknown, Expect::Found(Some(r))) => *slot = Stored::Known(r),
+                    _ => return false,
+                }
+            }
         }
     }
     true
@@ -163,64 +222,99 @@ fn some_order(items: &[Item], chosen: &mut Vec<usize>, rest: &mut Vec<usize>) ->
 }
 
 fn brute_force(events: &[Event]) -> bool {
-    let mut ids: Vec<OpId> = Vec::new();
-    let mut items: Vec<Item> = Vec::new();
-    let mut observed: Vec<bool> = Vec::new();
+    struct Raw {
+        id: OpId,
+        call: Call,
+        start: usize,
+        reply: Option<(usize, Reply)>,
+        no_proposal: bool,
+        applied: Option<usize>,
+    }
+    let mut raws: Vec<Raw> = Vec::new();
     let mut crashes: Vec<usize> = Vec::new();
     for (at, event) in events.iter().enumerate() {
         match event {
-            Event::Invoke { op, call } => {
-                ids.push(*op);
-                observed.push(false);
-                items.push(match call {
-                    Call::Write { key, value, .. } => Item {
-                        is_write: true,
-                        key: *key,
-                        value: Some(*value),
-                        start: at,
-                        end: NEVER,
-                    },
-                    Call::Read { key } => Item {
-                        is_write: false,
-                        key: *key,
-                        value: None,
-                        start: at,
-                        end: NEVER,
-                    },
-                    other => panic!("not in the tiny domain: {other:?}"),
-                });
-            }
+            Event::Invoke { op, call } => raws.push(Raw {
+                id: *op,
+                call: call.clone(),
+                start: at,
+                reply: None,
+                no_proposal: false,
+                applied: None,
+            }),
             Event::Observed { op, reply } => {
-                let i = ids.iter().position(|id| id == op).unwrap();
-                items[i].end = at;
-                observed[i] = true;
-                if let Reply::Value(result) = reply {
-                    items[i].value = *result;
-                }
+                raws.iter_mut().find(|r| r.id == *op).unwrap().reply = Some((at, reply.clone()));
             }
+            Event::NoProposal { op } => {
+                raws.iter_mut().find(|r| r.id == *op).unwrap().no_proposal = true;
+            }
+            Event::Outcome {
+                op,
+                outcome: Outcome::Applied { .. },
+            } => raws.iter_mut().find(|r| r.id == *op).unwrap().applied = Some(at),
+            Event::Proposed { .. } | Event::NodeFailure { .. } => {}
             Event::Crash => crashes.push(at),
             other => panic!("not in the tiny domain: {other:?}"),
         }
     }
-    let mut required: Vec<usize> = Vec::new();
-    let mut optional: Vec<usize> = Vec::new();
-    for i in 0..items.len() {
-        if observed[i] {
-            required.push(i);
-        } else if items[i].is_write {
-            // A pending write may take effect until the restart that follows it, or never.
-            if let Some(crash) = crashes.iter().find(|crash| **crash > items[i].start) {
-                items[i].end = *crash;
+    let mut required: Vec<Item> = Vec::new();
+    let mut optional: Vec<Item> = Vec::new();
+    for raw in &raws {
+        let (kind, key, value, batch) = match &raw.call {
+            Call::Write { batch, key, value } => (Kind::Write, *key, *value, batch.0),
+            Call::Delete { batch, key } => (Kind::Delete, *key, 0, batch.0),
+            Call::Read { key } => (Kind::Read, *key, 0, 0),
+            Call::Lookup { batch } => (Kind::Lookup, 0, 0, batch.0),
+            other => panic!("not in the tiny domain: {other:?}"),
+        };
+        // A fenced restart ends what was in flight before it; a node failure ends nothing.
+        let cutoff = crashes
+            .iter()
+            .copied()
+            .find(|crash| *crash > raw.start)
+            .unwrap_or(NEVER);
+        let mut item = Item {
+            kind,
+            key,
+            value,
+            batch,
+            expect: Expect::Free,
+            start: raw.start,
+            end: cutoff,
+        };
+        match &raw.reply {
+            Some((_, Reply::Failed)) => {}
+            Some((at, reply)) if *reply != Reply::Ambiguous => {
+                item.expect = match reply {
+                    Reply::Ack { receipt } => Expect::Ack(receipt.0),
+                    Reply::Rejected => Expect::Rejected,
+                    Reply::Value(seen) => Expect::Value(*seen),
+                    Reply::Lookup(found) => Expect::Found(found.map(|receipt| receipt.0)),
+                    other => panic!("not in the tiny domain: {other:?}"),
+                };
+                item.end = *at;
+                required.push(item);
             }
-            optional.push(i);
+            // No response, or one that says the outcome is unknown.
+            _ => {
+                if matches!(kind, Kind::Read | Kind::Lookup) || raw.no_proposal {
+                    // Nothing took effect.
+                } else if raw.applied.is_some() {
+                    required.push(item);
+                } else {
+                    optional.push(item);
+                }
+            }
         }
-        // A pending read has no result and no effect.
     }
-    for mask in 0..(1u32 << optional.len()) {
-        let mut rest = required.clone();
-        for (bit, &i) in optional.iter().enumerate() {
+    let must = required.len();
+    let mut items = required;
+    items.extend(optional);
+    for mask in 0..(1u32 << (items.len() - must)) {
+        let mut rest: Vec<usize> = (0..must).collect();
+        for bit in 0..items.len() - must {
             if mask & (1 << bit) != 0 {
-                rest.push(i);
+                rest.push(must + bit);
             }
         }
         if some_order(&items, &mut Vec::new(), &mut rest) {
@@ -231,59 +325,84 @@ fn brute_force(events: &[Event]) -> bool {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// The tiny-history domain: at most 4 operations, on at most 3 keys, with values 1 and 2, each operation pending or
-// completed, at most 1 crash, every interleaving of the invoke and return events.
+// The domains. The brief's tiny domain: at most 4 operations on at most 3 keys with values 1 and 2, each operation
+// pending or completed, at most 1 crash, every interleaving of the invoke and return events; its operations are
+// writes and reads. The extended domain adds what a history also records: deletions, receipt lookups, replays of a
+// batch, responses that are rejections, definite failures and unknowns, durable evidence on a pending write, and a
+// node failure as the other kind of crash; it is bounded at 3 operations on 2 keys to stay exhaustive.
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Slot {
     Invoke,
     Return(usize),
     Crash,
-}
-
-#[derive(Clone, Copy)]
-enum Shape {
-    Write { key: u8, value: u8 },
-    Read { key: u8, seen: Option<u8> },
+    NodeFailure,
 }
 
 /// Every sequence of invoke, return and crash events of `ops` operations, the operations numbered by invocation
-/// order; an operation with no return is pending.
-fn skeletons(ops: usize) -> Vec<Vec<Slot>> {
-    fn go(
+/// order; an operation with no return is pending; at most one of the events in `crash_kinds` occurs.
+fn skeletons(ops: usize, crash_kinds: &[Slot]) -> Vec<Vec<Slot>> {
+    struct Walk<'a> {
         ops: usize,
+        crash_kinds: &'a [Slot],
+        out: Vec<Vec<Slot>>,
+    }
+    fn go(
+        walk: &mut Walk,
         seq: &mut Vec<Slot>,
         invoked: usize,
         open: &mut Vec<usize>,
         crashed: bool,
-        out: &mut Vec<Vec<Slot>>,
     ) {
-        if invoked == ops {
-            out.push(seq.clone());
+        if invoked == walk.ops {
+            walk.out.push(seq.clone());
         }
-        if invoked < ops {
+        if invoked < walk.ops {
             seq.push(Slot::Invoke);
             open.push(invoked);
-            go(ops, seq, invoked + 1, open, crashed, out);
+            go(walk, seq, invoked + 1, open, crashed);
             open.pop();
             seq.pop();
         }
         for i in 0..open.len() {
             let op = open.remove(i);
             seq.push(Slot::Return(op));
-            go(ops, seq, invoked, open, crashed, out);
+            go(walk, seq, invoked, open, crashed);
             seq.pop();
             open.insert(i, op);
         }
         if !crashed {
-            seq.push(Slot::Crash);
-            go(ops, seq, invoked, open, true, out);
-            seq.pop();
+            for kind in walk.crash_kinds {
+                seq.push(*kind);
+                go(walk, seq, invoked, open, true);
+                seq.pop();
+            }
         }
     }
-    let mut out = Vec::new();
-    go(ops, &mut Vec::new(), 0, &mut Vec::new(), false, &mut out);
-    out
+    let mut walk = Walk {
+        ops,
+        crash_kinds,
+        out: Vec::new(),
+    };
+    go(&mut walk, &mut Vec::new(), 0, &mut Vec::new(), false);
+    walk.out
+}
+
+fn completed_flags(skeleton: &[Slot]) -> Vec<bool> {
+    let ops = skeleton.iter().filter(|s| **s == Slot::Invoke).count();
+    let mut completed = vec![false; ops];
+    for slot in skeleton {
+        if let Slot::Return(i) = slot {
+            completed[*i] = true;
+        }
+    }
+    completed
+}
+
+#[derive(Clone, Copy)]
+enum Shape {
+    Write { key: u8, value: u8 },
+    Read { key: u8, seen: Option<u8> },
 }
 
 /// Every assignment of a write (key, value) or a read (key, result if completed) to each operation.
@@ -315,6 +434,13 @@ fn assign(completed: &[bool], shapes: &mut Vec<Shape>, visit: &mut dyn FnMut(&[S
     }
 }
 
+fn crash_event(slot: Slot) -> Event {
+    match slot {
+        Slot::Crash => Event::Crash,
+        _ => Event::NodeFailure { node: 1 },
+    }
+}
+
 fn history_of(skeleton: &[Slot], shapes: &[Shape]) -> History {
     let mut events = Vec::new();
     let mut next = 0usize;
@@ -341,18 +467,242 @@ fn history_of(skeleton: &[Slot], shapes: &[Shape]) -> History {
                     reply,
                 });
             }
-            Slot::Crash => events.push(Event::Crash),
+            crash => events.push(crash_event(*crash)),
         }
     }
     History::from_events(None, events)
 }
 
-/// Runs the checker and the reference over the domain of up to `max_ops` operations on every core; returns how many
-/// histories there were and how many of them are linearizable.
-fn run_domain(max_ops: usize) -> (u64, u64) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Evidence {
+    Nothing,
+    Applied,
+    NoProposal,
+}
+
+#[derive(Clone, Copy)]
+enum Answer {
+    Ack(u64),
+    Rejected,
+    Failed,
+    Ambiguous,
+    Value(Option<u8>),
+    Found(Option<u64>),
+    /// No response; for a write or a deletion, what the system recorded.
+    Pending(Evidence),
+}
+
+#[derive(Clone, Copy)]
+enum XCall {
+    Write {
+        key: u8,
+        value: u8,
+        batch: u8,
+        fresh: bool,
+    },
+    Delete {
+        key: u8,
+        batch: u8,
+    },
+    Read {
+        key: u8,
+    },
+    Lookup {
+        batch: u8,
+    },
+}
+
+#[derive(Clone, Copy)]
+struct XOp {
+    call: XCall,
+    answer: Answer,
+}
+
+fn mutation_answers(done: bool, receipt: u64, fresh: bool) -> Vec<Answer> {
+    match (done, fresh) {
+        (true, true) => vec![
+            Answer::Ack(receipt),
+            Answer::Rejected,
+            Answer::Failed,
+            Answer::Ambiguous,
+        ],
+        (true, false) => vec![
+            Answer::Ack(receipt),
+            Answer::Ack(99),
+            Answer::Rejected,
+            Answer::Failed,
+            Answer::Ambiguous,
+        ],
+        (false, true) => vec![
+            Answer::Pending(Evidence::Nothing),
+            Answer::Pending(Evidence::Applied),
+            Answer::Pending(Evidence::NoProposal),
+        ],
+        (false, false) => vec![Answer::Pending(Evidence::Nothing)],
+    }
+}
+
+fn options(i: usize, ops: &[XOp], total: usize, done: bool) -> Vec<XOp> {
+    let mut out = Vec::new();
+    for key in 0..2u8 {
+        for value in 1..=2u8 {
+            let call = XCall::Write {
+                key,
+                value,
+                batch: i as u8,
+                fresh: true,
+            };
+            for answer in mutation_answers(done, i as u64 + 1, true) {
+                out.push(XOp { call, answer });
+            }
+        }
+    }
+    // A replay of an earlier fresh write: same batch, same row.
+    for op in ops {
+        if let XCall::Write {
+            key,
+            value,
+            batch,
+            fresh: true,
+        } = op.call
+        {
+            let call = XCall::Write {
+                key,
+                value,
+                batch,
+                fresh: false,
+            };
+            for answer in mutation_answers(done, u64::from(batch) + 1, false) {
+                out.push(XOp { call, answer });
+            }
+        }
+    }
+    for key in 0..2u8 {
+        let call = XCall::Delete {
+            key,
+            batch: i as u8,
+        };
+        for answer in mutation_answers(done, i as u64 + 1, true) {
+            out.push(XOp { call, answer });
+        }
+    }
+    for key in 0..2u8 {
+        let call = XCall::Read { key };
+        if done {
+            for answer in [
+                Answer::Value(None),
+                Answer::Value(Some(1)),
+                Answer::Value(Some(2)),
+            ] {
+                out.push(XOp { call, answer });
+            }
+        } else {
+            out.push(XOp {
+                call,
+                answer: Answer::Pending(Evidence::Nothing),
+            });
+        }
+    }
+    for batch in (0..total as u8).chain([7]) {
+        let call = XCall::Lookup { batch };
+        if done {
+            for found in [None, Some(u64::from(batch) + 1), Some(99)] {
+                out.push(XOp {
+                    call,
+                    answer: Answer::Found(found),
+                });
+            }
+        } else {
+            out.push(XOp {
+                call,
+                answer: Answer::Pending(Evidence::Nothing),
+            });
+        }
+    }
+    out
+}
+
+fn assign_x(completed: &[bool], ops: &mut Vec<XOp>, visit: &mut dyn FnMut(&[XOp])) {
+    let i = ops.len();
+    if i == completed.len() {
+        visit(ops);
+        return;
+    }
+    for option in options(i, ops, completed.len(), completed[i]) {
+        ops.push(option);
+        assign_x(completed, ops, visit);
+        ops.pop();
+    }
+}
+
+fn history_of_x(skeleton: &[Slot], ops: &[XOp]) -> History {
+    let mut events = Vec::new();
+    let mut next = 0usize;
+    for slot in skeleton {
+        match slot {
+            Slot::Invoke => {
+                let op = OpId(next as u32);
+                let XOp { call, answer } = ops[next];
+                let (call, batch) = match call {
+                    XCall::Write {
+                        key, value, batch, ..
+                    } => (write(batch.into(), key.into(), value.into()), Some(batch)),
+                    XCall::Delete { key, batch } => (
+                        Call::Delete {
+                            batch: BatchId(batch.into()),
+                            key: key.into(),
+                        },
+                        Some(batch),
+                    ),
+                    XCall::Read { key } => (read(key.into()), None),
+                    XCall::Lookup { batch } => (lookup(batch.into()), None),
+                };
+                events.push(Event::Invoke { op, call });
+                if let (Answer::Pending(evidence), Some(batch)) = (answer, batch) {
+                    match evidence {
+                        Evidence::Nothing => {}
+                        Evidence::Applied => {
+                            events.push(Event::Proposed { op });
+                            events.push(Event::Outcome {
+                                op,
+                                outcome: applied(next as u64 + 1, u64::from(batch) + 1),
+                            });
+                        }
+                        Evidence::NoProposal => events.push(Event::NoProposal { op }),
+                    }
+                }
+                next += 1;
+            }
+            Slot::Return(i) => {
+                let reply = match ops[*i].answer {
+                    Answer::Ack(receipt) => ack(receipt),
+                    Answer::Rejected => Reply::Rejected,
+                    Answer::Failed => Reply::Failed,
+                    Answer::Ambiguous => Reply::Ambiguous,
+                    Answer::Value(value) => seen(value.map(Value::from)),
+                    Answer::Found(found) => Reply::Lookup(found.map(Receipt)),
+                    Answer::Pending(_) => unreachable!("a completed operation is not pending"),
+                };
+                events.push(Event::Observed {
+                    op: OpId(*i as u32),
+                    reply,
+                });
+            }
+            crash => events.push(crash_event(*crash)),
+        }
+    }
+    History::from_events(None, events)
+}
+
+/// Runs the checker and the reference over every history `generate` yields for the skeletons of up to `max_ops`
+/// operations, on every core; returns how many histories there were and how many of them are linearizable.
+fn run_domain<G>(max_ops: usize, crash_kinds: &[Slot], generate: G) -> (u64, u64)
+where
+    G: Fn(&[Slot], &mut dyn FnMut(History)) + Sync,
+{
     let mut skeleton_list: Vec<Vec<Slot>> = Vec::new();
     for ops in 0..=max_ops {
-        skeleton_list.extend(skeletons(ops));
+        skeleton_list.extend(skeletons(ops, crash_kinds));
     }
     let next = AtomicUsize::new(0);
     let total = AtomicU64::new(0);
@@ -366,31 +716,27 @@ fn run_domain(max_ops: usize) -> (u64, u64) {
                     else {
                         return;
                     };
-                    let ops = skeleton.iter().filter(|s| **s == Slot::Invoke).count();
-                    let mut completed = vec![false; ops];
-                    for slot in skeleton {
-                        if let Slot::Return(i) = slot {
-                            completed[*i] = true;
-                        }
-                    }
                     let mut count = 0u64;
                     let mut ok = 0u64;
-                    assign(
-                        &completed,
-                        &mut Vec::new(),
-                        &mut |shapes| {
-                            let history = history_of(skeleton, shapes);
-                            let checked = lin(&history).is_ok();
-                            let reference = brute_force(history.events());
-                            assert_eq!(
-                                checked, reference,
-                                "the checker says {checked} and brute force says {reference} for\n{:#?}",
-                                history.events()
-                            );
-                            count += 1;
-                            ok += u64::from(reference);
-                        },
-                    );
+                    generate(skeleton, &mut |history| {
+                        // Only a missing linearization counts as a rejection: a malformed log or an exhausted
+                        // budget is a failure of the test.
+                        let checked = match lin(&history) {
+                            Ok(()) => true,
+                            Err(found) => match found.violation {
+                                Violation::NotLinearizable { .. } => false,
+                                other => panic!("{other:?} for\n{:#?}", history.events()),
+                            },
+                        };
+                        let reference = brute_force(history.events());
+                        assert_eq!(
+                            checked, reference,
+                            "the checker says {checked} and brute force says {reference} for\n{:#?}",
+                            history.events()
+                        );
+                        count += 1;
+                        ok += u64::from(reference);
+                    });
                     total.fetch_add(count, Ordering::SeqCst);
                     accepted.fetch_add(ok, Ordering::SeqCst);
                 }
@@ -405,8 +751,28 @@ fn run_domain(max_ops: usize) -> (u64, u64) {
 fn agrees_with_brute_force_on_the_whole_tiny_domain() {
     // Every history of up to 4 operations on up to 3 keys with values 1 and 2, each operation pending or completed,
     // up to one crash, every interleaving of the invoke and return events: 2 + 87 + 6,399 + 665,010 + 89,226,441.
-    let (total, accepted) = run_domain(4);
+    let (total, accepted) = run_domain(4, &[Slot::Crash], |skeleton, visit| {
+        assign(&completed_flags(skeleton), &mut Vec::new(), &mut |shapes| {
+            visit(history_of(skeleton, shapes));
+        });
+    });
     assert_eq!(total, 89_897_939);
+    assert!(0 < accepted && accepted < total);
+}
+
+// obligation: I-hist-17
+#[test]
+fn agrees_with_brute_force_on_the_extended_domain() {
+    // Up to 3 operations on 2 keys with values 1 and 2: writes, replays of a batch, deletions, reads and receipt
+    // lookups, each pending or completed (acknowledged with the right or a wrong receipt, rejected, failed,
+    // unknown), a pending write or deletion with no record, a durable commit or no proposal, and up to one crash
+    // that is a fenced restart or a node failure, every interleaving.
+    let (total, accepted) = run_domain(3, &[Slot::Crash, Slot::NodeFailure], |skeleton, visit| {
+        assign_x(&completed_flags(skeleton), &mut Vec::new(), &mut |ops| {
+            visit(history_of_x(skeleton, ops));
+        });
+    });
+    assert_eq!(total, 30_128_148);
     assert!(0 < accepted && accepted < total);
 }
 
@@ -520,7 +886,7 @@ fn a_crash_resolves_a_pending_write() {
     }
     assert_eq!(lin(&h), Ok(()));
 
-    // A recovery resolves it as a crash does.
+    // A recovery only records what was made visible; it is no cutoff.
     let mut h = History::new();
     h.invoke(write(1, 1, 1));
     h.recovery(Snapshot::default());
@@ -528,6 +894,128 @@ fn a_crash_resolves_a_pending_write() {
         let r = h.invoke(read(1));
         h.observed(r, seen(result));
     }
+    assert_eq!(lin(&h), Ok(()));
+    assert!(brute_force_without_recovery(&h));
+
+    // An individual voter failure is no cutoff either: the others may still commit what it had proposed, so the
+    // write may be absent for one read and present for the next.
+    let mut h = History::new();
+    h.invoke(write(1, 1, 1));
+    h.node_failure(2);
+    for result in [None, Some(1)] {
+        let r = h.invoke(read(1));
+        h.observed(r, seen(result));
+    }
+    assert_eq!(lin(&h), Ok(()));
+    assert!(brute_force(h.events()));
+
+    // The fenced restart before the same reads is the cutoff.
+    let mut h = History::new();
+    h.invoke(write(1, 1, 1));
+    h.crash();
+    for result in [None, Some(1)] {
+        let r = h.invoke(read(1));
+        h.observed(r, seen(result));
+    }
+    assert!(lin(&h).is_err());
+    assert!(!brute_force(h.events()));
+}
+
+/// The reference on a history without its recovery snapshots (the reference knows none).
+fn brute_force_without_recovery(h: &History) -> bool {
+    let events: Vec<Event> = h
+        .events()
+        .iter()
+        .filter(|event| !matches!(event, Event::Recovery { .. }))
+        .cloned()
+        .collect();
+    brute_force(&events)
+}
+
+// obligation: I-hist-16
+#[test]
+fn durable_evidence_decides_whether_a_pending_write_took_effect() {
+    let pending_write = |evidence: fn(&mut History, OpId)| {
+        let mut h = History::new();
+        let w = h.invoke(write(1, 1, 1));
+        evidence(&mut h, w);
+        h
+    };
+    let then_read = |mut h: History, result: Option<Value>| {
+        let r = h.invoke(read(1));
+        h.observed(r, seen(result));
+        h
+    };
+    let applied_evidence: fn(&mut History, OpId) = |h, w| {
+        h.proposed(w);
+        h.outcome(w, applied(1, 11));
+    };
+    let rejected_evidence: fn(&mut History, OpId) = |h, w| {
+        h.proposed(w);
+        h.outcome(w, Outcome::AppliedRejected { index: 1 });
+    };
+    let proposed_only: fn(&mut History, OpId) = |h, w| h.proposed(w);
+    let never_proposed: fn(&mut History, OpId) = |h, w| h.no_proposal(w);
+
+    // Applied: the write took effect whatever the client saw, so it is not optional. Its effect may still be
+    // unpublished when the outcome is recorded, so a read right after it may miss it; a fenced restart
+    // reconstructs it before anything is served, so a read after the restart may not. A node failure is no
+    // restart.
+    assert_eq!(
+        lin(&then_read(pending_write(applied_evidence), None)),
+        Ok(())
+    );
+    assert_eq!(
+        lin(&then_read(pending_write(applied_evidence), Some(1))),
+        Ok(())
+    );
+    let mut h = pending_write(applied_evidence);
+    h.crash();
+    assert!(lin(&then_read(h, None)).is_err());
+    let mut h = pending_write(applied_evidence);
+    h.node_failure(2);
+    assert_eq!(lin(&then_read(h, None)), Ok(()));
+    // It must still take effect, so it cannot be left out to explain a later read of another value: after a
+    // restart a read of nothing, and with a second read in order, the value cannot come back late.
+    let mut h = pending_write(applied_evidence);
+    h.crash();
+    let h = then_read(then_read(h, None), Some(1));
+    assert!(lin(&h).is_err());
+    // A read that was already running when the outcome was recorded may still miss it.
+    let mut h = History::new();
+    let w = h.invoke(write(1, 1, 1));
+    let r = h.invoke(read(1));
+    applied_evidence(&mut h, w);
+    h.observed(r, seen(None));
+    assert_eq!(lin(&h), Ok(()));
+
+    // Never proposed and durably rejected: no effect on rows, so a value nobody else wrote is unbacked.
+    for evidence in [never_proposed, rejected_evidence] {
+        assert!(lin(&then_read(pending_write(evidence), Some(1))).is_err());
+        assert_eq!(lin(&then_read(pending_write(evidence), None)), Ok(()));
+    }
+
+    // Proposed with no outcome is ambiguous: either answer is fine.
+    for result in [Some(1), None] {
+        assert_eq!(
+            lin(&then_read(pending_write(proposed_only), result)),
+            Ok(())
+        );
+    }
+
+    // The same through a lost response: the client saw an unknown, the evidence still decides after a fenced
+    // restart; the pending write still has to take effect, so it cannot be dropped to explain a stale value.
+    let mut h = History::new();
+    let w = h.invoke(write(1, 1, 1));
+    applied_evidence(&mut h, w);
+    h.observed(w, Reply::Ambiguous);
+    h.crash();
+    assert!(lin(&then_read(h, None)).is_err());
+    let mut h = History::new();
+    let w = h.invoke(write(1, 1, 1));
+    applied_evidence(&mut h, w);
+    h.observed(w, Reply::Ambiguous);
+    let h = then_read(h, Some(2));
     assert!(lin(&h).is_err());
 }
 
@@ -603,19 +1091,30 @@ fn a_committed_write_with_a_lost_ack_may_be_visible_and_found_by_lookup() {
 // obligation: I-hist-4
 #[test]
 fn a_visible_write_without_commit_evidence_is_reported() {
-    // A read returns a value whose write was never proposed. The client's view alone cannot tell: it is a pending
-    // write that may have taken effect.
+    // A read returns a value whose write was never proposed. With the system's record the linearizer refuses it too
+    // (a write that was never proposed has no effect); without the record the client's view alone cannot tell: it
+    // is a pending write that may have taken effect, and only the durability check has the evidence.
     let mut h = History::new();
     let w = h.invoke(write(1, 1, 7));
     h.no_proposal(w);
     let r = h.invoke(read(1));
     h.observed(r, seen(Some(7)));
-    assert_eq!(lin(&h), Ok(()));
+    assert!(lin(&h).is_err());
+    let mut unrecorded = History::new();
+    unrecorded.invoke(write(1, 1, 7));
+    let r = unrecorded.invoke(read(1));
+    unrecorded.observed(r, seen(Some(7)));
+    assert_eq!(lin(&unrecorded), Ok(()));
+    assert!(matches!(
+        durable_violations(&unrecorded)[0],
+        Violation::VisibleWithoutCommit { .. }
+    ));
     assert_eq!(
         durable_violations(&h),
         vec![Violation::VisibleWithoutCommit {
             at: last(&h),
             what: Visible::Value { key: 1, value: 7 },
+            by: Some(r),
         }]
     );
     assert!(matches!(
@@ -637,6 +1136,7 @@ fn a_visible_write_without_commit_evidence_is_reported() {
                 key: 1,
                 batch: BatchId(1)
             },
+            by: None,
         }]
     );
 
@@ -652,10 +1152,12 @@ fn a_visible_write_without_commit_evidence_is_reported() {
             Violation::VisibleWithoutCommit {
                 at: 1,
                 what: Visible::Value { key: 2, value: 5 },
+                by: Some(r),
             },
             Violation::VisibleWithoutCommit {
                 at: 3,
                 what: Visible::Receipt { batch: BatchId(9) },
+                by: Some(l),
             },
         ]
     );
@@ -716,11 +1218,11 @@ fn an_observed_ack_missing_after_recovery_is_reported() {
     assert_eq!(
         durable_violations(&h),
         vec![
-            Violation::AckedReceiptLost {
+            Violation::CommittedReceiptLost {
                 batch: BatchId(1),
                 at: last(&h)
             },
-            Violation::AckedRowLost {
+            Violation::CommittedRowLost {
                 batch: BatchId(1),
                 key: 1,
                 snapshot: last(&h)
@@ -732,7 +1234,7 @@ fn an_observed_ack_missing_after_recovery_is_reported() {
     let h = build(snapshot(&[(1, 7, 1)], &[]));
     assert_eq!(
         durable_violations(&h),
-        vec![Violation::AckedReceiptLost {
+        vec![Violation::CommittedReceiptLost {
             batch: BatchId(1),
             at: last(&h)
         }]
@@ -742,7 +1244,7 @@ fn an_observed_ack_missing_after_recovery_is_reported() {
     let h = build(snapshot(&[], &[(1, 11)]));
     assert_eq!(
         durable_violations(&h),
-        vec![Violation::AckedRowLost {
+        vec![Violation::CommittedRowLost {
             batch: BatchId(1),
             key: 1,
             snapshot: last(&h)
@@ -757,7 +1259,7 @@ fn an_observed_ack_missing_after_recovery_is_reported() {
     h.recovery(snapshot(&[(1, 6, 1)], &[(1, 10), (2, 11)]));
     assert_eq!(
         durable_violations(&h),
-        vec![Violation::AckedRowLost {
+        vec![Violation::CommittedRowLost {
             batch: BatchId(2),
             key: 1,
             snapshot: last(&h)
@@ -783,7 +1285,7 @@ fn an_observed_ack_missing_after_recovery_is_reported() {
         durable_violations(&h)
             .iter()
             .filter(
-                |v| matches!(v, Violation::AckedRowLost { snapshot, .. } if *snapshot == last(&h))
+                |v| matches!(v, Violation::CommittedRowLost { snapshot, .. } if *snapshot == last(&h))
             )
             .count(),
         1
@@ -802,7 +1304,7 @@ fn an_observed_ack_missing_after_recovery_is_reported() {
     h.observed(l, Reply::Lookup(None));
     assert_eq!(
         durable_violations(&h),
-        vec![Violation::AckedReceiptLost {
+        vec![Violation::CommittedReceiptLost {
             batch: BatchId(1),
             at: last(&h)
         }]
@@ -882,6 +1384,7 @@ fn absence_after_an_authorized_deletion_or_expiry_is_not_loss() {
     h.proposed(d);
     h.outcome(d, applied(2, 12));
     h.release(d);
+    h.sent(d, ack(12));
     h.observed(d, ack(12));
     h.crash();
     h.recovery(snapshot(&[], &[(1, 11), (2, 12)]));
@@ -905,6 +1408,287 @@ fn absence_after_an_authorized_deletion_or_expiry_is_not_loss() {
     assert!(check_durable(&h).is_err());
 }
 
+// obligation: I-hist-13
+#[test]
+fn a_durable_write_absent_after_recovery_is_reported_even_without_an_ack() {
+    // The write committed durably and the system crashed before it released anything: no ACK, but a known
+    // durable outcome. What recovery restores is what the outcomes imply.
+    let build = |recovered: Snapshot| {
+        let mut h = History::new();
+        committed(&mut h, 1, 1, 7, 1, 11);
+        h.crash();
+        h.recovery(recovered);
+        h
+    };
+    assert_eq!(
+        check_durable(&build(snapshot(&[(1, 7, 1)], &[(1, 11)]))),
+        Ok(())
+    );
+
+    // Empty, row only, receipt only.
+    let h = build(Snapshot::default());
+    assert_eq!(
+        durable_violations(&h),
+        vec![
+            Violation::CommittedReceiptLost {
+                batch: BatchId(1),
+                at: last(&h)
+            },
+            Violation::CommittedRowLost {
+                batch: BatchId(1),
+                key: 1,
+                snapshot: last(&h)
+            },
+        ]
+    );
+    let h = build(snapshot(&[(1, 7, 1)], &[]));
+    assert_eq!(
+        durable_violations(&h),
+        vec![Violation::CommittedReceiptLost {
+            batch: BatchId(1),
+            at: last(&h)
+        }]
+    );
+    let h = build(snapshot(&[], &[(1, 11)]));
+    assert_eq!(
+        durable_violations(&h),
+        vec![Violation::CommittedRowLost {
+            batch: BatchId(1),
+            key: 1,
+            snapshot: last(&h)
+        }]
+    );
+
+    // Once recovered, a lookup that finds nothing lost the receipt; the same lookup before any release or
+    // recovery is not a violation (the receipt may not be published yet).
+    let mut h = build(snapshot(&[(1, 7, 1)], &[(1, 11)]));
+    let l = h.invoke(lookup(1));
+    h.observed(l, Reply::Lookup(None));
+    assert_eq!(
+        durable_violations(&h),
+        vec![Violation::CommittedReceiptLost {
+            batch: BatchId(1),
+            at: last(&h)
+        }]
+    );
+    let mut h = History::new();
+    committed(&mut h, 1, 1, 7, 1, 11);
+    let l = h.invoke(lookup(1));
+    h.observed(l, Reply::Lookup(None));
+    assert_eq!(check_durable(&h), Ok(()));
+
+    // A client-pending write with a durable outcome must be there after the restart; leaving it out of the
+    // linearization to explain a missing row is exactly what the evidence forbids.
+    let mut h = History::new();
+    let w = h.invoke(write(1, 1, 7));
+    h.proposed(w);
+    h.outcome(w, applied(1, 11));
+    h.crash();
+    h.recovery(Snapshot::default());
+    let r = h.invoke(read(1));
+    h.observed(r, seen(None));
+    assert!(lin(&h).is_err());
+    assert!(check_durable(&h).is_err());
+
+    // A durable deletion that nobody acknowledged follows an acknowledged write: the recovery has no row, which is
+    // what the outcomes imply. The intermediate version must not be accepted when a later durable write was lost.
+    let mut h = History::new();
+    acknowledged(&mut h, 1, 1, 7, 1, 11);
+    let d = h.invoke(Call::Delete {
+        batch: BatchId(2),
+        key: 1,
+    });
+    h.proposed(d);
+    h.outcome(d, applied(2, 12));
+    h.crash();
+    h.recovery(snapshot(&[], &[(1, 11), (2, 12)]));
+    assert_eq!(check_durable(&h), Ok(()));
+
+    let mut h = History::new();
+    acknowledged(&mut h, 1, 1, 7, 1, 11);
+    committed(&mut h, 2, 1, 8, 2, 12);
+    h.crash();
+    h.recovery(snapshot(&[(1, 7, 1)], &[(1, 11), (2, 12)]));
+    assert_eq!(
+        durable_violations(&h),
+        vec![Violation::CommittedRowLost {
+            batch: BatchId(2),
+            key: 1,
+            snapshot: last(&h)
+        }]
+    );
+
+    // A rejection leaves no row and no obligation.
+    let mut h = History::new();
+    let w = h.invoke(write(1, 1, 7));
+    h.proposed(w);
+    h.outcome(w, Outcome::AppliedRejected { index: 1 });
+    h.crash();
+    h.recovery(Snapshot::default());
+    assert_eq!(check_durable(&h), Ok(()));
+}
+
+// obligation: I-hist-14
+#[test]
+fn an_observed_ack_needs_its_own_release_and_send() {
+    // A valid earlier batch, and a retry that only has an observed response: nothing of this attempt was released
+    // or sent, however well the receipt matches.
+    let mut h = History::new();
+    acknowledged(&mut h, 1, 1, 7, 1, 11);
+    let retry = h.invoke(write(1, 1, 7));
+    h.observed(retry, ack(11));
+    let found = durable_violations(&h);
+    assert_eq!(
+        found,
+        vec![
+            Violation::AckWithoutRelease { op: retry },
+            Violation::ObservedWithoutSend { op: retry },
+        ]
+    );
+    assert!(check_durable(&h).is_err());
+
+    // Released but never sent, and sent but never released.
+    let mut h = History::new();
+    let w = committed(&mut h, 1, 1, 7, 1, 11);
+    h.release(w);
+    h.observed(w, ack(11));
+    assert_eq!(
+        durable_violations(&h),
+        vec![Violation::ObservedWithoutSend { op: w }]
+    );
+    let mut h = History::new();
+    let w = committed(&mut h, 1, 1, 7, 1, 11);
+    h.sent(w, ack(11));
+    assert_eq!(
+        durable_violations(&h),
+        vec![Violation::AckWithoutRelease { op: w }]
+    );
+
+    // A rejection needs the same chain.
+    let mut h = History::new();
+    let w = h.invoke(write(1, 1, 7));
+    h.proposed(w);
+    h.outcome(w, Outcome::AppliedRejected { index: 1 });
+    h.observed(w, Reply::Rejected);
+    assert_eq!(
+        durable_violations(&h),
+        vec![
+            Violation::AckWithoutRelease { op: w },
+            Violation::ObservedWithoutSend { op: w },
+        ]
+    );
+
+    // A genuine replay has its own release and send and needs no proposal or outcome of its own; a release or
+    // send that comes late is out of order.
+    let mut h = History::new();
+    acknowledged(&mut h, 1, 1, 7, 1, 11);
+    let retry = h.invoke(write(1, 1, 7));
+    h.release(retry);
+    h.sent(retry, ack(11));
+    h.observed(retry, ack(11));
+    assert_eq!(check_durable(&h), Ok(()));
+    let mut h = History::new();
+    acknowledged(&mut h, 1, 1, 7, 1, 11);
+    let retry = h.invoke(write(1, 1, 7));
+    h.sent(retry, ack(11));
+    h.release(retry);
+    h.observed(retry, ack(11));
+    assert_eq!(
+        durable_violations(&h),
+        vec![Violation::ResponseOutOfOrder { op: retry }]
+    );
+}
+
+// obligation: I-hist-15
+#[test]
+fn a_removed_row_does_not_come_back() {
+    // An acknowledged write, an authorized erasure, and a recovery that restores the old row and its receipt.
+    let mut h = History::new();
+    acknowledged(&mut h, 1, 1, 7, 1, 11);
+    h.authorized(Authorization::EraseKey(1));
+    h.crash();
+    h.recovery(snapshot(&[(1, 7, 1)], &[(1, 11)]));
+    assert_eq!(
+        durable_violations(&h),
+        vec![Violation::RowResurrected {
+            batch: BatchId(1),
+            key: 1,
+            snapshot: last(&h)
+        }]
+    );
+
+    // A client that then reads the erased value was served the old generation.
+    let mut h = History::new();
+    acknowledged(&mut h, 1, 1, 7, 1, 11);
+    h.authorized(Authorization::EraseKey(1));
+    let r = h.invoke(read(1));
+    h.observed(r, seen(Some(7)));
+    assert_eq!(
+        durable_violations(&h),
+        vec![Violation::VisibleWithoutCommit {
+            at: last(&h),
+            what: Visible::Value { key: 1, value: 7 },
+            by: Some(r),
+        }]
+    );
+    assert!(lin(&h).is_err());
+    // A read that was already running when the erasure took effect may have seen it before.
+    let mut h = History::new();
+    acknowledged(&mut h, 1, 1, 7, 1, 11);
+    let r = h.invoke(read(1));
+    h.authorized(Authorization::EraseKey(1));
+    h.observed(r, seen(Some(7)));
+    assert_eq!(check_durable(&h), Ok(()));
+    assert_eq!(lin(&h), Ok(()));
+
+    // A genuinely later write is not a resurrection, and neither is the historical receipt of the erased one.
+    let mut h = History::new();
+    acknowledged(&mut h, 1, 1, 7, 1, 11);
+    h.authorized(Authorization::EraseKey(1));
+    acknowledged(&mut h, 2, 1, 8, 2, 12);
+    h.crash();
+    h.recovery(snapshot(&[(1, 8, 2)], &[(1, 11), (2, 12)]));
+    assert_eq!(check_durable(&h), Ok(()));
+
+    // The old row back after an acknowledged deletion, and an older version back after a newer deletion.
+    let mut h = History::new();
+    acknowledged(&mut h, 1, 1, 7, 1, 11);
+    let d = h.invoke(Call::Delete {
+        batch: BatchId(2),
+        key: 1,
+    });
+    h.proposed(d);
+    h.outcome(d, applied(2, 12));
+    h.release(d);
+    h.sent(d, ack(12));
+    h.observed(d, ack(12));
+    h.crash();
+    h.recovery(snapshot(&[(1, 7, 1)], &[(1, 11), (2, 12)]));
+    assert_eq!(
+        durable_violations(&h),
+        vec![Violation::RowResurrected {
+            batch: BatchId(1),
+            key: 1,
+            snapshot: last(&h)
+        }]
+    );
+
+    // An erasure of one key leaves another key's rows obligatory.
+    let mut h = History::new();
+    acknowledged(&mut h, 1, 1, 7, 1, 11);
+    acknowledged(&mut h, 2, 2, 8, 2, 12);
+    h.authorized(Authorization::EraseKey(1));
+    h.crash();
+    h.recovery(snapshot(&[], &[(1, 11), (2, 12)]));
+    assert_eq!(
+        durable_violations(&h),
+        vec![Violation::CommittedRowLost {
+            batch: BatchId(2),
+            key: 2,
+            snapshot: last(&h)
+        }]
+    );
+}
 // obligation: I-hist-7
 #[test]
 fn an_invented_ack_is_reported() {
@@ -912,10 +1696,8 @@ fn an_invented_ack_is_reported() {
     let mut h = History::new();
     let w = h.invoke(write(1, 1, 7));
     h.observed(w, ack(11));
-    assert_eq!(
-        durable_violations(&h),
-        vec![Violation::InventedAck { op: w }]
-    );
+    let found = durable_violations(&h);
+    assert!(found.contains(&Violation::InventedAck { op: w }));
 
     // Released before the commit.
     let mut h = History::new();
@@ -932,10 +1714,8 @@ fn an_invented_ack_is_reported() {
     let w = h.invoke(write(1, 1, 7));
     h.no_proposal(w);
     h.sent(w, ack(11));
-    assert_eq!(
-        durable_violations(&h),
-        vec![Violation::InventedAck { op: w }]
-    );
+    let found = durable_violations(&h);
+    assert!(found.contains(&Violation::InventedAck { op: w }));
 
     // The commit was a rejection.
     let mut h = History::new();
@@ -943,10 +1723,8 @@ fn an_invented_ack_is_reported() {
     h.proposed(w);
     h.outcome(w, Outcome::AppliedRejected { index: 1 });
     h.observed(w, ack(11));
-    assert_eq!(
-        durable_violations(&h),
-        vec![Violation::InventedAck { op: w }]
-    );
+    let found = durable_violations(&h);
+    assert!(found.contains(&Violation::InventedAck { op: w }));
 
     // A rejection nothing rejected.
     let mut h = History::new();
@@ -954,10 +1732,9 @@ fn an_invented_ack_is_reported() {
     h.proposed(w);
     h.outcome(w, applied(1, 11));
     h.observed(w, Reply::Rejected);
-    assert_eq!(
-        durable_violations(&h),
-        vec![Violation::InventedRejection { op: w }]
-    );
+    let found = durable_violations(&h);
+    assert!(found.contains(&Violation::InventedRejection { op: w }));
+    assert!(!found.contains(&Violation::InventedAck { op: w }));
 
     // The client saw something other than what was sent.
     let mut h = History::new();
@@ -995,16 +1772,17 @@ fn a_recomputed_receipt_is_reported() {
     // The ACK carries a receipt other than the one stored at commit.
     let mut h = History::new();
     let w = committed(&mut h, 1, 1, 7, 1, 11);
+    h.release(w);
+    h.sent(w, ack(12));
     h.observed(w, ack(12));
-    assert_eq!(
-        durable_violations(&h),
-        vec![Violation::ReceiptChanged {
-            batch: BatchId(1),
-            expected: Receipt(11),
-            found: Receipt(12),
-            at: last(&h)
-        }]
-    );
+    let found = durable_violations(&h);
+    assert!(found.contains(&Violation::ReceiptChanged {
+        batch: BatchId(1),
+        expected: Receipt(11),
+        found: Receipt(12),
+        at: last(&h),
+        by: Some(w),
+    }));
 
     // A lookup returns another receipt.
     let mut h = History::new();
@@ -1017,7 +1795,8 @@ fn a_recomputed_receipt_is_reported() {
             batch: BatchId(1),
             expected: Receipt(11),
             found: Receipt(12),
-            at: last(&h)
+            at: last(&h),
+            by: Some(l),
         }]
     );
 
@@ -1045,6 +1824,7 @@ fn a_recomputed_receipt_is_reported() {
     // The system sent one receipt and the client saw another.
     let mut h = History::new();
     let w = committed(&mut h, 1, 1, 7, 1, 11);
+    h.release(w);
     h.sent(w, ack(11));
     h.observed(w, ack(12));
     assert!(matches!(
@@ -1069,8 +1849,11 @@ fn a_recomputed_receipt_is_reported() {
     let mut h = History::new();
     let w = committed(&mut h, 1, 1, 7, 1, 11);
     h.release(w);
+    h.sent(w, ack(11));
     h.observed(w, ack(11));
     let retry = h.invoke(write(1, 1, 7));
+    h.release(retry);
+    h.sent(retry, ack(11));
     h.observed(retry, ack(11));
     let l = h.invoke(lookup(1));
     h.observed(l, Reply::Lookup(Some(Receipt(11))));
@@ -1196,10 +1979,22 @@ fn a_counterexample_is_reproducible_and_then_shrunk() {
     assert!(after < before, "{after} events after shrinking {before}");
     assert!(after <= 8, "shrunk to {after} events:\n{shrunk}");
     assert_eq!(counterexample.shrink(lin), shrunk);
+    assert_eq!(
+        shrunk.violation.signature(),
+        counterexample.violation.signature()
+    );
+    assert_eq!(shrunk.unshrunk.as_deref(), Some(&counterexample.history));
 
     // Nothing more can be removed: shrinking the shrunk history changes nothing, and it still fails.
     assert!(lin(&shrunk.history).is_err());
-    assert_eq!(shrink(&shrunk.history, |h| lin(h).is_err()), shrunk.history);
+    let wanted = shrunk.violation.signature();
+    assert_eq!(
+        shrink(
+            &shrunk.history,
+            |h| matches!(lin(h), Err(found) if found.violation.signature() == wanted)
+        ),
+        shrunk.history
+    );
 }
 
 // obligation: I-hist-6
@@ -1227,6 +2022,90 @@ fn a_durability_counterexample_shrinks_to_the_evidence_it_needs() {
     assert_eq!(shrunk.history.events().len(), 2, "{shrunk}");
     assert_eq!(shrunk.seed(), Some(Seed(7)));
     assert_eq!(counterexample.shrink(check_durable), shrunk);
+    // It is the same violation of the same operation, and the full trace is kept next to the reduced one.
+    assert_eq!(
+        shrunk.violation.signature(),
+        counterexample.violation.signature()
+    );
+    assert_eq!(shrunk.unshrunk.as_deref(), Some(&counterexample.history));
+    assert!(shrunk.to_string().contains("not a diagnosis"));
+}
+
+// obligation: I-hist-6
+#[test]
+fn shrinking_keeps_the_root_cause_of_the_original_violation() {
+    // A stale read: the second write replaced the first, and the read still returns the first value. Dropping
+    // the second write would leave a read of a value that is current; dropping the first would leave a read of a
+    // value nobody wrote, which is a different failure. Neither may be accepted as the shrunk history.
+    let mut h = History::with_seed(Seed(3));
+    let noise = h.invoke(write(9, 2, 5));
+    h.observed(noise, ack(9));
+    let first = h.invoke(write(1, 1, 1));
+    h.observed(first, ack(1));
+    let second = h.invoke(write(2, 1, 2));
+    h.observed(second, ack(2));
+    let stale = h.invoke(read(1));
+    h.observed(stale, seen(Some(1)));
+    let counterexample = lin(&h).unwrap_err();
+    match &counterexample.violation {
+        Violation::NotLinearizable {
+            offending,
+            unbacked,
+            ..
+        } => {
+            assert_eq!(*offending, Step::Op(stale));
+            assert!(!unbacked);
+        }
+        other => panic!("{other:?}"),
+    }
+
+    let shrunk = counterexample.shrink(lin);
+    // The unrelated write is gone; the two writes that make the read stale stay, and so does the read.
+    let calls: Vec<Call> = shrunk
+        .history
+        .events()
+        .iter()
+        .filter_map(|event| match event {
+            Event::Invoke { call, .. } => Some(call.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(calls, vec![write(1, 1, 1), write(2, 1, 2), read(1)]);
+    match &shrunk.violation {
+        Violation::NotLinearizable {
+            offending,
+            unbacked,
+            ..
+        } => {
+            assert_eq!(*offending, Step::Op(stale));
+            assert!(!unbacked);
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(shrunk.unshrunk.as_deref(), Some(&counterexample.history));
+
+    // A reduction that would lose the root cause is refused: if the check no longer fails the same way on the
+    // reduced history, the unshrunk counterexample comes back as it is.
+    let unchanged = counterexample.shrink(|_| Ok(()));
+    assert_eq!(unchanged, counterexample);
+
+    // The same value observed by two reads is two occurrences: the shrunk history keeps the one that was reported.
+    let mut h = History::new();
+    let first = h.invoke(read(3));
+    h.observed(first, seen(Some(9)));
+    let second = h.invoke(read(3));
+    h.observed(second, seen(Some(9)));
+    let counterexample = check_durable(&h).unwrap_err();
+    let shrunk = counterexample.shrink(check_durable);
+    assert_eq!(
+        shrunk.violation.signature(),
+        counterexample.violation.signature()
+    );
+    assert_eq!(shrunk.history.events().len(), 2);
+    match shrunk.violation {
+        Violation::VisibleWithoutCommit { by, .. } => assert_eq!(by, Some(first)),
+        other => panic!("{other:?}"),
+    }
 }
 
 // obligation: I-hist-12
@@ -1282,11 +2161,15 @@ fn a_malformed_log_is_reported_not_passed() {
     h.observed(r, seen(None));
     match lin(&h).unwrap_err().violation {
         Violation::NotLinearizable {
+            offending,
+            unbacked,
             linearized,
             blocked,
         } => {
-            assert_eq!(linearized, vec![Step::Op(w)]);
-            assert_eq!(blocked, vec![Step::Op(r)]);
+            assert_eq!(offending, Step::Op(r));
+            assert!(!unbacked);
+            assert_eq!(linearized.to_vec(), vec![Step::Op(w)]);
+            assert_eq!(blocked.to_vec(), vec![Step::Op(r)]);
         }
         other => panic!("{other:?}"),
     }
