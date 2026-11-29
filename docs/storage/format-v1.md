@@ -487,10 +487,11 @@ the metadata applied above the cut of the live generation are **served from thei
 and the metric samples are rebuilt from the records each outcome says became rows, the WAL frame, the derived receipt
 and the receipt table are checked against it (anything else is `corrupt`), and nothing is decided again, which a later
 change of the state (an identity reused after its dedup window, a cut that sealed the original) could turn into
-another outcome. The metadata database is derived state (rulings R-20 and R-22). `redb` serves the
-previous commit for a flipped selector only while the file did not shrink in between; otherwise it reports the file as
-damaged (a page past the end of its region). An open that finds the database damaged deletes and rebuilds it only when
-the WAL starts at index 0 (the whole log is the source); otherwise it refuses with `corrupt` and deletes nothing. A
+another outcome. The metadata database is derived state (rulings R-20 and R-22). An open that finds the database
+damaged deletes and rebuilds it only from a complete source: the whole WAL while it starts at index 0, else the
+snapshot of the live generation plus the certified suffix (see "Erasure by file generations"); with neither it refuses
+with `corrupt` and deletes nothing. A flipped commit-slot selector is served as the older commit it names when `redb`
+can verify it (the tail beyond it is replayed) and is otherwise handled by the same rules. A
 database written before the `outcomes` table existed has no such table and is not migrated: format v1 is not frozen and
 no such file was ever deployed.
 
@@ -567,7 +568,62 @@ for in Phase 1 (controller ruling R-26: `stale` until a later readable commit; P
 own receipt, row `C05-11`). A feed is pull-only: the periodic call
 that revalidates an unpolled feed within 5 s is the stream owner's duty (controller ruling R-25, row `C05-10`).
 
+## Erasure by file generations (Task 1.8)
+
+A deny hides rows at once; **physical erasure** replaces files, never rewrites an entry in place. A **file generation**
+`f` (the first is 1) is a WAL, a metadata database and the sealed segments they start from. Its directories are `wal`
+and `meta` for `f = 1` and `wal-<f>`, `meta-<f>` after; the generation root names `wal-<f>/frontier` and
+`meta-<f>/meta.redb` as its mutable files, so one root commit moves the WAL, the database and the sealed files together.
+
+An erasure runs in a quiet group (admission stopped, nothing in flight, the applied cut is the certified last entry
+`L`, which covers every payload-bearing entry of the WAL, rejected payloads included). It seals the retained rows
+(the window's rows and every sealed segment minus the rows the predicate removes) into new segment files, writes the
+**snapshot**, creates the next WAL empty with its frontier seeded with `L`, the term of `L` and the hard state the old WAL
+certified, builds the next database from the snapshot, commits the root by compare-and-swap against the live
+generation (adding the new sealed files and the snapshot, removing the superseded ones) and installs it. Named steps:
+`snapshot_sealed`, `generation_staged`, `root_committed`, `reclaimed`. A crash before the commit leaves the old generation
+live (the next erasure discards what was staged); a crash after leaves the new one, the old files on disk.
+
+### The snapshot (`gen-<n>/snapshot.spsn`, `SPSN`, version 1)
+
+```text
+  0  4  magic "SPSN"          4  4  format version, 1
+  8 16  group                24  8  file generation it starts
+ 32  8  base index           40  8  base term (the entry the new WAL starts after)
+ 48 24  hard state at the cut (term, vote, commit)
+ 72  4  receipts   76  4  denies   80  4  tombstones   84  4  organization epochs   88  4  segments   92  4  zero
+ 96 ..  receipts, denies, tombstones, epochs (each key and value as the metadata store holds it, sorted), then the
+        segments: path length u16, the path, rows u64, first entry u64, last entry u64
+ ..  4  CRC-32C of everything before it
+```
+
+It holds no record payload (every table value is identifiers, hashes and integers) and is one of the sealed files of
+the generation (length and SHA-256 in the root). A decode checks every length and count against the bytes left, every
+key and value with the metadata store's decoders and the checksum, and refuses a trailing byte.
+
+### Open after an erasure, and the rebuild (ruling R-22)
+
+An open at file generation above 1 loads the snapshot (the only sealed file of that name, of this group and file
+generation, naming the WAL's base index and term) and refuses with `corrupt` when it is missing or does not match.
+The metadata database is rebuilt, from the snapshot plus the certified WAL suffix, when it is damaged or older than the
+WAL's base (nothing can replay what the WAL no longer holds); before anything is deleted the open checks the source
+is complete (the WAL starts at index 0, or the snapshot's base is the WAL's base) and otherwise refuses with `corrupt`
+and deletes nothing. A flipped commit-slot selector is not special-cased: observed on the simulator with the vendored
+`redb`, after an erasure and up to four commits, the open found the database as written (redb's own repair
+left the newest commit selected); with five commits redb reported the file as damaged (it shrank) and the open
+rebuilt it from the snapshot. Receipts and cursors are identical on every path (`a_flipped_selector_after_an_erasure_...`).
+
+### Reclamation, the guard and the residual report
+
+The superseded files (every file of the domain's own listing that the live root does not need) are removed after the
+readers of the replaced generation closed their handles (cancellable leases: a lease still out when the context ends
+keeps its file) and only if the caller's `EraseGuard` does not veto the file; a veto or a lease keeps the bytes and the
+report says why. The guard is consulted at the removal only: staging creates files and removes none. A view of a
+replaced file generation reads no more (`stale`, by the era of the readers). `Engine::residual` lists every file of
+every write domain by generation with its class, whether it is live and why a superseded one is held. The erase report
+names what it cannot guarantee: freed blocks of removed files keep their content until reused and a backup taken before
+the deletion holds the data (`O42-1`).
+
 ## Not yet specified
 
-WAL reclamation, the rebuild of the metadata from a verified generation snapshot plus the certified WAL suffix, and
-the compacted page codecs belong to later tasks.
+The compacted page codecs belong to later tasks. Multi-voter suffix handling is a Phase 2 model obligation.

@@ -40,6 +40,9 @@ Registration is bound to execution: a `sim` test runs its suite through `sp_sim:
 | group-fence-sim | sim | sp-storage | 8 |
 | group-fence-latch-sim | sim | sp-storage | 8 |
 | group-kill | process-kill | sp-storage | — |
+| erase-crash-sim | sim | sp-storage | 4 |
+| erase-partial-cut-sim | sim | sp-storage | 4 |
+| erase-kill | process-kill | sp-storage | — |
 
 | suite | test |
 |---|---|
@@ -81,3 +84,6 @@ Registration is bound to execution: a `sim` test runs its suite through `sp_sim:
 | group-crash-sim | crates/sp-storage/tests/group_sim.rs::a_group_that_cuts_ten_times_and_merges_its_manifest_survives_a_crash_at_any_operation |
 | group-fence-sim | crates/sp-storage/tests/scan_toctou.rs::a_fence_in_the_log_resumes_before_intake_after_a_restart_and_rejects_later_matching_writes |
 | group-fence-latch-sim | crates/sp-storage/tests/scan_toctou.rs::a_fence_that_cannot_commit_latches_the_group_is_never_acknowledged_and_publishes_nothing |
+| erase-crash-sim | crates/sp-storage/tests/erase_sim.rs::a_crash_at_every_erase_step_converges_on_rerun_and_never_serves_an_old_generation |
+| erase-kill | crates/sp-storage/tests/erase.rs::a_process_kill_at_each_erase_step_converges_on_rerun_and_never_serves_an_old_generation |
+| erase-partial-cut-sim | crates/sp-storage/tests/erase_sim.rs::a_crash_during_a_cut_that_seals_part_of_the_applied_entries_reopens_with_receipts_on_both_sides |
