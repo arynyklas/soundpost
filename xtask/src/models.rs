@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
 
+use crate::digest::source_digest;
 use crate::sha256;
 
 const USAGE: &str = "usage: cargo xtask models check [--only <config>,...] [--mutants] [--workers N] [--build-digest <64 lowercase hex>] [--root DIR]\n       cargo xtask models export <config> [--out PATH] [--root DIR]";
@@ -1268,6 +1269,16 @@ fn check_args(args: &[String]) -> Result<CheckArgs, String> {
 
 fn check(root: &Path, args: &[String]) -> Result<String, String> {
     let args = check_args(args)?;
+    // The record is stamped with the digest of the tree this run evaluates, computed here; a digest that is passed in
+    // must be that digest.
+    let digest = sha256::to_hex(&source_digest(root).map_err(|e| e.to_string())?);
+    if let Some(given) = &args.digest
+        && *given != digest
+    {
+        return Err(format!(
+            "the build digest {given} is not the source digest of the evaluated tree, {digest}: evidence is bound to the tree it ran on (`cargo xtask source-digest`)"
+        ));
+    }
     let doc = read(root, TOOLS_DOC)?;
     let spec = read(root, SPEC)?;
     let all = load_configs(root, &spec)?;
@@ -1418,10 +1429,7 @@ fn check(root: &Path, args: &[String]) -> Result<String, String> {
         ("version", Value::Int(FORMAT_VERSION)),
         ("complete", Value::Bool(complete)),
         ("ok", Value::Bool(failures.is_empty())),
-        (
-            "build_digest",
-            args.digest.as_deref().map_or_else(|| text(""), text),
-        ),
+        ("build_digest", text(&digest)),
         ("spec", text(SPEC)),
         ("spec_sha256", Value::Str(sha256::hex(spec.as_bytes()))),
         ("tla2tools_sha256", Value::Str(tools.jar_sha256.clone())),

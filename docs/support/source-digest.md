@@ -5,6 +5,8 @@ Evidence is bound to the digest of the source tree it ran on (D60): every produc
 
 The rule is versioned (`v1`): a change of any choice below changes the header of the hashed stream and so every digest; it is never edited in place without a new version.
 
+The rule is defined for Unix file semantics: the owner-execute bit, symbolic links and paths that are byte strings. On a host that has none of them (Windows) `xtask` computes no digest: it refuses with an error naming the unix-only rule instead of guessing a value, so no digest from such a checkout can disagree with the Unix one. Evidence is produced and audited on Linux hosts.
+
 ## Rule
 
 Let `root` be the top directory of a git work tree. The digest is `SHA-256` of the byte string
@@ -62,7 +64,8 @@ Paths are relative to `root`, `/`-separated, with no leading `./`, exactly the b
 ## Commands
 
 - `cargo xtask source-digest [--root DIR]` prints the digest and a newline. It needs `git` on `PATH` and `root` to be the top directory of a work tree (a subdirectory of a larger repository is refused: its ignore rules would come from outside). Git is run without `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE` and without the user's or system's configuration.
-- `cargo xtask obligations run --phase N` computes the digest of the tree it evaluates itself and writes it to the result file; a `--build-digest` or `SP_BUILD_DIGEST` that is given must equal it. It computes the digest again when the run ends and fails when the tree changed while the cited tests ran.
+- `cargo xtask obligations run --phase N` computes the digest of the tree it evaluates itself and writes it to the result file; a `--build-digest` or `SP_BUILD_DIGEST` that is given must equal it. It computes the digest again when the run ends and fails, writing no result, when the tree then differs from the one it started with (a change that is reverted before the end is not seen).
+- `cargo xtask models check` stamps its record (`target/models/result.json`) with the digest of the tree it runs on, computed the same way; a `--build-digest` or `SP_BUILD_DIGEST` that is given must equal it. The gate refuses a record bound to any other digest.
 - `cargo xtask release --version V --out DIR` refuses a tree that is not clean: any modified, staged, deleted or mode-changed tracked file, or any untracked file that is not ignored by the tree's `.gitignore` files. It records the digest and `HEAD` in `BUILD.txt`.
 
 ## Worked example

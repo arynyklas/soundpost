@@ -1962,6 +1962,16 @@ exit "$(cat "$0.d/$cfg.code")"
 
         /// `xtask models <args>` on the fixture with the fake tools, whose TLC behaves as `mode` says.
         fn models(&self, mode: &str, args: &[&str]) -> (bool, String) {
+            self.models_with(mode, args, None)
+        }
+
+        /// `models` with `SP_BUILD_DIGEST` set to `env_digest`, when given.
+        fn models_with(
+            &self,
+            mode: &str,
+            args: &[&str],
+            env_digest: Option<&str>,
+        ) -> (bool, String) {
             for (name, expect) in MATRIX {
                 let (out, code) = tlc_output(name, expect, mode);
                 self.tree
@@ -1971,16 +1981,19 @@ exit "$(cat "$0.d/$cfg.code")"
                     &code.to_string(),
                 );
             }
-            let out = Command::new(env!("CARGO_BIN_EXE_xtask"))
+            let mut command = Command::new(env!("CARGO_BIN_EXE_xtask"));
+            command
                 .arg("models")
                 .args(args)
                 .arg("--root")
                 .arg(&self.tree.dir)
                 .env("SP_TLA_JAVA", self.tree.dir.join("tools/jdk/bin/java"))
-                .env("SP_TLA2TOOLS", self.tree.dir.join("tools/tla2tools.jar"))
-                .env_remove("SP_BUILD_DIGEST")
-                .output()
-                .expect("run xtask");
+                .env("SP_TLA2TOOLS", self.tree.dir.join("tools/tla2tools.jar"));
+            match env_digest {
+                Some(digest) => command.env("SP_BUILD_DIGEST", digest),
+                None => command.env_remove("SP_BUILD_DIGEST"),
+            };
+            let out = command.output().expect("run xtask");
             let text = format!(
                 "{}{}",
                 String::from_utf8_lossy(&out.stdout),
@@ -2038,7 +2051,7 @@ exit "$(cat "$0.d/$cfg.code")"
         };
         refused(&gate, "no model result");
 
-        gate.model_check("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
+        gate.model_check(&gate.digest());
         let (ok, text) = gate.models(
             "ok",
             &[
@@ -2052,13 +2065,26 @@ exit "$(cat "$0.d/$cfg.code")"
         assert!(ok, "{text}");
         refused(&gate, "partial run");
 
+        // The record `models check` left is bound to the digest of the tree; a record edited to carry no digest or
+        // another one is no evidence.
         let (ok, text) = gate.models("ok", &["check"]);
         assert!(ok, "{text}");
+        let record_path = gate.tree.dir.join("target/models/result.json");
+        let record = fs::read_to_string(&record_path).expect("record");
+        let bound = format!("\"build_digest\": \"{}\"", gate.digest());
+        assert!(record.contains(&bound), "{record}");
+        fs::write(
+            &record_path,
+            record.replace(&bound, "\"build_digest\": \"\""),
+        )
+        .expect("tamper");
         refused(&gate, "not bound to a build digest");
-
         let other = "f".repeat(64);
-        let (ok, text) = gate.models("ok", &["check", "--build-digest", &other]);
-        assert!(ok, "{text}");
+        fs::write(
+            &record_path,
+            record.replace(&bound, &format!("\"build_digest\": \"{other}\"")),
+        )
+        .expect("tamper");
         refused(&gate, "bound to build digest");
 
         let (ok, text) = gate.models("ok", &["check", "--build-digest", &gate.digest()]);
@@ -2110,6 +2136,50 @@ exit "$(cat "$0.d/$cfg.code")"
         assert!(
             !text.contains("I-x-1: models/wal/WalApplyAck.tla::NoReleaseBeforeSync"),
             "{text}"
+        );
+    }
+
+    // obligation: I-digest-8
+    #[test]
+    fn models_check_takes_the_digest_of_its_tree_and_refuses_another() {
+        let gate = Gate::new("models-digest", "0.2, 0.7", 0);
+        gate.model_fixture();
+        let digest = gate.digest();
+        let foreign = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let refusal = format!("is not the source digest of the evaluated tree, {digest}");
+        for bad in [foreign, &digest.to_uppercase(), "d1"] {
+            let (ok, text) = gate.models("ok", &["check", "--build-digest", bad]);
+            assert!(
+                !ok && (text.contains(&refusal) || text.contains("64 lowercase hex")),
+                "{text}"
+            );
+            let (ok, text) = gate.models_with("ok", &["check"], Some(bad));
+            assert!(
+                !ok && (text.contains(&refusal) || text.contains("64 lowercase hex")),
+                "{text}"
+            );
+        }
+        let (_, text) = gate.models("ok", &["check", "--build-digest", foreign]);
+        assert!(text.contains(&refusal), "{text}");
+        let (_, text) = gate.models_with("ok", &["check"], Some(foreign));
+        assert!(text.contains(&refusal), "{text}");
+        gate.model_check(&digest);
+        let record =
+            fs::read_to_string(gate.tree.dir.join("target/models/result.json")).expect("record");
+        assert!(
+            record.contains(&format!("\"build_digest\": \"{digest}\"")),
+            "{record}"
+        );
+        let (ok, text) = gate.run(&["--phase", "0"]);
+        assert!(ok, "{text}");
+        // a record is written for a digest nobody typed
+        let _ = fs::remove_file(gate.tree.dir.join("target/models/result.json"));
+        let (ok, text) = gate.models("ok", &["check"]);
+        assert!(ok, "{text}");
+        assert!(
+            fs::read_to_string(gate.tree.dir.join("target/models/result.json"))
+                .expect("record")
+                .contains(&format!("\"build_digest\": \"{digest}\""))
         );
     }
 
