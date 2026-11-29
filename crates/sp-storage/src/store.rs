@@ -288,13 +288,21 @@ where
         self.inner.files.open_handles()
     }
 
-    /// Closes the idle handles of sealed segment files and waits, as long as `ctx` allows, for the leases still out.
+    /// The handles of WAL segments open now (never more than [`crate::wal::io::MAX_OPEN_READERS`]).
+    pub fn open_wal_handles(&self) -> usize {
+        self.inner.wal.open_handles()
+    }
+
+    /// Closes the idle handles of sealed segment files (fencing new opens meanwhile) and waits, as long as `ctx` allows,
+    /// for the leases still out; the WAL reader's handles are let go too.
     pub fn drain_handles(
         &self,
         ctx: &sp_model::Ctx,
         clock: &dyn sp_sim::Clock,
     ) -> Result<(), Fault> {
-        self.inner.files.drain(ctx, clock)
+        self.inner.files.drain(ctx, clock)?;
+        self.inner.wal.close_handles();
+        Ok(())
     }
 }
 

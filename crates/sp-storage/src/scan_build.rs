@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use sp_model::{Cause, Cursor, Fault, Id, Payload, Record, Signal, Value};
 
+use crate::deny::DenySet;
 use crate::entry::decode_batch;
 use crate::scan::{Bodies, ColumnValues, Loss, Page, ReadEnv, RowId, Selector};
 use crate::segment::decode_row;
@@ -179,6 +180,7 @@ pub(crate) struct PageBuf {
     ids: Vec<RowId>,
     times: Vec<i64>,
     projects: Vec<Id>,
+    retain: Vec<u64>,
     samples: Vec<Value>,
     ends: Vec<usize>,
     bytes: Vec<u8>,
@@ -191,6 +193,7 @@ impl PageBuf {
         self.ids.clear();
         self.times.clear();
         self.projects.clear();
+        self.retain.clear();
         self.samples.clear();
         self.ends.clear();
         self.bytes.clear();
@@ -208,33 +211,23 @@ impl PageBuf {
     pub fn last(&self) -> Option<Cursor> {
         self.ids.last().map(|id| id.cursor)
     }
-
-    /// Keeps the rows for which `keep(project, time)` holds, in order.
-    pub fn retain(&mut self, keep: impl Fn(Id, i64) -> bool) {
-        let kept: Vec<bool> = self
-            .projects
-            .iter()
-            .zip(&self.times)
-            .map(|(p, t)| keep(*p, *t))
-            .collect();
+    /// Keeps the rows `kept` names, in order, and records how many rows were dropped for retention.
+    pub fn apply_mask(&mut self, kept: &[bool], lost: u32) {
+        self.expired = lost;
         if kept.iter().all(|k| *k) {
             return;
         }
-        let mut at = 0;
-        self.ids.retain(|_| {
-            at += 1;
-            kept[at - 1]
-        });
-        at = 0;
-        self.times.retain(|_| {
-            at += 1;
-            kept[at - 1]
-        });
-        at = 0;
-        self.projects.retain(|_| {
-            at += 1;
-            kept[at - 1]
-        });
+        fn keep<T>(column: &mut Vec<T>, kept: &[bool]) {
+            let mut at = 0;
+            column.retain(|_| {
+                at += 1;
+                kept[at - 1]
+            });
+        }
+        keep(&mut self.ids, kept);
+        keep(&mut self.times, kept);
+        keep(&mut self.projects, kept);
+        keep(&mut self.retain, kept);
         if self.bodies {
             let (mut bytes, mut ends) = (Vec::new(), Vec::new());
             let mut start = 0;
@@ -248,12 +241,36 @@ impl PageBuf {
             self.bytes = bytes;
             self.ends = ends;
         } else {
-            at = 0;
-            self.samples.retain(|_| {
-                at += 1;
-                kept[at - 1]
-            });
+            keep(&mut self.samples, kept);
         }
+    }
+    /// Which rows of the page may be handed over, judged against `sets` (the deny sets of one snapshot) and `now_ns`
+    /// (the wall clock of the handoff), and how many were dropped for retention. A row a deny set hides is dropped and
+    /// never counted; a row past its retention deadline that nothing hides is counted as lost.
+    pub fn mask(
+        &self,
+        sets: &[Arc<DenySet>],
+        org: Id,
+        signal: Signal,
+        now_ns: u64,
+    ) -> (Vec<bool>, u32) {
+        let mut lost = 0u32;
+        let kept = (0..self.ids.len())
+            .map(|i| {
+                if sets
+                    .iter()
+                    .any(|s| s.hides(org, self.projects[i], signal, self.times[i]))
+                {
+                    false
+                } else if self.retain[i] <= now_ns {
+                    lost += 1;
+                    false
+                } else {
+                    true
+                }
+            })
+            .collect();
+        (kept, lost)
     }
 
     /// The page the columns make.
@@ -297,6 +314,7 @@ impl PageBuf {
         });
         self.times.push(record.time_ns);
         self.projects.push(candidate.project);
+        self.retain.push(record.retain_until_ns);
         Ok(())
     }
 
@@ -309,9 +327,9 @@ impl PageBuf {
     }
 }
 
-/// Reads and decodes the records of `picks` into `buf` (cleared first), charging the bytes read to `bytes`. A record
-/// past its retention deadline is not delivered and is counted in the page's loss. A frame, a row or a record that is
-/// missing, does not verify or does not say what the view's index says is `corrupt`, never an empty page.
+/// Reads and decodes the records of `picks` into `buf` (cleared first), charging the bytes read to `bytes`. Nothing is
+/// filtered here: retention and the deny sets are judged at the handoff ([`PageBuf::mask`]). A frame, a row or a record
+/// that is missing, does not verify or does not say what the view's index says is `corrupt`, never an empty page.
 pub(crate) fn fill(
     env: &ReadEnv,
     reader: u64,
@@ -321,7 +339,6 @@ pub(crate) fn fill(
     bytes: &mut u64,
 ) -> Result<(), Fault> {
     buf.clear();
-    let now = env.clock.now_wall().as_nanos();
     let mut frames: BTreeMap<(u16, Locator), sp_model::NormalizedBatch> = BTreeMap::new();
     for pick in picks {
         let pinned = &pins[usize::from(pick.pin)];
@@ -344,10 +361,6 @@ pub(crate) fn fill(
                 if record.time_ns != pick.time_ns {
                     return Err(corrupt());
                 }
-                if record.retain_until_ns <= now {
-                    buf.expired += 1;
-                    continue;
-                }
                 buf.push(pick, group, record)?;
             }
             Src::Segment { segment, entry } => {
@@ -369,13 +382,38 @@ pub(crate) fn fill(
                 {
                     return Err(corrupt());
                 }
-                if row.record.retain_until_ns <= now {
-                    buf.expired += 1;
-                    continue;
-                }
                 buf.push(pick, group, &row.record)?;
             }
         }
     }
     Ok(())
+}
+
+/// The first and the last entry above `after` that hold a row (of any signal) of a project in `projects` of `org`, or
+/// `None`: the progress of what a scope may read, never of the traffic it may not (it is what watermarks, gaps and the
+/// progress records of a live feed are made of).
+pub(crate) fn visible_span(
+    view: &View,
+    org: Id,
+    projects: &BTreeSet<Id>,
+    after: u64,
+) -> Option<(u64, u64)> {
+    let mut span: Option<(u64, u64)> = None;
+    let mut note = |index: u64| {
+        if index > after {
+            span = Some(span.map_or((index, index), |(a, b)| (a.min(index), b.max(index))));
+        }
+    };
+    for segment in &view.segments.segments {
+        let h = &segment.header;
+        if h.org == org && projects.contains(&h.project) && h.last_index > after {
+            segment.index.iter().for_each(|entry| note(entry.index));
+        }
+    }
+    for row in view.window.rows() {
+        if row.org == org && projects.contains(&row.project) {
+            note(row.index);
+        }
+    }
+    span
 }

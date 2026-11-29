@@ -92,11 +92,24 @@ fn the_legacy_read_handle_is_fenced_like_a_scan() {
     let held = engine
         .read_at_least(&ctx(), &t.scope_at(2), cursor)
         .expect("a handle");
-    assert_eq!(held.records(t.project, Signal::Metric, &key).expect("rows").len(), 2);
+    assert_eq!(
+        held.records(t.project, Signal::Metric, &key)
+            .expect("rows")
+            .len(),
+        2
+    );
     // a range deny hides its rows from a handle that was opened before it
     committed(engine.deny(&ctx(), &admin(&t, 2), &[middle(&t)]));
     let rows = held.records(t.project, Signal::Metric, &key).expect("rows");
-    assert_eq!(rows.iter().map(|r| r.record.time_ns).collect::<Vec<_>>(), [60]);
+    assert_eq!(
+        rows.iter().map(|r| r.record.time_ns).collect::<Vec<_>>(),
+        [60]
+    );
+    // a scope of an older policy epoch is refused once the organization's epoch moved (the project is still readable)
+    let old = engine
+        .read_at_least(&ctx(), &t.scope_at(1), cursor)
+        .and_then(|h| h.records(t.project, Signal::Metric, &key).map(|_| ()));
+    assert_eq!(old.expect_err("refused").code(), Code::Forbidden);
     // a retired project is a typed fault, for the held handle and for a new one
     committed(engine.deny(&ctx(), &admin(&t, 2), &[retire(&t)]));
     let fault = held
@@ -107,11 +120,6 @@ fn the_legacy_read_handle_is_fenced_like_a_scan() {
         .read_at_least(&ctx(), &t.scope_at(2), cursor)
         .and_then(|h| h.records(t.project, Signal::Metric, &key).map(|_| ()));
     assert_eq!(fresh.expect_err("refused").code(), Code::Forbidden);
-    // a scope of an older policy epoch is refused too
-    let old = engine
-        .read_at_least(&ctx(), &t.scope_at(1), cursor)
-        .and_then(|h| h.records(id(9), Signal::Metric, &key).map(|_| ()));
-    assert_eq!(old.expect_err("refused").code(), Code::Forbidden);
     engine.close().ok();
 }
 
@@ -122,7 +130,10 @@ fn stopped_at<R: Send + 'static>(
     reader: impl FnOnce() -> R + Send + 'static,
     during: impl FnOnce(),
 ) -> R {
-    let (reached, release) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+    let (reached, release) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    );
     engine.set_read_hook(Some(Arc::new({
         let (reached, release) = (reached.clone(), release.clone());
         move |at| {
@@ -133,7 +144,9 @@ fn stopped_at<R: Send + 'static>(
         }
     })));
     let thread = thread::spawn(reader);
-    wait_until("the reader to reach its check", || reached.load(Ordering::SeqCst));
+    wait_until("the reader to reach its check", || {
+        reached.load(Ordering::SeqCst)
+    });
     during();
     release.store(true, Ordering::SeqCst);
     let out = thread.join().expect("the reader");
@@ -146,7 +159,9 @@ fn stopped_at<R: Send + 'static>(
 fn a_deny_published_after_the_check_and_before_the_handoff_is_not_missed() {
     // a scan: the page is filtered against the epoch it saw, then the epoch moves, then the page is handed over
     let (_rig, t, engine) = six(81, 2);
-    let mut scan = engine.scan(&ctx(), &t.scope_at(2), everything(&t)).expect("scan");
+    let mut scan = engine
+        .scan(&ctx(), &t.scope_at(2), everything(&t))
+        .expect("scan");
     let id = scan.id();
     let values = stopped_at(
         &engine,
@@ -159,13 +174,21 @@ fn a_deny_published_after_the_check_and_before_the_handoff_is_not_missed() {
             committed(engine.deny(&ctx(), &admin(&t, 2), &[middle(&t)]));
         },
     );
-    assert_eq!(values, [1], "a denied row was handed over after the deny was published");
+    assert_eq!(
+        values,
+        [1],
+        "a denied row was handed over after the deny was published"
+    );
     engine.close().ok();
 
     // a feed
     let (rig, t, engine) = six(82, 2);
     let mut feed = engine
-        .subscribe(&ctx(), &t.scope_at(2), from_start(&t, &[slot(30), slot(31)]))
+        .subscribe(
+            &ctx(),
+            &t.scope_at(2),
+            from_start(&t, &[slot(30), slot(31)]),
+        )
         .expect("feed");
     let feed_id = feed.id();
     let rig = Arc::new(rig);
@@ -204,7 +227,10 @@ fn a_deny_published_after_the_check_and_before_the_handoff_is_not_missed() {
             committed(engine.deny(&ctx(), &admin(&t, 2), &[retire(&t)]));
         },
     );
-    assert_eq!(result.expect_err("a receipt after the deny").code(), Code::Forbidden);
+    assert_eq!(
+        result.expect_err("a receipt after the deny").code(),
+        Code::Forbidden
+    );
     engine.close().ok();
 }
 
@@ -255,7 +281,9 @@ fn a_mixed_scope_sees_the_progress_of_what_it_may_read_only() {
     for no in 10..=15u64 {
         applied(engine.append(&ctx(), &q.scope(), &one(&q, s2, no, 0, no as i64, no)));
     }
-    let scan = engine.scan(&ctx(), &t.scope(), everything(&t)).expect("scan");
+    let scan = engine
+        .scan(&ctx(), &t.scope(), everything(&t))
+        .expect("scan");
     assert_eq!(
         scan.watermarks(),
         &[last.expect("a cursor")],
@@ -292,7 +320,9 @@ fn idle_and_slow_pins_are_retired_and_a_cancelled_poll_lets_go() {
         1,
     );
     put(&engine, &t, slot(30), 1, 0, 10, 1);
-    let mut idle = engine.scan(&ctx(), &t.scope(), everything(&t)).expect("scan");
+    let mut idle = engine
+        .scan(&ctx(), &t.scope(), everything(&t))
+        .expect("scan");
     later(&rig, Duration::from_secs(11));
     let (tx, rx) = std::sync::mpsc::channel();
     {
@@ -304,12 +334,17 @@ fn idle_and_slow_pins_are_retired_and_a_cancelled_poll_lets_go() {
     rx.recv_timeout(WAIT)
         .expect("the scan waits for a slot an idle expired pin holds")
         .expect("admitted");
-    assert_eq!(idle.next_page(&ctx()).expect_err("expired").code(), Code::Stale);
+    assert_eq!(
+        idle.next_page(&ctx()).expect_err("expired").code(),
+        Code::Stale
+    );
     engine.close().ok();
 
     // a page built too slowly is not handed over
     let (rig, t, engine) = six(87, 2);
-    let mut scan = engine.scan(&ctx(), &t.scope(), everything(&t)).expect("scan");
+    let mut scan = engine
+        .scan(&ctx(), &t.scope(), everything(&t))
+        .expect("scan");
     let id = scan.id();
     let clock = rig.clock.clone();
     engine.set_read_hook(Some(Arc::new(move |at| {
@@ -318,13 +353,17 @@ fn idle_and_slow_pins_are_retired_and_a_cancelled_poll_lets_go() {
         }
     })));
     assert_eq!(
-        scan.next_page(&ctx()).expect_err("a page past the pin's age").code(),
+        scan.next_page(&ctx())
+            .expect_err("a page past the pin's age")
+            .code(),
         Code::Stale
     );
     engine.set_read_hook(None);
 
     // a cancelled poll gives the pin and the slot back
-    let mut scan = engine.scan(&ctx(), &t.scope(), everything(&t)).expect("scan");
+    let mut scan = engine
+        .scan(&ctx(), &t.scope(), everything(&t))
+        .expect("scan");
     let cancelled = Ctx::background();
     cancelled.cancel();
     assert_eq!(
@@ -346,7 +385,16 @@ fn a_denied_row_is_not_counted_as_expired_and_retention_is_judged_at_the_handoff
     let engine = rig.open(&[30], limits(), 1);
     let short = ADMITTED + 5_000_000_000;
     let records: Vec<_> = (0..3)
-        .map(|i| metric(&t, s, i, 10 + 10 * i as i64, Value::Count(i as u64 + 1), short))
+        .map(|i| {
+            metric(
+                &t,
+                s,
+                i,
+                10 + 10 * i as i64,
+                Value::Count(i as u64 + 1),
+                short,
+            )
+        })
         .collect();
     applied(engine.append(&ctx(), &t.scope(), &batch(&t, s, 1, 1, records)));
     put(&engine, &t, s, 2, 3, 40, 4);
@@ -361,7 +409,9 @@ fn a_denied_row_is_not_counted_as_expired_and_retention_is_judged_at_the_handoff
         }],
     ));
     later(&rig, Duration::from_secs(10));
-    let mut scan = engine.scan(&ctx(), &t.scope_at(2), everything(&t)).expect("scan");
+    let mut scan = engine
+        .scan(&ctx(), &t.scope_at(2), everything(&t))
+        .expect("scan");
     let mut lost = 0;
     let mut values = Vec::new();
     while let Some(page) = scan.next_page(&ctx()).expect("page") {
@@ -410,7 +460,10 @@ fn a_slot_is_never_granted_to_a_context_that_is_over() {
     let pool = SlotPool::new(2);
     let cancelled = Ctx::background();
     cancelled.cancel();
-    let err = pool.acquire(&cancelled, &*rig.clock, 1).err().expect("refused");
+    let err = pool
+        .acquire(&cancelled, &*rig.clock, 1)
+        .err()
+        .expect("refused");
     assert_eq!(err.code(), Code::Cancelled);
     let over = Ctx::background().child(&*rig.clock, Duration::from_secs(1));
     later(&rig, Duration::from_secs(2));
@@ -424,13 +477,23 @@ fn a_slot_is_never_granted_to_a_context_that_is_over() {
 fn a_revoked_feed_says_so_once_then_ends_and_gives_its_slot_back() {
     let (rig, t, engine) = six(91, 2);
     let mut feed = engine
-        .subscribe(&ctx(), &t.scope_at(2), from_start(&t, &[slot(30), slot(31)]))
+        .subscribe(
+            &ctx(),
+            &t.scope_at(2),
+            from_start(&t, &[slot(30), slot(31)]),
+        )
         .expect("feed");
-    assert_eq!(engine.live_slots().available(), engine.live_slots().capacity() - 1);
+    assert_eq!(
+        engine.live_slots().available(),
+        engine.live_slots().capacity() - 1
+    );
     committed(engine.deny(&ctx(), &admin(&t, 2), &[retire(&t)]));
     assert!(matches!(poll(&mut feed, &rig), Polled::Revoked));
     assert!(matches!(poll(&mut feed, &rig), Polled::End));
-    assert_eq!(engine.live_slots().available(), engine.live_slots().capacity());
+    assert_eq!(
+        engine.live_slots().available(),
+        engine.live_slots().capacity()
+    );
     engine.close().ok();
 }
 
@@ -475,7 +538,11 @@ fn after_a_fence_a_write_admitted_under_an_older_policy_epoch_is_rejected() {
     let t = Tenant::new();
     let s = slot(30);
     let engine = rig.open(&[30], limits(), 1);
-    committed(engine.deny(&ctx(), &admin(&t, 7), &[DeletePredicate::Project { project: id(9) }]));
+    committed(engine.deny(
+        &ctx(),
+        &admin(&t, 7),
+        &[DeletePredicate::Project { project: id(9) }],
+    ));
     // `batch` admits under policy epoch 5: older than the fence's 7
     let old = one(&t, s, 1, 0, 10, 1);
     assert_eq!(old.policy_epoch, 5);
@@ -500,7 +567,16 @@ fn progress_across_a_split_commit_and_filtered_trailing_commits_is_exact_and_res
     let group = E::group_of(s);
     let engine = open_reads(&rig, &[30], reads(|r| r.page_rows = 3), 1);
     let records = (0..5)
-        .map(|i| metric(&t, s, i, 100 + i as i64, Value::Count(10 + i as u64), RETAIN))
+        .map(|i| {
+            metric(
+                &t,
+                s,
+                i,
+                100 + i as i64,
+                Value::Count(10 + i as u64),
+                RETAIN,
+            )
+        })
         .collect();
     applied(engine.append(&ctx(), &t.scope(), &batch(&t, s, 1, 1, records)));
     let q = Tenant {

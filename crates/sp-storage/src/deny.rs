@@ -26,7 +26,7 @@
 //! admitted under the old policy. A fence also advances the newest policy epoch the organization has (row `D4-6`).
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use sp_auth::{EraseCapability, PolicyEpoch};
 use sp_model::{Cause, Cursor, Fault, Id, InvalidReason, NormalizedBatch, Signal};
@@ -109,7 +109,12 @@ impl DenySet {
     ) -> DenySet {
         let mut set = DenySet::default();
         for (key, deny) in denies {
-            set.add_project(key.org, key.project, deny.generation);
+            if key.project == key.org {
+                // the organization's high-water mark of the policy epoch (never a project)
+                set.add_org_epoch(key.org, deny.generation);
+            } else {
+                set.add_project(key.org, key.project, deny.generation);
+            }
         }
         for (key, tombstone) in tombstones {
             set.add_range(
@@ -130,7 +135,9 @@ impl DenySet {
     }
 
     fn add_project(&mut self, org: Id, project: Id, epoch: u64) {
-        self.projects.insert((org, project), epoch);
+        // an epoch never moves backwards: a fence of an older capability keeps the newer epoch of the project
+        let newest = self.projects.entry((org, project)).or_insert(epoch);
+        *newest = (*newest).max(epoch);
         self.add_org_epoch(org, epoch);
     }
 
@@ -194,7 +201,10 @@ impl DenySet {
 
     /// Whether a batch holds a record the set denies: an ordered write after the fence is rejected.
     pub fn rejects(&self, batch: &NormalizedBatch) -> bool {
-        self.denies_project(batch.org, batch.project)
+        // a batch admitted under a policy epoch older than the organization's newest fence is an old-epoch write
+        self.org_epoch(batch.org)
+            .is_some_and(|epoch| batch.policy_epoch < epoch)
+            || self.denies_project(batch.org, batch.project)
             || batch
                 .records
                 .iter()
@@ -219,7 +229,7 @@ impl DenySet {
 /// ```
 #[derive(Default)]
 pub struct DenyEpoch {
-    current: Mutex<Arc<DenySet>>,
+    current: Mutex<(Arc<DenySet>, u64)>,
 }
 
 impl DenyEpoch {
@@ -227,12 +237,25 @@ impl DenyEpoch {
         DenyEpoch::default()
     }
 
+    fn published(&self) -> MutexGuard<'_, (Arc<DenySet>, u64)> {
+        self.current.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// The published set.
     pub fn snapshot(&self) -> Arc<DenySet> {
-        self.current
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        self.published().0.clone()
+    }
+
+    /// The published set and its version: the version changes with every publication, so a reader that filtered with a
+    /// set verifies at its handoff that the set is still the published one ([`DenyEpoch::version`]).
+    pub fn versioned(&self) -> (Arc<DenySet>, u64) {
+        let guard = self.published();
+        (guard.0.clone(), guard.1)
+    }
+
+    /// The version of the published set.
+    pub fn version(&self) -> u64 {
+        self.published().1
     }
 
     /// Whether the published set denies the whole project.
@@ -242,7 +265,9 @@ impl DenyEpoch {
 
     /// Swaps in `set` (the owner's step; nothing else publishes).
     pub(crate) fn publish(&self, set: Arc<DenySet>) {
-        *self.current.lock().unwrap_or_else(PoisonError::into_inner) = set;
+        let mut guard = self.published();
+        guard.0 = set;
+        guard.1 += 1;
     }
 }
 

@@ -27,6 +27,7 @@ pub mod deny;
 pub mod engine;
 pub mod entry;
 pub mod group;
+pub(crate) mod handoff;
 pub(crate) mod lease;
 pub mod live;
 pub mod meta;

@@ -21,10 +21,8 @@
 
 use core::time::Duration;
 use std::collections::BTreeSet;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-#[cfg(feature = "testing")]
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use sp_auth::{PolicyEpoch, Scope, VisibilityFingerprint};
 use sp_model::{Cause, Ctx, Cursor, Fault, Id, InvalidReason, Signal, Value};
@@ -32,7 +30,7 @@ use sp_sim::{Clock, Mono};
 
 use crate::deny::{DenyEpoch, DenySet};
 use crate::scan_build::{
-    Candidate, MAX_SELECTORS, PageBuf, PinnedGroup, Query, fill, order, select,
+    Candidate, MAX_SELECTORS, PageBuf, PinnedGroup, Query, fill, order, select, visible_span,
 };
 use crate::slots::{MAX_PROJECTS, POLL, SlotPool, Slots};
 use crate::view::{RecordSource, ViewCell};
@@ -138,9 +136,13 @@ pub(crate) struct ReadEnv {
     pub closing: Arc<AtomicBool>,
     pub limits: ReadLimits,
     pub groups: Arc<Vec<GroupRead>>,
+    /// The published deny epoch of every open group, in the order of `groups`.
+    pub epochs: Arc<Vec<Arc<DenyEpoch>>>,
     pub hooks: Arc<Hooks>,
     pub pins: Arc<AtomicUsize>,
     pub ids: Arc<AtomicU64>,
+    /// The pins of the scans in flight, so that an expired one can be retired while its holder is idle.
+    pub registry: Arc<Mutex<Vec<Weak<PinCell>>>>,
 }
 
 impl ReadEnv {
@@ -149,27 +151,49 @@ impl ReadEnv {
         self.groups.iter().map(|g| g.deny.snapshot()).collect()
     }
 
-    /// The handoff check of a scope: the organization's policy epoch must not be newer than the scope's (a retained
-    /// scope of an older epoch is refused, whether or not the page it asks for is built already; row `D4-6`), and no
-    /// project the scope reads may be retired by a published deny. A node that was told of no newer epoch serves a
-    /// scope of any epoch: it cannot know better.
-    pub(crate) fn check_visible(
-        sets: &[Arc<DenySet>],
+    /// The domain check of every open group.
+    pub(crate) fn gate_all(&self) -> Result<(), Fault> {
+        self.groups.iter().try_for_each(|g| g.source.gate())
+    }
+
+    /// The one delivery path ([`crate::handoff::deliver`]) over every open group's epoch; `site` is the test hook between
+    /// the check and the verification.
+    pub(crate) fn deliver<T>(
+        &self,
         binding: &Binding,
         projects: &[Id],
-    ) -> Result<(), Fault> {
-        for set in sets {
-            if set
-                .org_epoch(binding.org)
-                .is_some_and(|epoch| epoch > binding.policy_epoch.get())
-                || projects
-                    .iter()
-                    .any(|project| set.denies_project(binding.org, *project))
+        site: ReadSite,
+        build: &mut crate::handoff::Build<'_, T>,
+    ) -> Result<T, Fault> {
+        crate::handoff::deliver(
+            &self.epochs,
+            binding,
+            projects,
+            &|| self.gate_all(),
+            &|| self.hooks.fire(site),
+            build,
+        )
+    }
+
+    /// Retires the pins whose age is past the budget (the holder is idle or slow: its views, its rows and its slots go
+    /// back at once; its next call is the `stale` fault). A pin that is being used is left to its own check.
+    pub(crate) fn reap(&self) {
+        let (now, max) = (self.clock.now_mono(), self.limits.pin_max_age);
+        let mut registry = self.registry.lock().unwrap_or_else(PoisonError::into_inner);
+        registry.retain(|weak| {
+            let Some(cell) = weak.upgrade() else {
+                return false;
+            };
+            if let Ok(mut held) = cell.slot.try_lock()
+                && held
+                    .as_ref()
+                    .is_some_and(|pin| now.since(pin.started) >= max)
             {
-                return Err(Fault::from(Cause::Forbidden));
+                *held = None;
+                cell.expired.store(true, Ordering::SeqCst);
             }
-        }
-        Ok(())
+            true
+        });
     }
 }
 
@@ -346,6 +370,12 @@ struct Pin {
     _count: PinCount,
 }
 
+/// The pin of a scan, shared with the engine's reaper: an expired pin of an idle scan is retired from outside.
+pub(crate) struct PinCell {
+    slot: Mutex<Option<Pin>>,
+    expired: AtomicBool,
+}
+
 #[derive(Clone, Copy, Debug)]
 enum State {
     Open,
@@ -362,7 +392,7 @@ pub struct Scan {
     projects: Vec<Id>,
     signal: Signal,
     watermarks: Vec<Cursor>,
-    pin: Option<Pin>,
+    cell: Arc<PinCell>,
     buf: PageBuf,
     state: State,
 }
@@ -392,8 +422,11 @@ pub(crate) fn start(
     if request.projects.len() > MAX_PROJECTS || request.selectors.len() > MAX_SELECTORS {
         return Err(Fault::from(Cause::TooLarge));
     }
+    env.reap();
     // the slots, first: nothing of the engine is touched while a scan waits for its turn
-    let slots = pool.acquire(ctx, &*env.clock, request.projects.len())?;
+    let slots = pool.acquire_with(ctx, &*env.clock, request.projects.len(), &mut || {
+        env.reap();
+    })?;
     let id = env.ids.fetch_add(1, Ordering::SeqCst);
     let binding = Binding::of(scope);
     let wanted: BTreeSet<Id> = request.projects.iter().copied().collect();
@@ -407,9 +440,12 @@ pub(crate) fn start(
         env: env.clone(),
         binding,
         projects,
-        watermarks: Vec::new(),
-        pin: None,
         signal: request.signal,
+        watermarks: Vec::new(),
+        cell: Arc::new(PinCell {
+            slot: Mutex::new(None),
+            expired: AtomicBool::new(false),
+        }),
         buf: PageBuf::for_signal(request.signal),
         state: State::Open,
     };
@@ -419,7 +455,7 @@ pub(crate) fn start(
         scan.state = State::Done;
         return Ok(scan);
     }
-    ReadEnv::check_visible(&env.deny_sets(), &scan.binding, &scan.projects)?;
+    crate::handoff::check_visible(&env.deny_sets(), &scan.binding, &scan.projects)?;
 
     // read-your-ACK: wait for the cursors the request names
     for min in &request.fence.min {
@@ -442,6 +478,7 @@ pub(crate) fn start(
     }
 
     // the pin: every open group's view, as of now
+    let started = env.clock.now_mono();
     let count = PinCount::new(&env.pins);
     let mut groups = Vec::with_capacity(env.groups.len());
     for (read_ix, read) in env.groups.iter().enumerate() {
@@ -451,13 +488,6 @@ pub(crate) fn start(
             view: read.cell.current(),
         });
     }
-    let watermarks = groups
-        .iter()
-        .map(|g| Cursor {
-            group: g.view.group,
-            index: g.view.cut,
-        })
-        .collect();
     let query = Query {
         org: scan.binding.org,
         projects: scan.projects.iter().copied().collect(),
@@ -468,16 +498,43 @@ pub(crate) fn start(
     let mut candidates = Vec::new();
     select(&groups, 0..groups.len(), &query, None, &mut candidates)?;
     order(&mut candidates);
-    scan.watermarks = watermarks;
-    scan.pin = Some(Pin {
+    // the watermarks are the progress of what the scope may read: the last entry of each group that holds a row of a
+    // project the scope may read, never the cursor of a group's other traffic; they are exported through the delivery
+    // path like a page
+    let (org, granted) = (scan.binding.org, &query.projects);
+    scan.watermarks = env.deliver(
+        &scan.binding,
+        &scan.projects,
+        ReadSite::ScanAfterCheck { scan: id },
+        &mut |_| {
+            Ok(groups
+                .iter()
+                .filter_map(|g| {
+                    visible_span(&g.view, org, granted, 0).map(|(_, last)| Cursor {
+                        group: g.view.group,
+                        index: last,
+                    })
+                })
+                .collect())
+        },
+    )?;
+    *scan
+        .cell
+        .slot
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = Some(Pin {
         groups,
         candidates,
         next: 0,
-        started: env.clock.now_mono(),
+        started,
         bytes: 0,
         _slots: slots,
         _count: count,
     });
+    env.registry
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push(Arc::downgrade(&scan.cell));
     Ok(scan)
 }
 
@@ -492,36 +549,59 @@ impl Scan {
         &self.binding
     }
 
-    /// The cursors the pinned views cover, restricted to what the scope may read: none for a scope that holds no grant
-    /// on any selected project.
+    /// The progress of what the scope may read: for each group that holds a row of a selected project the scope may
+    /// read, the last entry that holds one. None for a scope that holds no grant on any selected project; a group with
+    /// no such row has no watermark.
     pub fn watermarks(&self) -> &[Cursor] {
-        &self.watermarks
+        match self.state {
+            State::Failed(_) => &[],
+            _ => &self.watermarks,
+        }
     }
 
-    /// Whether the scan still holds its pin (it lets go at the end of the rows, on a fault and when dropped).
+    /// Whether the scan still holds its pin (it lets go at the end of the rows, on a fault, when it is retired as
+    /// expired and when dropped).
     pub fn is_pinned(&self) -> bool {
-        self.pin.is_some()
+        self.cell
+            .slot
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some()
+    }
+
+    fn release(&mut self) {
+        *self
+            .cell
+            .slot
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
     }
 
     /// The next page, `None` at the exhaustion of the rows. A page is never empty; a missing, corrupt or denied page,
     /// a pin past its budget and a retired project are typed faults, never the end of the rows. A fault other than the
-    /// end of `ctx` is final for the scan.
+    /// end of `ctx` is final for the scan, and so is a cancelled `ctx` (the pin and its slots go back at once).
     pub fn next_page(&mut self, ctx: &Ctx) -> Result<Option<Page<'_>>, Fault> {
         match self.state {
             State::Failed(fault) => return Err(fault),
             State::Done => return Ok(None),
             State::Open => {}
         }
-        ctx.check(&*self.env.clock)?;
+        if let Err(fault) = ctx.check(&*self.env.clock) {
+            if fault.code() == sp_model::Code::Cancelled {
+                self.release();
+                self.state = State::Failed(fault);
+            }
+            return Err(fault);
+        }
         match self.advance() {
             Ok(true) => Ok(Some(self.buf.page())),
             Ok(false) => {
-                self.pin = None;
+                self.release();
                 self.state = State::Done;
                 Ok(None)
             }
             Err(fault) => {
-                self.pin = None;
+                self.release();
                 self.state = State::Failed(fault);
                 Err(fault)
             }
@@ -536,12 +616,17 @@ impl Scan {
             binding,
             projects,
             signal,
-            pin,
+            cell,
             buf,
             ..
         } = self;
-        let Some(pin) = pin.as_mut() else {
-            return Ok(false);
+        let mut held = cell.slot.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(pin) = held.as_mut() else {
+            return if cell.expired.load(Ordering::SeqCst) {
+                Err(expired())
+            } else {
+                Ok(false)
+            };
         };
         let limits = &env.limits;
         if env.clock.now_mono().since(pin.started) >= limits.pin_max_age
@@ -549,7 +634,6 @@ impl Scan {
         {
             return Err(expired());
         }
-        ReadEnv::check_visible(&env.deny_sets(), binding, projects)?;
         loop {
             if pin.next >= pin.candidates.len() {
                 return Ok(false);
@@ -564,18 +648,21 @@ impl Scan {
                 &mut pin.bytes,
             )?;
             env.hooks.fire(ReadSite::BeforeHandoff { scan: *id });
-            // the handoff: the published epoch and the scope, now that the page is built
-            let sets = env.deny_sets();
-            ReadEnv::check_visible(&sets, binding, projects)?;
-            let signal = *signal;
-            buf.retain(|project, time| {
-                !sets
-                    .iter()
-                    .any(|set| set.hides(binding.org, project, signal, time))
-            });
-            for group in &pin.groups {
-                env.groups[group.read_ix].source.gate()?;
+            // the handoff: one step over one snapshot of the published epochs (scope, epoch, deny, domain, retention)
+            let (org, signal) = (binding.org, *signal);
+            let (mask, lost) = env.deliver(
+                binding,
+                projects,
+                ReadSite::ScanAfterCheck { scan: *id },
+                &mut |sets| Ok(buf.mask(sets, org, signal, env.clock.now_wall().as_nanos())),
+            )?;
+            // the budget is judged at the handoff too: a page built too slowly is not handed over
+            if env.clock.now_mono().since(pin.started) >= limits.pin_max_age
+                || pin.bytes > limits.pin_max_bytes
+            {
+                return Err(expired());
             }
+            buf.apply_mask(&mask, lost);
             pin.next = end;
             if buf.len() > 0 {
                 return Ok(true);

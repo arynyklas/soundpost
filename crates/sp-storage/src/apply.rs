@@ -217,16 +217,34 @@ impl ApplyState {
         for entry in entries {
             if deny::is_fence(&entry.payload) {
                 let fence = deny::decode_fence(&entry.payload)?;
+                // the organization's high-water mark of the policy epoch is a row of its own (the `deny` row of the
+                // organization itself, never a project): it only goes up, so it survives a reopen and the removal of the
+                // fences it came from
+                let marker = DenyKey {
+                    org: fence.org,
+                    project: fence.org,
+                };
+                let high = tx.deny(&marker)?.map_or(0, |d| d.generation);
+                tx.put_deny(
+                    &marker,
+                    &Deny {
+                        generation: high.max(fence.epoch),
+                        fence_index: entry.index,
+                    },
+                )?;
                 for predicate in &fence.predicates {
                     match *predicate {
                         DeletePredicate::Project { project } => {
+                            let key = DenyKey {
+                                org: fence.org,
+                                project,
+                            };
+                            // a fence of an older capability never lowers the epoch a project was retired at
+                            let held = tx.deny(&key)?.map_or(0, |d| d.generation);
                             tx.put_deny(
-                                &DenyKey {
-                                    org: fence.org,
-                                    project,
-                                },
+                                &key,
                                 &Deny {
-                                    generation: fence.epoch,
+                                    generation: held.max(fence.epoch),
                                     fence_index: entry.index,
                                 },
                             )?;
@@ -237,17 +255,19 @@ impl ApplyState {
                             start_ns,
                             end_ns,
                         } => {
+                            let key = TombstoneKey::new(
+                                fence.org,
+                                project,
+                                signal,
+                                deny::bias(start_ns),
+                                fence.operation,
+                            );
+                            let held = tx.tombstone(&key)?;
                             tx.put_tombstone(
-                                &TombstoneKey::new(
-                                    fence.org,
-                                    project,
-                                    signal,
-                                    deny::bias(start_ns),
-                                    fence.operation,
-                                ),
+                                &key,
                                 &Tombstone {
-                                    end_ns: deny::bias(end_ns),
-                                    epoch: fence.epoch,
+                                    end_ns: held.map_or(0, |t| t.end_ns).max(deny::bias(end_ns)),
+                                    epoch: held.map_or(0, |t| t.epoch).max(fence.epoch),
                                     fence_index: entry.index,
                                 },
                             )?;

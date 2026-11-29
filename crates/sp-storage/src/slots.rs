@@ -96,14 +96,35 @@ impl SlotPool {
         clock: &dyn Clock,
         n: usize,
     ) -> Result<Slots, Fault> {
+        self.acquire_with(ctx, clock, n, &mut || {})
+    }
+
+    /// [`SlotPool::acquire`], calling `on_wait` (with no lock held) every time the request has to wait: the caller
+    /// retires what it can there (an expired pin that holds slots).
+    ///
+    /// The context is judged **before** every grant, after every wake: a request whose context is over is never given
+    /// a slot, whether it was woken by a release or found the pool free (a cancelled caller touches no state).
+    pub fn acquire_with(
+        self: &Arc<SlotPool>,
+        ctx: &Ctx,
+        clock: &dyn Clock,
+        n: usize,
+        on_wait: &mut dyn FnMut(),
+    ) -> Result<Slots, Fault> {
         if n == 0 || n > self.capacity {
             return Err(Fault::from(Cause::TooLarge));
         }
+        ctx.check(clock)?;
         let mut state = lock(&self.state);
         let ticket = state.next_ticket;
         state.next_ticket += 1;
         state.queue.push_back(ticket);
         loop {
+            if let Err(fault) = ctx.check(clock) {
+                state.queue.retain(|queued| *queued != ticket);
+                self.changed.notify_all();
+                return Err(fault);
+            }
             if state.queue.front() == Some(&ticket) && state.free >= n {
                 state.free -= n;
                 state.queue.pop_front();
@@ -114,11 +135,9 @@ impl SlotPool {
                     n,
                 });
             }
-            if let Err(fault) = ctx.check(clock) {
-                state.queue.retain(|queued| *queued != ticket);
-                self.changed.notify_all();
-                return Err(fault);
-            }
+            drop(state);
+            on_wait();
+            state = lock(&self.state);
             state = self
                 .changed
                 .wait_timeout(state, POLL)

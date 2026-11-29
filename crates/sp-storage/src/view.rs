@@ -120,6 +120,8 @@ pub struct ViewHandle {
     scope: Scope,
     source: Arc<dyn RecordSource>,
     clock: Arc<dyn Clock + Send + Sync>,
+    /// The published deny epoch of the group the view is of.
+    deny: Arc<crate::deny::DenyEpoch>,
 }
 
 impl ViewHandle {
@@ -128,21 +130,26 @@ impl ViewHandle {
         scope: Scope,
         source: Arc<dyn RecordSource>,
         clock: Arc<dyn Clock + Send + Sync>,
+        deny: Arc<crate::deny::DenyEpoch>,
     ) -> ViewHandle {
         ViewHandle {
             view,
             scope,
             source,
             clock,
+            deny,
         }
     }
 
-    /// The immutable view this handle holds: its window and its sealed segments, as of its cut.
+    /// The immutable view this handle holds: its window and its sealed segments, as of its cut (the raw view is not a
+    /// read path: it exists for the tests).
+    #[cfg(feature = "testing")]
     pub fn view(&self) -> &View {
         &self.view
     }
 
-    /// The cursor the view covers: every entry up to it is applied and published.
+    /// The cursor the view covers (for the tests: a cursor of a whole group is not something a scope is shown).
+    #[cfg(feature = "testing")]
     pub fn cut(&self) -> Cursor {
         Cursor {
             group: self.view.group,
@@ -150,10 +157,49 @@ impl ViewHandle {
         }
     }
 
-    /// The records of one series of `project` (of the scope's org) of `kind`, oldest entry first. A project the scope
-    /// may not read as telemetry is not there: the answer is empty, as for a project that holds nothing. A record past
-    /// its retention deadline is not returned (row `D12-11`: the deadline is checked when the response is released).
+    /// The records of one series of `project` (of the scope's org) of `kind`, oldest entry first, delivered through the
+    /// one delivery path ([`crate::handoff::deliver`]): the scope's policy epoch and the published deny epoch of the
+    /// group are checked against one snapshot, the rows a denied range hides and the records past their retention
+    /// deadline (row `D12-11`) are dropped, and the snapshot is verified still current before anything is returned. A
+    /// project the scope may not read as telemetry is not there: the answer is empty, as for a project that holds
+    /// nothing; a project retired by a deny is a typed `forbidden`.
     pub fn records(
+        &self,
+        project: Id,
+        kind: Signal,
+        owner_key: &[u8],
+    ) -> Result<Vec<StoredRecord>, Fault> {
+        if !self.scope.allows(project, Permission::TelemetryRead) {
+            self.source.gate()?;
+            return Ok(Vec::new());
+        }
+        let built = self.read(project, kind, owner_key)?;
+        let org = self.scope.org();
+        let binding = crate::scan::Binding::of(&self.scope);
+        crate::handoff::deliver(
+            std::slice::from_ref(&self.deny),
+            &binding,
+            &[project],
+            &|| self.source.gate(),
+            &|| {},
+            &mut |sets| {
+                let now = self.clock.now_wall().as_nanos();
+                Ok(built
+                    .iter()
+                    .filter(|r| {
+                        r.record.retain_until_ns > now
+                            && !sets
+                                .iter()
+                                .any(|s| s.hides(org, project, kind, r.record.time_ns))
+                    })
+                    .cloned()
+                    .collect())
+            },
+        )
+    }
+
+    /// The records of one series as the view holds them, before the delivery path has judged them.
+    fn read(
         &self,
         project: Id,
         kind: Signal,
@@ -229,10 +275,6 @@ impl ViewHandle {
 
         // oldest entry first (a stable sort keeps the order of the records of one entry)
         out.sort_by_key(|r| r.cursor.index);
-        // the retention deadline is checked as the response is released
-        let now = self.clock.now_wall().as_nanos();
-        out.retain(|r| r.record.retain_until_ns > now);
-        self.source.gate()?;
         Ok(out)
     }
 }

@@ -30,7 +30,9 @@ use sp_model::{Cause, Ctx, Cursor, Fault, Id, InvalidReason, Signal};
 use sp_sim::{Clock, Mono};
 
 use crate::scan::{Binding, Page, ReadEnv, ReadSite, Selector};
-use crate::scan_build::{Candidate, MAX_SELECTORS, PageBuf, PinnedGroup, Query, fill, select};
+use crate::scan_build::{
+    Candidate, MAX_SELECTORS, PageBuf, PinnedGroup, Query, fill, select, visible_span,
+};
 use crate::slots::{MAX_PROJECTS, POLL, SlotPool, Slots};
 
 /// The commits one staging of rows covers at most: the rows of a range of commits are selected together, so the memory
@@ -76,7 +78,8 @@ pub struct ChangePage<'a> {
     /// The cursor of the first and of the last row of the page.
     pub first: Cursor,
     pub last: Cursor,
-    /// Every row of the group up to and including this commit has been delivered once this page is.
+    /// Every row the subscription selects (what its scope may read, past any gap announced before) of the group up to and
+    /// including this commit has been delivered once this page is: the cursor to resume from.
     pub through: Cursor,
     pub progress: Progress,
 }
@@ -191,6 +194,8 @@ struct Staged {
     next: usize,
     /// Every commit up to this one is delivered when the last of `rows` is.
     through: u64,
+    /// When the rows were selected (a staging older than the pin budget is dropped and selected again).
+    started: Option<Mono>,
 }
 
 struct FeedGroup {
@@ -202,7 +207,8 @@ struct FeedGroup {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum State {
     Open,
-    Revoked,
+    /// Revoked (said once) or closed: every later call is the end of the stream.
+    Ended,
 }
 
 /// What one look at the feed found.
@@ -217,7 +223,7 @@ enum Step {
         through: Cursor,
         progress: Progress,
     },
-    /// The state moved (a range with no row to deliver was passed): look again.
+    /// The state moved (a range with nothing to deliver was passed): look again.
     Moved,
     Idle,
 }
@@ -235,7 +241,8 @@ pub struct Feed {
     next_group: usize,
     buf: PageBuf,
     state: State,
-    _slot: Slots,
+    /// The subscription's slot: given back when the stream ends, whatever the holder does with the handle.
+    slot: Option<Slots>,
 }
 
 /// Starts a subscription: its slot first, then the scope, then the registration with every open group.
@@ -252,7 +259,7 @@ pub(crate) fn start(
     if request.projects.len() > MAX_PROJECTS || request.selectors.len() > MAX_SELECTORS {
         return Err(Fault::from(Cause::TooLarge));
     }
-    let slot = pool.acquire(ctx, &*env.clock, 1)?;
+    let slot = pool.acquire_with(ctx, &*env.clock, 1, &mut || env.reap())?;
     let binding = Binding::of(scope);
     let mut projects: Vec<Id> = request
         .projects
@@ -281,7 +288,7 @@ pub(crate) fn start(
         next_group: 0,
         buf: PageBuf::for_signal(request.signal),
         state: State::Open,
-        _slot: slot,
+        slot: Some(slot),
     };
     for cursor in &request.after {
         if !env.groups.iter().any(|g| g.group == cursor.group) {
@@ -292,7 +299,7 @@ pub(crate) fn start(
         // nothing the scope may read: the feed is alive and never has a row
         return Ok(feed);
     }
-    ReadEnv::check_visible(&env.deny_sets(), &feed.binding, &feed.projects)?;
+    crate::handoff::check_visible(&env.deny_sets(), &feed.binding, &feed.projects)?;
     let wake = feed.wake.clone();
     for (read_ix, read) in env.groups.iter().enumerate() {
         let cut = read.cell.subscribe(&wake, read_ix);
@@ -323,7 +330,8 @@ impl Feed {
     }
 
     /// The next item, waiting for one as long as `ctx` allows; `None` is the end of the stream. An item that is ready
-    /// is returned whatever `ctx` says: a context that is over only ends the wait for the next one.
+    /// is returned whatever `ctx` says: a context that is over only ends the wait for the next one. [`FeedItem::Revoked`]
+    /// is said once; after it the stream is over (and the subscription's slot is back).
     pub fn next_item(&mut self, ctx: &Ctx) -> Result<Option<FeedItem<'_>>, Fault> {
         loop {
             match self.advance()? {
@@ -354,19 +362,30 @@ impl Feed {
         }
     }
 
+    /// The stream is over: nothing is held for it any more.
+    fn end(&mut self) {
+        self.state = State::Ended;
+        self.groups.clear();
+        self.slot = None;
+    }
+
     /// One look at every group, in turn.
     fn advance(&mut self) -> Result<Step, Fault> {
-        if self.env.closing.load(Ordering::SeqCst) {
+        if self.state == State::Ended {
             return Ok(Step::End);
         }
-        if self.state == State::Revoked {
-            return Ok(Step::Revoked);
-        }
-        if ReadEnv::check_visible(&self.env.deny_sets(), &self.binding, &self.projects).is_err() {
-            return Ok(self.revoke());
+        if self.env.closing.load(Ordering::SeqCst) {
+            self.end();
+            return Ok(Step::End);
         }
         let n = self.groups.len();
         loop {
+            // the scope and the epoch are looked at again each time round, not only when the call starts
+            if crate::handoff::check_visible(&self.env.deny_sets(), &self.binding, &self.projects)
+                .is_err()
+            {
+                return Ok(self.revoke());
+            }
             let mut moved = false;
             for k in 0..n {
                 let g = (self.next_group + k) % n;
@@ -385,22 +404,34 @@ impl Feed {
         }
     }
 
-    /// The subscription ended: nothing is held for it any more.
+    /// The subscription's visibility ended: it is said once and the stream is over.
     fn revoke(&mut self) -> Step {
-        self.state = State::Revoked;
-        self.groups.clear();
+        self.end();
         Step::Revoked
     }
 
-    fn progress(&self, g: usize, delivered: u64) -> Progress {
-        let read = &self.env.groups[self.groups[g].read_ix];
-        let tail = read.cell.current().cut;
+    /// How far behind group `g` the subscriber is, counted over the entries the scope may read only (an entry of other
+    /// traffic is neither a lag nor a tail).
+    fn progress(&self, g: usize, delivered: u64, view: &crate::view::View) -> Progress {
+        let read_ix = self.groups[g].read_ix;
+        let tail = visible_span(view, self.query.org, &self.query.projects, delivered)
+            .map_or(delivered, |(_, last)| last.max(delivered));
         Progress {
-            group: read.group,
+            group: self.env.groups[read_ix].group,
             delivered,
             tail,
-            lag_commits: tail.saturating_sub(delivered),
-            lag_age: self.wake.age(self.groups[g].read_ix),
+            lag_commits: tail - delivered,
+            lag_age: self.wake.age(read_ix),
+        }
+    }
+
+    /// What a failed delivery step says: a retired project or an older epoch ends the stream, a domain fault is a
+    /// freshness fault.
+    fn failed(&mut self, fault: Fault) -> Step {
+        if fault.code() == sp_model::Code::Forbidden {
+            self.revoke()
+        } else {
+            Step::Stale(fault)
         }
     }
 
@@ -413,33 +444,59 @@ impl Feed {
             return Ok(Step::Stale(fault));
         }
         let wake = self.wake.clone();
-        if self.groups[g].staged.next < self.groups[g].staged.rows.len() {
-            return self.page(g, &wake);
+        let now = env.clock.now_mono();
+        let staged = &mut self.groups[g].staged;
+        if staged
+            .started
+            .is_some_and(|at| now.since(at) >= env.limits.pin_max_age)
+        {
+            // a staging older than the pin budget is let go: the view it holds is retired, the rows are selected again
+            *staged = Staged::default();
         }
+        let pending = staged.next < staged.rows.len();
         let view = read.cell.current();
         let delivered = self.groups[g].delivered;
-        if view.cut <= delivered {
+        if view.cut <= delivered && !pending {
             return Ok(Step::Idle);
         }
-        // past the lag limit: the exact range is announced and the stream resumes at the tail
-        let progress = self.progress(g, delivered);
-        let lag = view.cut - delivered;
-        if lag > env.limits.lag_commits || progress.lag_age > env.limits.lag_age {
-            let gap = Gap {
-                group: read.group,
-                from: delivered + 1,
-                to: view.cut,
-                progress: Progress {
-                    tail: view.cut,
-                    lag_commits: lag,
-                    ..progress
-                },
-            };
+        // past the lag limit (judged before anything staged is read on): the entries the scope may read that are skipped
+        // are announced exactly and the stream resumes at the tail; with none to announce the feed just moves on
+        let age = wake.age(read_ix);
+        if view.cut.saturating_sub(delivered) > env.limits.lag_commits || age > env.limits.lag_age {
+            self.groups[g].staged = Staged::default();
             self.groups[g].delivered = view.cut;
             wake.delivered(read_ix, view.cut);
-            return Ok(Step::Gap(gap));
+            let Some((from, to)) =
+                visible_span(&view, self.query.org, &self.query.projects, delivered)
+            else {
+                return Ok(Step::Moved);
+            };
+            // the gap names entries the scope may read: it is delivered like a page
+            if let Err(fault) = env.deliver(
+                &self.binding,
+                &self.projects,
+                ReadSite::FeedAfterCheck { feed: self.id },
+                &mut |_| Ok(()),
+            ) {
+                return Ok(self.failed(fault));
+            }
+            return Ok(Step::Gap(Gap {
+                group: read.group,
+                from,
+                to,
+                progress: Progress {
+                    group: read.group,
+                    delivered,
+                    tail: to,
+                    lag_commits: to - delivered,
+                    lag_age: age,
+                },
+            }));
         }
-        // inside it: the rows of the next commits, from the published view
+        if pending {
+            return self.page(g, &wake);
+        }
+        // inside the limit: the rows of the next commits, from the published view
         let upto = view.cut.min(delivered + FEED_RANGE_COMMITS);
         let pinned = vec![PinnedGroup { read_ix, view }];
         let mut rows = Vec::new();
@@ -461,11 +518,12 @@ impl Feed {
             rows,
             next: 0,
             through: upto,
+            started: Some(now),
         };
         self.page(g, &wake)
     }
 
-    /// The next page of the rows staged for group `g`, checked at its handoff.
+    /// The next page of the rows staged for group `g`, delivered through the one delivery path.
     fn page(&mut self, g: usize, wake: &Arc<FeedWake>) -> Result<Step, Fault> {
         let env = self.env.clone();
         let read_ix = self.groups[g].read_ix;
@@ -491,23 +549,32 @@ impl Feed {
         }
         env.hooks
             .fire(ReadSite::FeedBeforeHandoff { feed: self.id });
-        // the handoff: the epoch, the scope and the domain, now that the page is built
-        let sets = env.deny_sets();
-        if ReadEnv::check_visible(&sets, &self.binding, &self.projects).is_err() {
-            return Ok(self.revoke());
-        }
+        // the handoff: scope, epoch, deny sets, domain and retention, against one snapshot of the published epochs
         let (org, signal) = (self.binding.org, self.signal);
-        self.buf
-            .retain(|project, time| !sets.iter().any(|set| set.hides(org, project, signal, time)));
-        if let Err(fault) = read.source.gate() {
-            return Ok(Step::Stale(fault));
-        }
+        let buf = &self.buf;
+        let delivered_mask = env.deliver(
+            &self.binding,
+            &self.projects,
+            ReadSite::FeedAfterCheck { feed: self.id },
+            &mut |sets| Ok(buf.mask(sets, org, signal, env.clock.now_wall().as_nanos())),
+        );
+        let (mask, lost) = match delivered_mask {
+            Ok(done) => done,
+            Err(fault) => return Ok(self.failed(fault)),
+        };
+        self.buf.apply_mask(&mask, lost);
         let (first, last) = (self.buf.first(), self.buf.last());
+        let view = read.cell.current();
         let staged = &mut self.groups[g].staged;
         staged.next += take;
-        // every commit before the next undelivered row is delivered with this page
+        // every commit before the next undelivered row is delivered with this page; at the end of the staged range, the
+        // commits after it that hold nothing the scope may read are passed too
         let through = if staged.next < staged.rows.len() {
             staged.rows[staged.next].index - 1
+        } else if visible_span(&view, self.query.org, &self.query.projects, staged.through)
+            .is_none()
+        {
+            view.cut.max(staged.through)
         } else {
             staged.through
         };
@@ -528,7 +595,7 @@ impl Feed {
                 group: read.group,
                 index: delivered,
             },
-            progress: self.progress(g, delivered),
+            progress: self.progress(g, delivered, &view),
         })
     }
 }

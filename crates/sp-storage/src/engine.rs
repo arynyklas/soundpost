@@ -649,14 +649,17 @@ where
                 deny: s.deny.clone(),
             })
             .collect();
+        let epochs: Vec<Arc<DenyEpoch>> = groups.iter().map(|g| g.deny.clone()).collect();
         let read = ReadEnv {
             clock: clock.clone(),
             closing: closing.clone(),
             limits: reads,
             groups: Arc::new(groups),
+            epochs: Arc::new(epochs),
             hooks: Arc::new(Hooks::default()),
             pins: Arc::new(AtomicUsize::new(0)),
             ids: Arc::new(AtomicU64::new(1)),
+            registry: Arc::new(Mutex::new(Vec::new())),
         };
         let shared = Arc::new(Shared {
             slots: shared_slots,
@@ -733,8 +736,7 @@ where
 
     /// The file handles of WAL segments `slot`'s reads have open (`None`: the slot is not open).
     pub fn open_wal_handles(&self, slot: RouteSlot) -> Option<usize> {
-        let _ = slot;
-        None
+        Some(self.shared.slot(slot)?.source.open_wal_handles())
     }
 
     /// The file handles of sealed segments `slot` has open (`None`: the slot is not open); never more than
@@ -1024,17 +1026,29 @@ where
                 Err(RecvTimeoutError::Disconnected) => return Err(refusal(Cause::Closing)),
             }
         }?;
-        // the fence after the read, before anything is returned (a lookup is fenced like a release): the domain still
-        // serves, the published deny epoch does not deny the project now, and the published view covers the cursor of
-        // the receipt (row `I-meta-17`)
+        // the delivery of the answer (a lookup is fenced like a release): scope, the published deny epoch and the domain
+        // are checked against one snapshot, and the published view must cover the cursor of the receipt (row `I-meta-17`)
         shared.read.hooks.fire(ReadSite::ReceiptRead {
             slot: request.slot.get(),
         });
-        receipt::fence_lookup(
-            RecordSource::gate(&*slot.source),
-            slot.deny.denies(org, request.project),
-            found.as_ref().map_or(0, |stored| stored.cursor.index),
-            slot.cell.current().cut,
+        let binding = crate::scan::Binding {
+            org,
+            fingerprint: scope.fingerprint(),
+            // a restrictive change that keeps the grant keeps the receipt: no policy epoch is asked of a lookup
+            policy_epoch: sp_auth::PolicyEpoch::new(u64::MAX),
+        };
+        let index = found.as_ref().map_or(0, |stored| stored.cursor.index);
+        crate::handoff::deliver(
+            std::slice::from_ref(&slot.deny),
+            &binding,
+            &[request.project],
+            &|| RecordSource::gate(&*slot.source),
+            &|| {
+                shared.read.hooks.fire(ReadSite::ReceiptAfterCheck {
+                    slot: request.slot.get(),
+                });
+            },
+            &mut |_| receipt::fence_lookup(Ok(()), false, index, slot.cell.current().cut),
         )?;
         let Some(stored) = found else {
             return Err(refusal(Cause::NotFound));
@@ -1075,6 +1089,7 @@ where
                     scope.clone(),
                     slot.source.clone(),
                     shared.clock.clone(),
+                    slot.deny.clone(),
                 ));
             }
             // not applied yet: wait until the context ends, then say so (never an empty answer)

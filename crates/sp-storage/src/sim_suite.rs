@@ -582,6 +582,8 @@ pub struct SimGroup {
     latch_after_apply: bool,
     /// Held for its lifetime lock; dropped last.
     _domain: Domain<SimDiskHandle>,
+    /// The published deny epoch of the group (a handle reads through it).
+    deny: Arc<DenyEpoch>,
 }
 
 impl SimGroup {
@@ -633,6 +635,7 @@ impl SimGroup {
         let schedule = CutSchedule::staggered(config.slot, report.sealed_cut, config.cut_every);
         // the fences the log holds are published before the group serves (a restart never opens without them)
         deny.publish(opened_deny);
+        let handle_deny = deny.clone();
         let rt = GroupRt::new(
             core,
             cell.clone(),
@@ -665,6 +668,7 @@ impl SimGroup {
             latch_after_apply: false,
             cuts: 0,
             _domain: domain,
+            deny: handle_deny,
         })
     }
 
@@ -794,6 +798,7 @@ impl SimGroup {
             scope,
             self.source.clone(),
             self.clock.clone(),
+            self.deny.clone(),
         )
     }
 

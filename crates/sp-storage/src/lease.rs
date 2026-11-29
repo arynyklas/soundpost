@@ -2,11 +2,13 @@
 //! handles to close").
 //!
 //! A read of a sealed segment leases the handle of its file for the length of one positional read: the table keeps at
-//! most [`crate::store::MAX_OPEN_HANDLES`] handles open, closes the least recently used idle one to make room, and
-//! refuses (a retryable `overloaded`) when every handle is leased and no room is left, so a flood of reads cannot hold
-//! the process's descriptors. Nothing else holds a handle: a scan holds none between its pages, so a pin never keeps a
-//! file open. Reclamation of a superseded file (Task 1.8) calls [`FileLeases::drain`], which closes the idle handles and
-//! waits, as long as its context allows, for the leases still out.
+//! most [`crate::store::MAX_OPEN_HANDLES`] handles open **or being opened** (room is reserved before the file is opened,
+//! the least recently used idle handle is closed to make it), and refuses (a retryable `overloaded`) when every handle is
+//! leased and no room is left, so a flood of reads cannot hold the process's descriptors. Acquiring a lease never waits:
+//! it succeeds or is refused at once. Nothing else holds a handle: a scan holds none between its pages, so a pin never
+//! keeps a file open. Reclamation of a superseded file (Task 1.8) calls [`FileLeases::drain`], which fences new opens
+//! while it runs (they are refused, retryable), closes the idle handles and waits, as long as its context allows, for the
+//! leases still out and the opens still going on.
 //!
 //! Opening a file takes the write domain's disk mutex (the handle is made under it, once); that is done with the table
 //! unlocked, so a lease of an open file never waits behind it, and so never behind an `fsync` (ruling R-21).
@@ -29,6 +31,10 @@ struct Entry {
 
 struct State {
     open: BTreeMap<String, Entry>,
+    /// Handles being opened: they count against the bound already.
+    opening: usize,
+    /// Drains in progress: while there is one, no new handle is opened.
+    draining: usize,
     tick: u64,
 }
 
@@ -39,21 +45,25 @@ pub(crate) struct FileLeases {
     released: Condvar,
 }
 
-/// A handle leased for one read; dropping it ends the lease.
+/// A handle leased for one read; dropping it ends the lease (the handle is let go before the lease is counted out, so a
+/// drain that sees no lease sees no handle of it either).
 pub(crate) struct Lease<'a> {
     table: &'a FileLeases,
     path: String,
-    reader: Arc<FileReader>,
+    reader: Option<Arc<FileReader>>,
 }
 
 impl Lease<'_> {
     pub fn reader(&self) -> &FileReader {
-        &self.reader
+        self.reader
+            .as_deref()
+            .expect("a lease holds its handle until it is dropped")
     }
 }
 
 impl Drop for Lease<'_> {
     fn drop(&mut self) {
+        drop(self.reader.take());
         let mut state = self.table.lock();
         if let Some(entry) = state.open.get_mut(&self.path) {
             entry.leases = entry.leases.saturating_sub(1);
@@ -63,12 +73,28 @@ impl Drop for Lease<'_> {
     }
 }
 
+/// Counts a drain while it runs (also when its context ends it).
+struct Draining<'a>(&'a FileLeases);
+
+impl Drop for Draining<'_> {
+    fn drop(&mut self) {
+        self.0.lock().draining -= 1;
+        self.0.released.notify_all();
+    }
+}
+
+fn refused() -> Fault {
+    Fault::from(Cause::RetryableRefusal(Refusal::Overloaded))
+}
+
 impl FileLeases {
     pub fn new(max_open: usize) -> FileLeases {
         FileLeases {
             max_open,
             state: Mutex::new(State {
                 open: BTreeMap::new(),
+                opening: 0,
+                draining: 0,
                 tick: 0,
             }),
             released: Condvar::new(),
@@ -100,65 +126,69 @@ impl FileLeases {
                 return Ok(Lease {
                     table: self,
                     path: path.to_owned(),
-                    reader: entry.reader.clone(),
+                    reader: Some(entry.reader.clone()),
                 });
             }
+            if state.draining > 0 {
+                return Err(refused());
+            }
+            // room first: a handle being opened counts, so the bound holds whatever the reads do at once
+            while state.open.len() + state.opening >= self.max_open {
+                let idle = state
+                    .open
+                    .iter()
+                    .filter(|(_, e)| e.leases == 0)
+                    .min_by_key(|(_, e)| e.used)
+                    .map(|(name, _)| name.clone());
+                match idle {
+                    Some(name) => {
+                        state.open.remove(&name);
+                    }
+                    None => return Err(refused()),
+                }
+            }
+            state.opening += 1;
         }
         // not open: made with the table unlocked
-        let reader = Arc::new(open().map_err(|e| match e {
-            DiskError::Latched => Fault::from(Cause::Latched),
-            _ => Fault::from(Cause::Corrupt),
-        })?);
+        let opened = open();
         let mut state = self.lock();
+        state.opening -= 1;
+        let reader = match opened {
+            Ok(reader) => Arc::new(reader),
+            Err(e) => {
+                drop(state);
+                self.released.notify_all();
+                return Err(match e {
+                    DiskError::Latched => Fault::from(Cause::Latched),
+                    _ => Fault::from(Cause::Corrupt),
+                });
+            }
+        };
         state.tick += 1;
         let tick = state.tick;
-        if let Some(entry) = state.open.get_mut(path) {
-            // another read opened it meanwhile: its handle is the one kept, this one is closed on drop
-            entry.leases += 1;
-            entry.used = tick;
-            return Ok(Lease {
-                table: self,
-                path: path.to_owned(),
-                reader: entry.reader.clone(),
-            });
-        }
-        while state.open.len() >= self.max_open {
-            let idle = state
-                .open
-                .iter()
-                .filter(|(_, e)| e.leases == 0)
-                .min_by_key(|(_, e)| e.used)
-                .map(|(name, _)| name.clone());
-            match idle {
-                Some(name) => {
-                    state.open.remove(&name);
-                }
-                // every handle is leased: the bound holds, the read is refused and may be retried
-                None => return Err(Fault::from(Cause::RetryableRefusal(Refusal::Overloaded))),
-            }
-        }
-        state.open.insert(
-            path.to_owned(),
-            Entry {
-                reader: reader.clone(),
-                leases: 1,
-                used: tick,
-            },
-        );
+        let entry = state.open.entry(path.to_owned()).or_insert(Entry {
+            reader,
+            leases: 0,
+            used: tick,
+        });
+        entry.leases += 1;
+        entry.used = tick;
         Ok(Lease {
             table: self,
             path: path.to_owned(),
-            reader,
+            reader: Some(entry.reader.clone()),
         })
     }
 
-    /// Closes every idle handle and waits until no lease is out (at most as long as `ctx` allows: `cancelled` or
-    /// `timeout`): what reclamation of superseded files waits for.
+    /// Fences new opens, closes every idle handle and waits until no lease is out and no open is going on (at most as long
+    /// as `ctx` allows: `cancelled` or `timeout`): what reclamation of superseded files waits for.
     pub fn drain(&self, ctx: &Ctx, clock: &dyn Clock) -> Result<(), Fault> {
+        self.lock().draining += 1;
+        let _draining = Draining(self);
         let mut state = self.lock();
         loop {
             state.open.retain(|_, entry| entry.leases > 0);
-            if state.open.is_empty() {
+            if state.open.is_empty() && state.opening == 0 {
                 return Ok(());
             }
             ctx.check(clock)?;

@@ -315,6 +315,9 @@ impl<D: Member, C: CrashPoints> WalIo<D, C> {
     }
 }
 
+/// The most segment handles a [`WalReader`] keeps open.
+pub const MAX_OPEN_READERS: usize = 16;
+
 /// Reads frames of one WAL by locator, from any thread: a handle of the write domain, the position of the files and a
 /// reader of each segment file it has read from, with no state of the writer. A read checks the latch and the epoch of
 /// the domain, reads with the segment's own file handle **outside** the disk mutex, and checks them again before it
@@ -357,13 +360,33 @@ impl<D: ReadableMember + Clone> WalReader<D> {
             }
             Err(e) => return Err(GroupError::Read(ReadError::Io(e))),
         };
-        Ok(self
-            .files
+        let mut files = self.files.lock().unwrap_or_else(PoisonError::into_inner);
+        // at most `MAX_OPEN_READERS` handles are kept: the oldest segment's is let go to make room (a read in flight holds
+        // its own `Arc` and finishes on it)
+        while files.len() >= MAX_OPEN_READERS && !files.contains_key(&segment) {
+            let Some(oldest) = files.keys().next().copied() else {
+                break;
+            };
+            files.remove(&oldest);
+        }
+        Ok(files.entry(segment).or_insert(opened).clone())
+    }
+
+    /// The segment handles this reader keeps open.
+    pub fn open_handles(&self) -> usize {
+        self.files
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .entry(segment)
-            .or_insert(opened)
-            .clone())
+            .len()
+    }
+
+    /// Lets go of every handle this reader keeps (a read in flight finishes on the handle it holds): what reclamation
+    /// of WAL segments does before it removes one.
+    pub fn close_handles(&self) {
+        self.files
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
     }
 
     /// Reads and verifies the frame a locator names.

@@ -515,6 +515,20 @@ The owner publishes the resulting immutable deny set into the group's published 
 the metadata commit, before it releases anything of that cohort (row `I-meta-17`). An open rebuilds the set from the two
 tables and the entries it replays, and publishes it before the group serves (row `D12-13`).
 
+The policy epoch of an organization only goes up. Every fence also writes the **high-water mark** of its organization as
+a `deny` row whose project is the organization's own ID (generation: the highest epoch any fence of the organization
+carried; it is never read as a project), a project row or tombstone keeps the highest epoch it was written with, and an
+open sets the organization's epoch to the highest of the stored rows and the replayed fences, so a reopen never serves
+a scope of an older epoch than before it. A batch ordered after a fence whose policy epoch is older than the
+organization's is an ordered rejection (`Denied`), whatever its project.
+
+Everything that hands data or progress over (a scan page, a live page or gap, a receipt lookup, a `ViewHandle` read) goes
+through one delivery step: the scope, the policy epoch, the published deny epoch of every group involved and the domain
+latch are checked against one snapshot of the published epochs, the answer is filtered against that same snapshot
+(retention at the wall clock of the handoff), and the snapshot is verified still published before the answer is returned;
+a publication in between runs the step again. Watermarks, gaps and progress records are computed over the entries that
+hold a row of a project the scope may read, never over a group's other traffic.
+
 ### Scans, live subscriptions, slots and handles
 
 A scan pins the applied view of every open group (`Arc` of an immutable view, no lock) and selects rows from the window
