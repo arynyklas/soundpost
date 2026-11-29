@@ -11,6 +11,8 @@
 //! * [`SimNet`]: per-link drop, duplicate, reorder, delay and partition.
 //! * [`World`] and [`sim`]: the single-threaded executor, completions that carry a [`CompletionId`], and campaigns
 //!   whose failures print `SP_SIM_SEED=<seed> SP_SIM_SUITE=<suite>` and the build digest.
+//! * [`history`]: the history of client-visible operations a run records, and its linearizability and durability
+//!   checkers, whose counterexamples carry the seed and shrink deterministically.
 //!
 //! A suite that is cited as `sim` evidence is registered in `docs/obligations/suites.md`: the suite table names its
 //! kind and owning crate, and the registry table beneath it lists each test of the suite (`cargo xtask obligations
@@ -21,6 +23,7 @@ pub mod clock;
 pub mod disk;
 pub mod exec;
 mod harness;
+pub mod history;
 pub mod net;
 pub mod rng;
 pub mod seed;
