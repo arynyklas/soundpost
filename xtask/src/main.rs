@@ -1,22 +1,29 @@
 mod cargo_targets;
 mod deps;
+mod digest;
 mod lint_seams;
 mod models;
 mod notices;
 mod obligations;
+mod release;
 mod rustmods;
+mod sha256;
 mod toolchain;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-const USAGE: &str = "usage: cargo xtask <command>\n  toolchain verify\n  deps check\n  notices [--check]\n  obligations check | run --phase N\n  models check | export <config>\n  lint-seams\n  release (refuses --all-features)";
+const USAGE: &str = "usage: cargo xtask <command>\n  toolchain verify\n  deps check\n  notices [--check]\n  obligations check | run --phase N\n  models check | export <config>\n  lint-seams\n  source-digest [--root DIR]\n  release --version V --out DIR (refuses --all-features)";
 
-/// The repository root: the parent of this crate's directory.
+/// The repository root: the nearest directory at or above the working directory that holds `rust-toolchain.toml` and
+/// the `xtask` crate. It is looked up at run time: `env!("CARGO_MANIFEST_DIR")` would put the path of the checkout
+/// into the binary, and a release of this tool would differ between checkouts (`docs/support/source-digest.md`,
+/// "Release build").
 fn root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .map(PathBuf::from)
-        .unwrap_or_default()
+    let start = std::env::current_dir().unwrap_or_default();
+    let found = start.ancestors().find(|dir| {
+        dir.join("rust-toolchain.toml").is_file() && dir.join("xtask/Cargo.toml").is_file()
+    });
+    found.map_or_else(|| start.clone(), Path::to_path_buf)
 }
 
 fn execute(args: &[String]) -> Result<String, String> {
@@ -24,10 +31,11 @@ fn execute(args: &[String]) -> Result<String, String> {
         return Err(USAGE.to_owned());
     };
     match cmd.as_str() {
-        "toolchain" => toolchain::run(rest),
+        "toolchain" => toolchain::run(&root(), rest),
         "deps" => deps::run(&root(), rest),
         "notices" => notices::run(&root(), rest),
-        "release" => deps::release(&root(), rest),
+        "release" => release::run(&root(), rest),
+        "source-digest" => digest::run(&root(), rest),
         "obligations" => obligations::run(&root(), rest),
         "lint-seams" => lint_seams::run(&root(), rest),
         "models" => models::run(&root(), rest),

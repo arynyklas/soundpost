@@ -27,7 +27,7 @@ pub const LEDGER: &str = "docs/support/rust-dependencies.md";
 const CANDIDATE_APPROVER: &str = "candidate, not approved";
 
 /// The workspace package that is a build tool and never ships.
-const TOOL_PACKAGE: &str = "xtask";
+pub const TOOL_PACKAGE: &str = "xtask";
 
 /// One edge of a resolved feature graph, as printed by `cargo tree -e features`. Nodes are the tree labels:
 /// `name vX.Y.Z (path)` for a package and `name feature "f"` for an enabled feature.
@@ -643,19 +643,6 @@ pub fn product_edges(root: &Path, lock: &str) -> Result<(Vec<Edge>, usize), Stri
         ));
     }
     Ok((edges, graphs))
-}
-
-/// `cargo xtask release`: refuses feature overrides, then names the canonical invocation. The build itself is Phase 7.
-pub fn release(root: &Path, args: &[String]) -> Result<String, String> {
-    release_args(args)?;
-    let read = |name: &str| {
-        fs::read_to_string(root.join(name)).map_err(|e| format!("cannot read {name}: {e}"))
-    };
-    let plan = ReleasePlan::new(&read("Cargo.lock")?, &read("rust-toolchain.toml")?)?;
-    Err(format!(
-        "xtask release is not implemented before Phase 7; the canonical invocation is `cargo {}`",
-        plan.build_args().join(" ")
-    ))
 }
 
 /// `cargo xtask deps check`.

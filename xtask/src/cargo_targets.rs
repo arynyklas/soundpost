@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::rustmods;
@@ -354,12 +354,8 @@ impl Walk<'_> {
     }
 }
 
-/// The workspace's targets from `cargo metadata --no-deps`. A root without `Cargo.toml` has no targets.
-pub fn load(root: &Path, cargo: &OsStr) -> Result<Targets, String> {
-    let manifest = root.join("Cargo.toml");
-    if !manifest.is_file() {
-        return Ok(Targets::default());
-    }
+/// `cargo metadata --no-deps` of the workspace at `root`.
+fn metadata(root: &Path, cargo: &OsStr) -> Result<Json, String> {
     let output = Command::new(cargo)
         .current_dir(root)
         .args([
@@ -370,7 +366,7 @@ pub fn load(root: &Path, cargo: &OsStr) -> Result<Targets, String> {
             "1",
         ])
         .arg("--manifest-path")
-        .arg(&manifest)
+        .arg(root.join("Cargo.toml"))
         .output()
         .map_err(|e| format!("cannot run cargo metadata: {e}"))?;
     if !output.status.success() {
@@ -382,8 +378,54 @@ pub fn load(root: &Path, cargo: &OsStr) -> Result<Targets, String> {
                 .unwrap_or("")
         ));
     }
-    let json = parse_json(&String::from_utf8_lossy(&output.stdout))
-        .map_err(|e| format!("cargo metadata output is not JSON: {e}"))?;
+    parse_json(&String::from_utf8_lossy(&output.stdout))
+        .map_err(|e| format!("cargo metadata output is not JSON: {e}"))
+}
+
+/// The binary targets of the workspace and where cargo puts its build output.
+pub struct Bins {
+    pub target_directory: PathBuf,
+    /// `(package, binary name)` of every `bin` target, ordered by package, then name.
+    pub bins: Vec<(String, String)>,
+}
+
+/// The bin targets of the workspace at `root`, from `cargo metadata --no-deps`.
+pub fn bins(root: &Path, cargo: &OsStr) -> Result<Bins, String> {
+    let json = metadata(root, cargo)?;
+    let target_directory = json
+        .get("target_directory")
+        .and_then(Json::text)
+        .map(PathBuf::from)
+        .ok_or("cargo metadata names no target_directory")?;
+    let mut bins = BTreeSet::new();
+    for package in json.get("packages").map(Json::items).unwrap_or(&[]) {
+        let Some(name) = package.get("name").and_then(Json::text) else {
+            continue;
+        };
+        for target in package.get("targets").map(Json::items).unwrap_or(&[]) {
+            let is_bin = target
+                .get("kind")
+                .map(Json::items)
+                .unwrap_or(&[])
+                .iter()
+                .any(|k| k.text() == Some("bin"));
+            if let (true, Some(bin)) = (is_bin, target.get("name").and_then(Json::text)) {
+                bins.insert((name.to_owned(), bin.to_owned()));
+            }
+        }
+    }
+    Ok(Bins {
+        target_directory,
+        bins: bins.into_iter().collect(),
+    })
+}
+
+/// The workspace's targets from `cargo metadata --no-deps`. A root without `Cargo.toml` has no targets.
+pub fn load(root: &Path, cargo: &OsStr) -> Result<Targets, String> {
+    if !root.join("Cargo.toml").is_file() {
+        return Ok(Targets::default());
+    }
+    let json = metadata(root, cargo)?;
     let canonical_root = root
         .canonicalize()
         .map_err(|e| format!("cannot resolve {}: {e}", root.display()))?;

@@ -84,6 +84,43 @@ impl Tree {
         fs::write(path, text).expect("write file");
     }
 
+    /// Makes the tree a git work tree whose `.gitignore` reads `ignored`: the gate computes the source digest of the
+    /// tree it evaluates, which is defined on a work tree. What the gate, the fake tools and the tests write while a
+    /// gate runs or between two runs must be ignored; it is not part of the digest.
+    fn git_repo(&self, ignored: &str) {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&self.dir)
+            .args(["init", "-q"])
+            .output()
+            .expect("run git");
+        assert!(
+            out.status.success(),
+            "git init: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        self.write(".gitignore", ignored);
+    }
+
+    /// The source digest of the tree as `xtask source-digest` prints it.
+    fn digest(&self) -> String {
+        let out = Command::new(env!("CARGO_BIN_EXE_xtask"))
+            .arg("source-digest")
+            .arg("--root")
+            .arg(&self.dir)
+            .output()
+            .expect("run xtask");
+        assert!(
+            out.status.success(),
+            "source-digest: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout)
+            .expect("utf-8")
+            .trim()
+            .to_owned()
+    }
+
     /// Writes `suites.md`: the suite table, then the registry of tests per suite.
     fn flush_suites(&self) {
         let registry = self.registry.borrow();
@@ -743,6 +780,7 @@ fn two_test_declarations_with_one_full_path_in_a_target_are_refused() {
 #[test]
 fn a_cfg_disabled_module_is_not_credited_by_the_real_test_listing() {
     let tree = Tree::new("real-list", "0.2, 0.7", 0);
+    tree.git_repo("/target/\n/Cargo.lock\n");
     tree.ledger(&[
         row(
             "I-x-1",
@@ -771,15 +809,7 @@ fn a_cfg_disabled_module_is_not_credited_by_the_real_test_listing() {
     assert!(locked.success());
     assert_passes(tree.check());
     let out = Command::new(env!("CARGO_BIN_EXE_xtask"))
-        .args([
-            "obligations",
-            "run",
-            "--phase",
-            "0",
-            "--build-digest",
-            DIGEST,
-            "--root",
-        ])
+        .args(["obligations", "run", "--phase", "0", "--root"])
         .arg(&tree.dir)
         .env("CARGO_TARGET_DIR", tree.dir.join("target"))
         .env_remove("SP_BUILD_DIGEST")
@@ -1122,8 +1152,8 @@ fn the_repository_ledger_passes_check() {
     );
 }
 
-const DIGEST: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-const OTHER_DIGEST: &str = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+/// A well-formed digest that is the digest of no fixture tree.
+const FOREIGN_DIGEST: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
 // The gate executes cited tests through `cargo test`; these tests put a fake `cargo` (a shell script that prints the
 // libtest lines for the exact paths it is given, as far as `$0.tests` lists them) in its place.
@@ -1158,6 +1188,10 @@ mod gate {
                 _guard: guard,
             };
             gate.exists(&[]);
+            // The gate evaluates a git work tree. The fake cargo's files, the tool outputs and everything the model
+            // tests rewrite between runs are not part of the tree's digest.
+            gate.tree
+                .git_repo("/cargo\n/cargo.*\n/target/\n/tools/\n/models/\n/Cargo.lock\n");
             gate
         }
 
@@ -1176,8 +1210,19 @@ mod gate {
             fs::read_to_string(self.tree.dir.join("cargo.env")).unwrap_or_default()
         }
 
+        /// The source digest of the tree the gate evaluates.
+        fn digest(&self) -> String {
+            self.tree.digest()
+        }
+
         fn run_raw(&self, args: &[&str]) -> (bool, String) {
-            let out = Command::new(env!("CARGO_BIN_EXE_xtask"))
+            self.run_with_env(args, None)
+        }
+
+        /// A gate run with `SP_BUILD_DIGEST` set to `env_digest`, when given.
+        fn run_with_env(&self, args: &[&str], env_digest: Option<&str>) -> (bool, String) {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_xtask"));
+            command
                 .args(["obligations", "run"])
                 .args(args)
                 .arg("--root")
@@ -1187,12 +1232,14 @@ mod gate {
                     "SP_REAL_CARGO",
                     std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()),
                 )
-                .env_remove("SP_BUILD_DIGEST")
                 // A developer's replay variables must not reach the evidence runs.
                 .env("SP_SIM_SEED", "5")
-                .env("SP_SIM_SUITE", "s1")
-                .output()
-                .expect("run xtask");
+                .env("SP_SIM_SUITE", "s1");
+            match env_digest {
+                Some(digest) => command.env("SP_BUILD_DIGEST", digest),
+                None => command.env_remove("SP_BUILD_DIGEST"),
+            };
+            let out = command.output().expect("run xtask");
             let text = format!(
                 "{}{}",
                 String::from_utf8_lossy(&out.stdout),
@@ -1203,8 +1250,9 @@ mod gate {
 
         /// A gate run with a build digest.
         fn run(&self, args: &[&str]) -> (bool, String) {
+            let digest = self.digest();
             let mut all = args.to_vec();
-            all.extend(["--build-digest", DIGEST]);
+            all.extend(["--build-digest", &digest]);
             self.run_raw(&all)
         }
 
@@ -1255,7 +1303,7 @@ mod gate {
         gate.exists(&["first", "second"]);
 
         // Phase 0 does not need the phase 1 row; the cited tests ran through one cargo invocation per target.
-        let (ok, text) = gate.run_raw(&["--phase", "0", "--build-digest", OTHER_DIGEST]);
+        let (ok, text) = gate.run_raw(&["--phase", "0"]);
         assert!(ok, "{text}");
         assert!(text.contains("2 cited tests passed"), "{text}");
         let log = gate.cargo_log();
@@ -1266,7 +1314,7 @@ mod gate {
         );
         let json = gate.result_file(0);
         assert!(
-            json.contains(&format!("\"build_digest\": \"{OTHER_DIGEST}\"")),
+            json.contains(&format!("\"build_digest\": \"{}\"", gate.digest())),
             "{json}"
         );
         assert!(json.contains("\"row\": \"I-x-1\""), "{json}");
@@ -1281,8 +1329,8 @@ mod gate {
 
     // obligation: I-oblig-8
     #[test]
-    fn a_gate_without_a_build_digest_fails() {
-        let gate = Gate::new("gate-digest", "0.2, 0.7", 0);
+    fn a_malformed_build_digest_fails_the_gate() {
+        let gate = Gate::new("gate-digest-form", "0.2, 0.7", 0);
         gate.tree.ledger(&[row(
             "I-x-1",
             "production test",
@@ -1291,24 +1339,114 @@ mod gate {
         )]);
         gate.tree.tests(&[("I-x-1", "first")]);
         gate.exists(&["first"]);
-        assert_fails(
-            gate.run_raw(&["--phase", "0"]),
-            "pass --build-digest <64 lowercase hex> or set SP_BUILD_DIGEST",
-        );
         // Only the source digest's form is accepted: 64 lowercase hex digits.
         for bad in [
             "d1",
             "abc123",
-            &DIGEST.to_uppercase(),
-            &format!("{DIGEST}0"),
-            &DIGEST[..63],
-            &DIGEST.replace('a', "g"),
+            &FOREIGN_DIGEST.to_uppercase(),
+            &format!("{FOREIGN_DIGEST}0"),
+            &FOREIGN_DIGEST[..63],
+            &FOREIGN_DIGEST.replace('a', "g"),
         ] {
-            assert_fails(
-                gate.run_raw(&["--phase", "0", "--build-digest", bad]),
-                "the build digest must be the source digest: 64 lowercase hex digits",
-            );
+            let want = "the build digest must be the source digest: 64 lowercase hex digits";
+            assert_fails(gate.run_raw(&["--phase", "0", "--build-digest", bad]), want);
+            assert_fails(gate.run_with_env(&["--phase", "0"], Some(bad)), want);
         }
+    }
+
+    // obligation: I-digest-6
+    #[test]
+    fn the_gate_binds_its_result_to_the_digest_of_the_evaluated_tree() {
+        let gate = Gate::new("gate-digest-bound", "0.2, 0.7", 0);
+        gate.tree.ledger(&[row(
+            "I-x-1",
+            "production test",
+            "0.2",
+            &format!("{T}::first"),
+        )]);
+        gate.tree.tests(&[("I-x-1", "first")]);
+        gate.exists(&["first"]);
+        let digest = gate.digest();
+        let foreign = |text: &str| {
+            text.contains(&format!(
+                "is not the source digest of the evaluated tree, {digest}"
+            ))
+        };
+
+        // Nothing typed: the gate computes the digest of its tree and records it.
+        let (ok, text) = gate.run_raw(&["--phase", "0"]);
+        assert!(ok, "{text}");
+        assert!(
+            gate.result_file(0)
+                .contains(&format!("\"build_digest\": \"{digest}\"")),
+            "{}",
+            gate.result_file(0)
+        );
+        // The digest of the tree, given by flag or by environment, is accepted.
+        assert_passes(gate.run(&["--phase", "0"]));
+        assert_passes(gate.run_with_env(&["--phase", "0"], Some(&digest)));
+        // Any other digest, well formed or not, is refused naming the real one.
+        let (ok, text) = gate.run_raw(&["--phase", "0", "--build-digest", FOREIGN_DIGEST]);
+        assert!(!ok && foreign(&text), "{text}");
+        let (ok, text) = gate.run_with_env(&["--phase", "0"], Some(FOREIGN_DIGEST));
+        assert!(!ok && foreign(&text), "{text}");
+
+        // Another tree has another digest: the result names it, and the first tree's digest is refused for it.
+        gate.tree
+            .write("docs/spec.md", &format!("{SPEC}One more line.\n"));
+        let edited = gate.digest();
+        assert_ne!(edited, digest);
+        let (ok, text) = gate.run_raw(&["--phase", "0"]);
+        assert!(ok, "{text}");
+        assert!(
+            gate.result_file(0)
+                .contains(&format!("\"build_digest\": \"{edited}\"")),
+            "{}",
+            gate.result_file(0)
+        );
+        let (ok, text) = gate.run_raw(&["--phase", "0", "--build-digest", &digest]);
+        assert!(
+            !ok && text.contains(&format!(
+                "is not the source digest of the evaluated tree, {edited}"
+            )),
+            "{text}"
+        );
+    }
+
+    // obligation: I-digest-6
+    #[test]
+    fn a_tree_that_changes_while_the_gate_runs_is_refused() {
+        let gate = Gate::new("gate-digest-moving", "0.2, 0.7", 0);
+        gate.tree.ledger(&[row(
+            "I-x-1",
+            "production test",
+            "0.2",
+            &format!("{T}::first"),
+        )]);
+        gate.tree.tests(&[("I-x-1", "first")]);
+        gate.exists(&["first"]);
+        // A cargo that leaves a file in the tree whenever it lists or runs a test.
+        gate.tree.write(
+            "cargo",
+            &FAKE_CARGO.replacen(
+                "#!/bin/sh\n",
+                "#!/bin/sh\nif [ \"$1\" != metadata ]; then echo x > \"${0%/*}/changed.txt\"; fi\n",
+                1,
+            ),
+        );
+        let (ok, text) = gate.run_raw(&["--phase", "0"]);
+        assert!(
+            !ok && text.contains("the source tree changed while the gate ran"),
+            "{text}"
+        );
+        assert!(
+            !gate
+                .tree
+                .dir
+                .join("target/obligations-phase-0.json")
+                .exists(),
+            "no result is written for a tree that no longer exists"
+        );
     }
 
     // obligation: I-oblig-8
@@ -1875,7 +2013,7 @@ exit "$(cat "$0.d/$cfg.code")"
         let gate = Gate::new("gate-model", "0.2, 0.7", 0);
         gate.model_fixture();
         assert_passes(gate.tree.check());
-        gate.model_check(DIGEST);
+        gate.model_check(&gate.digest());
         let (ok, text) = gate.run(&["--phase", "0"]);
         assert!(ok, "{text}");
         assert!(text.contains("4 cited tests passed"), "{text}");
@@ -1903,7 +2041,13 @@ exit "$(cat "$0.d/$cfg.code")"
         gate.model_check("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
         let (ok, text) = gate.models(
             "ok",
-            &["check", "--only", "early_ack", "--build-digest", DIGEST],
+            &[
+                "check",
+                "--only",
+                "early_ack",
+                "--build-digest",
+                &gate.digest(),
+            ],
         );
         assert!(ok, "{text}");
         refused(&gate, "partial run");
@@ -1917,7 +2061,7 @@ exit "$(cat "$0.d/$cfg.code")"
         assert!(ok, "{text}");
         refused(&gate, "bound to build digest");
 
-        let (ok, text) = gate.models("ok", &["check", "--build-digest", DIGEST]);
+        let (ok, text) = gate.models("ok", &["check", "--build-digest", &gate.digest()]);
         assert!(ok, "{text}");
         let spec =
             fs::read_to_string(gate.tree.dir.join("models/wal/WalApplyAck.tla")).expect("spec");
@@ -1933,7 +2077,10 @@ exit "$(cat "$0.d/$cfg.code")"
         refused(&gate, "apply_before_sync.cfg");
         gate.tree.write("models/wal/apply_before_sync.cfg", &cfg);
 
-        let (ok, text) = gate.models("mutant-passes", &["check", "--build-digest", DIGEST]);
+        let (ok, text) = gate.models(
+            "mutant-passes",
+            &["check", "--build-digest", &gate.digest()],
+        );
         assert!(
             !ok,
             "a mutant that shows no violation fails the check: {text}"
@@ -1950,7 +2097,7 @@ exit "$(cat "$0.d/$cfg.code")"
             "models/wal/correct.cfg",
             &cfg.replace("    ScheduleExogenousOnly\n", ""),
         );
-        let (ok, text) = gate.models("ok", &["check", "--build-digest", DIGEST]);
+        let (ok, text) = gate.models("ok", &["check", "--build-digest", &gate.digest()]);
         assert!(ok, "{text}");
         let (ok, text) = gate.run(&["--phase", "0"]);
         assert!(!ok, "{text}");
@@ -1971,7 +2118,7 @@ exit "$(cat "$0.d/$cfg.code")"
     fn models_check_fails_when_a_mutant_a_witness_or_correct_is_not_what_it_must_be() {
         let gate = Gate::new("models-check", "0.2, 0.7", 0);
         gate.model_fixture();
-        gate.model_check(DIGEST);
+        gate.model_check(&gate.digest());
         let record =
             fs::read_to_string(gate.tree.dir.join("target/models/result.json")).expect("record");
         for field in [
@@ -2046,7 +2193,7 @@ exit "$(cat "$0.d/$cfg.code")"
     fn models_check_refuses_a_missing_extra_or_reshaped_configuration_and_a_missing_schedule() {
         let gate = Gate::new("models-matrix", "0.2, 0.7", 0);
         gate.model_fixture();
-        gate.model_check(DIGEST);
+        gate.model_check(&gate.digest());
         let (ok, _) = gate.models("ok", &["check", "--mutants"]);
         assert!(ok);
 
@@ -2172,12 +2319,15 @@ exit "$(cat "$0.d/$cfg.code")"
     fn the_gate_rederives_each_verdict_from_the_recorded_output_not_from_a_flag() {
         let gate = Gate::new("gate-rederive", "0.2, 0.7", 0);
         gate.model_fixture();
-        gate.model_check(DIGEST);
+        gate.model_check(&gate.digest());
         let (ok, text) = gate.run(&["--phase", "0"]);
         assert!(ok, "{text}");
 
         // A mutant whose TLC run showed no violation; the record then says `ok: false`. Flip every flag to true.
-        let (ok, text) = gate.models("mutant-passes", &["check", "--build-digest", DIGEST]);
+        let (ok, text) = gate.models(
+            "mutant-passes",
+            &["check", "--build-digest", &gate.digest()],
+        );
         assert!(!ok, "{text}");
         let path = gate.tree.dir.join("target/models/result.json");
         let record = fs::read_to_string(&path).expect("record");
@@ -2193,7 +2343,7 @@ exit "$(cat "$0.d/$cfg.code")"
         );
 
         // An output file that is not the one the record names.
-        let (ok, text) = gate.models("ok", &["check", "--build-digest", DIGEST]);
+        let (ok, text) = gate.models("ok", &["check", "--build-digest", &gate.digest()]);
         assert!(ok, "{text}");
         let out = gate
             .tree
@@ -2216,13 +2366,19 @@ exit "$(cat "$0.d/$cfg.code")"
     fn counterexample_runs_use_one_worker_whatever_workers_says() {
         let gate = Gate::new("models-workers", "0.2, 0.7", 0);
         gate.model_fixture();
-        gate.model_check(DIGEST);
+        gate.model_check(&gate.digest());
         let calls = gate.tree.dir.join("tools/jdk/bin/java.d/calls");
         for workers in ["1", "14"] {
             let _ = fs::remove_file(&calls);
             let (ok, text) = gate.models(
                 "ok",
-                &["check", "--workers", workers, "--build-digest", DIGEST],
+                &[
+                    "check",
+                    "--workers",
+                    workers,
+                    "--build-digest",
+                    &gate.digest(),
+                ],
             );
             assert!(
                 ok,
@@ -2256,7 +2412,7 @@ exit "$(cat "$0.d/$cfg.code")"
         gate.exists(&["a_sim", "a_kill", "a_plain"]);
         gate.evidence(
             "a_sim",
-            &format!("suite=s1 runs=3 seeds=0..3 digest={DIGEST}\n"),
+            &format!("suite=s1 runs=3 seeds=0..3 digest={}\n", gate.digest()),
         );
         let (ok, text) = gate.run(&["--phase", "0"]);
         assert!(ok, "{text}");
@@ -2279,7 +2435,7 @@ exit "$(cat "$0.d/$cfg.code")"
         assert!(ok, "{text}");
         assert_eq!(
             gate.env_log(),
-            format!("digest={DIGEST} seed=unset suite=unset\n"),
+            format!("digest={} seed=unset suite=unset\n", gate.digest()),
             "the child sees the resolved digest and no SP_SIM_SEED or SP_SIM_SUITE"
         );
     }
@@ -2302,13 +2458,13 @@ exit "$(cat "$0.d/$cfg.code")"
         assert!(!ok, "{text}");
         assert!(text.contains("recorded no campaign of suite s1"), "{text}");
         // A campaign of another suite does not stand in for it.
-        gate.evidence("a_sim", &record("s2", 3, DIGEST));
+        gate.evidence("a_sim", &record("s2", 3, &gate.digest()));
         let (ok, text) = gate.run(&["--phase", "0"]);
         assert!(!ok, "{text}");
         assert!(text.contains("recorded no campaign of suite s1"), "{text}");
         // A campaign below the suite's budget (3 seeds) proves nothing, an empty one least of all.
         for runs in [0, 2] {
-            gate.evidence("a_sim", &record("s1", runs, DIGEST));
+            gate.evidence("a_sim", &record("s1", runs, &gate.digest()));
             let (ok, text) = gate.run(&["--phase", "0"]);
             assert!(!ok, "{text}");
             assert!(
@@ -2324,12 +2480,15 @@ exit "$(cat "$0.d/$cfg.code")"
             let (ok, text) = gate.run(&["--phase", "0"]);
             assert!(!ok, "{text}");
             assert!(
-                text.contains(&format!("is bound to build digest {digest}, not {DIGEST}")),
+                text.contains(&format!(
+                    "is bound to build digest {digest}, not {}",
+                    gate.digest()
+                )),
                 "{text}"
             );
         }
         // The registered suite ran its whole budget under this build; more is fine.
-        gate.evidence("a_sim", &record("s1", 5, DIGEST));
+        gate.evidence("a_sim", &record("s1", 5, &gate.digest()));
         let (ok, text) = gate.run(&["--phase", "0"]);
         assert!(ok, "{text}");
     }
@@ -2352,7 +2511,7 @@ exit "$(cat "$0.d/$cfg.code")"
         // Only a_sim ran the suite; b_sim passed without running anything.
         gate.evidence(
             "a_sim",
-            &format!("suite=s1 runs=3 seeds=0..3 digest={DIGEST}\n"),
+            &format!("suite=s1 runs=3 seeds=0..3 digest={}\n", gate.digest()),
         );
         let (ok, text) = gate.run(&["--phase", "0"]);
         assert!(!ok, "{text}");
@@ -2371,7 +2530,7 @@ exit "$(cat "$0.d/$cfg.code")"
 
         gate.evidence(
             "b_sim",
-            &format!("suite=s1 runs=3 seeds=0..3 digest={DIGEST}\n"),
+            &format!("suite=s1 runs=3 seeds=0..3 digest={}\n", gate.digest()),
         );
         let (ok, text) = gate.run(&["--phase", "0"]);
         assert!(ok, "{text}");

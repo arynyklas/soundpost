@@ -75,7 +75,8 @@ pub fn pinned_targets(toml: &str) -> Result<Vec<String>, String> {
         .collect())
 }
 
-fn output(rustc: &Path, args: &[&str]) -> Result<String, String> {
+/// The stdout of `program args`, which must succeed and print UTF-8.
+pub fn output(rustc: &Path, args: &[&str]) -> Result<String, String> {
     let out = Command::new(rustc)
         .args(args)
         .output()
@@ -210,10 +211,9 @@ fn read(path: &Path) -> Result<String, String> {
 }
 
 /// `cargo xtask toolchain <args>`; returns the line to print on success.
-pub fn run(args: &[String]) -> Result<String, String> {
+pub fn run(root: &Path, args: &[String]) -> Result<String, String> {
     match args {
         [cmd] if cmd == "verify" => {
-            let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
             let toml = read(&root.join("rust-toolchain.toml"))?;
             let doc = read(&root.join("docs").join("support").join("rust-toolchain.md"))?;
             let pinned = pinned_channel(&toml)?;

@@ -37,7 +37,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::cargo_targets::{self, Targets};
+use crate::digest::source_digest;
 use crate::rustmods;
+use crate::sha256;
 
 /// The ledger directory, relative to the repository root.
 pub const DIR: &str = "docs/obligations";
@@ -1943,7 +1945,7 @@ fn write_result(
 
 fn run_phase(root: &Path, args: &[String]) -> Result<String, String> {
     let mut phase = None;
-    let mut digest = std::env::var("SP_BUILD_DIGEST")
+    let mut supplied = std::env::var("SP_BUILD_DIGEST")
         .ok()
         .filter(|d| !d.is_empty());
     let mut it = args.iter();
@@ -1959,7 +1961,7 @@ fn run_phase(root: &Path, args: &[String]) -> Result<String, String> {
                 }
             }
             "--build-digest" => {
-                digest = Some(
+                supplied = Some(
                     it.next()
                         .cloned()
                         .ok_or_else(|| format!("--build-digest needs a value\n{USAGE}"))?,
@@ -1969,17 +1971,24 @@ fn run_phase(root: &Path, args: &[String]) -> Result<String, String> {
         }
     }
     let phase = phase.ok_or_else(|| USAGE.to_owned())?;
-    let digest = digest.ok_or_else(|| {
-        "a gate records the evidence identity: pass --build-digest <64 lowercase hex> or set SP_BUILD_DIGEST"
-            .to_owned()
-    })?;
-    if digest.len() != 64
-        || !digest
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    // The evidence identity is the digest of the tree this gate evaluates, computed here; a digest that is passed
+    // in must be that digest (the format check comes first).
+    if let Some(given) = &supplied
+        && (given.len() != 64
+            || !given
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
     {
         return Err(format!(
-            "the build digest must be the source digest: 64 lowercase hex digits, got `{digest}`"
+            "the build digest must be the source digest: 64 lowercase hex digits, got `{given}`"
+        ));
+    }
+    let digest = sha256::to_hex(&source_digest(root).map_err(|e| e.to_string())?);
+    if let Some(given) = supplied
+        && given != digest
+    {
+        return Err(format!(
+            "the build digest {given} is not the source digest of the evaluated tree, {digest}: evidence is bound to the tree it ran on (`cargo xtask source-digest`)"
         ));
     }
 
@@ -2120,6 +2129,12 @@ fn run_phase(root: &Path, args: &[String]) -> Result<String, String> {
         }
     }
 
+    let after = sha256::to_hex(&source_digest(root).map_err(|e| e.to_string())?);
+    if after != digest {
+        return Err(format!(
+            "the source tree changed while the gate ran (digest {digest} before, {after} after): the results are bound to neither; rerun on a stable tree"
+        ));
+    }
     let path = write_result(root, phase, &digest, &entries)?;
     if errors.is_empty() {
         Ok(format!(
