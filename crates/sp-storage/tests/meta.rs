@@ -577,6 +577,36 @@ fn a_failed_closure_commits_nothing_and_the_store_serves_on() {
     matches(&store.snapshot().expect("snapshot"), &states[2], &universe).expect("the final state");
 }
 
+// obligation: I-meta-22
+#[test]
+fn the_receipt_sweep_never_removes_a_receipt_above_the_sealed_cursor() {
+    let (dom, _ctl) = domain_on(sim_disk(4096, 8));
+    let mut store = Store::open(dom.disk(), CHILD).expect("open");
+    let mut rng = Seed(8).fork("k").rng();
+    let who = who(&mut rng);
+    let (low, high) = (receipt_key(&mut rng, &who), receipt_key(&mut rng, &who));
+    let (mut below, mut above) = (receipt(&mut rng, &who, 5), receipt(&mut rng, &who, 50));
+    below.dedup_until_ns = 10;
+    above.dedup_until_ns = 10;
+    store
+        .commit(|tx| {
+            tx.put_receipt(&low, &below)?;
+            tx.put_receipt(&high, &above)?;
+            Ok(())
+        })
+        .expect("two expired receipts, one below and one above the sealed cut 20");
+    store
+        .commit(|tx| tx.prune_receipts(None, 100, 1_000))
+        .expect("a sweep");
+    let snapshot = store.snapshot().expect("snapshot");
+    assert_eq!(snapshot.receipt(&low).expect("read"), None, "sealed and expired: removed");
+    assert_eq!(
+        snapshot.receipt(&high).expect("read"),
+        Some(above),
+        "above the sealed cut: a replay needs it"
+    );
+}
+
 // obligation: I-meta-8
 #[test]
 fn a_snapshot_keeps_its_commit_while_later_commits_land() {

@@ -1976,6 +1976,22 @@ fn a_commit_that_needs_a_segment_above_the_bound_is_refused_and_a_merge_makes_ro
     assert_eq!(open_ok(disk).generation.manifest.len(), merged.segments);
 }
 
+// obligation: I-fs-27
+#[test]
+fn a_commit_at_the_segment_bound_is_never_refused() {
+    let disk = sim_disk();
+    let mut root = open_root(disk.clone());
+    assert_eq!(root.current(), Ok(None));
+    let bound = MAX_MANIFEST_SEGMENTS as u64;
+    for g in 1..=bound {
+        commit_files(&mut root, g, &files(&[(&name_of(g), 10, g as u8)]), g);
+    }
+    // a cut is never refused for the capacity of the manifest (ruling R-24)
+    let n = bound + 1;
+    publish(&mut root, n, Some(bound), &files(&[("x", 10, 1)]), &plain())
+        .expect("a commit at the bound goes through");
+}
+
 /// A domain whose generations 1 to 4 were verified at open and 5 to 8 were not, merged as a store would: the first four
 /// into one manifest segment (generation 9), the others into another (generation 10).
 fn merged_domain(log: &ReadLog<Sim>) {

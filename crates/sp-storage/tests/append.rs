@@ -73,6 +73,43 @@ fn a_receipt_lives_exactly_until_its_dedup_deadline() {
     engine.close().expect("close");
 }
 
+// obligation: I-meta-21
+#[test]
+fn after_dedup_until_a_lookup_answers_not_found_whatever_its_hash() {
+    let rig = Rig::new(21);
+    let t = Tenant::new();
+    let s = slot(3);
+    let engine = rig.open(&[3], limits(), 1);
+    let b = one(&t, s, 1, 0, 100, 7);
+    let receipt = applied(engine.append(&ctx(), &t.scope(), &b));
+    let same = request(&t, &b);
+    let mut changed = same.clone();
+    changed.original_hash = hash_of(1, 99);
+    // before the deadline a changed hash is a conflict
+    rig.clock
+        .advance_to(Mono::from_nanos(receipt.dedup_until_ns - 1 - ADMITTED));
+    assert_eq!(
+        engine
+            .lookup_receipt(&ctx(), &t.scope(), &changed)
+            .expect_err("a conflict")
+            .code(),
+        Code::Conflict
+    );
+    // from the deadline on the identity is absent: both hashes answer not found (ruling R-7)
+    rig.clock
+        .advance_to(Mono::from_nanos(receipt.dedup_until_ns - ADMITTED));
+    for req in [&same, &changed] {
+        assert_eq!(
+            engine
+                .lookup_receipt(&ctx(), &t.scope(), req)
+                .expect_err("expired")
+                .code(),
+            Code::NotFound
+        );
+    }
+    engine.close().expect("close");
+}
+
 // obligation: D6-5, O109-5
 #[test]
 fn changed_content_with_the_same_identity_is_applied_rejected_conflict() {
