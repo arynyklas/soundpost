@@ -346,8 +346,9 @@ fn a_scope_without_the_project_grant_sees_no_row_count_or_watermark() {
     let mut granted = engine
         .scan(&ctx(), &t.scope(), everything(&t))
         .expect("granted");
-    assert_eq!(granted.watermarks().len(), 1);
-    assert!(granted.watermarks()[0].index >= 3);
+    let marks = granted.watermarks().expect("watermarks");
+    assert_eq!(marks.len(), 1);
+    assert!(marks[0].index >= 3);
     assert_eq!(values_of(&drain(&mut granted).expect("rows")), [1, 2, 3]);
 
     // a scope without it sees no row, no watermark and no page, exactly as for a project that does not exist
@@ -358,7 +359,10 @@ fn a_scope_without_the_project_grant_sees_no_row_count_or_watermark() {
         let mut scan = engine
             .scan(&ctx(), &ungranted, request)
             .expect("a scan of an ungranted project is not refused: it is indistinguishable from an unknown one");
-        assert!(scan.watermarks().is_empty(), "a watermark leaked");
+        assert!(
+            scan.watermarks().expect("watermarks").is_empty(),
+            "a watermark leaked"
+        );
         assert!(
             scan.next_page(&ctx()).expect("a page").is_none(),
             "a row or a page leaked"
@@ -483,7 +487,11 @@ fn a_scan_covers_its_half_open_range_in_time_order_over_window_and_segments_and_
     // [20, 50) holds 20, 30 and 40 and not 50 (the end is exclusive) nor 10 (before the start)
     let request = request_of(vec![t.project], Signal::Metric, 20, 50);
     let mut scan = engine.scan(&ctx(), &t.scope(), request).expect("scan");
-    assert_eq!(scan.watermarks().len(), 2, "one watermark for each group");
+    assert_eq!(
+        scan.watermarks().expect("watermarks").len(),
+        2,
+        "one watermark for each group"
+    );
     let (first, copy) = {
         let page = scan.next_page(&ctx()).expect("a page").expect("rows");
         let ColumnValues::Samples(values) = page.values() else {
@@ -722,7 +730,7 @@ fn a_read_fence_waits_for_its_cursor_and_serves_partially_only_when_allowed() {
     thread::sleep(Duration::from_millis(50));
     later(&rig, Duration::from_secs(5));
     let mut scan = asker.join().expect("the asker").expect("a partial scan");
-    assert_eq!(scan.watermarks()[0].index, cursor.index);
+    assert_eq!(scan.watermarks().expect("watermarks")[0].index, cursor.index);
     assert_eq!(values_of(&drain(&mut scan).expect("rows")), [1]);
     // a cursor the group reached is served at once
     let mut request = everything(&t);

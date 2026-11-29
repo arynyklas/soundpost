@@ -552,10 +552,10 @@ impl Scan {
     /// The progress of what the scope may read: for each group that holds a row of a selected project the scope may
     /// read, the last entry that holds one. None for a scope that holds no grant on any selected project; a group with
     /// no such row has no watermark.
-    pub fn watermarks(&self) -> &[Cursor] {
+    pub fn watermarks(&self) -> Result<Vec<Cursor>, Fault> {
         match self.state {
-            State::Failed(_) => &[],
-            _ => &self.watermarks,
+            State::Failed(fault) => Err(fault),
+            _ => Ok(self.watermarks.clone()),
         }
     }
 

@@ -9,7 +9,7 @@
 
 use core::time::Duration;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
 use sp_auth::Scope;
@@ -56,6 +56,9 @@ pub struct ProbeState {
     synced: Mutex<Vec<u64>>,
     hold: Mutex<Hold>,
     wake: Condvar,
+    /// The positional readers (file handles) the probe handed out that are alive now, and the most there ever were.
+    open_readers: AtomicUsize,
+    peak_readers: AtomicUsize,
 }
 
 impl ProbeState {
@@ -68,6 +71,17 @@ impl ProbeState {
     /// The disk mutations so far: creates, writes, truncations, syncs, renames and removes.
     pub fn ops(&self) -> u64 {
         self.ops.load(Ordering::SeqCst)
+    }
+
+    /// The file handles (positional readers) the probe handed out that are open now: counted when one is handed out and
+    /// when it is dropped, whatever table or cache holds it.
+    pub fn open_readers(&self) -> usize {
+        self.open_readers.load(Ordering::SeqCst)
+    }
+
+    /// The most file handles that were ever open at once.
+    pub fn peak_readers(&self) -> usize {
+        self.peak_readers.load(Ordering::SeqCst)
     }
 
     /// The `sync_data` calls so far.
@@ -314,6 +328,12 @@ impl PositionalRead for ProbeReader {
     }
 }
 
+impl Drop for ProbeReader {
+    fn drop(&mut self) {
+        self.state.open_readers.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 impl<X: DurableDisk> DurableDisk for Probe<X> {
     fn close(&mut self, file: Self::File) {
         self.inner.close(file.inner);
@@ -322,6 +342,8 @@ impl<X: DurableDisk> DurableDisk for Probe<X> {
         self.state.alive()?;
         let state = self.state.clone();
         Ok(self.inner.reader(file.inner)?.map(|inner| {
+            let now = state.open_readers.fetch_add(1, Ordering::SeqCst) + 1;
+            state.peak_readers.fetch_max(now, Ordering::SeqCst);
             let reader: ReadHandle = Arc::new(ProbeReader { inner, state });
             reader
         }))

@@ -285,8 +285,8 @@ fn a_mixed_scope_sees_the_progress_of_what_it_may_read_only() {
         .scan(&ctx(), &t.scope(), everything(&t))
         .expect("scan");
     assert_eq!(
-        scan.watermarks(),
-        &[last.expect("a cursor")],
+        scan.watermarks().expect("watermarks"),
+        [last.expect("a cursor")],
         "a watermark of a group with nothing the scope may read, or past what it may read"
     );
     let mut feed = engine
