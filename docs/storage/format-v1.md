@@ -624,6 +624,16 @@ every write domain by generation with its class, whether it is live and why a su
 names what it cannot guarantee: freed blocks of removed files keep their content until reused and a backup taken before
 the deletion holds the data (`O42-1`).
 
+The readers of the replaced generation are **retired for good** when the new one is installed: from then on their file
+tables open and lease nothing, whichever job (one queued on the read pool before the swap included) still holds them. The
+check is made under the table's own mutex, the one every open and lease takes, so an open either began before (it is
+listed in the held paths, counted in the handles, and a drain waits until it resolves) or is refused (`stale`). The engine
+tracks the retired readers until they have released every handle and every open: a reclamation that fails (an unlink or a
+sync, which latches the domain) leaves the tracked set as it was, and `ResidualReport::leased` reports it also when the
+domain cannot be listed. The era of the files an answer was built from is checked in `handoff::deliver`, before the build
+and again before the verification, so a page built from a superseded generation is never handed over (`stale`,
+retryable). A manual cut asked for while an erasure holds the group is refused at the owner (retryable).
+
 ## Not yet specified
 
 The compacted page codecs belong to later tasks. Multi-voter suffix handling is a Phase 2 model obligation.

@@ -66,6 +66,8 @@ struct State {
     tick: u64,
     /// The readers of this table belong to a replaced file generation: nothing is opened or leased, for good.
     retired: bool,
+    /// The files being opened, with how many opens each: held as much as a handle is.
+    opening_paths: BTreeMap<String, usize>,
 }
 
 /// The open handles of a group's segment files.
@@ -149,6 +151,7 @@ impl FileLeases {
                 draining: 0,
                 tick: 0,
                 retired: false,
+                opening_paths: BTreeMap::new(),
             }),
             released: Condvar::new(),
             live: Arc::new(AtomicUsize::new(0)),
@@ -159,19 +162,35 @@ impl FileLeases {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The file handles alive now: counted when a file is opened and when its handle is dropped.
+    /// The file handles alive now, and the opens going on: counted when a file begins to be opened and when its handle
+    /// is dropped.
     pub fn open_handles(&self) -> usize {
-        self.live.load(Ordering::SeqCst)
+        let state = self.lock();
+        state.opening + self.live.load(Ordering::SeqCst)
     }
 
-    /// The files that have a handle open now, idle or leased (after a drain: the files a read still holds). Keys as they
-    /// were leased.
+    /// The files that have a handle open now, idle or leased, and the files being opened (after a drain: the files a
+    /// read still holds or is about to hold). Keys as they were leased.
     pub fn open_paths(&self) -> Vec<String> {
-        self.lock().open.keys().cloned().collect()
+        let state = self.lock();
+        let mut paths: Vec<String> = state.open.keys().cloned().collect();
+        paths.extend(
+            state
+                .opening_paths
+                .keys()
+                .filter(|path| !state.open.contains_key(*path))
+                .cloned(),
+        );
+        paths
     }
 
-    /// Retires the table for good (the readers of a replaced file generation): from now on nothing is opened or leased.
-    pub fn retire(&self) {}
+    /// Retires the table for good (the readers of a replaced file generation): from now on nothing is opened or leased,
+    /// the check being made under the same mutex as every open and every lease, so an open either began before (it is
+    /// counted, listed and waited for) or is refused. Reads that hold a lease go on until they end it.
+    pub fn retire(&self) {
+        self.lock().retired = true;
+        self.released.notify_all();
+    }
 
     /// Leases the handle of `path`, opening the file with `open` when no handle is open.
     pub fn lease(
@@ -215,11 +234,18 @@ impl FileLeases {
                 }
             }
             state.opening += 1;
+            *state.opening_paths.entry(path.to_owned()).or_default() += 1;
         }
         // not open: made with the table unlocked
         let opened = open();
         let mut state = self.lock();
         state.opening -= 1;
+        if let Some(count) = state.opening_paths.get_mut(path) {
+            *count -= 1;
+            if *count == 0 {
+                state.opening_paths.remove(path);
+            }
+        }
         let reader = match opened {
             Ok(reader) => reader,
             Err(e) => {
@@ -298,7 +324,10 @@ mod tests {
             let (table, drained) = (table.clone(), drained.clone());
             thread::spawn(move || {
                 let drain = table.drain(&Ctx::background(), &clock);
-                assert!(drained.load(Ordering::SeqCst), "the drain returned before the open resolved");
+                assert!(
+                    drained.load(Ordering::SeqCst),
+                    "the drain returned before the open resolved"
+                );
                 drain.expect("drained");
             })
         };
@@ -321,7 +350,11 @@ mod tests {
             called = true;
             Err(DiskError::NotFound)
         });
-        assert!(matches!(leased, Err(LeaseError::Retired)), "{:?}", leased.err());
+        assert!(
+            matches!(leased, Err(LeaseError::Retired)),
+            "{:?}",
+            leased.err()
+        );
         assert!(!called, "a retired table opened a file");
     }
 }

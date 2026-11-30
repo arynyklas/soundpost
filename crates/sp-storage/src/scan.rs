@@ -160,13 +160,27 @@ impl ReadEnv {
         self.groups.iter().try_for_each(|g| g.source.gate())
     }
 
-    /// The one delivery path ([`crate::handoff::deliver`]) over every open group's epoch; `site` is the test hook between
-    /// the check and the verification.
+    /// Whether the views a read was built from are still of the file generation their sources serve: an erasure that
+    /// replaced it makes them superseded, and what was built from them is the retryable `stale`.
+    pub(crate) fn era_of(&self, built: &[PinnedGroup]) -> Result<(), Fault> {
+        built.iter().try_for_each(|pinned| {
+            if self.groups[pinned.read_ix].source.era() == pinned.view.era {
+                Ok(())
+            } else {
+                Err(Fault::from(Cause::ReadBehind))
+            }
+        })
+    }
+
+    /// The one delivery path ([`crate::handoff::deliver`]) over every open group's epoch; `built` are the views the
+    /// answer is built from (their generation is checked at the handoff) and `site` is the test hook between the check
+    /// and the verification.
     pub(crate) fn deliver<T>(
         &self,
         binding: &Binding,
         projects: &[Id],
         site: ReadSite,
+        built: &[PinnedGroup],
         build: &mut crate::handoff::Build<'_, T>,
     ) -> Result<T, Fault> {
         crate::handoff::deliver(
@@ -174,6 +188,7 @@ impl ReadEnv {
             binding,
             projects,
             &|| self.gate_all(),
+            &|| self.era_of(built),
             &|| self.hooks.fire(site),
             build,
         )
@@ -546,6 +561,7 @@ pub(crate) fn start(
             &scan.binding,
             &scan.projects,
             ReadSite::ScanAfterCheck { scan: id },
+            &groups,
             &mut |sets| {
                 let last_of = |group: Id| {
                     groups
@@ -635,6 +651,7 @@ impl Scan {
             &self.binding,
             &self.projects,
             ReadSite::WatermarkAfterCheck { scan: self.id },
+            held.as_ref().map_or(&[][..], |pin| &pin.groups[..]),
             &mut |sets| match held.as_ref() {
                 Some(pin) => Ok(pin
                     .groups
@@ -754,6 +771,7 @@ impl Scan {
                 binding,
                 projects,
                 ReadSite::ScanAfterCheck { scan: *id },
+                &pin.groups,
                 &mut |sets| Ok(buf.mask(sets, org, signal, env.clock.now_wall().as_nanos())),
             )?;
             // the budget is judged at the handoff too: a page built too slowly is not handed over

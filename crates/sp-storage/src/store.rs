@@ -337,6 +337,17 @@ where
     inner: Arc<SourceInner<X>>,
 }
 
+impl<X: DurableDisk + Send + 'static> Clone for Retired<X>
+where
+    X::File: Send + Sync + 'static,
+{
+    fn clone(&self) -> Retired<X> {
+        Retired {
+            inner: self.inner.clone(),
+        }
+    }
+}
+
 impl<X: DurableDisk + Send + 'static> Retired<X>
 where
     X::File: Send + Sync + 'static,
@@ -348,8 +359,9 @@ where
         ctx: &sp_model::Ctx,
         clock: &dyn sp_sim::Clock,
     ) -> Result<(), Fault> {
-        self.inner.files.drain(ctx, clock)?;
-        self.inner.wal.drain_handles(ctx, clock)
+        let files = self.inner.files.drain(ctx, clock);
+        let wal = self.inner.wal.drain_handles(ctx, clock);
+        files.and(wal)
     }
 
     /// The files a read still holds a handle on, as the paths the handles were leased under.
@@ -431,6 +443,11 @@ where
             retired: Mutex::new(retired),
         });
         *self.inner.write().unwrap_or_else(PoisonError::into_inner) = next;
+        // from here nothing opens or leases a file of the replaced generation, whichever job still holds its readers
+        // (a job queued on the read pool before the swap included): the check is made under the table's own mutex, the
+        // one every open and every lease takes, so an open either began before (listed, counted, waited for) or is refused
+        old.files.retire();
+        old.wal.retire();
         Retired { inner: old }
     }
 
@@ -461,8 +478,10 @@ where
         clock: &dyn sp_sim::Clock,
     ) -> Result<(), Fault> {
         let inner = self.current();
-        inner.files.drain(ctx, clock)?;
-        inner.wal.drain_handles(ctx, clock)
+        // both are drained whatever the first answers: a context that ended leaves the WAL's leases out as well
+        let files = inner.files.drain(ctx, clock);
+        let wal = inner.wal.drain_handles(ctx, clock);
+        files.and(wal)
     }
 
     /// Runs `read` on the read pool when there is one (a full queue is a retryable refusal at once), else inline.

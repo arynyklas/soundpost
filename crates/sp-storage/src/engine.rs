@@ -611,6 +611,14 @@ fn run_loop<X: DurableDisk + Send + 'static>(
                 rt.on_cut(&mut fx, result);
             }
             LoopMsg::CutNow { reply, .. } => {
+                // an erasure stops admission and owns the group until it has installed the new files: a cut asked for
+                // meanwhile would run on the old runtime and reach the reinstalled owner (retryable)
+                if slot.paused.load(Ordering::SeqCst) {
+                    let _ = reply.send(Err(Fault::from(Cause::RetryableRefusal(
+                        Refusal::Overloaded,
+                    ))));
+                    continue;
+                }
                 if rt.cut_inflight() {
                     // the cut that is running is the one this caller gets the answer of
                     cut_waiters.entry(ix).or_default().push(reply);
@@ -1225,6 +1233,7 @@ where
         let Some(slot) = shared.slot(request.slot) else {
             return Err(refusal(Cause::Invalid(InvalidReason::Route)));
         };
+        let era = slot.source.era();
         let org = scope.org();
         // the policy epoch is not part of the check: a restrictive change that keeps the grant keeps the receipt
         if scope.principal() != request.source
@@ -1274,6 +1283,14 @@ where
             &binding,
             &[request.project],
             &|| RecordSource::gate(&*slot.source),
+            // the receipt was read from the metadata of the file generation the readers served when the lookup began
+            &|| {
+                if slot.source.era() == era {
+                    Ok(())
+                } else {
+                    Err(Fault::from(Cause::ReadBehind))
+                }
+            },
             &|| {
                 shared.read.hooks.fire(ReadSite::ReceiptAfterCheck {
                     slot: request.slot.get(),
@@ -1489,7 +1506,9 @@ where
         slot: &Arc<SlotShared<X>>,
         guard: &dyn EraseGuard,
     ) -> Result<crate::erase::Reclaimed, Fault> {
-        let retired: Vec<Retired<X>> = std::mem::take(&mut *lock(&slot.retired));
+        // the readers stay tracked while the reclamation runs: a failure of it (an unlink or a sync, which latches the
+        // domain) returns with the set unchanged
+        let retired: Vec<Retired<X>> = lock(&slot.retired).clone();
         for readers in &retired {
             // a context that ends leaves the lease out; the files it holds are reported held below
             let _ = readers.drain(ctx, &*self.shared.clock);
@@ -1504,8 +1523,9 @@ where
         };
         let gone: Vec<String> = reclaimed.removed.iter().map(|f| f.path.clone()).collect();
         slot.source.forget_retired(&gone);
-        // the readers that still hold a handle stay until they close it
-        lock(&slot.retired).extend(retired.into_iter().filter(|r| r.handles() > 0));
+        // the readers leave the tracked set only when they let go of every handle (and of every open going on): a
+        // failure above left the set exactly as it was, so a retry waits for, and reports, the same readers
+        lock(&slot.retired).retain(|r| r.handles() > 0);
         let mut vetoed = lock(&slot.vetoed);
         vetoed.clear();
         for file in &reclaimed.held {

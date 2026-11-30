@@ -87,49 +87,73 @@ where
     Ok(out)
 }
 
-/// Every file under `dir` of the simulated disk, with its bytes.
+/// Every file under `dir` of the simulated disk, with its bytes. The gate fails closed: a directory it cannot list, a
+/// file it cannot open or read, and a walk that finds no file at all are failures, never skipped.
 pub fn sim_files(disk: &SharedDisk<SimDisk>, dir: &str) -> Vec<(String, Vec<u8>)> {
-    disk.with(|d| {
+    let out = disk.with(|d| {
         let mut out = Vec::new();
         walk_sim(d, Path::new(dir), &mut out);
         out
-    })
+    });
+    assert!(!out.is_empty(), "canary gate: no file under {dir}");
+    out
 }
 
 fn walk_sim(d: &mut SimDisk, dir: &Path, out: &mut Vec<(String, Vec<u8>)>) {
-    for name in Disk::list(d, dir).unwrap_or_default() {
+    let names = Disk::list(d, dir)
+        .unwrap_or_else(|e| panic!("canary gate: cannot list {}: {e:?}", dir.display()));
+    for name in names {
         let path = dir.join(&name);
-        let Ok(file) = d.open(&path) else { continue };
-        let len = d.len(file).expect("a length") as usize;
+        let file = d
+            .open(&path)
+            .unwrap_or_else(|e| panic!("canary gate: cannot open {}: {e:?}", path.display()));
+        let len = d
+            .len(file)
+            .unwrap_or_else(|e| panic!("canary gate: no length of {}: {e:?}", path.display()))
+            as usize;
         let mut bytes = vec![0u8; len];
         if len > 0 {
-            d.read_exact_at(file, 0, &mut bytes).expect("a read");
+            d.read_exact_at(file, 0, &mut bytes)
+                .unwrap_or_else(|e| panic!("canary gate: cannot read {}: {e:?}", path.display()));
         }
         DurableDisk::close(d, file);
         out.push((path.to_string_lossy().replace('\\', "/"), bytes));
     }
-    for name in DurableDisk::list_other(d, dir).unwrap_or_default() {
+    let others = DurableDisk::list_other(d, dir)
+        .unwrap_or_else(|e| panic!("canary gate: cannot list {}: {e:?}", dir.display()));
+    for name in others {
         walk_sim(d, &dir.join(name), out);
     }
 }
 
-/// Every file under `dir` of a real file system, with its bytes.
+/// Every file under `dir` of a real file system, with its bytes; fails closed like [`sim_files`].
 pub fn fs_files(dir: &Path) -> Vec<(String, Vec<u8>)> {
     fn walk(dir: &Path, out: &mut Vec<(String, Vec<u8>)>) {
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            return;
-        };
-        for entry in entries.flatten() {
+        let entries = std::fs::read_dir(dir)
+            .unwrap_or_else(|e| panic!("canary gate: cannot read {}: {e}", dir.display()));
+        for entry in entries {
+            let entry = entry
+                .unwrap_or_else(|e| panic!("canary gate: bad entry in {}: {e}", dir.display()));
             let path = entry.path();
-            if path.is_dir() {
+            let kind = entry
+                .file_type()
+                .unwrap_or_else(|e| panic!("canary gate: no type of {}: {e}", path.display()));
+            if kind.is_dir() {
                 walk(&path, out);
-            } else if let Ok(bytes) = std::fs::read(&path) {
+            } else {
+                let bytes = std::fs::read(&path)
+                    .unwrap_or_else(|e| panic!("canary gate: cannot read {}: {e}", path.display()));
                 out.push((path.to_string_lossy().replace('\\', "/"), bytes));
             }
         }
     }
     let mut out = Vec::new();
     walk(dir, &mut out);
+    assert!(
+        !out.is_empty(),
+        "canary gate: no file under {}",
+        dir.display()
+    );
     out
 }
 
@@ -170,27 +194,48 @@ impl Found {
 
 /// The records of the entry frames of a WAL segment file that hold `needle`. Frames start at multiples of the atomic
 /// write unit, which is a multiple of 512 bytes; the header repeats the frame's own offset, which a payload cannot fake.
-fn wal_records(bytes: &[u8], needle: &[u8]) -> usize {
+/// The gate fails closed: a block outside every frame that is not zero padding, a header that does not decode, a frame
+/// that runs past the file and an entry that does not decode are failures, never skipped.
+fn wal_records(path: &str, bytes: &[u8], needle: &[u8]) -> usize {
     let mut hits = 0;
     let mut at = 0usize;
-    while at + HEADER_LEN <= bytes.len() {
-        if let Ok(header) = decode_header(&bytes[at..])
-            && header.position.offset == at as u64
-            && header.kind == Kind::Entry
-        {
-            let end = at + HEADER_LEN + header.length as usize;
-            if end <= bytes.len()
-                && let Ok(batch) = decode_batch(&bytes[at + HEADER_LEN..end])
-            {
+    let mut covered = 0usize;
+    while at < bytes.len() {
+        let block = &bytes[at..(at + 512).min(bytes.len())];
+        if at < covered || block.iter().all(|b| *b == 0) {
+            at += 512;
+            continue;
+        }
+        let header = decode_header(&bytes[at..]).unwrap_or_else(|e| {
+            panic!("canary gate: undecodable WAL block at {at} of {path}: {e:?}")
+        });
+        assert_eq!(
+            header.position.offset, at as u64,
+            "canary gate: a WAL header at {at} of {path} names another offset"
+        );
+        let end = at + HEADER_LEN + header.length as usize;
+        assert!(
+            end <= bytes.len(),
+            "canary gate: the WAL frame at {at} of {path} runs past the file"
+        );
+        if header.kind == Kind::Entry {
+            let payload = &bytes[at + HEADER_LEN..end];
+            // a deny fence entry (`SPDN`) carries identifiers and predicates only, no record; every other entry is a batch
+            if !payload.starts_with(b"SPDN") {
+                let batch = decode_batch(payload).unwrap_or_else(|e| {
+                    panic!("canary gate: undecodable WAL entry at {at} of {path}: {e:?}")
+                });
                 hits += batch.records.iter().filter(|r| holds(r, needle)).count();
             }
         }
+        covered = end;
         at += 512;
     }
     hits
 }
 
-/// Looks for `needle` in every file: raw, and through the decoder of each file's format.
+/// Looks for `needle` in every file: raw, and through the decoder of each file's format. A file whose decoder refuses it
+/// fails the scan (the gate never skips what it cannot read).
 pub fn scan(files: &[(String, Vec<u8>)], needle: &[u8]) -> Found {
     let mut found = Found::default();
     for (path, bytes) in files {
@@ -200,22 +245,22 @@ pub fn scan(files: &[(String, Vec<u8>)], needle: &[u8]) -> Found {
             found.raw.push(path.clone());
         }
         if name.starts_with("seg-") {
-            found.wal_records += wal_records(bytes, needle);
+            found.wal_records += wal_records(path, bytes, needle);
         } else if name.ends_with(".seg") {
-            if let Ok((_, rows)) = segment::decode(bytes) {
-                found.segment_rows += rows.iter().filter(|r| holds(&r.record, needle)).count();
-            }
-            if let Ok(segment) = Segment::open(path, bytes) {
-                found.index_keys += segment
-                    .index
-                    .iter()
-                    .filter(|entry| contains(&entry.key, needle))
-                    .count();
-            }
+            let (_, rows) = segment::decode(bytes)
+                .unwrap_or_else(|e| panic!("canary gate: undecodable segment {path}: {e:?}"));
+            found.segment_rows += rows.iter().filter(|r| holds(&r.record, needle)).count();
+            let segment = Segment::open(path, bytes)
+                .unwrap_or_else(|e| panic!("canary gate: undecodable segment index {path}: {e:?}"));
+            found.index_keys += segment
+                .index
+                .iter()
+                .filter(|entry| contains(&entry.key, needle))
+                .count();
         } else if name == sp_storage::snapshot::SNAPSHOT_FILE {
-            if GenerationSnapshot::decode(bytes).is_ok() {
-                found.snapshots += 1;
-            }
+            GenerationSnapshot::decode(bytes)
+                .unwrap_or_else(|e| panic!("canary gate: undecodable snapshot {path}: {e:?}"));
+            found.snapshots += 1;
         } else if raw {
             found.other_raw.push(path.clone());
         }

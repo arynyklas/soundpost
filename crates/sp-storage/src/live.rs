@@ -528,6 +528,10 @@ impl Feed {
             &self.binding,
             &self.projects,
             ReadSite::FeedAfterCheck { feed: self.id },
+            &[PinnedGroup {
+                read_ix,
+                view: view.clone(),
+            }],
             &mut |sets| {
                 Ok(survey(
                     &view,
@@ -659,6 +663,7 @@ impl Feed {
             &self.binding,
             &self.projects,
             ReadSite::FeedAfterCheck { feed: self.id },
+            &staged.pinned,
             &mut |sets| {
                 let (mask, lost) = buf.mask(sets, org, signal, env.clock.now_wall().as_nanos());
                 let seen = survey(view, org, &query.projects, sets, shown, delivered);

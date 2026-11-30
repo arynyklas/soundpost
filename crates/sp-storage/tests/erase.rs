@@ -826,7 +826,11 @@ fn a_reclamation_that_fails_keeps_tracking_the_readers_it_waits_for() {
     rig.clock
         .advance_to(rig.clock.now_mono().plus(Duration::from_secs(120)));
     let _ = retry.join().expect("the retry");
-    assert_eq!(engine.residual().leased, leased, "the retry saw another set");
+    assert_eq!(
+        engine.residual().leased,
+        leased,
+        "the retry saw another set"
+    );
     rig.state.hold_reads(false);
     let _ = reader.join().expect("the reader");
     engine.close().ok();

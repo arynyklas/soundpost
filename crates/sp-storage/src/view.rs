@@ -204,6 +204,13 @@ mod legacy {
                 &binding,
                 &[project],
                 &|| self.source.gate(),
+                &|| {
+                    if self.source.era() == self.view.era {
+                        Ok(())
+                    } else {
+                        Err(Fault::from(Cause::ReadBehind))
+                    }
+                },
                 &|| {},
                 &mut |sets| {
                     let now = self.clock.now_wall().as_nanos();

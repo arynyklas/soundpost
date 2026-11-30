@@ -41,14 +41,18 @@ pub(crate) fn check_visible(
     Ok(())
 }
 
-/// Runs one delivery. `gate` is the domain check (a latch is a fault), `after_check` is the test hook between the check
-/// and the verification, `build` filters and builds the answer from the snapshot it is given (it may run more than once,
-/// so it must not consume what it holds).
+/// Runs one delivery. `gate` is the domain check (a latch is a fault) and `era` says whether the views the answer is
+/// built from are still of the file generation the readers serve (an erasure replaced it: the answer is the retryable
+/// `stale`, so a page built from a superseded generation is never handed over); both are checked before the build and
+/// again before the verification. `after_check` is the test hook between the check and the verification, `build`
+/// filters and builds the answer from the snapshot it is given (it may run more than once, so it must not consume what
+/// it holds).
 pub(crate) fn deliver<T>(
     epochs: &[Arc<DenyEpoch>],
     binding: &Binding,
     projects: &[Id],
     gate: &dyn Fn() -> Result<(), Fault>,
+    era: &dyn Fn() -> Result<(), Fault>,
     after_check: &dyn Fn(),
     build: &mut Build<'_, T>,
 ) -> Result<T, Fault> {
@@ -56,9 +60,13 @@ pub(crate) fn deliver<T>(
         let (sets, versions): (Vec<_>, Vec<_>) = epochs.iter().map(|e| e.versioned()).unzip();
         check_visible(&sets, binding, projects)?;
         gate()?;
+        era()?;
         let out = build(&sets)?;
         after_check();
         gate()?;
+        // the files the answer was built from are still the generation the readers serve: a page built from a
+        // superseded generation is never handed over (`stale`, retryable)
+        era()?;
         if epochs
             .iter()
             .zip(&versions)
