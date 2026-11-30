@@ -1,6 +1,9 @@
 [workspace]
 resolver = "3"
 members = ["xtask", "crates/*"]
+# The vendored raft-rs tree is a path dependency of `sp-replica` (raft/, proto/) and its own lab workspace
+# (third_party/raft-rs/Cargo.toml: upstream's test suites); none of its manifests belong to this workspace.
+exclude = ["third_party/raft-rs"]
 
 [workspace.package]
 edition = "2024"

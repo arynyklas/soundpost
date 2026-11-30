@@ -1,0 +1,22 @@
+[package]
+name = "sp-replica"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+# The seeded `Rng` that drives the election-timeout seam in simulation (`seam::RngTimeouts`).
+sp-sim = { version = "0.0.0", path = "../sp-sim" }
+# The pinned, audited raft-rs (docs/support/raft-audit.md, third_party/raft-rs/PATCHES.md): a path crate, `prost-codec`
+# only, no default features (no `default-logger`), no `protobuf`, no `rand`.
+raft = { version = "0.7.0", path = "../../third_party/raft-rs/raft", default-features = false, features = ["prost-codec"] }
+# The logger `RawNode` requires; the audited node is built with a discarding drain.
+slog = "2"
+
+[dev-dependencies]
+# The audit hashes the vendored tree against upstream (`tests/audit_lock.rs`).
+sha2 = { version = "0.11.2", default-features = false }

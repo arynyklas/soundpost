@@ -64,10 +64,18 @@ impl Repo {
             "sp-auth",
             "sp-durablefs",
             "sp-storage",
+            "sp-replica",
         ] {
             copy_tree(
                 &root.join("crates").join(krate),
                 &repo.dir.join("crates").join(krate),
+            );
+        }
+        // the path crates of the vendored raft-rs (`sp-replica` depends on them)
+        for krate in ["raft", "proto"] {
+            copy_tree(
+                &root.join("third_party/raft-rs").join(krate),
+                &repo.dir.join("third_party/raft-rs").join(krate),
             );
         }
         std::os::unix::fs::symlink(root.join("vendor-rust"), repo.dir.join("vendor-rust"))
