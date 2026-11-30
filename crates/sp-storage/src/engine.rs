@@ -624,6 +624,7 @@ fn run_loop<X: DurableDisk + Send + 'static>(
                     ix,
                 };
                 rt.on_cut(&mut fx, result);
+                shared.crash.hit("cut_view_published");
             }
             LoopMsg::CutNow { reply, .. } => {
                 // an erasure stops admission and owns the group until it has installed the new files: a cut asked for
