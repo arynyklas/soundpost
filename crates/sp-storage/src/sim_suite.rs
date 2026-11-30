@@ -50,6 +50,40 @@ struct Hold {
     blocked_disk_reads: usize,
 }
 
+/// One refusal with [`DiskError::Exhausted`] (no descriptors or memory left) that a [`Probe`] has armed: the call that
+/// fails is the `skip + 1`-th next one on a path that ends with `suffix`.
+struct ArmedRefusal {
+    suffix: String,
+    skip: u64,
+}
+
+impl ArmedRefusal {
+    /// Whether this call is the one that fails (the refusal is spent then).
+    fn fires(armed: &mut Option<ArmedRefusal>, path: &Path) -> bool {
+        let Some(refusal) = armed else {
+            return false;
+        };
+        if !path.to_string_lossy().ends_with(refusal.suffix.as_str()) {
+            return false;
+        }
+        if refusal.skip > 0 {
+            refusal.skip -= 1;
+            return false;
+        }
+        *armed = None;
+        true
+    }
+}
+
+/// The refusals a [`Probe`] has armed: of one open and of one listing.
+#[derive(Default)]
+struct Exhaust {
+    open: Option<ArmedRefusal>,
+    list: Option<ArmedRefusal>,
+    /// The path of the last call that was refused.
+    last: String,
+}
+
 /// The shared counters of a [`Probe`].
 #[derive(Default)]
 pub struct ProbeState {
@@ -72,6 +106,9 @@ pub struct ProbeState {
     fail_remove: AtomicBool,
     /// A write to a file with this path suffix stores an altered byte once.
     corrupt_suffix: Mutex<Option<String>>,
+    /// The opens and listings that fail with `Exhausted` while armed, and how many calls it refused.
+    exhaust: Mutex<Exhaust>,
+    exhausted: AtomicU64,
 }
 
 impl ProbeState {
@@ -101,6 +138,62 @@ impl ProbeState {
     /// (and reports success): a write that did not take.
     pub fn corrupt_next_write_of(&self, suffix: &str) {
         *lock(&self.corrupt_suffix) = Some(suffix.to_owned());
+    }
+
+    /// Arms one refusal: the `skip + 1`-th next `open` of a file whose path ends with `suffix` (every file when it is
+    /// empty) fails, once, with [`DiskError::Exhausted`], as `EMFILE` does when no descriptor is left. Nothing else
+    /// fails. A sweep over `skip = 0, 1, 2, ...` refuses each open of an operation in turn, whatever file it names.
+    pub fn exhaust_next_open(&self, suffix: &str, skip: u64) {
+        lock(&self.exhaust).open = Some(ArmedRefusal {
+            suffix: suffix.to_owned(),
+            skip,
+        });
+    }
+
+    /// As [`ProbeState::exhaust_next_open`], for the listings of directories.
+    pub fn exhaust_next_list(&self, suffix: &str, skip: u64) {
+        lock(&self.exhaust).list = Some(ArmedRefusal {
+            suffix: suffix.to_owned(),
+            skip,
+        });
+    }
+
+    /// Disarms what has not fired.
+    pub fn disarm_exhaustion(&self) {
+        let mut exhaust = lock(&self.exhaust);
+        exhaust.open = None;
+        exhaust.list = None;
+    }
+
+    /// How many opens and listings were refused with `Exhausted` so far (a test that injects the fault checks that the
+    /// code under test met it).
+    pub fn exhaustions(&self) -> u64 {
+        self.exhausted.load(Ordering::SeqCst)
+    }
+
+    /// The path of the last open or listing that was refused with `Exhausted` (empty when none was).
+    pub fn last_exhausted(&self) -> String {
+        lock(&self.exhaust).last.clone()
+    }
+
+    fn exhausted_open(&self, path: &Path) -> DiskResult<()> {
+        let mut exhaust = lock(&self.exhaust);
+        if ArmedRefusal::fires(&mut exhaust.open, path) {
+            exhaust.last = path.to_string_lossy().into_owned();
+            self.exhausted.fetch_add(1, Ordering::SeqCst);
+            return Err(DiskError::Exhausted);
+        }
+        Ok(())
+    }
+
+    fn exhausted_list(&self, dir: &Path) -> DiskResult<()> {
+        let mut exhaust = lock(&self.exhaust);
+        if ArmedRefusal::fires(&mut exhaust.list, dir) {
+            exhaust.last = dir.to_string_lossy().into_owned();
+            self.exhausted.fetch_add(1, Ordering::SeqCst);
+            return Err(DiskError::Exhausted);
+        }
+        Ok(())
     }
 
     /// The data a write to the file at position `name` stores in place of `data`, once, when a corruption is armed for
@@ -370,6 +463,7 @@ impl<X: DurableDisk> Disk for Probe<X> {
         })
     }
     fn open(&mut self, path: &Path) -> DiskResult<Self::File> {
+        self.state.exhausted_open(path)?;
         self.state.alive()?;
         let inner = self.inner.open(path)?;
         let name = self.state.name(path);
@@ -424,6 +518,7 @@ impl<X: DurableDisk> Disk for Probe<X> {
         self.inner.remove(path)
     }
     fn list(&self, dir: &Path) -> DiskResult<Vec<String>> {
+        self.state.exhausted_list(dir)?;
         self.state.alive()?;
         self.inner.list(dir)
     }

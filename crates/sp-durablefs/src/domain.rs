@@ -69,7 +69,8 @@ pub trait Member: DurableDisk + sealed::Sealed {
 
     /// Opens the file `path` if it exists: `Ok(None)` when it is missing, an answer and not a failure. Any other
     /// failure of the call (or of its path check) latches the domain inside the call's own critical section, whatever
-    /// the handle's policy.
+    /// the handle's policy, except a refusal for resources ([`sp_sim::DiskError::Exhausted`]): nothing was written, so
+    /// it is returned and latches nothing (ruling R-34).
     fn open_if_exists(&mut self, path: &Path) -> DiskResult<Option<Self::File>>;
 
     /// Removes the file `path`; a missing file is `Ok`. Any other failure latches, as for [`Member::open_if_exists`].
@@ -217,6 +218,11 @@ impl<D: DurableDisk> Inner<D> {
 /// of the failing call, under the same acquisition of the domain's mutex, before the error is returned: no other
 /// member can run between a failure and its latch (rulings R-14 and R-16). The policies are ordered and a handle's
 /// policy can only be tightened ([`Member::set_latch_policy`]), never weakened.
+///
+/// Whatever the policy, a call that **changes nothing on the medium** and was refused for want of a resource
+/// ([`DiskError::Exhausted`]: no descriptor or no memory left) latches nothing: an open, an existence probe and a
+/// path check that met it know their outcome, and ruling R-34 treats it as transient. R-14 latches on the uncertainty
+/// of a sync or a write, not on a refused open.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub enum LatchPolicy {
     /// A failed `sync_data` or `sync_dir` latches (and a refusal of a file that an earlier failed sync latched); every
@@ -227,7 +233,8 @@ pub enum LatchPolicy {
     /// Every failed call latches, and so does a failed path (confinement) check of a call or of an owner lock: an I/O
     /// error of any kind is an unknown outcome for the owner of this handle (the metadata store). A refused path (a
     /// link, a path outside the domain) is validation, not I/O, and does not latch. A missing file is an answer only
-    /// for the probes [`Member::open_if_exists`] and [`Member::remove_if_exists`].
+    /// for the probes [`Member::open_if_exists`] and [`Member::remove_if_exists`]; a refusal for resources is one for
+    /// every open and every probe.
     AnyError,
 }
 
@@ -240,6 +247,19 @@ impl LatchPolicy {
             LatchPolicy::AnyError => true,
         }
     }
+}
+
+/// What a gated call is, for the latch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Call {
+    /// An ordinary call: the handle's policy decides.
+    Plain,
+    /// An open of a file (`open`, `open_reader`): it writes nothing, so a refusal for resources is an answer, not an
+    /// unknown outcome; every other failure is the handle's policy's.
+    Open,
+    /// An existence probe ([`Member::open_if_exists`], [`Member::remove_if_exists`]): a missing file and a refusal for
+    /// resources are answers; every other failure latches, whatever the handle's policy.
+    Probe,
 }
 
 /// A handle on the disk of a [`Domain`]. Cloning shares the domain: every clone refuses once any owner latched, and
@@ -272,7 +292,7 @@ impl<D: DurableDisk> Member for DomainDisk<D> {
     }
 
     fn open_if_exists(&mut self, path: &Path) -> DiskResult<Option<D::File>> {
-        match self.gated_with(Some(path), false, true, |disk| disk.open(path)) {
+        match self.gated_with(Some(path), false, Call::Probe, |disk| disk.open(path)) {
             Ok(file) => Ok(Some(file)),
             Err(DiskError::NotFound) => Ok(None),
             Err(e) => Err(e),
@@ -280,7 +300,7 @@ impl<D: DurableDisk> Member for DomainDisk<D> {
     }
 
     fn remove_if_exists(&mut self, path: &Path) -> DiskResult<()> {
-        match self.gated_with(Some(path), false, true, |disk| disk.remove(path)) {
+        match self.gated_with(Some(path), false, Call::Probe, |disk| disk.remove(path)) {
             Ok(()) | Err(DiskError::NotFound) => Ok(()),
             Err(e) => Err(e),
         }
@@ -616,16 +636,17 @@ impl<D: DurableDisk> DomainDisk<D> {
         sync: bool,
         f: impl FnOnce(&mut D) -> DiskResult<R>,
     ) -> DiskResult<R> {
-        self.gated_with(path, sync, false, f)
+        self.gated_with(path, sync, Call::Plain, f)
     }
 
-    /// [`DomainDisk::gated`]; with `probe` a missing file (`NotFound`) is an answer and every other failure latches,
-    /// whatever the handle's policy.
+    /// [`DomainDisk::gated`] for a call of kind `call`: for a probe a missing file (`NotFound`) is an answer and every
+    /// other failure latches, whatever the handle's policy; for a probe and for an open a refusal for resources
+    /// ([`DiskError::Exhausted`]) is an answer too, whatever the policy: nothing was written, so no outcome is unknown.
     fn gated_with<R>(
         &self,
         path: Option<&Path>,
         sync: bool,
-        probe: bool,
+        call: Call,
         f: impl FnOnce(&mut D) -> DiskResult<R>,
     ) -> DiskResult<R> {
         if let Some(path) = path {
@@ -636,12 +657,13 @@ impl<D: DurableDisk> DomainDisk<D> {
             return Err(DiskError::Latched);
         }
         // No link in the path (ruling R-19): a member path never reaches another directory through an alias. A
-        // refused path is validation; a failure of the check itself is I/O and is judged like the call's own.
+        // refused path is validation, and a path check that no resource was left for changed nothing; a failure of
+        // the check itself is I/O and is judged like the call's own.
         if let Some(path) = path
             && let Err(e) = core.disk.confined(path)
         {
-            if (probe || self.policy == LatchPolicy::AnyError)
-                && !matches!(e, DiskError::InvalidPath)
+            if (call == Call::Probe || self.policy == LatchPolicy::AnyError)
+                && !matches!(e, DiskError::InvalidPath | DiskError::Exhausted)
             {
                 let note =
                     format!("a path check of a member failed ({e}); acknowledge after a reboot");
@@ -651,13 +673,13 @@ impl<D: DurableDisk> DomainDisk<D> {
         }
         let result = f(&mut core.disk);
         if let Err(e) = &result {
-            let latches = if probe {
-                !matches!(e, DiskError::NotFound)
-            } else {
-                self.policy.latches(e, sync)
+            let latches = match call {
+                Call::Probe => !matches!(e, DiskError::NotFound | DiskError::Exhausted),
+                Call::Open if *e == DiskError::Exhausted => false,
+                Call::Open | Call::Plain => self.policy.latches(e, sync),
             };
             if latches {
-                let note = if probe || self.policy == LatchPolicy::AnyError {
+                let note = if call == Call::Probe || self.policy == LatchPolicy::AnyError {
                     format!("a call of a member failed ({e}); acknowledge after a reboot")
                 } else {
                     format!("a sync failed ({e}); acknowledge after a reboot")
@@ -693,7 +715,7 @@ impl<D: DurableDisk> Disk for DomainDisk<D> {
         self.gated(Some(path), false, |disk| disk.create(path))
     }
     fn open(&mut self, path: &Path) -> DiskResult<D::File> {
-        self.gated(Some(path), false, |disk| disk.open(path))
+        self.gated_with(Some(path), false, Call::Open, |disk| disk.open(path))
     }
     fn len(&self, file: D::File) -> DiskResult<u64> {
         self.gated(None, false, |disk| disk.len(file))
@@ -711,7 +733,8 @@ impl<D: DurableDisk> Disk for DomainDisk<D> {
         self.gated(None, true, |disk| disk.sync_data(file))
     }
     fn sync_dir(&mut self, dir: &Path) -> DiskResult<()> {
-        self.gated(Some(dir), true, |disk| disk.sync_dir(dir))
+        // the first step of a directory sync is opening the directory: a refusal for resources synced nothing
+        self.gated_with(Some(dir), true, Call::Open, |disk| disk.sync_dir(dir))
     }
     fn rename(&mut self, from: &Path, to: &Path) -> DiskResult<()> {
         self.check_path(from, false)?;
@@ -747,7 +770,7 @@ impl<D: DurableDisk> DurableDisk for DomainDisk<D> {
             let mut core = self.inner.core();
             if let Err(e) = core.disk.confined(path) {
                 if self.policy == LatchPolicy::AnyError
-                    && !matches!(e, DiskError::InvalidPath)
+                    && !matches!(e, DiskError::InvalidPath | DiskError::Exhausted)
                     && !core.state.latched()
                 {
                     let note = format!(

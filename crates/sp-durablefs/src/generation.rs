@@ -1490,7 +1490,9 @@ impl<D: Member, C: CrashPoints> GenerationRoot<D, C> {
     }
 
     /// [`GenerationRoot::merge_manifest`] as generation [`GenerationRoot::next_generation`], with the allocation inside
-    /// the same fault boundary: a failed disk call while the burned numbers are looked up latches the domain too.
+    /// the same fault boundary: a failed disk call while the burned numbers are looked up latches the domain too,
+    /// except a refusal for resources ([`DiskError::Exhausted`]): the lookup only opens `BURNED-<n>` files, so nothing
+    /// was written and the call can be repeated (ruling R-34).
     pub fn merge_next(
         &mut self,
         expected_current: Option<u64>,
@@ -1498,6 +1500,7 @@ impl<D: Member, C: CrashPoints> GenerationRoot<D, C> {
     ) -> Result<Option<Committed>, Error> {
         let n = match self.next_generation() {
             Ok(n) => n,
+            Err(e @ Error::Disk(DiskError::Exhausted)) => return Err(e),
             Err(e @ Error::Disk(_)) => {
                 if matches!(self.state, State::Open) {
                     self.latch(None);

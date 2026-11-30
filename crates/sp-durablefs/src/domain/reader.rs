@@ -115,7 +115,7 @@ where
 {
     fn open_reader(&self, path: &Path) -> DiskResult<FileReader> {
         // Under the disk mutex, once: the latch, the epoch, the path check and the open of the reader's own handle.
-        let opened = self.gated(Some(path), false, |disk| {
+        let opened = self.gated_with(Some(path), false, super::Call::Open, |disk| {
             let file = disk.open(path)?;
             match disk.reader(file) {
                 Ok(Some(handle)) => {

@@ -45,6 +45,7 @@ fn run(slots: u16, seconds: u64, batches_per_second: u64) {
         incarnation: 1,
         crash: SharedCrash::none(),
         reads: sp_storage::scan::ReadLimits::default(),
+        erase_guard: Arc::new(sp_storage::erase_guard::NoGuard),
         on_reply: None,
     })
     .expect("open");

@@ -116,6 +116,7 @@ impl Real {
             incarnation: inc,
             crash: sp_storage::store::SharedCrash::none(),
             reads: sp_storage::scan::ReadLimits::default(),
+            erase_guard: std::sync::Arc::new(sp_storage::erase_guard::NoGuard),
             on_reply: None,
         }
     }

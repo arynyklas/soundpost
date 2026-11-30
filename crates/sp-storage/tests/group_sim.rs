@@ -548,6 +548,7 @@ fn engine_seam(
         incarnation: world.incarnation() + 1,
         crash: SharedCrash::none(),
         reads: sp_storage::scan::ReadLimits::default(),
+        erase_guard: Arc::new(sp_storage::erase_guard::NoGuard),
         on_reply: None,
     })
     .map_err(|e| format!("the engine did not open the recovered group: {e}"))?;
@@ -2055,6 +2056,7 @@ mod kill {
             incarnation,
             crash,
             reads: sp_storage::scan::ReadLimits::default(),
+            erase_guard: std::sync::Arc::new(sp_storage::erase_guard::NoGuard),
             on_reply,
         })
         .unwrap_or_else(|e| panic!("open: {e}"))

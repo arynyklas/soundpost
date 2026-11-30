@@ -183,6 +183,7 @@ impl<D: Member, C: CrashPoints> WalIo<D, C> {
         };
         match create(&mut self.disk, &self.paths, &params) {
             Ok(proven) => {
+                self.open_handles(Some(0))?;
                 self.final_gate()?;
                 self.state = IoState::Ready { unit: proven.unit };
                 Ok(proven)
@@ -192,6 +193,27 @@ impl<D: Member, C: CrashPoints> WalIo<D, C> {
                     self.latch_on_sync("create", io);
                 }
                 Err(GroupError::Create(e))
+            }
+        }
+    }
+
+    /// Opens the handles the first writes need (the frontier and the tail segment of an existing log), before the object
+    /// serves: a refusal for resources (no descriptor left) then is a refused open that can be repeated and latches
+    /// nothing, while the same refusal in the middle of a batch would fail an action and latch the group (ruling R-34).
+    /// Any other failure latches, as a failed action does.
+    fn open_handles(&mut self, tail: Option<u64>) -> Result<(), GroupError> {
+        match self.driver.open_handles(&mut self.disk, tail) {
+            Ok(()) => Ok(()),
+            Err(DiskError::Exhausted) => {
+                self.driver.close(&mut self.disk);
+                Err(GroupError::Disk(DiskError::Exhausted))
+            }
+            Err(e) => {
+                self.latch(Latch {
+                    op: "open_handles",
+                    error: e.clone(),
+                });
+                Err(GroupError::Disk(e))
             }
         }
     }
@@ -218,12 +240,18 @@ impl<D: Member, C: CrashPoints> WalIo<D, C> {
             }
         };
         if let Err(e) = sync_proven(&mut self.disk, &self.paths, &recovered.proven) {
+            // a refusal for resources (a segment or the frontier could not be opened) means the barrier did not
+            // complete, not that a sync failed: nothing was certified, and the open can be repeated (ruling R-34)
+            if e == DiskError::Exhausted {
+                return Err(GroupError::Disk(e));
+            }
             self.latch(Latch {
                 op: "recover_barrier",
                 error: e.clone(),
             });
             return Err(GroupError::Disk(e));
         }
+        self.open_handles(Some(recovered.proven.tail_segment))?;
         self.driver.crash_point("recover_barrier_synced");
         // The barrier's last sync is behind us; a latch raised meanwhile means nothing is installed or reported.
         self.final_gate()?;

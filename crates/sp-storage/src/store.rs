@@ -44,8 +44,8 @@ use crate::segment::{self, Segment, SegmentSet};
 use crate::snapshot::{GenerationSnapshot, SNAPSHOT_FILE};
 use crate::view::{RecordSource, View};
 use crate::wal::{
-    GroupConfig, GroupError, HARD_STATE_LEN, HEADER_LEN, HardState, Locator, Proven, ReadError,
-    WalIo, WalReader,
+    CreateError, GroupConfig, GroupError, HARD_STATE_LEN, HEADER_LEN, HardState, Locator,
+    OpenError, Proven, ReadError, WalIo, WalReader,
 };
 use crate::window::{Row, Window};
 
@@ -177,18 +177,55 @@ pub struct OpenReport {
     pub hard_state: HardState,
 }
 
-pub(crate) fn wal_fault(e: GroupError) -> Fault {
+/// The answer to a refused read or open of a file the store needs (ruling R-34): a refusal for want of a resource
+/// (`EMFILE`, `ENFILE`, `ENOMEM`: [`DiskError::Exhausted`]) is the retryable overloaded refusal, never damage; a latched
+/// domain is `latched`; any other failure to read the file is `corrupt`. This is the one place a [`DiskError`] met while
+/// reading or opening becomes a fault: no site decides for itself.
+pub(crate) fn read_fault(e: DiskError) -> Fault {
     Fault::from(match e {
-        GroupError::Latched(_)
-        | GroupError::DomainLatched
-        | GroupError::NeedsAcknowledgement
-        | GroupError::Revoked => Cause::Latched,
-        GroupError::HandlesBusy => Cause::RetryableRefusal(Refusal::Overloaded),
-        GroupError::Retired => Cause::ReadBehind,
-        GroupError::Read(ReadError::Io(DiskError::Latched)) => Cause::Latched,
-        GroupError::Open(_) | GroupError::Read(_) => Cause::Corrupt,
-        _ => Cause::Untyped,
+        DiskError::Exhausted => Cause::RetryableRefusal(Refusal::Overloaded),
+        DiskError::Latched => Cause::Latched,
+        _ => Cause::Corrupt,
     })
+}
+
+/// The answer to a failed disk call that reads no file the store needs (a listing, a probe): as [`read_fault`] for
+/// exhaustion and a latch, and nothing classified otherwise.
+pub(crate) fn disk_fault(e: DiskError) -> Fault {
+    match e {
+        DiskError::Exhausted | DiskError::Latched => read_fault(e),
+        _ => Fault::from(Cause::Untyped),
+    }
+}
+
+/// The answer to a failed removal or sync of the store: a refusal for resources changed nothing and is retryable; any
+/// other failure latched the domain.
+pub(crate) fn write_fault(e: DiskError) -> Fault {
+    match e {
+        DiskError::Exhausted => read_fault(e),
+        _ => Fault::from(Cause::Latched),
+    }
+}
+
+pub(crate) fn wal_fault(e: GroupError) -> Fault {
+    match e {
+        GroupError::Read(ReadError::Io(e)) | GroupError::Open(OpenError::Io(e)) => read_fault(e),
+        GroupError::Disk(e) | GroupError::Create(CreateError::Io(e))
+            if e == DiskError::Exhausted =>
+        {
+            read_fault(e)
+        }
+        other => Fault::from(match other {
+            GroupError::Latched(_)
+            | GroupError::DomainLatched
+            | GroupError::NeedsAcknowledgement
+            | GroupError::Revoked => Cause::Latched,
+            GroupError::HandlesBusy => Cause::RetryableRefusal(Refusal::Overloaded),
+            GroupError::Retired => Cause::ReadBehind,
+            GroupError::Open(_) | GroupError::Read(_) => Cause::Corrupt,
+            _ => Cause::Untyped,
+        }),
+    }
 }
 
 /// The fault of a failed update of the verified-set record: a failed sync latched the domain.
@@ -207,6 +244,7 @@ pub(crate) fn root_fault(e: RootError) -> Fault {
         | RootError::Uncertain
         | RootError::PublicationUncertain(_) => Cause::Latched,
         RootError::Corrupt(_) | RootError::FailedClosed(_) => Cause::Corrupt,
+        RootError::Disk(DiskError::Exhausted) => Cause::RetryableRefusal(Refusal::Overloaded),
         _ => Cause::Untyped,
     })
 }
@@ -214,6 +252,7 @@ pub(crate) fn root_fault(e: RootError) -> Fault {
 pub(crate) fn meta_fault(e: MetaError) -> Fault {
     Fault::from(match e {
         MetaError::NeedsAcknowledgement | MetaError::Disk(_) | MetaError::Revoked => Cause::Latched,
+        MetaError::Exhausted => Cause::RetryableRefusal(Refusal::Overloaded),
         MetaError::Corrupt(_) => Cause::Corrupt,
         _ => Cause::Untyped,
     })
@@ -321,10 +360,7 @@ where
         lease
             .reader()
             .read_exact_at(offset, &mut bytes)
-            .map_err(|e| match e {
-                DiskError::Latched => Fault::from(Cause::Latched),
-                _ => Fault::from(Cause::Corrupt),
-            })?;
+            .map_err(read_fault)?;
         Ok(bytes)
     }
 }
@@ -625,15 +661,14 @@ where
     let names = match disk.list(&dir) {
         Ok(names) => names,
         Err(DiskError::NotFound) => return Ok(()),
-        Err(_) => return Err(Fault::from(Cause::Untyped)),
+        Err(e) => return Err(disk_fault(e)),
     };
     for name in &names {
         disk.remove_if_exists(&dir.join(name))
-            .map_err(|_| Fault::from(Cause::Latched))?;
+            .map_err(write_fault)?;
     }
     if !names.is_empty() {
-        disk.sync_dir(&dir)
-            .map_err(|_| Fault::from(Cause::Latched))?;
+        disk.sync_dir(&dir).map_err(write_fault)?;
     }
     Ok(())
 }
@@ -684,8 +719,7 @@ where
     };
     let mut loader = disk.clone();
     let base = loader.root();
-    let bytes =
-        read_file(&mut loader, &base.join(&file.path)).map_err(|_| Fault::from(Cause::Corrupt))?;
+    let bytes = read_file(&mut loader, &base.join(&file.path)).map_err(read_fault)?;
     let snapshot = GenerationSnapshot::decode(&bytes)?;
     if snapshot.group != *group
         || snapshot.file_generation != file_generation
@@ -725,7 +759,7 @@ where
     match read_file(&mut reader, &path) {
         Ok(bytes) => Ok(Some(bytes)),
         Err(DiskError::NotFound) => Ok(None),
-        Err(_) => Err(Fault::from(Cause::Corrupt)),
+        Err(e) => Err(read_fault(e)),
     }
 }
 
@@ -767,7 +801,7 @@ where
     match Disk::list(disk, &path) {
         Ok(names) => Ok(names.iter().any(|n| n == name)),
         Err(DiskError::NotFound) => Ok(false),
-        Err(_) => Err(Fault::from(Cause::Corrupt)),
+        Err(e) => Err(read_fault(e)),
     }
 }
 impl GroupStore {
@@ -948,8 +982,7 @@ impl GroupStore {
         let mut loader = disk.clone();
         let base = loader.root();
         for path in sealed_files.iter().filter(|path| is_segment(path)) {
-            let bytes = read_file(&mut loader, &base.join(path))
-                .map_err(|_| Fault::from(Cause::Corrupt))?;
+            let bytes = read_file(&mut loader, &base.join(path)).map_err(read_fault)?;
             segments.push(Arc::new(Segment::open(path, &bytes)?));
             let (header, rows) = segment::decode(&bytes)?;
             if header.kind == Signal::Metric {
@@ -1097,6 +1130,7 @@ where
         if entries.is_empty() {
             return Err(Fault::from(Cause::Untyped));
         }
+        self.ensure_store()?;
         let apply = &self.apply;
         let group = self.group;
         let file_generation = self.file_generation;
@@ -1162,6 +1196,7 @@ where
     /// as a generation of its own (at most one, bounded by the merge budget); its cost is reported apart, and a failed
     /// merge does not undo the cut.
     pub fn cut(&mut self, limit: u64) -> Result<Option<CutDone>, Fault> {
+        self.ensure_store()?;
         let prev_sealed = self.apply.sealed_cut();
         if limit <= prev_sealed {
             return Ok(None);
@@ -1209,7 +1244,7 @@ where
             let base = disk.root();
             for file in &built {
                 let found = read_file(&mut disk, &base.join(sealed_path(generation, &file.name)))
-                    .map_err(|_| Fault::from(Cause::Corrupt))?;
+                    .map_err(read_fault)?;
                 if found != file.bytes {
                     return Err(Fault::from(Cause::Corrupt));
                 }
@@ -1226,10 +1261,21 @@ where
             mutable: mutable_files(&self.group, self.file_generation),
             remove: Vec::new(),
         };
-        let committed = self
+        let committed = match self
             .root
             .commit(generation, Some(self.generation), &publication)
-            .map_err(root_fault)?;
+        {
+            Ok(committed) => committed,
+            Err(e) => {
+                // a commit that was refused for resources published nothing (it reads `CURRENT` first, and `CURRENT` is
+                // replaced last): the previous generation is live and the files staged for this one go, or the next cut
+                // would meet them
+                if matches!(e, RootError::Disk(DiskError::Exhausted)) {
+                    let _ = self.root.discard(generation);
+                }
+                return Err(root_fault(e));
+            }
+        };
         self.generation = generation;
         self.apply.set_sealed_cut(limit);
         self.unsealed.drain(..split);
@@ -1346,4 +1392,77 @@ pub const FRAME_OVERHEAD: u64 = HEADER_LEN as u64;
 #[allow(dead_code)]
 fn _vocabulary(_: Value, _: usize) -> usize {
     HARD_STATE_LEN
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The answer to resource exhaustion (ruling R-34): `unavailable` and transient, never `corrupt`, never a latch.
+    fn assert_retryable(fault: &Fault, what: &str) {
+        assert_ne!(fault.code(), Code::Corrupt, "{what}");
+        assert!(
+            fault.code() == Code::Unavailable && fault.retryable(),
+            "{what}: {fault:?}"
+        );
+    }
+
+    #[test]
+    fn exhaustion_met_by_the_wal_is_a_retryable_refusal_never_corrupt() {
+        let exhausted = || DiskError::Exhausted;
+        for (what, error) in [
+            ("open", GroupError::Open(OpenError::Io(exhausted()))),
+            ("read", GroupError::Read(ReadError::Io(exhausted()))),
+            ("create", GroupError::Create(CreateError::Io(exhausted()))),
+            ("owner lock", GroupError::Disk(exhausted())),
+        ] {
+            assert_retryable(&wal_fault(error), what);
+        }
+        // damage and a latch keep their answers
+        assert_eq!(
+            wal_fault(GroupError::Open(OpenError::Io(DiskError::ReadFailed))).code(),
+            Code::Corrupt
+        );
+        assert_eq!(
+            wal_fault(GroupError::Read(ReadError::Io(DiskError::Latched))).code(),
+            Code::Unavailable
+        );
+        assert!(!wal_fault(GroupError::Read(ReadError::Io(DiskError::Latched))).retryable());
+    }
+
+    #[test]
+    fn exhaustion_met_by_the_root_or_the_metadata_store_is_a_retryable_refusal() {
+        assert_retryable(
+            &root_fault(RootError::Disk(DiskError::Exhausted)),
+            "the generation root",
+        );
+        assert_retryable(&meta_fault(MetaError::Exhausted), "the metadata store");
+        // any other failed disk call of the metadata store is an unknown outcome: the domain latched
+        let latched = meta_fault(MetaError::Disk(DiskError::ReadFailed));
+        assert_eq!(latched.code(), Code::Unavailable);
+        assert!(!latched.retryable());
+    }
+
+    /// The one helper of every read or open of the store: exhaustion is retryable, a latch is a latch, and everything
+    /// else that stopped a read is damage.
+    #[test]
+    fn read_fault_is_retryable_for_exhaustion_latched_for_a_latch_and_corrupt_otherwise() {
+        assert_retryable(&read_fault(DiskError::Exhausted), "exhausted");
+        let latched = read_fault(DiskError::Latched);
+        assert_eq!(latched.code(), Code::Unavailable);
+        assert!(!latched.retryable());
+        for error in [
+            DiskError::ReadFailed,
+            DiskError::UnexpectedEof,
+            DiskError::DiskLost,
+            DiskError::NotFound,
+        ] {
+            assert_eq!(read_fault(error.clone()).code(), Code::Corrupt, "{error}");
+        }
+        // a listing or a removal of the store: exhaustion is the same refusal, whatever else was unclassified or latched
+        assert_retryable(&disk_fault(DiskError::Exhausted), "listing");
+        assert_retryable(&write_fault(DiskError::Exhausted), "removal");
+        assert!(!write_fault(DiskError::DiskLost).retryable());
+        assert!(!disk_fault(DiskError::DiskLost).retryable());
+    }
 }

@@ -18,7 +18,7 @@
 use std::collections::{BTreeMap, VecDeque};
 
 use sp_durablefs::{CrashPoints, DurableDisk};
-use sp_sim::{Completion, DiskResult};
+use sp_sim::{Completion, DiskError, DiskResult};
 
 use super::core::{Action, Actions, IoResult, WalCore, WalEvent};
 use super::frontier::slot_offset;
@@ -127,6 +127,22 @@ impl<D: DurableDisk, C: CrashPoints> WalDriver<D, C> {
         let file = disk.open(&self.paths.frontier())?;
         self.frontier = Some(file);
         Ok(file)
+    }
+
+    /// Opens now the handles the first writes after an open need: the frontier and, when the log is already there, its
+    /// tail segment (a new segment is created by its rotation). A writer that opened them lazily would meet a refusal
+    /// for resources (no descriptor left) in the middle of a batch, where it is an action that failed and the group
+    /// latches; here it is a refused open, which can be repeated (ruling R-34).
+    pub fn open_handles(&mut self, disk: &mut D, tail: Option<u64>) -> DiskResult<()> {
+        self.frontier(disk)?;
+        if let Some(segment) = tail {
+            // a log just created has no segment yet: its first write creates it
+            match self.segment(disk, segment) {
+                Ok(_) | Err(DiskError::NotFound) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
     }
 
     /// Executes `first` and every action the core issues in answer, until the core has nothing more to issue, and

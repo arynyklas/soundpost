@@ -17,7 +17,7 @@ use sp_sim::Disk;
 use sp_storage::deny::{DeletePredicate, DenyCursor};
 use sp_storage::erase::{CLEANUP_TARGET_NS, EraseReport, NOT_GUARANTEED};
 use sp_storage::erase_guard::NoGuard;
-use sp_storage::residual::FileClass;
+use sp_storage::residual::{FileClass, HeldReason};
 use sp_storage::snapshot::GenerationSnapshot;
 
 const S: u16 = 30;
@@ -273,7 +273,7 @@ fn two_sealed_segments_of_one_key_that_lose_rows_are_rewritten_under_two_names()
 
 // obligation: I-mut-8
 #[test]
-fn an_unknown_file_in_a_member_directory_of_any_generation_is_live_and_never_reclaimed() {
+fn an_unknown_file_in_a_member_directory_is_never_reclaimed_and_is_residue_once_superseded() {
     let rig = Rig::new(1305);
     let t = Tenant::new();
     let engine = rig.open(&[S], limits(), 1);
@@ -287,13 +287,22 @@ fn an_unknown_file_in_a_member_directory_of_any_generation_is_live_and_never_rec
     let report = engine
         .erase(&ctx(), &admin(&t, 1), &NoGuard)
         .expect("erased");
-    assert!(report.complete, "{report:?}");
+    // the residue of the erased generation is not removed, and the erasure does not call itself complete
+    assert!(!report.complete, "{report:?}");
+    let mut held: Vec<&str> = report.held.iter().map(|f| f.path.as_str()).collect();
+    held.sort_unstable();
+    assert_eq!(held, ["meta/stray.dat", "wal/stray.dat"], "{report:?}");
     // and in those of the generation it published
     for stray in ["data/g30/wal-2/stray.dat", "data/g30/meta-2/stray.dat"] {
         plant(&rig, stray, b"stray");
     }
     let residual = engine.residual();
-    for dir in ["wal", "meta", "wal-2", "meta-2"] {
+    for (dir, superseded) in [
+        ("wal", true),
+        ("meta", true),
+        ("wal-2", false),
+        ("meta-2", false),
+    ] {
         let path = format!("{dir}/stray.dat");
         let file = residual
             .files
@@ -301,7 +310,15 @@ fn an_unknown_file_in_a_member_directory_of_any_generation_is_live_and_never_rec
             .find(|f| f.path == path)
             .unwrap_or_else(|| panic!("{path} is not listed"));
         assert_eq!(file.class, FileClass::Other, "{path}");
-        assert!(file.live, "{path} is not the store's to reclaim");
+        // the live generation's unknown file is live state; a superseded generation's is residue of the erasure, held
+        // for good: never live, never removed by the store
+        assert_eq!(file.live, !superseded, "{path}: {file:?}");
+        let held: &[HeldReason] = if superseded {
+            &[HeldReason::Unknown]
+        } else {
+            &[]
+        };
+        assert_eq!(file.held, held, "{path}");
         assert!(
             files(&rig).contains_key(&format!("data/g30/{path}")),
             "{path} was removed"

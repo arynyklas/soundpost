@@ -91,6 +91,10 @@ fn nul_separated(out: &[u8]) -> impl Iterator<Item = &[u8]> {
     out.split(|b| *b == 0).filter(|path| !path.is_empty())
 }
 
+/// How the tree's own `.gitignore` files are applied: the digest's rule, and the rule of every other question about
+/// "the files of this tree" (never `--exclude-standard`, which adds one machine's `info/exclude` and `core.excludesFile`).
+const EXCLUDE_PER_DIRECTORY: &str = "--exclude-per-directory=.gitignore";
+
 /// The paths of the digest, as git spells them, in ascending byte order: the index and the untracked files that no
 /// `.gitignore` of the tree ignores.
 fn listed_paths(root: &Path) -> io::Result<BTreeSet<Vec<u8>>> {
@@ -101,10 +105,20 @@ fn listed_paths(root: &Path) -> io::Result<BTreeSet<Vec<u8>>> {
             "-z",
             "--cached",
             "--others",
-            "--exclude-per-directory=.gitignore",
+            EXCLUDE_PER_DIRECTORY,
         ],
     )?;
     Ok(nul_separated(&out).map(<[u8]>::to_vec).collect())
+}
+
+/// The untracked files of the work tree that no `.gitignore` of the tree ignores, as git spells them: exactly the paths
+/// the digest includes that the index does not hold. A file in this list changes the digest without appearing in any
+/// `git diff` against a commit, so a comparison with a commit must add it.
+pub fn untracked_paths(root: &Path) -> io::Result<Vec<String>> {
+    let out = git(root, &["ls-files", "-z", "--others", EXCLUDE_PER_DIRECTORY])?;
+    Ok(nul_separated(&out)
+        .map(|path| String::from_utf8_lossy(path).into_owned())
+        .collect())
 }
 
 #[cfg(unix)]

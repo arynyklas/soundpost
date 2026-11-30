@@ -468,6 +468,7 @@ mod drill {
             incarnation,
             crash: SharedCrash::none(),
             reads,
+            erase_guard: Arc::new(sp_storage::erase_guard::NoGuard),
             on_reply: None,
         }
     }

@@ -1720,6 +1720,7 @@ mod kill {
             incarnation,
             crash,
             reads: sp_storage::scan::ReadLimits::default(),
+            erase_guard: std::sync::Arc::new(sp_storage::erase_guard::NoGuard),
             on_reply: None,
         })
         .unwrap_or_else(|e| panic!("open: {e}"))
@@ -1732,7 +1733,10 @@ mod kill {
     /// Writes the data, denies the dead project and erases: killed at `point` while the erasure runs.
     #[cfg(target_os = "linux")]
     fn blocked_run(root: &str, point: &str) -> String {
-        let hook = HookCrash::at_occurrence(point, 1, std::io::stdout());
+        // the open reclaims what an earlier erasure left behind and reports the point `reclaimed` as well: the
+        // reclamation of this erasure is the second time it is reported
+        let occurrence = if point == "reclaimed" { 2 } else { 1 };
+        let hook = HookCrash::at_occurrence(point, occurrence, std::io::stdout());
         let engine = engine(root, SharedCrash::new(hook), 1);
         let (t, dead) = (Tenant::new(), dead());
         put_log(&engine, &dead, 1, DEAD, 10);

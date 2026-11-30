@@ -120,6 +120,11 @@ impl<M: Member> Shared<M> {
         match f(disk, file) {
             Ok(value) => Ok(value),
             Err(e) => {
+                // the restart barrier opens directories to sync them: a refusal for resources there synced nothing, and
+                // the open it belongs to can be repeated (ruling R-34)
+                if e == DiskError::Exhausted && op == "restart barrier" {
+                    return Err(e);
+                }
                 self.latched.store(true, Ordering::SeqCst);
                 if cause.is_none() {
                     *cause = Some(e.clone());

@@ -74,6 +74,7 @@ fn run(seed: u64, worker: Worker) -> Result<(), String> {
         incarnation: 1,
         crash: SharedCrash::none(),
         reads: ReadLimits::default(),
+        erase_guard: Arc::new(NoGuard),
         on_reply: None,
     };
     let engine: Arc<E> = Engine::open(config).map_err(|e| format!("open: {e}"))?;

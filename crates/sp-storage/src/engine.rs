@@ -44,10 +44,12 @@ use crate::group::{CutSchedule, Dispatch, GroupCore, GroupCoreConfig, GroupRt, O
 use crate::live::{Feed, SubscribeRequest};
 use crate::pool::{OrderedPool, Pool};
 use crate::receipt::{self, ReceiptRequest};
-use crate::residual::{HeldReason, ResidualReport};
+use crate::residual::{HeldReason, ResidualFile, ResidualReport};
 use crate::scan::{GroupRead, Hooks, ReadEnv, ReadLimits, ReadSite, Scan, ScanRequest};
 use crate::slots::SlotPool;
-use crate::store::{GroupStore, MetaSide, Opened, Retired, SharedCrash, StoreConfig, StoreSource};
+use crate::store::{
+    GroupStore, MetaSide, Opened, Retired, SharedCrash, StoreConfig, StoreSource, root_fault,
+};
 #[cfg(feature = "testing")]
 use crate::view::ViewHandle;
 use crate::view::{RecordSource, ViewCell};
@@ -145,6 +147,9 @@ where
     pub crash: SharedCrash,
     /// The bounds of the read side: the slot pools, the pin budget and the live lag limit.
     pub reads: ReadLimits,
+    /// What decides, when the engine opens, whether a superseded file that a crash left behind may be removed (a legal
+    /// hold, a backup being taken): see [`EraseGuard`]. Later reclamations take their guard from the call.
+    pub erase_guard: Arc<dyn EraseGuard>,
     /// Called with every receipt on the caller's thread just before `append` returns it: the witness of the
     /// process-kill tests.
     #[cfg(feature = "testing")]
@@ -153,6 +158,19 @@ where
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The paths a guard holds back, with the reasons it gave: what the residual report names as vetoed.
+fn vetoes(held: &[ResidualFile]) -> BTreeMap<String, String> {
+    let mut vetoed = BTreeMap::new();
+    for file in held {
+        for reason in &file.held {
+            if let HeldReason::Guard(why) = reason {
+                vetoed.insert(file.path.clone(), why.clone());
+            }
+        }
+    }
+    vetoed
 }
 
 /// The answer of one operation, handed from the owner's loop to the thread that waits for it.
@@ -780,7 +798,8 @@ where
     X::File: Send + Sync + 'static,
 {
     /// Opens every configured group (creating or recovering each) and starts the loops and pools. The engine is not
-    /// returned until every group's applied cut has reached its certified commit point.
+    /// returned until every group's applied cut has reached its certified commit point and the superseded files that
+    /// an interrupted erasure left behind are reclaimed (under [`EngineConfig::erase_guard`]).
     pub fn open(config: EngineConfig<X>) -> Result<Arc<Engine<X>>, Fault> {
         let EngineConfig {
             dir,
@@ -791,6 +810,7 @@ where
             incarnation,
             crash,
             reads,
+            erase_guard,
             #[cfg(feature = "testing")]
             on_reply,
         } = config;
@@ -818,8 +838,7 @@ where
                 return Err(refusal(Cause::Invalid(InvalidReason::Route)));
             }
             let path = format!("{dir}/g{ix:02}");
-            let domain =
-                Domain::open((disks)(slot), &path).map_err(|_| Fault::from(Cause::Untyped))?;
+            let domain = Domain::open((disks)(slot), &path).map_err(root_fault)?;
             let group = crate::store::group_id(slot);
             let store_config = StoreConfig {
                 slot,
@@ -830,7 +849,7 @@ where
             };
             let Opened {
                 wal,
-                meta,
+                mut meta,
                 proven,
                 source,
                 view,
@@ -845,6 +864,9 @@ where
                 crash.clone(),
                 Some(read_pool.clone()),
             )?;
+            // a crash between the root's commit and the reclamation of an erasure left the superseded files behind: they go
+            // before the group serves, under the guard of the configuration (no read holds a lease yet)
+            let reclaimed = meta.reclaim(slot, &BTreeSet::new(), &*erase_guard)?;
             let cell = Arc::new(ViewCell::new(view.clone()));
             // the fences the log holds are published before the group serves: a restart never opens intake without them
             let deny = Arc::new(DenyEpoch::new());
@@ -884,7 +906,7 @@ where
                 erasing: Mutex::new(None),
                 erased: Mutex::new(None),
                 retired: Mutex::new(Vec::new()),
-                vetoed: Mutex::new(BTreeMap::new()),
+                vetoed: Mutex::new(vetoes(&reclaimed.held)),
                 passes: AtomicU64::new(0),
                 verify_fault: Mutex::new(None),
             }));
@@ -1007,6 +1029,9 @@ where
                                         slot.passes.fetch_add(1, Ordering::SeqCst);
                                     }
                                     Ok(_) => {}
+                                    // a refusal for resources (no descriptor left) found no damage: the next step
+                                    // starts the pass again
+                                    Err(fault) if fault.retryable() => {}
                                     Err(fault) => *lock(&slot.verify_fault) = Some(fault),
                                 }
                             }
@@ -1602,15 +1627,7 @@ where
         // the readers leave the tracked set only when they let go of every handle (and of every open going on): a
         // failure above left the set exactly as it was, so a retry waits for, and reports, the same readers
         lock(&slot.retired).retain(|r| r.handles() > 0);
-        let mut vetoed = lock(&slot.vetoed);
-        vetoed.clear();
-        for file in &reclaimed.held {
-            for reason in &file.held {
-                if let HeldReason::Guard(why) = reason {
-                    vetoed.insert(file.path.clone(), why.clone());
-                }
-            }
-        }
+        *lock(&slot.vetoed) = vetoes(&reclaimed.held);
         Ok(reclaimed)
     }
 

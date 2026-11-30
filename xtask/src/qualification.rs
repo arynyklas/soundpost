@@ -13,16 +13,20 @@
 //!
 //! Every record must have the verdict `PASS`, counts that meet the floors and the zeros its kind demands (a missing
 //! count fails), and must be about the tree the gate evaluates: its `digest` is the gate's source digest, or the
-//! files that differ between its `commit` and the gated tree (`git diff --name-only <commit>`) lie outside the
-//! closure of the record's `packages` (the workspace packages they depend on by path, transitively, and the build
-//! inputs of the whole workspace: `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `.cargo/`, `vendor-rust/`). The
-//! closure is computed here from the manifests of the gated tree, never from a list the evidence carries.
+//! files that differ between its `commit` and the gated tree lie outside the closure of the record's `packages` (the
+//! workspace packages they depend on by path, transitively, and the build inputs of the whole workspace: `Cargo.toml`,
+//! `Cargo.lock`, `rust-toolchain.toml`, `.cargo/`, `vendor-rust/`). The files that differ are the ones the source
+//! digest covers: the tracked files `git diff --name-only <commit>` lists (staged and unstaged edits, deletions) and the
+//! untracked files that no `.gitignore` of the tree ignores, which no `git diff` lists (a gate on a dirty tree is
+//! judged the same way as on a committed one, so a new file in a tested crate cannot be credited with the evidence of a
+//! commit that never ran it). The closure is computed here from the manifests of the gated tree, never from a list the
+//! evidence carries.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
-use crate::digest::git;
+use crate::digest::{git, untracked_paths};
 use crate::models::{Value, parse_json};
 
 /// The directory of the evidence files, from the repository root.
@@ -199,11 +203,22 @@ fn judge_record(
         closures.insert(key.clone(), closure);
     }
     let dirs = &closures[&key];
+    // What differs from the commit is what the source digest covers: the tracked files that differ (`git diff` compares
+    // the work tree with the commit, staged and unstaged edits alike) and the untracked files no `.gitignore` of the tree
+    // ignores, which the digest includes and no `git diff` lists. A new source file in a closure package is a change of
+    // what the evidence exercised.
     let diff = git(root, &["diff", "--name-only", commit])
         .map_err(|e| ("fail", format!("cannot compare with commit {commit}: {e}")))?;
     let diff = String::from_utf8_lossy(&diff);
+    let untracked = untracked_paths(root).map_err(|e| {
+        (
+            "fail",
+            format!("cannot list the untracked files of the gated tree: {e}"),
+        )
+    })?;
     let changed: Vec<&str> = diff
         .lines()
+        .chain(untracked.iter().map(String::as_str))
         .filter(|f| {
             dirs.iter().any(|d| f.starts_with(d.as_str()))
                 || WORKSPACE_INPUTS
@@ -450,5 +465,29 @@ mod tests {
         judge(&tree.0, "s", DIGEST).expect("untouched");
         tree.put("crates/sp-b/src/lib.rs", "// fix\n");
         assert!(err(judge(&tree.0, "s", DIGEST)).contains("crates/sp-b/src/lib.rs"));
+    }
+
+    // obligation: I-camp-8
+    #[test]
+    fn an_untracked_source_file_in_a_tested_crate_invalidates_the_evidence() {
+        let tree = Tree::new();
+        let commit = tree.commit();
+        tree.evidence("u", &campaign(5000, "PASS", "bb", &commit, "\"sp-a\""));
+        judge(&tree.0, "u", DIGEST).expect("untouched");
+
+        // A new file that is not in the index changes the source digest, but is in no `git diff` against the commit: the
+        // comparison with the commit must see it all the same, in the package and in its dependency (the closure).
+        tree.put("crates/sp-b/src/new_module.rs", "// untracked\n");
+        let detail = err(judge(&tree.0, "u", DIGEST));
+        assert!(detail.contains("crates/sp-b/src/new_module.rs"), "{detail}");
+        fs::remove_file(tree.0.join("crates/sp-b/src/new_module.rs")).unwrap();
+        judge(&tree.0, "u", DIGEST).expect("removed again");
+
+        // An untracked file outside the closure, and one the tree's own `.gitignore` ignores, change nothing the
+        // evidence exercises (the `.gitignore` and the evidence file are untracked files outside every closure too).
+        tree.put("crates/sp-c/src/new_module.rs", "// outside the closure\n");
+        tree.put(".gitignore", "crates/sp-a/target/\n");
+        tree.put("crates/sp-a/target/out.rs", "// ignored\n");
+        judge(&tree.0, "u", DIGEST).expect("only files outside the closure, or ignored, are new");
     }
 }

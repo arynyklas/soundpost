@@ -88,6 +88,9 @@ pub enum MetaError {
     Revoked,
     /// A disk operation failed; when it changed the disk, the domain is latched.
     Disk(DiskError),
+    /// A refusal for want of a resource (no descriptor or memory left: [`DiskError::Exhausted`]) before anything was
+    /// written: the domain is not latched and the open can be repeated (ruling R-34).
+    Exhausted,
     /// The database file is damaged, empty or not a database of this format.
     Corrupt(String),
     /// `redb` refused for another reason.
@@ -104,6 +107,7 @@ impl core::fmt::Display for MetaError {
             }
             MetaError::Revoked => write!(f, "the domain was acknowledged: open the store again"),
             MetaError::Disk(e) => write!(f, "{e}"),
+            MetaError::Exhausted => write!(f, "a resource limit refused the call"),
             MetaError::Corrupt(why) => write!(f, "the metadata database is damaged: {why}"),
             MetaError::Engine(why) => write!(f, "the metadata database refused: {why}"),
         }
@@ -112,14 +116,26 @@ impl core::fmt::Display for MetaError {
 
 impl std::error::Error for MetaError {}
 
+/// Whether a `redb` error says the file is damaged: it says so itself (`Corrupted`), or it says that the storage holds
+/// no database (an empty or overwritten file: `redb` reports that as an I/O error of kind `InvalidData`). An I/O error
+/// of any other kind is a failure of the engine's own I/O, not damage: the open of a group deletes the (derived)
+/// metadata file and rebuilds it from the log only for damage.
+fn damaged(e: &redb::Error) -> bool {
+    match e {
+        redb::Error::Corrupted(_) => true,
+        redb::Error::Io(why) => why.kind() == std::io::ErrorKind::InvalidData,
+        _ => false,
+    }
+}
+
 /// The cause a `redb` failure maps to: a latched adapter explains every failure; otherwise damage is `corrupt`, a
-/// closed database is `closing` and anything else nothing classified.
+/// closed database is `closing` and anything else, an I/O error of the engine included, nothing classified.
 fn classify(latched: bool, e: &redb::Error) -> Cause {
     if latched {
         return Cause::Latched;
     }
     match e {
-        redb::Error::Corrupted(_) | redb::Error::Io(_) => Cause::Corrupt,
+        e if damaged(e) => Cause::Corrupt,
         redb::Error::PreviousIo | redb::Error::TransactionPoisoned => Cause::Latched,
         redb::Error::DatabaseClosed => Cause::Closing,
         _ => Cause::Untyped,
@@ -145,23 +161,42 @@ where
     if shared.is_latched() {
         return MetaError::Disk(shared.cause().unwrap_or(DiskError::Latched));
     }
-    match e.into() {
-        redb::Error::Corrupted(why) => MetaError::Corrupt(why),
-        redb::Error::Io(why) => MetaError::Corrupt(why.to_string()),
-        other => MetaError::Engine(other.to_string()),
+    open_failure(e.into())
+}
+
+/// What a failure of the open of an unlatched database is: only a database that is damaged is `Corrupt`, which is what
+/// the open of a group answers with a rebuild of the (derived) metadata from the log, deleting the file.
+fn open_failure(e: redb::Error) -> MetaError {
+    if damaged(&e) {
+        return MetaError::Corrupt(match e {
+            redb::Error::Corrupted(why) => why,
+            other => other.to_string(),
+        });
     }
+    MetaError::Engine(e.to_string())
 }
 
 /// A failed disk operation outside the backend (the creation of the file, the probes of an open): the handle's
 /// `AnyError` policy latched the domain inside the failing call; this latches only when the gate never saw the error
-/// (a refused path).
+/// (a refused path). A refusal for resources latched nothing and is not latched here either: it is its own error.
 fn failed<M: Member>(disk: &mut M, op: &str, e: DiskError) -> MetaError {
+    if e == DiskError::Exhausted && disk.gate() == MemberGate::Ready {
+        return MetaError::Exhausted;
+    }
     if !matches!(e, DiskError::Latched) && disk.gate() == MemberGate::Ready {
         disk.latch_domain(&format!(
             "a metadata store {op} failed ({e}); acknowledge after a reboot\n"
         ));
     }
     MetaError::Disk(e)
+}
+
+/// A failed owner lock: a refusal for resources (the path check of the lock met it) changed nothing.
+fn owner_error(e: DiskError) -> MetaError {
+    match e {
+        DiskError::Exhausted => MetaError::Exhausted,
+        other => MetaError::Disk(other),
+    }
 }
 
 fn builder() -> Builder {
@@ -225,14 +260,14 @@ where
         // directory, so a second owner of the same child fails at once. No file is created for it.
         let owner = disk
             .lock_owner(&dir.join(LOCK_FILE))
-            .map_err(MetaError::Disk)?
+            .map_err(owner_error)?
             .ok_or(MetaError::Owned)?;
         // One metadata database per write domain: the domain-wide name is taken as well, so two children cannot each
         // create a database.
         let singleton = disk.root().join(DOMAIN_SINGLETON);
         let domain_owner = disk
             .lock_owner(&singleton)
-            .map_err(MetaError::Disk)?
+            .map_err(owner_error)?
             .ok_or(MetaError::Owned)?;
         match disk.gate() {
             MemberGate::Ready => {}
@@ -265,7 +300,7 @@ where
             .create_with_backend(Backend(shared.clone()))
             .map_err(|e| open_error(&shared, e))?;
         // The restart barrier: what a restart reads from the page cache is not certified until it is synced.
-        shared.sync_barrier(&dir).map_err(MetaError::Disk)?;
+        shared.sync_barrier(&dir).map_err(owner_error)?;
         Ok(MetaStore {
             db: Some(db),
             latch: shared.latch_flag(),
@@ -934,4 +969,37 @@ fn shape(
 /// A stored entry that does not decode, as the carrier error of a read.
 fn corrupted(c: Corrupt) -> redb::Error {
     redb::Error::Corrupted(c.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn io(kind: std::io::ErrorKind) -> redb::Error {
+        redb::Error::Io(std::io::Error::new(kind, "an I/O error of the engine"))
+    }
+
+    /// An I/O error of the engine is not damage: the open of a group rebuilds, deleting the file, only from `Corrupt`.
+    #[test]
+    fn an_io_error_of_the_engine_is_not_damage() {
+        for kind in [
+            std::io::ErrorKind::Other,
+            std::io::ErrorKind::PermissionDenied,
+            std::io::ErrorKind::UnexpectedEof,
+        ] {
+            assert!(!matches!(open_failure(io(kind)), MetaError::Corrupt(_)));
+            assert_ne!(classify(false, &io(kind)), Cause::Corrupt, "{kind:?}");
+        }
+        // a database that says it is damaged still is, and so is a file that holds no database (`redb` reports that as
+        // an I/O error of kind `InvalidData`)
+        let corrupted = || redb::Error::Corrupted("a checksum".to_owned());
+        assert!(matches!(open_failure(corrupted()), MetaError::Corrupt(_)));
+        assert_eq!(classify(false, &corrupted()), Cause::Corrupt);
+        let not_a_database = || io(std::io::ErrorKind::InvalidData);
+        assert!(matches!(
+            open_failure(not_a_database()),
+            MetaError::Corrupt(_)
+        ));
+        assert_eq!(classify(false, &not_a_database()), Cause::Corrupt);
+    }
 }

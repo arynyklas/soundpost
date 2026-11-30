@@ -47,8 +47,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use sp_durablefs::{
-    CURRENT_FILE, CrashPoints, DomainDisk, DurableDisk, MANIFEST_FILE, Member, Publication,
-    UNCERTAIN_FILE, VERIFIED_FILE, read_file, sealed_path,
+    CURRENT_FILE, CrashPoints, DomainDisk, DurableDisk, Error as RootError, MANIFEST_FILE, Member,
+    Publication, UNCERTAIN_FILE, VERIFIED_FILE, read_file, sealed_path,
 };
 use sp_model::{Cause, Fault, Id, Payload, RouteSlot, Signal};
 use sp_sim::{Disk, DiskError};
@@ -62,10 +62,15 @@ use crate::residual::{FileClass, HeldReason, ResidualFile};
 use crate::segment::{self, Segment, SegmentKey, SegmentSet, day_of, encode, file_name, index_key};
 use crate::snapshot::{GenerationSnapshot, SNAPSHOT_FILE, SnapshotSegment};
 use crate::store::{
-    MetaSide, Retired, SharedCrash, StoreSource, TERM, clear_child, meta_child, meta_fault,
-    mutable_files, root_fault, wal_child, wal_fault, wal_group_of,
+    MetaSide, Retired, SharedCrash, StoreSource, TERM, clear_child, disk_fault, meta_child,
+    meta_fault, mutable_files, read_fault, root_fault, wal_child, wal_fault, wal_group_of,
+    write_fault,
 };
 use crate::wal::{GroupConfig, HardState, Proven, WalIo, WalReader};
+
+/// How many times the read-back of the live generation after the commit of an erasure is repeated when it is refused for
+/// resources (no descriptor left): the commit cannot be given up, and a read-back that cannot be made at all latches.
+const READ_BACK_ATTEMPTS: u32 = 8;
 
 /// What the report says an erasure cannot guarantee (row `O42-1`).
 pub const NOT_GUARANTEED: &[&str] = &[
@@ -204,13 +209,6 @@ where
     source_reader: WalReader<DomainDisk<X>>,
 }
 
-fn disk_fault(e: DiskError) -> Fault {
-    Fault::from(match e {
-        DiskError::Latched => Cause::Latched,
-        _ => Cause::Untyped,
-    })
-}
-
 /// The number in a name of the form `<prefix><n>`.
 fn number_of(name: &str, prefix: &str) -> Option<u64> {
     name.strip_prefix(prefix)?.parse().ok()
@@ -225,14 +223,20 @@ fn child_generation(name: &str, base: &str) -> Option<u64> {
     (n > 1).then_some(n)
 }
 
-fn file_len<X: DurableDisk + Send + 'static>(disk: &mut DomainDisk<X>, path: &Path) -> u64 {
+/// The length of the file at `path`, as far as it can be told: a file that cannot be opened for another reason than
+/// resources has none (it is reported with length 0); a refusal for resources is the retryable refusal, never a length.
+fn file_len<X: DurableDisk + Send + 'static>(
+    disk: &mut DomainDisk<X>,
+    path: &Path,
+) -> Result<u64, Fault> {
     match disk.open(path) {
         Ok(file) => {
             let len = disk.len(file).unwrap_or(0);
             disk.close(file);
-            len
+            Ok(len)
         }
-        Err(_) => 0,
+        Err(e @ DiskError::Exhausted) => Err(read_fault(e)),
+        Err(_) => Ok(0),
     }
 }
 
@@ -275,6 +279,7 @@ where
         predicate: &ErasePredicate,
         check: &dyn Fn() -> Result<(), Fault>,
     ) -> Result<Installed<X>, Fault> {
+        self.ensure_store()?;
         if self.applied != certified {
             return Err(Fault::from(Cause::Untyped));
         }
@@ -370,8 +375,7 @@ where
                 continue;
             }
             check()?;
-            let bytes = read_file(&mut loader, &base.join(&segment.path))
-                .map_err(|_| Fault::from(Cause::Corrupt))?;
+            let bytes = read_file(&mut loader, &base.join(&segment.path)).map_err(read_fault)?;
             let (_, rows) = segment::decode(&bytes)?;
             let (keep, gone): (Vec<_>, Vec<_>) = rows.into_iter().partition(|row| {
                 !predicate.removes(
@@ -505,21 +509,29 @@ where
         let mut expected: BTreeSet<String> = segments.iter().map(|s| s.path.clone()).collect();
         let snapshot_path = sealed_path(generation, SNAPSHOT_FILE);
         expected.insert(snapshot_path.clone());
-        let verified = match self.root.current() {
-            Ok(Some(opened)) => {
-                let live: BTreeSet<&str> = opened
-                    .generation
-                    .sealed
-                    .iter()
-                    .map(|file| file.path.as_str())
-                    .collect();
-                opened.generation.generation == generation
-                    && expected.iter().all(|path| live.contains(path.as_str()))
-                    && removed_paths
+        // The read-back is idempotent and the commit cannot be given up: a refusal for resources while it reads is met
+        // again, a bounded number of times (the root object is unusable until a read of the live generation succeeds).
+        let mut refused = 0;
+        let verified = loop {
+            match self.root.current() {
+                Ok(Some(opened)) => {
+                    let live: BTreeSet<&str> = opened
+                        .generation
+                        .sealed
                         .iter()
-                        .all(|path| !live.contains(path.as_str()))
+                        .map(|file| file.path.as_str())
+                        .collect();
+                    break opened.generation.generation == generation
+                        && expected.iter().all(|path| live.contains(path.as_str()))
+                        && removed_paths
+                            .iter()
+                            .all(|path| !live.contains(path.as_str()));
+                }
+                Err(RootError::Disk(DiskError::Exhausted)) if refused < READ_BACK_ATTEMPTS => {
+                    refused += 1;
+                }
+                _ => break false,
             }
-            _ => false,
         };
         if !verified {
             self.disk.latch_domain(
@@ -595,7 +607,7 @@ where
         let base = disk.root();
         for (name, bytes) in &staged_files {
             let found = read_file(&mut disk, &base.join(sealed_path(generation, name)))
-                .map_err(|_| Fault::from(Cause::Corrupt))?;
+                .map_err(read_fault)?;
             if found != *bytes {
                 return Err(Fault::from(Cause::Corrupt));
             }
@@ -641,15 +653,7 @@ where
     /// new one), and what was staged is removed. Best effort: a latched domain refuses everything, and the next open
     /// serves the old generation either way.
     fn abandon(&mut self, generation: u64) {
-        if self.store.is_none()
-            && let Ok(store) = MetaStore::open_with_crash(
-                self.disk.clone(),
-                &meta_child(self.file_generation),
-                self.crash.clone(),
-            )
-        {
-            self.store = Some(store);
-        }
+        let _ = self.ensure_store();
         let _ = self.root.discard(generation);
         let mut disk = self.disk.clone();
         let next = self.file_generation + 1;
@@ -672,8 +676,16 @@ where
                        path: String,
                        generation: u64,
                        class: FileClass,
-                       is_live: bool| {
-            let len = file_len(disk, &base.join(&path));
+                       is_live: bool|
+         -> Result<(), Fault> {
+            let len = file_len(disk, &base.join(&path))?;
+            // a file this build does not write, in the directory of a superseded generation, is residue of the erased
+            // generation and not live state: it is reported as superseded and held back from every reclamation
+            let held = if !is_live && class == FileClass::Other {
+                vec![HeldReason::Unknown]
+            } else {
+                Vec::new()
+            };
             out.push(ResidualFile {
                 slot,
                 path,
@@ -681,13 +693,14 @@ where
                 class,
                 live: is_live,
                 len,
-                held: Vec::new(),
+                held,
             });
+            Ok(())
         };
         for name in disk.list(&base).map_err(disk_fault)? {
             if let Some(n) = number_of(&name, "root-") {
                 let is_live = name == live.root;
-                add(&mut disk, name, n, FileClass::Root, is_live);
+                add(&mut disk, name, n, FileClass::Root, is_live)?;
             } else if name == CURRENT_FILE
                 || name == VERIFIED_FILE
                 || name == UNCERTAIN_FILE
@@ -696,9 +709,9 @@ where
                 || name == "CREATED"
                 || name.starts_with("BURNED-")
             {
-                add(&mut disk, name, live.generation, FileClass::Pointer, true);
+                add(&mut disk, name, live.generation, FileClass::Pointer, true)?;
             } else {
-                add(&mut disk, name, live.generation, FileClass::Other, true);
+                add(&mut disk, name, live.generation, FileClass::Other, true)?;
             }
         }
         for dir in disk.list_other(&base).map_err(disk_fault)? {
@@ -722,7 +735,7 @@ where
                         n,
                         class,
                         in_live || class == FileClass::Other,
-                    );
+                    )?;
                 } else if let Some(g) = child_generation(&dir, "wal") {
                     let class = if name == "frontier" {
                         FileClass::Frontier
@@ -731,18 +744,16 @@ where
                     } else {
                         FileClass::Other
                     };
-                    let is_live = g == self.file_generation || class == FileClass::Other;
-                    add(&mut disk, path, g, class, is_live);
+                    add(&mut disk, path, g, class, g == self.file_generation)?;
                 } else if let Some(g) = child_generation(&dir, "meta") {
                     let class = if name.starts_with("meta.redb") {
                         FileClass::Metadata
                     } else {
                         FileClass::Other
                     };
-                    let is_live = g == self.file_generation || class == FileClass::Other;
-                    add(&mut disk, path, g, class, is_live);
+                    add(&mut disk, path, g, class, g == self.file_generation)?;
                 } else {
-                    add(&mut disk, path, live.generation, FileClass::Other, true);
+                    add(&mut disk, path, live.generation, FileClass::Other, true)?;
                 }
             }
             // a file below a subdirectory of a member directory is not one the store wrote: it is listed, as an unknown file
@@ -761,7 +772,7 @@ where
                         live.generation,
                         FileClass::Other,
                         true,
-                    );
+                    )?;
                 }
                 for deeper in disk.list_other(&base.join(&sub)).map_err(disk_fault)? {
                     below.push(format!("{sub}/{deeper}"));
@@ -801,16 +812,38 @@ where
                 continue;
             }
             let path = base.join(&file.path);
-            disk.remove_if_exists(&path).map_err(disk_fault)?;
+            disk.remove_if_exists(&path).map_err(write_fault)?;
             if let Some(parent) = path.parent() {
                 dirs.insert(parent.to_path_buf());
             }
             reclaimed.removed.push(file);
         }
         for dir in &dirs {
-            disk.sync_dir(dir).map_err(disk_fault)?;
+            disk.sync_dir(dir).map_err(write_fault)?;
         }
         self.crash.hit("reclaimed");
         Ok(reclaimed)
+    }
+}
+
+impl<X> MetaSide<X>
+where
+    X: DurableDisk + Send + 'static,
+    X::File: Send + Sync + 'static,
+{
+    /// Opens the metadata database again when an erasure that gave up could not (it closes the old one to make the new
+    /// one, and a refusal for resources while it reopens leaves the store without one): every operation that needs the
+    /// store calls it first, so the group recovers once the resource is back (ruling R-34).
+    pub(crate) fn ensure_store(&mut self) -> Result<(), Fault> {
+        if self.store.is_none() {
+            let store = MetaStore::open_with_crash(
+                self.disk.clone(),
+                &meta_child(self.file_generation),
+                self.crash.clone(),
+            )
+            .map_err(meta_fault)?;
+            self.store = Some(store);
+        }
+        Ok(())
     }
 }

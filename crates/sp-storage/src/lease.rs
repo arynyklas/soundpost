@@ -27,6 +27,7 @@ use sp_model::{Cause, Ctx, Fault, Refusal};
 use sp_sim::{Clock, DiskError};
 
 use crate::slots::POLL;
+use crate::store::read_fault;
 
 /// An open file, counted while it lives.
 struct Handle {
@@ -132,13 +133,11 @@ pub(crate) enum LeaseError {
 
 impl From<LeaseError> for Fault {
     fn from(e: LeaseError) -> Fault {
-        Fault::from(match e {
-            LeaseError::Refused => Cause::RetryableRefusal(Refusal::Overloaded),
-            LeaseError::Retired => Cause::ReadBehind,
-            LeaseError::Open(DiskError::Latched) => Cause::Latched,
-            LeaseError::Open(DiskError::Exhausted) => Cause::RetryableRefusal(Refusal::Overloaded),
-            LeaseError::Open(_) => Cause::Corrupt,
-        })
+        match e {
+            LeaseError::Refused => Fault::from(Cause::RetryableRefusal(Refusal::Overloaded)),
+            LeaseError::Retired => Fault::from(Cause::ReadBehind),
+            LeaseError::Open(e) => read_fault(e),
+        }
     }
 }
 

@@ -8,7 +8,9 @@
 //! A file is **live** when the live generation needs it (its root, its manifest segments, its sealed files, the WAL and
 //! the metadata database of the live file generation, the pointer and the verified-set record). Every other file is
 //! **superseded**: bytes a generation replaced, which a reclamation removes once nothing holds them. A superseded file
-//! is *held* while a read still has a handle on it (a lease) and while a guard vetoes its removal.
+//! is *held* while a read still has a handle on it (a lease) and while a guard vetoes its removal; a file this build does
+//! not write, in the directory of a superseded generation, is held for good ([`HeldReason::Unknown`]): it is residue of
+//! the erased generation, reported as such and never removed by the store.
 
 use sp_model::RouteSlot;
 
@@ -49,6 +51,9 @@ pub enum HeldReason {
     Lease,
     /// A guard vetoed its removal (a legal hold, a backup that is being taken), with the reason it gave.
     Guard(String),
+    /// A file this build does not write, in the directory of a superseded generation: it is erasure residue, never live
+    /// state, and is never removed (what it is, and whether it may go, is for an operator to say).
+    Unknown,
 }
 
 /// One file of a write domain.
