@@ -1721,7 +1721,7 @@ mod gate {
 
     // obligation: I-oblig-9
     #[test]
-    fn an_unregistered_runner_fails_with_runner_not_available() {
+    fn a_qualification_test_without_an_evidence_file_is_not_run() {
         let gate = Gate::new("gate-runner", "0.2, 0.7", 0);
         gate.tree
             .ledger(&[row("I-x-2", "qualification", "0.2", &format!("{T}::drill"))]);
@@ -1733,21 +1733,17 @@ mod gate {
         let (ok, text) = gate.run(&["--phase", "0"]);
         assert!(!ok, "{text}");
         assert!(
-            text.contains(
-                "I-x-2: crates/x/tests/t.rs::drill (qualification): runner not available"
-            ),
+            text.contains("I-x-2: crates/x/tests/t.rs::drill (qualification): not run"),
             "{text}"
         );
+        assert!(text.contains("no evidence file"), "{text}");
         let json = gate.result_file(0);
-        assert!(
-            json.contains("\"result\": \"runner not available\""),
-            "{json}"
-        );
-        assert!(json.contains("\"runner\": \"none\""), "{json}");
+        assert!(json.contains("\"result\": \"not run\""), "{json}");
+        assert!(json.contains("\"runner\": \"evidence\""), "{json}");
         assert_eq!(
             gate.cargo_log(),
             "",
-            "no cargo invocation for kinds without a runner"
+            "no cargo invocation for the evidence runner"
         );
     }
 

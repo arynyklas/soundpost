@@ -1642,16 +1642,37 @@ trait Runner {
     fn run(&self, root: &Path, jobs: &[Job], digest: &str) -> Vec<Outcome>;
 }
 
-/// The runners by evidence kind. A kind without a runner fails the gate with `runner not available`: task 1.9
-/// registers `qualification` (drills by result file). `model` evidence is the record of `xtask models check` (TLC on
-/// a lab VM with the pinned tools), judged per invariant.
+/// The runners by evidence kind. A kind without a runner fails the gate with `runner not available`. `qualification`
+/// is judged by the committed evidence files of a lab run (`qualification.rs`, ruling R-36). `model` evidence is the
+/// record of `xtask models check` (TLC on a lab VM with the pinned tools), judged per invariant.
 fn registry() -> BTreeMap<Kind, Box<dyn Runner>> {
     let mut runners: BTreeMap<Kind, Box<dyn Runner>> = BTreeMap::new();
     for kind in [Kind::Sim, Kind::ProcessKill, Kind::Production] {
         runners.insert(kind, Box::new(CargoRunner));
     }
     runners.insert(Kind::Model, Box::new(ModelRunner));
+    runners.insert(Kind::Qualification, Box::new(QualificationRunner));
     runners
+}
+
+/// Judges each cited qualification test by its evidence file (`qualification/evidence/phase1/<test>.json`).
+struct QualificationRunner;
+
+impl Runner for QualificationRunner {
+    fn name(&self) -> &'static str {
+        "evidence"
+    }
+
+    fn run(&self, root: &Path, jobs: &[Job], digest: &str) -> Vec<Outcome> {
+        jobs.iter()
+            .map(
+                |job| match crate::qualification::judge(root, &job.path, digest) {
+                    Ok(()) => Outcome::pass(),
+                    Err((result, detail)) => Outcome::fail(result, detail),
+                },
+            )
+            .collect()
+    }
 }
 
 /// Judges each cited TLA+ invariant by the recorded TLC run (`target/models/result.json`): the run must be complete,

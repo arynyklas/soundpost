@@ -6,6 +6,7 @@ mod lint_seams;
 mod models;
 mod notices;
 mod obligations;
+mod qualification;
 mod release;
 mod rustmods;
 mod sha256;
