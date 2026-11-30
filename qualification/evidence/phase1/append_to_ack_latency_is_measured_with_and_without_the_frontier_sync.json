@@ -1,0 +1,29 @@
+{
+  "version": 1,
+  "tools": {
+    "harness": "crates/sp-storage/examples/drill.rs bench at 70d3a8c",
+    "load": "2000 records/s, 64 groups, open loop"
+  },
+  "records": [
+    {
+      "id": "ack-latency-2000rps",
+      "kind": "latency",
+      "verdict": "PASS",
+      "digest": "",
+      "commit": "70d3a8ca23c54e1996ad7bc288a504ac28f2b64f",
+      "packages": [
+        "sp-storage",
+        "sp-durablefs"
+      ],
+      "counts": {
+        "samples": 24000,
+        "p95_us_with_frontier": 10850,
+        "p95_us_without_frontier": 9950,
+        "p50_us_with_frontier": 8690,
+        "p99_us_with_frontier": 12940,
+        "fsyncs_per_ack_x100_with_frontier": 404,
+        "fsyncs_per_ack_x100_without_frontier": 304
+      }
+    }
+  ]
+}

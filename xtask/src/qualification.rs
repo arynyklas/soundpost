@@ -64,6 +64,10 @@ fn rule(kind: &str) -> Option<Rule> {
         },
         "repeat" => Rule {
             floors: &[("runs", 3)],
+            zeros: &["failures"],
+        },
+        "sanitizer" => Rule {
+            floors: &[("runs", 1), ("tests_passed", 1)],
             zeros: &["failures", "sanitizer_reports"],
         },
         "latency" => Rule {

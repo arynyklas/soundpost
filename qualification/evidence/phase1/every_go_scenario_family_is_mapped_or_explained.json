@@ -1,0 +1,26 @@
+{
+  "version": 1,
+  "tools": {
+    "report": ".superpowers/sdd/rust/phase1-report.md (controller ledger)"
+  },
+  "records": [
+    {
+      "id": "go-scenario-inventory",
+      "kind": "inventory",
+      "verdict": "PASS",
+      "digest": "",
+      "commit": "f62e41fe95029fe20ac6596a3e94c3fe084869d5",
+      "packages": [
+        "sp-storage",
+        "sp-durablefs"
+      ],
+      "counts": {
+        "families": 83,
+        "mapped_or_not_applicable": 83,
+        "gap_candidates": 11,
+        "gap_candidates_with_a_ledger_row": 11,
+        "unmapped": 0
+      }
+    }
+  ]
+}

@@ -1,0 +1,66 @@
+{
+  "version": 1,
+  "tools": {
+    "drill-vm": "Debian 13 kernel 6.12.74 KVM, QEMU HARDDISK ext4",
+    "harness": "crates/sp-storage/examples/drill.rs at 70d3a8c"
+  },
+  "records": [
+    {
+      "id": "sysrq-A-default-limits",
+      "kind": "drill",
+      "verdict": "PASS",
+      "digest": "",
+      "commit": "70d3a8ca23c54e1996ad7bc288a504ac28f2b64f",
+      "packages": [
+        "sp-storage",
+        "sp-durablefs"
+      ],
+      "counts": {
+        "cycles": 10,
+        "acked": 24709,
+        "missing_acks": 0,
+        "rows_missing": 0,
+        "failed_slots": 0,
+        "failed_cycles": 0
+      }
+    },
+    {
+      "id": "sysrq-B2-sealed-segments",
+      "kind": "drill",
+      "verdict": "PASS",
+      "digest": "",
+      "commit": "70d3a8ca23c54e1996ad7bc288a504ac28f2b64f",
+      "packages": [
+        "sp-storage",
+        "sp-durablefs"
+      ],
+      "counts": {
+        "cycles": 10,
+        "acked": 22254,
+        "missing_acks": 0,
+        "rows_missing": 0,
+        "failed_slots": 0,
+        "failed_cycles": 0
+      }
+    },
+    {
+      "id": "hypervisor-hard-stop-VMID-9215",
+      "kind": "drill",
+      "verdict": "PASS",
+      "digest": "",
+      "commit": "70d3a8ca23c54e1996ad7bc288a504ac28f2b64f",
+      "packages": [
+        "sp-storage",
+        "sp-durablefs"
+      ],
+      "counts": {
+        "cycles": 10,
+        "acked": 133342,
+        "missing_acks": 0,
+        "rows_missing": 0,
+        "failed_slots": 0,
+        "failed_cycles": 0
+      }
+    }
+  ]
+}

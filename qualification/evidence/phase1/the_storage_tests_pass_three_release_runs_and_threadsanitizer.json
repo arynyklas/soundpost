@@ -1,0 +1,56 @@
+{
+  "version": 1,
+  "tools": {
+    "rustc": "1.100.1",
+    "nightly": "rustc 1.102.0-nightly (c82ce1563 2026-11-27)"
+  },
+  "records": [
+    {
+      "id": "sp-storage-release-x3",
+      "kind": "repeat",
+      "verdict": "PASS",
+      "digest": "",
+      "commit": "f62e41fe95029fe20ac6596a3e94c3fe084869d5",
+      "packages": [
+        "sp-storage"
+      ],
+      "counts": {
+        "runs": 3,
+        "tests_passed": 287,
+        "failures": 0
+      }
+    },
+    {
+      "id": "tsan-sp-storage",
+      "kind": "sanitizer",
+      "verdict": "PASS",
+      "digest": "",
+      "commit": "f62e41fe95029fe20ac6596a3e94c3fe084869d5",
+      "packages": [
+        "sp-storage"
+      ],
+      "counts": {
+        "runs": 1,
+        "tests_passed": 287,
+        "failures": 0,
+        "sanitizer_reports": 0
+      }
+    },
+    {
+      "id": "tsan-sp-durablefs",
+      "kind": "sanitizer",
+      "verdict": "PASS",
+      "digest": "",
+      "commit": "f62e41fe95029fe20ac6596a3e94c3fe084869d5",
+      "packages": [
+        "sp-durablefs"
+      ],
+      "counts": {
+        "runs": 1,
+        "tests_passed": 88,
+        "failures": 0,
+        "sanitizer_reports": 0
+      }
+    }
+  ]
+}
