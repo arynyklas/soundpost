@@ -120,11 +120,12 @@ mod legacy {
     use std::collections::BTreeMap;
     use std::sync::Arc;
 
-    use sp_auth::{Permission, Scope};
+    use sp_auth::Scope;
     use sp_model::{Cause, Cursor, Fault, Id, NormalizedBatch, Record, Signal};
     use sp_sim::Clock;
 
     use super::{RecordSource, View};
+    use crate::access::Reader;
     use crate::deny::DenyEpoch;
     use crate::entry::decode_batch;
     use crate::segment::{decode_row, index_key};
@@ -192,7 +193,7 @@ mod legacy {
             kind: Signal,
             owner_key: &[u8],
         ) -> Result<Vec<StoredRecord>, Fault> {
-            if !self.scope.allows(project, Permission::TelemetryRead) {
+            if !Reader::new(&self.scope).may_read_any(project, kind) {
                 self.source.gate()?;
                 return Ok(Vec::new());
             }
@@ -243,7 +244,8 @@ mod legacy {
                 return Err(Fault::from(Cause::ReadBehind));
             }
             let org = self.scope.org();
-            if !self.scope.allows(project, Permission::TelemetryRead) {
+            let reader = Reader::new(&self.scope);
+            if !reader.may_read_any(project, kind) {
                 return Ok(Vec::new());
             }
             let group = self.view.group;
@@ -260,7 +262,15 @@ mod legacy {
                     continue;
                 }
                 for entry in &segment.index {
-                    if entry.key.len() != prefix.len() + 8 || !entry.key.starts_with(prefix) {
+                    if entry.key.len() != prefix.len() + 8
+                        || !entry.key.starts_with(prefix)
+                        || !reader.may_read(
+                            project,
+                            kind,
+                            segment.header.source_class,
+                            entry.source,
+                        )
+                    {
                         continue;
                     }
                     let bytes =
@@ -285,6 +295,7 @@ mod legacy {
                     || row.project != project
                     || row.kind != kind
                     || *row.owner_key != *owner_key
+                    || !reader.may_read(row.project, row.kind, row.source_class, row.source)
                 {
                     continue;
                 }

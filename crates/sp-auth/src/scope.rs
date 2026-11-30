@@ -334,4 +334,14 @@ impl Scope {
                 .get(&project)
                 .is_some_and(|names| names.contains(source))
     }
+
+    /// Whether the scope may read some named restricted source of the project: `raw.read` on the project and at least one
+    /// reader grant of a source of it. It says nothing of which source; [`Scope::allows_source`] does.
+    pub fn allows_any_source(&self, project: Id) -> bool {
+        self.allows(project, Permission::RawRead)
+            && self
+                .sources
+                .get(&project)
+                .is_some_and(|names| !names.is_empty())
+    }
 }

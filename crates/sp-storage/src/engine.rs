@@ -275,6 +275,8 @@ where
     /// The background verification passes that completed, and the fault of the one that found damage.
     passes: AtomicU64,
     verify_fault: Mutex<Option<Fault>>,
+    /// The owner of the group failed closed (its core latched): the node is unready while it is.
+    latched: AtomicBool,
 }
 
 struct Counts {
@@ -444,7 +446,7 @@ where
 {
     let asked = lock(&slot.erasing).as_ref().map(|job| {
         (
-            job.cancelled.load(Ordering::SeqCst),
+            job.cancelled.load(Ordering::SeqCst) || shared.closing.load(Ordering::SeqCst),
             job.predicate.clone(),
             job.ctx.clone(),
         )
@@ -455,10 +457,11 @@ where
         return false;
     };
     let (hard_state, certified) = (rt.core().hard_state(), rt.core().persisted());
-    let (job_slot, tx, clock) = (
+    let (job_slot, tx, clock, closing) = (
         slot.clone(),
         shared.loops[slot.loop_ix].clone(),
         shared.clock.clone(),
+        shared.closing.clone(),
     );
     shared.meta_pool.submit_internal(
         u16::try_from(ix).unwrap_or(u16::MAX),
@@ -477,7 +480,13 @@ where
                     hard_state,
                     certified,
                     &predicate,
-                    &|| ctx.check(&*clock),
+                    &|| {
+                        if closing.load(Ordering::SeqCst) {
+                            Err(Fault::from(Cause::Closing))
+                        } else {
+                            ctx.check(&*clock)
+                        }
+                    },
                 )
             })();
             *lock(&job_slot.erased) = Some(result);
@@ -649,6 +658,13 @@ fn run_loop<X: DurableDisk + Send + 'static>(
             }
             LoopMsg::Stop => break,
         }
+        // whether the owner of this group has failed closed is part of the node's readiness
+        if let (Some(rt), Some(slot)) = (
+            owners.get(&ix),
+            shared.slots.get(ix).and_then(Option::as_ref),
+        ) {
+            slot.latched.store(rt.core().is_latched(), Ordering::SeqCst);
+        }
         // an erasure that waits starts as soon as the group is quiet
         if erase_state.get(&ix) == Some(&false)
             && let (Some(rt), Some(slot)) = (
@@ -667,6 +683,27 @@ fn run_loop<X: DurableDisk + Send + 'static>(
     for (_, waiter) in waiters {
         waiter.fill(Outcome::ambiguous(Cause::Closing));
     }
+}
+
+/// Whether the node serves (design section 7.1; controller ruling R-27).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Readiness {
+    Ready,
+    /// The node is not ready: the write domains that are latched (empty when the engine is closing) and the reason.
+    Unready {
+        domains: Vec<RouteSlot>,
+        reason: UnreadyReason,
+    },
+}
+
+/// Why the node is unready.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnreadyReason {
+    /// A write domain is latched: a sync failed or the disk is full (rulings R-14 and R-15), or the group's owner failed
+    /// closed. The latched domain refuses its operations; the others keep serving.
+    Latched,
+    /// The engine is closing.
+    Closing,
 }
 
 /// The engine.
@@ -816,6 +853,7 @@ where
                 vetoed: Mutex::new(BTreeMap::new()),
                 passes: AtomicU64::new(0),
                 verify_fault: Mutex::new(None),
+                latched: AtomicBool::new(false),
             }));
         }
 
@@ -1472,9 +1510,15 @@ where
         });
         // admission stops now: the owner refuses every proposal from here until the new files serve
         slot.paused.store(true, Ordering::SeqCst);
-        let asked = shared.loops[slot.loop_ix].send(LoopMsg::Erase {
-            slot: usize::from(slot.slot.get()),
-        });
+        let asked = if shared.closing.load(Ordering::SeqCst) {
+            Err(())
+        } else {
+            shared.loops[slot.loop_ix]
+                .send(LoopMsg::Erase {
+                    slot: usize::from(slot.slot.get()),
+                })
+                .map_err(|_| ())
+        };
         if asked.is_err() {
             drop(lock(&slot.erasing).take());
             slot.paused.store(false, Ordering::SeqCst);
@@ -1609,6 +1653,37 @@ where
         ))
     }
 
+    /// The readiness of the node (design section 7.1, controller ruling R-27): `Ready`, or `Unready` naming the write
+    /// domains that are latched (a failed fsync or a full disk, or a group whose owner failed closed) and why. A closing
+    /// engine is unready, naming no domain. The state is read from the domains' own latches and never cleared by anything
+    /// but a recovery (a restart): it is explicit and never silent. The HTTP health surface that reports it is Phase 3.
+    pub fn readiness(&self) -> Readiness {
+        let shared = &self.shared;
+        if shared.closing.load(Ordering::SeqCst) {
+            return Readiness::Unready {
+                domains: Vec::new(),
+                reason: UnreadyReason::Closing,
+            };
+        }
+        let domains: Vec<RouteSlot> = shared
+            .slots
+            .iter()
+            .flatten()
+            .filter(|slot| {
+                slot.latched.load(Ordering::SeqCst) || RecordSource::gate(&*slot.source).is_err()
+            })
+            .map(|slot| slot.slot)
+            .collect();
+        if domains.is_empty() {
+            Readiness::Ready
+        } else {
+            Readiness::Unready {
+                domains,
+                reason: UnreadyReason::Latched,
+            }
+        }
+    }
+
     /// Waits until no operation is in flight.
     pub fn flush(&self, ctx: &Ctx) -> Result<(), Fault> {
         let shared = &self.shared;
@@ -1636,6 +1711,14 @@ where
                     .wait_timeout(counts, POLL)
                     .unwrap_or_else(PoisonError::into_inner)
                     .0;
+            }
+        }
+        // an erasure that is running or waits gives up at its next stage once the engine is closing, and its owner (still
+        // running) answers its caller: close waits for that, so no caller of an erasure is left without an answer (row
+        // `O109-13`)
+        for slot in shared.slots.iter().flatten() {
+            while lock(&slot.erasing).is_some() {
+                std::thread::sleep(POLL);
             }
         }
         for tx in &shared.loops {

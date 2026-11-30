@@ -185,6 +185,26 @@ fn plant_deep_file(rig: &Rig) {
 // The mutation proof of the gate's recursion (review of Task 1.8): a canary placed two levels below a member directory,
 // after cleanup, is found by the raw scan of both walks. A gate that stopped at the member directories would pass
 // here and fail this test.
+/// The paths of every file under the domain, as the walk lists them (the gate's scan is not run).
+fn data_paths(rig: &Rig) -> Vec<String> {
+    sim_files(&rig.disk, "data")
+        .into_iter()
+        .map(|(path, _)| path)
+        .collect()
+}
+
+/// The message of a gate that failed (panicked); a gate that passed is a failure of the test.
+fn gate_failure(result: std::thread::Result<Found>) -> String {
+    match result {
+        Ok(found) => panic!("the gate passed over a canary two levels deep: {found:?}"),
+        Err(payload) => payload
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+            .unwrap_or_default(),
+    }
+}
+
 // obligation: O110-1 kind=production
 #[test]
 fn the_canary_gate_fails_on_a_file_two_levels_deep() {
@@ -201,36 +221,33 @@ fn the_canary_gate_fails_on_a_file_two_levels_deep() {
     assert!(report.complete && report.held.is_empty(), "{report:?}");
     assert!(scan(&data(&rig), DEAD).nowhere(), "clean after cleanup");
 
-    // the simulated disk's walk
+    // the simulated disk's walk reaches the file, and the gate fails on it: no known format (it fails closed)
     plant_deep_file(&rig);
-    let files = data(&rig);
-    let found = scan(&files, DEAD);
-    assert!(!found.nowhere(), "the gate missed a canary two levels deep");
     assert!(
-        found.raw.iter().any(|p| p.ends_with("/nested/deep.bin")),
-        "{found:?}"
-    );
-    // it reached below the member directories: only a recursive walk lists a path this deep
-    assert!(
-        files
+        data_paths(&rig)
             .iter()
-            .any(|(path, _)| path.matches('/').count() >= DEEP.matches('/').count()),
+            .any(|path| path.matches('/').count() >= DEEP.matches('/').count()),
         "the walk did not go two levels below a member directory"
     );
+    let gate = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        scan(&sim_files(&rig.disk, "data"), DEAD)
+    }));
+    assert!(
+        gate_failure(gate).contains("nested/deep.bin"),
+        "the gate did not fail on the deep file"
+    );
 
-    // the real file system's walk
+    // the real file system's walk reaches it too
     let dir = std::env::temp_dir().join(format!("sp-canary-gate-{}", std::process::id()));
     let nested = dir.join("g30").join("wal").join("nested");
     std::fs::create_dir_all(&nested).expect("directories");
     std::fs::write(dir.join("g30").join("CURRENT"), b"pointer").expect("a top file");
     std::fs::write(nested.join("deep.bin"), b"xx CANARY-DEAD-5d1c9a7e xx").expect("the canary");
-    let files = fs_files(&dir);
-    let found = scan(&files, DEAD);
+    let found = std::panic::catch_unwind(|| scan(&fs_files(&dir), DEAD));
     std::fs::remove_dir_all(&dir).expect("cleanup");
-    assert!(!found.nowhere(), "the walk of a real directory missed it");
     assert!(
-        found.raw.iter().any(|p| p.ends_with("/nested/deep.bin")),
-        "{found:?}"
+        gate_failure(found).contains("nested/deep.bin"),
+        "the walk of a real directory did not fail on it"
     );
     engine.close().ok();
 }
@@ -257,7 +274,7 @@ fn the_residual_inventory_lists_a_file_below_a_subdirectory() {
     // a reclamation leaves it where it is
     engine.reclaim(&ctx(), &NoGuard).expect("a reclamation");
     assert!(
-        scan(&data(&rig), DEAD).raw.iter().any(|p| p.ends_with("deep.bin")),
+        data_paths(&rig).iter().any(|p| p.ends_with("deep.bin")),
         "the unknown file was removed"
     );
     engine.close().ok();

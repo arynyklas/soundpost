@@ -57,6 +57,7 @@ use sp_auth::Scope;
 use sp_model::{Cause, Ctx, Cursor, Fault, Id, InvalidReason, Signal};
 use sp_sim::{Clock, Mono};
 
+use crate::access::Reader;
 use crate::scan::{Binding, Expire, Page, PinCount, ReadEnv, ReadSite, Selector};
 use crate::scan_build::{
     Candidate, MAX_SELECTORS, PageBuf, PinnedGroup, Query, fill, select, survey,
@@ -331,17 +332,19 @@ pub(crate) fn start(
     env.reap();
     let slot = pool.acquire_with(ctx, &*env.clock, 1, &mut || env.reap())?;
     let binding = Binding::of(scope);
+    let reader = Reader::new(scope);
     let mut projects: Vec<Id> = request
         .projects
         .iter()
         .copied()
-        .filter(|p| scope.allows(*p, sp_auth::Permission::TelemetryRead))
+        .filter(|p| reader.may_read_any(*p, request.signal))
         .collect();
     projects.sort_unstable();
     projects.dedup();
     let query = Query {
         org: binding.org,
         projects: projects.iter().copied().collect(),
+        reader,
         signal: request.signal,
         time: None,
         selectors: request.selectors,
@@ -407,11 +410,13 @@ impl Feed {
     }
 
     /// The next item, waiting for one as long as `ctx` allows; `None` is the end of the stream. An item that is ready
-    /// is returned whatever `ctx` says: a context that is over only ends the wait for the next one. [`FeedItem::Revoked`]
-    /// is said once; after it the stream is over (and the subscription's slot is back).
+    /// is returned although the deadline of `ctx` passed: a deadline only ends the wait for the next one. A context that
+    /// is cancelled, or an engine that closes, while a page is being built ends the stream: nothing of that page is
+    /// handed over and the staging, the pin and the slot are back (row `O105-4`). [`FeedItem::Revoked`] is said once;
+    /// after it the stream is over (and the subscription's slot is back).
     pub fn next_item(&mut self, ctx: &Ctx) -> Result<Option<FeedItem<'_>>, Fault> {
         loop {
-            match self.advance()? {
+            match self.advance(ctx)? {
                 Step::End => return Ok(None),
                 Step::Revoked => return Ok(Some(FeedItem::Revoked)),
                 Step::Stale(fault) => return Ok(Some(FeedItem::Stale(fault))),
@@ -447,7 +452,7 @@ impl Feed {
     }
 
     /// One look at every group, in turn.
-    fn advance(&mut self) -> Result<Step, Fault> {
+    fn advance(&mut self, ctx: &Ctx) -> Result<Step, Fault> {
         if self.state == State::Ended {
             return Ok(Step::End);
         }
@@ -466,7 +471,7 @@ impl Feed {
             let mut moved = false;
             for k in 0..n {
                 let g = (self.next_group + k) % n;
-                match self.step(g) {
+                match self.step(g, ctx) {
                     Ok(Step::Idle) => {}
                     Ok(Step::Moved) => moved = true,
                     Ok(item) => {
@@ -515,7 +520,7 @@ impl Feed {
     }
 
     /// One look at group `g`.
-    fn step(&mut self, g: usize) -> Result<Step, Fault> {
+    fn step(&mut self, g: usize, ctx: &Ctx) -> Result<Step, Fault> {
         let env = self.env.clone();
         let read_ix = self.groups[g].read_ix;
         let read = &env.groups[read_ix];
@@ -550,14 +555,7 @@ impl Feed {
                 view: view.clone(),
             }],
             &mut |sets| {
-                Ok(survey(
-                    &view,
-                    self.query.org,
-                    &self.query.projects,
-                    sets,
-                    shown,
-                    delivered,
-                ))
+                Ok(survey(&view, &self.query, sets, shown, delivered))
             },
         );
         let seen = match looked {
@@ -601,7 +599,7 @@ impl Feed {
             return Ok(Step::Moved);
         }
         if pending {
-            return self.page(g, &mut staged, &view, &wake);
+            return self.page(g, &mut staged, &view, &wake, ctx);
         }
         // inside the limit: the rows of the next commits, from the published view
         let upto = view.cut.min(delivered + FEED_RANGE_COMMITS);
@@ -633,7 +631,7 @@ impl Feed {
             started: Some(now),
             _count: Some(PinCount::new(&env.pins)),
         };
-        self.page(g, &mut staged, &view, &wake)
+        self.page(g, &mut staged, &view, &wake, ctx)
     }
 
     /// The next page of the rows staged for group `g`, delivered through the one delivery path: the mask of the rows, the
@@ -644,6 +642,7 @@ impl Feed {
         staged: &mut Staged,
         view: &Arc<View>,
         wake: &Arc<FeedWake>,
+        ctx: &Ctx,
     ) -> Result<Step, Fault> {
         let env = self.env.clone();
         let read_ix = self.groups[g].read_ix;
@@ -665,6 +664,21 @@ impl Feed {
         )?;
         env.hooks
             .fire(ReadSite::FeedBeforeHandoff { feed: self.id });
+        // a context cancelled, or an engine closed, while the page was being built: nothing of it is handed over and the
+        // stream is over, its staging, its pin and its slot given back at once (a deadline that passed meanwhile only ends
+        // the wait for the next item, as for an item that was ready)
+        if env.closing.load(Ordering::SeqCst) {
+            *staged = Staged::default();
+            self.end();
+            return Ok(Step::End);
+        }
+        if let Err(fault) = ctx.check(&*env.clock)
+            && fault.code() == sp_model::Code::Cancelled
+        {
+            *staged = Staged::default();
+            self.end();
+            return Err(fault);
+        }
         // where the internal cursor stands once this page is given: before the next undelivered row, or at the end of the
         // staged range
         let internal = if end < staged.rows.len() {
@@ -683,7 +697,7 @@ impl Feed {
             &staged.pinned,
             &mut |sets| {
                 let (mask, lost) = buf.mask(sets, org, signal, env.clock.now_wall().as_nanos());
-                let seen = survey(view, org, &query.projects, sets, shown, delivered);
+                let seen = survey(view, query, sets, shown, delivered);
                 let through = seen.below.map_or(shown, |b| b.max(shown));
                 let progress = Progress {
                     group,

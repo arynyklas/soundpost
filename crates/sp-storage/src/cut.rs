@@ -113,6 +113,7 @@ pub fn build_kept(
         groups.entry(key).or_default().push(SegRow {
             index: row.index,
             batch: row.batch,
+            source: source.source,
             record_no: row.record,
             record,
         });

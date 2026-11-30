@@ -118,6 +118,8 @@ fn row_of(entry: &EntryRef, batch: &NormalizedBatch, record: &Record, ordinal: u
         time_ns: record.time_ns,
         index: entry.index,
         batch: batch.batch,
+        source: batch.source,
+        source_class: batch.source_class,
         locator: entry.locator,
         record: u16::try_from(ordinal).unwrap_or(u16::MAX),
     }
@@ -225,67 +227,85 @@ impl ApplyState {
         for entry in entries {
             if deny::is_fence(&entry.payload) {
                 let fence = deny::decode_fence(&entry.payload)?;
-                // the organization's high-water mark of the policy epoch is a row of the `org_epochs` table, a key space
-                // of its own that no project or retirement key can equal: it only goes up, so it survives a reopen and
-                // the removal of the fences it came from
-                let high = tx.org_epoch(&fence.org)?.map_or(0, |held| held.epoch);
-                tx.put_org_epoch(
-                    &fence.org,
-                    &OrgEpoch {
-                        epoch: high.max(fence.epoch),
-                        fence_index: entry.index,
-                    },
-                )?;
-                for predicate in &fence.predicates {
-                    match *predicate {
-                        DeletePredicate::Project { project } => {
-                            let key = DenyKey {
-                                org: fence.org,
-                                project,
-                            };
-                            // a fence of an older capability never lowers the epoch a project was retired at
-                            let held = tx.deny(&key)?.map_or(0, |d| d.generation);
-                            tx.put_deny(
-                                &key,
-                                &Deny {
-                                    generation: held.max(fence.epoch),
-                                    fence_index: entry.index,
-                                },
-                            )?;
+                // a fence already in force (a retry, a periodic checkpoint, a replay of the log) writes nothing, publishes
+                // nothing and is answered with the cursor of the fence that put it in force (row `D12-14`)
+                let mut answer = entry.index;
+                if let Some(original) = current.in_force(&fence) {
+                    answer = original;
+                } else {
+                    // the organization's high-water mark of the policy epoch is a row of the `org_epochs` table, a key space
+                    // of its own that no project or retirement key can equal: it only goes up (and is written only when it
+                    // does), so it survives a reopen and the removal of the fences it came from
+                    let held = tx.org_epoch(&fence.org)?;
+                    if held.is_none_or(|held| held.epoch < fence.epoch) {
+                        tx.put_org_epoch(
+                            &fence.org,
+                            &OrgEpoch {
+                                epoch: fence.epoch,
+                                fence_index: entry.index,
+                            },
+                        )?;
+                    }
+                    for predicate in &fence.predicates {
+                        // a predicate that is in force keeps the fence that put it there
+                        if current
+                            .predicate_in_force(fence.org, fence.epoch, predicate)
+                            .is_some()
+                        {
+                            continue;
                         }
-                        DeletePredicate::Range {
-                            project,
-                            signal,
-                            start_ns,
-                            end_ns,
-                        } => {
-                            let key = TombstoneKey::new(
-                                fence.org,
+                        match *predicate {
+                            DeletePredicate::Project { project } => {
+                                let key = DenyKey {
+                                    org: fence.org,
+                                    project,
+                                };
+                                // a fence of an older capability never lowers the epoch a project was retired at
+                                let held = tx.deny(&key)?.map_or(0, |d| d.generation);
+                                tx.put_deny(
+                                    &key,
+                                    &Deny {
+                                        generation: held.max(fence.epoch),
+                                        fence_index: entry.index,
+                                    },
+                                )?;
+                            }
+                            DeletePredicate::Range {
                                 project,
                                 signal,
-                                deny::bias(start_ns),
-                                fence.operation,
-                            );
-                            let held = tx.tombstone(&key)?;
-                            tx.put_tombstone(
-                                &key,
-                                &Tombstone {
-                                    end_ns: held.map_or(0, |t| t.end_ns).max(deny::bias(end_ns)),
-                                    epoch: held.map_or(0, |t| t.epoch).max(fence.epoch),
-                                    fence_index: entry.index,
-                                },
-                            )?;
+                                start_ns,
+                                end_ns,
+                            } => {
+                                let key = TombstoneKey::new(
+                                    fence.org,
+                                    project,
+                                    signal,
+                                    deny::bias(start_ns),
+                                    fence.operation,
+                                );
+                                let held = tx.tombstone(&key)?;
+                                tx.put_tombstone(
+                                    &key,
+                                    &Tombstone {
+                                        end_ns: held
+                                            .map_or(0, |t| t.end_ns)
+                                            .max(deny::bias(end_ns)),
+                                        epoch: held.map_or(0, |t| t.epoch).max(fence.epoch),
+                                        fence_index: entry.index,
+                                    },
+                                )?;
+                            }
                         }
                     }
+                    current = Arc::new(current.with_fence(&fence, entry.index));
+                    fenced = true;
                 }
-                current = Arc::new(current.with_fence(&fence));
-                fenced = true;
                 let decided = meta::Outcome::new(
                     OutcomeKind::Fenced,
                     entry.locator.segment,
                     entry.locator.offset,
                     entry.locator.term,
-                    Some(fence_receipt(self.group, entry.index)),
+                    Some(fence_receipt(self.group, answer)),
                 )?;
                 results.push((entry.index, entry_outcome(&decided, fence.operation)?));
                 outcomes.push((entry.index, decided));
@@ -431,43 +451,55 @@ impl ApplyState {
                     entry.locator.offset,
                     entry.locator.term,
                 );
+                // the answer of a fence is the cursor of the fence that put it in force: its own entry, or an earlier one when
+                // it was in force already (row `D12-14`)
+                let answered = stored
+                    .receipt
+                    .map(|held| held.cursor.index)
+                    .filter(|at| *at <= entry.index && *at != 0);
                 if (stored.segment, stored.offset, stored.term) != frame
                     || stored.kind != OutcomeKind::Fenced
-                    || stored.receipt != Some(fence_receipt(self.group, entry.index))
+                    || answered.is_none_or(|at| stored.receipt != Some(fence_receipt(self.group, at)))
                 {
                     return Err(corrupt());
                 }
-                // the tables hold what the fence decided: its own rows, or those of a later fence over the same keys
+                let own = answered == Some(entry.index);
+                // the tables hold what the fence decided: its own rows, those of an earlier fence that already held it, or
+                // those of a later fence over the same keys
                 if store
                     .org_epoch(&fence.org)?
-                    .is_none_or(|held| held.fence_index < entry.index || held.epoch < fence.epoch)
+                    .is_none_or(|held| held.epoch < fence.epoch)
                 {
                     return Err(corrupt());
                 }
                 for predicate in &fence.predicates {
-                    let held = match *predicate {
+                    let damaged = match *predicate {
                         DeletePredicate::Project { project } => store
                             .deny(&DenyKey {
                                 org: fence.org,
                                 project,
                             })?
-                            .map(|d| d.fence_index),
+                            .is_none_or(|d| {
+                                d.generation < fence.epoch || (own && d.fence_index < entry.index)
+                            }),
                         DeletePredicate::Range {
                             project,
                             signal,
                             start_ns,
                             ..
-                        } => store
-                            .tombstone(&TombstoneKey::new(
-                                fence.org,
-                                project,
-                                signal,
-                                deny::bias(start_ns),
-                                fence.operation,
-                            ))?
-                            .map(|t| t.fence_index),
+                        } => {
+                            own && store
+                                .tombstone(&TombstoneKey::new(
+                                    fence.org,
+                                    project,
+                                    signal,
+                                    deny::bias(start_ns),
+                                    fence.operation,
+                                ))?
+                                .is_none_or(|t| t.fence_index < entry.index)
+                        }
                     };
-                    if held.is_none_or(|at| at < entry.index) {
+                    if damaged {
                         return Err(corrupt());
                     }
                 }

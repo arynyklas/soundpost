@@ -11,9 +11,10 @@
 //! # Order of a scan
 //!
 //! 1. the slots ([`crate::slots`]), one for each project the request names, before any engine state is touched;
-//! 2. the scope: the projects it holds no `TelemetryRead` grant on are dropped from the selection (a scan of none sees
-//!    no row, no count and no watermark, exactly as for a project that does not exist); the policy epoch and the
-//!    published deny epoch are checked;
+//! 2. the scope: the projects it holds no permission on that names the signal (ruling R-28: `telemetry.read`,
+//!    `profiles.read`, `replay.read`, or `raw.read` with a source's reader grant, module `access`) are dropped from the
+//!    selection (a scan of none sees no row, no count and no watermark, exactly as for a project that does not exist);
+//!    the policy epoch and the published deny epoch are checked;
 //! 3. the read fence (read-your-ACK), then the pin of each group's view and the selection of the rows from the window
 //!    and the indexes of the sealed segments ([`crate::scan_build`]), in the order of time;
 //! 4. pages: each is read by locator off the owner loop, checked at its handoff (epoch, deny set, domain), and counted
@@ -28,6 +29,7 @@ use sp_auth::{PolicyEpoch, Scope, VisibilityFingerprint};
 use sp_model::{Cause, Ctx, Cursor, Fault, Id, InvalidReason, Signal, Value};
 use sp_sim::{Clock, Mono};
 
+use crate::access::Reader;
 use crate::deny::{DenyEpoch, DenySet};
 use crate::scan_build::{
     Candidate, MAX_SELECTORS, PageBuf, PinnedGroup, Query, fill, order, select, visible_last,
@@ -423,6 +425,8 @@ pub struct Scan {
     binding: Binding,
     /// The projects the scope may read among those the request names.
     projects: Vec<Id>,
+    /// What the scan selects, and the permissions of its reader (ruling R-28).
+    query: Query,
     signal: Signal,
     watermarks: Vec<Cursor>,
     /// The deny sets the watermarks were made under.
@@ -464,17 +468,27 @@ pub(crate) fn start(
     })?;
     let id = env.ids.fetch_add(1, Ordering::SeqCst);
     let binding = Binding::of(scope);
+    let reader = Reader::new(scope);
     let wanted: BTreeSet<Id> = request.projects.iter().copied().collect();
     let projects: Vec<Id> = wanted
         .iter()
         .copied()
-        .filter(|p| scope.allows(*p, sp_auth::Permission::TelemetryRead))
+        .filter(|p| reader.may_read_any(*p, request.signal))
         .collect();
+    let query = Query {
+        org: binding.org,
+        projects: projects.iter().copied().collect(),
+        reader,
+        signal: request.signal,
+        time: Some((request.start_ns, request.end_ns)),
+        selectors: request.selectors,
+    };
     let mut scan = Scan {
         id,
         env: env.clone(),
         binding,
         projects,
+        query,
         signal: request.signal,
         watermarks: Vec::new(),
         watermark_sets: Vec::new(),
@@ -499,14 +513,6 @@ pub(crate) fn start(
     // from any cursor the scope has not reached, and a scope cannot probe how far a group has got. Readiness is only a
     // reason to go on: it is judged again, with the watermarks, on the snapshot of the delivery step that admits the pins
     // themselves, so a deny or a publication in between cannot admit a scan below its fence.
-    let granted: BTreeSet<Id> = scan.projects.iter().copied().collect();
-    let query = Query {
-        org: scan.binding.org,
-        projects: granted.clone(),
-        signal: request.signal,
-        time: Some((request.start_ns, request.end_ns)),
-        selectors: request.selectors,
-    };
     let mut late = false;
     let (groups, candidates, started, count, marks, sets) = loop {
         for min in &request.fence.min {
@@ -518,7 +524,7 @@ pub(crate) fn start(
             };
             loop {
                 let view = read.cell.current();
-                let reached = visible_last(&view, scan.binding.org, &granted, &env.deny_sets())
+                let reached = visible_last(&view, &scan.query, &env.deny_sets())
                     .is_some_and(|last| last >= min.index);
                 if reached {
                     break;
@@ -551,12 +557,11 @@ pub(crate) fn start(
             });
         }
         let mut candidates = Vec::new();
-        select(&groups, 0..groups.len(), &query, None, &mut candidates)?;
+        select(&groups, 0..groups.len(), &scan.query, None, &mut candidates)?;
         order(&mut candidates);
         // the watermarks are the progress of what the scope may read: the last entry of each group that holds a row of a
         // project the scope may read that no deny hides, never the cursor of a group's other traffic; they and the
         // fence's readiness are made inside the delivery step, against the snapshot that validates them
-        let org = scan.binding.org;
         let (marks, sets, ready) = env.deliver(
             &scan.binding,
             &scan.projects,
@@ -567,7 +572,7 @@ pub(crate) fn start(
                     groups
                         .iter()
                         .find(|g| g.view.group == group)
-                        .and_then(|g| visible_last(&g.view, org, &granted, sets))
+                        .and_then(|g| visible_last(&g.view, &scan.query, sets))
                 };
                 let marks: Vec<Cursor> = groups
                     .iter()
@@ -641,7 +646,6 @@ impl Scan {
             return Ok(Vec::new());
         }
         let org = self.binding.org;
-        let granted: BTreeSet<Id> = self.projects.iter().copied().collect();
         let held = self
             .cell
             .slot
@@ -657,7 +661,7 @@ impl Scan {
                     .groups
                     .iter()
                     .filter_map(|g| {
-                        visible_last(&g.view, org, &granted, sets).map(|last| Cursor {
+                        visible_last(&g.view, &self.query, sets).map(|last| Cursor {
                             group: g.view.group,
                             index: last,
                         })
@@ -667,7 +671,7 @@ impl Scan {
                     .watermark_sets
                     .iter()
                     .zip(sets)
-                    .all(|(then, now)| now.same_for(then, org, &granted)) =>
+                    .all(|(then, now)| now.same_for(then, org, &self.query.projects)) =>
                 {
                     Ok(self.watermarks.clone())
                 }
@@ -710,13 +714,15 @@ impl Scan {
             }
             return Err(fault);
         }
-        match self.advance() {
+        match self.advance(ctx) {
             Ok(true) => Ok(Some(self.buf.page())),
             Ok(false) => {
                 self.release();
                 self.state = State::Done;
                 Ok(None)
             }
+            // the deadline passed while the page was built: none of it was handed over, and the next call builds it again
+            Err(fault) if fault.code() == sp_model::Code::Timeout => Err(fault),
             Err(fault) => {
                 self.release();
                 self.state = State::Failed(fault);
@@ -726,7 +732,7 @@ impl Scan {
     }
 
     /// Builds the next non-empty page into the buffer; `false` when the rows are exhausted.
-    fn advance(&mut self) -> Result<bool, Fault> {
+    fn advance(&mut self, ctx: &Ctx) -> Result<bool, Fault> {
         let Scan {
             id,
             env,
@@ -765,6 +771,12 @@ impl Scan {
                 &mut pin.bytes,
             )?;
             env.hooks.fire(ReadSite::BeforeHandoff { scan: *id });
+            // a context that ended, or an engine that closed, while the page was being built: nothing of it is handed over
+            // (row `O105-4`)
+            if env.closing.load(Ordering::SeqCst) {
+                return Err(Fault::from(Cause::Closing));
+            }
+            ctx.check(&*env.clock)?;
             // the handoff: one step over one snapshot of the published epochs (scope, epoch, deny, domain, retention)
             let (org, signal) = (binding.org, *signal);
             let (mask, lost) = env.deliver(

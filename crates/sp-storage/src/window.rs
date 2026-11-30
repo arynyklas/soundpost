@@ -23,6 +23,10 @@ pub struct Row {
     /// The index of the entry: the cursor the receipt names.
     pub index: u64,
     pub batch: Id,
+    /// The source of the batch and its source class (what a reader's permission for the row is judged against, ruling
+    /// R-28).
+    pub source: Id,
+    pub source_class: u8,
     /// The WAL frame that holds the batch.
     pub locator: Locator,
     /// The ordinal of the record within the batch.

@@ -160,7 +160,7 @@ impl GroupCore {
             wal_group: proven.group,
             generation: proven.generation,
             config,
-            next_index: proven.last_index + 1,
+            next_index: proven.last_index.saturating_add(1),
             entries: BTreeMap::new(),
             persisted: proven.last_index,
             commit: proven.last_index,
@@ -238,6 +238,10 @@ impl GroupCore {
             }
             Err(AppendError::Latched(_)) => refuse(Cause::Latched, out),
             Err(AppendError::TooLarge { .. }) => refuse(Cause::TooLarge, out),
+            // the index space or the frontier sequence is used up: refused before any I/O, for good (row `C01-9`)
+            Err(AppendError::IndexExhausted | AppendError::SequenceExhausted) => {
+                refuse(Cause::FailedClosed, out);
+            }
             Err(_) => refuse(Cause::Untyped, out),
         }
     }

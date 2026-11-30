@@ -93,11 +93,14 @@ struct RangeDeny {
 }
 
 /// An immutable set of denies: the retired projects, the denied ranges and the newest policy epoch of each
-/// organization that a fence carried.
+/// organization that a fence carried, with the entry of the fence that put each project and range in force (the cursor a
+/// repeated deny is answered with, row `D12-14`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DenySet {
     projects: BTreeMap<(Id, Id), u64>,
+    project_fences: BTreeMap<(Id, Id), u64>,
     ranges: BTreeMap<(Id, Id, u8), Vec<RangeDeny>>,
+    range_fences: BTreeMap<(Id, Id, u8, u64, u64), u64>,
     orgs: BTreeMap<Id, u64>,
 }
 
@@ -114,16 +117,14 @@ impl DenySet {
             set.add_org_epoch(*org, held.epoch);
         }
         for (key, deny) in denies {
-            set.add_project(key.org, key.project, deny.generation);
+            set.add_project(key.org, key.project, deny.generation, deny.fence_index);
         }
         for (key, tombstone) in tombstones {
             set.add_range(
-                key.org,
-                key.project,
-                key.signal,
-                key.start_ns,
-                tombstone.end_ns,
+                (key.org, key.project, key.signal),
+                (key.start_ns, tombstone.end_ns),
                 tombstone.epoch,
+                tombstone.fence_index,
             );
         }
         set
@@ -134,31 +135,41 @@ impl DenySet {
         *newest = (*newest).max(epoch);
     }
 
-    fn add_project(&mut self, org: Id, project: Id, epoch: u64) {
-        // an epoch never moves backwards: a fence of an older capability keeps the newer epoch of the project
+    fn add_project(&mut self, org: Id, project: Id, epoch: u64, fence: u64) {
+        // an epoch never moves backwards: a fence of an older capability keeps the newer epoch of the project, and the
+        // fence that put the project at its epoch stays the one that did
+        let before = self.projects.get(&(org, project)).copied();
         let newest = self.projects.entry((org, project)).or_insert(epoch);
         *newest = (*newest).max(epoch);
-        self.add_org_epoch(org, epoch);
-    }
-
-    fn add_range(&mut self, org: Id, project: Id, signal: u8, start: u64, end: u64, epoch: u64) {
-        let ranges = self.ranges.entry((org, project, signal)).or_default();
-        let new = RangeDeny { start, end };
-        if !ranges.contains(&new) {
-            ranges.push(new);
+        if before.is_none_or(|held| epoch > held) {
+            self.project_fences.insert((org, project), fence);
         }
         self.add_org_epoch(org, epoch);
     }
 
-    /// This set with the predicates of a fence of `org` at `epoch` added; this set is unchanged.
+    fn add_range(&mut self, key: (Id, Id, u8), span: (u64, u64), epoch: u64, fence: u64) {
+        let (org, project, signal) = key;
+        let (start, end) = span;
+        let ranges = self.ranges.entry(key).or_default();
+        let new = RangeDeny { start, end };
+        if !ranges.iter().any(|r| r.start <= start && end <= r.end) {
+            ranges.push(new);
+            self.range_fences
+                .insert((org, project, signal, start, end), fence);
+        }
+        self.add_org_epoch(org, epoch);
+    }
+
+    /// This set with the predicates of a fence of `org` at `epoch` added, the fence being the entry `index` of the log; this
+    /// set is unchanged.
     #[must_use]
-    pub(crate) fn with_fence(&self, fence: &Fence) -> DenySet {
+    pub(crate) fn with_fence(&self, fence: &Fence, index: u64) -> DenySet {
         let mut set = self.clone();
         set.add_org_epoch(fence.org, fence.epoch);
         for predicate in &fence.predicates {
             match *predicate {
                 DeletePredicate::Project { project } => {
-                    set.add_project(fence.org, project, fence.epoch);
+                    set.add_project(fence.org, project, fence.epoch, index);
                 }
                 DeletePredicate::Range {
                     project,
@@ -166,16 +177,66 @@ impl DenySet {
                     start_ns,
                     end_ns,
                 } => set.add_range(
-                    fence.org,
-                    project,
-                    signal.code(),
-                    bias(start_ns),
-                    bias(end_ns),
+                    (fence.org, project, signal.code()),
+                    (bias(start_ns), bias(end_ns)),
                     fence.epoch,
+                    index,
                 ),
             }
         }
         set
+    }
+
+    /// The entry index of the fence that put `predicate` in force at `epoch` of `org`, when it already is: the project is
+    /// retired at an epoch that is not behind `epoch`, or the range lies inside a denied range of the same signal (the
+    /// newest fence among those that deny it).
+    pub(crate) fn predicate_in_force(
+        &self,
+        org: Id,
+        epoch: u64,
+        predicate: &DeletePredicate,
+    ) -> Option<u64> {
+        match *predicate {
+            DeletePredicate::Project { project } => self
+                .projects
+                .get(&(org, project))
+                .filter(|held| **held >= epoch)
+                .and_then(|_| self.project_fences.get(&(org, project)).copied()),
+            DeletePredicate::Range {
+                project,
+                signal,
+                start_ns,
+                end_ns,
+            } => {
+                let (start, end, code) = (bias(start_ns), bias(end_ns), signal.code());
+                self.ranges.get(&(org, project, code)).and_then(|ranges| {
+                    ranges
+                        .iter()
+                        .filter(|r| r.start <= start && end <= r.end)
+                        .filter_map(|r| {
+                            self.range_fences
+                                .get(&(org, project, code, r.start, r.end))
+                                .copied()
+                        })
+                        .max()
+                })
+            }
+        }
+    }
+
+    /// The entry index of the fence that put `fence` in force, when it already is (row `D12-14`): the organization's
+    /// newest policy epoch is not behind the fence's and every predicate of it is in force. The answer is the newest of the
+    /// fences that did so, the original cursor of the deny; `None` when something of it is not in force yet.
+    pub(crate) fn in_force(&self, fence: &Fence) -> Option<u64> {
+        let org = fence.org;
+        if self.orgs.get(&org).is_none_or(|epoch| *epoch < fence.epoch) {
+            return None;
+        }
+        let mut original = 0u64;
+        for predicate in &fence.predicates {
+            original = original.max(self.predicate_in_force(org, fence.epoch, predicate)?);
+        }
+        Some(original)
     }
 
     /// Whether every row of `project` of `org` is denied.

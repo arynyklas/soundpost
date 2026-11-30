@@ -76,6 +76,9 @@ pub struct SegmentHeader {
 pub struct SegRow {
     pub index: u64,
     pub batch: Id,
+    /// The source of the batch the row came from: part of the row, so that a read of a restricted-raw row knows whose it
+    /// is (ruling R-28).
+    pub source: Id,
     pub record_no: u16,
     pub record: Record,
 }
@@ -103,6 +106,7 @@ fn row_bytes(row: &SegRow) -> Vec<u8> {
     let mut body = Writer::default();
     body.u64(row.index);
     body.id(&row.batch);
+    body.id(&row.source);
     body.u16(row.record_no);
     write_record(&mut body, &row.record);
     let mut out = Writer::default();
@@ -216,6 +220,7 @@ pub fn decode_row(bytes: &[u8]) -> Result<SegRow, Fault> {
     let mut b = Reader::new(body);
     let index = b.u64()?;
     let batch = b.id()?;
+    let source = b.id()?;
     let record_no = b.u16()?;
     let record = read_record(&mut b)?;
     if b.left() != 0 {
@@ -224,6 +229,7 @@ pub fn decode_row(bytes: &[u8]) -> Result<SegRow, Fault> {
     Ok(SegRow {
         index,
         batch,
+        source,
         record_no,
         record,
     })
@@ -301,6 +307,8 @@ pub struct IndexEntry {
     pub key: Vec<u8>,
     pub index: u64,
     pub batch: Id,
+    /// The source of the batch the row came from (what a restricted-raw reader grant is judged against).
+    pub source: Id,
     pub record_no: u16,
     /// The offset of the row's `{length, crc32c, body}` in the file, and its length.
     pub offset: u64,
@@ -333,6 +341,7 @@ impl Segment {
                 ),
                 index: row.index,
                 batch: row.batch,
+                source: row.source,
                 record_no: row.record_no,
                 offset,
                 len,

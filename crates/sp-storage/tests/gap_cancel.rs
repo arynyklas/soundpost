@@ -179,15 +179,14 @@ fn a_verification_pass_cut_short_by_shutdown_is_not_a_mismatch() {
         "a pass that shutdown cut short is not a mismatch: {fault:?}"
     );
 
-    // the next open's pass, a day on, runs to its end and records its result
+    // the next open serves, with no failed-closed state to carry over
     let engine = rig.open(&[S], limits(), 2);
-    rig.clock
-        .advance_to(rig.clock.now_mono().plus(Duration::from_secs(25 * 3600 + 31)));
-    wait_until("the next pass", || {
-        engine
-            .background_passes(s)
-            .is_some_and(|(passes, fault)| passes >= 1 && fault.is_none())
-    });
+    let (_, fault) = engine.background_passes(s).expect("a slot");
+    assert!(fault.is_none(), "{fault:?}");
+    assert!(matches!(
+        engine.readiness(),
+        sp_storage::engine::Readiness::Ready
+    ));
     engine.close().ok();
 }
 

@@ -452,8 +452,8 @@ judged lazily against the receipt's own dedup deadline at lookup and, at apply, 
 
 ### The window and the segments
 
-A window is an immutable chain of rows `{org, project, kind, owner key, entry index, batch, record ordinal, locator}`;
-a row references its WAL frame by locator (group, generation, segment, offset, index, term), never copies the payload.
+A window is an immutable chain of rows `{org, project, kind, owner key, entry index, batch, source, source class, record
+ordinal, locator}`; a row references its WAL frame by locator (group, generation, segment, offset, index, term), never copies the payload.
 Readers hold an `Arc` of the view (window, sealed segments, cut) and a publish never waits for a reader. A cut seals the
 entries since the last cut: their rows go into segment files in a new generation (staged, then published by the
 generation root with a compare-and-swap; every file of the earlier generations stays live and is named by the root's
@@ -473,9 +473,10 @@ O81-1). A manifest merge, when one is due, follows the cut as a generation of it
  96  4  CRC-32C of all row bytes   100 4 zero   104 4 CRC-32C of header bytes 0..104   108 20 zero
 ```
 
-Rows follow: `{length (4), CRC-32C of the body (4), body}`, the body being entry index (8), batch ID (16), the record's ordinal
-in its batch (2) and the record in the entry form above. Every byte is covered by a checksum, a zero check or a length,
-so a flipped, truncated or extended file never decodes. Every key and name begins with the org and the project.
+Rows follow: `{length (4), CRC-32C of the body (4), body}`, the body being entry index (8), batch ID (16), the source ID of the
+batch (16, what a restricted-raw reader grant is judged against, ruling R-28), the record's ordinal in its batch (2) and the
+record in the entry form above. Every byte is covered by a checksum, a zero check or a length, so a flipped, truncated or
+extended file never decodes. Every key and name begins with the org and the project.
 
 ### Reads, open and the metadata as derived state
 

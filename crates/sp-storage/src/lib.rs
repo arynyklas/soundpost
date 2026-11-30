@@ -24,6 +24,7 @@
 //!   database and sealed segments without the erased rows, published by one compare-and-swap of the generation root,
 //!   then the removal of the superseded files, with the report of every file the store owns.
 
+pub(crate) mod access;
 pub mod apply;
 pub mod cut;
 pub mod deny;

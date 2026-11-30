@@ -182,6 +182,7 @@ fn sealed_rows(t: &Tenant, s: RouteSlot) -> (SegmentKey, Vec<SegRow>) {
         .map(|i| SegRow {
             index: 10 + i,
             batch: batch_id(i),
+            source: t.source,
             record_no: i as u16,
             record: Record {
                 time_ns: 1_000 + i as i64,
@@ -242,6 +243,8 @@ fn row(index: u64) -> Row {
         time_ns: index as i64,
         index,
         batch: Id::from_bytes([3; 16]).expect("id"),
+        source: id(3),
+        source_class: 2,
         locator: Locator {
             group: 1,
             generation: 1,

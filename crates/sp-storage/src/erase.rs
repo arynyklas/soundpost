@@ -745,6 +745,28 @@ where
                     add(&mut disk, path, live.generation, FileClass::Other, true);
                 }
             }
+            // a file below a subdirectory of a member directory is not one the store wrote: it is listed, as an unknown file
+            // that is never reclaimed, so that nothing under the domain is outside the report (row `O110-4`)
+            let mut below: Vec<String> = disk
+                .list_other(&base.join(&dir))
+                .map_err(disk_fault)?
+                .into_iter()
+                .map(|sub| format!("{dir}/{sub}"))
+                .collect();
+            while let Some(sub) = below.pop() {
+                for name in disk.list(&base.join(&sub)).map_err(disk_fault)? {
+                    add(
+                        &mut disk,
+                        format!("{sub}/{name}"),
+                        live.generation,
+                        FileClass::Other,
+                        true,
+                    );
+                }
+                for deeper in disk.list_other(&base.join(&sub)).map_err(disk_fault)? {
+                    below.push(format!("{sub}/{deeper}"));
+                }
+            }
         }
         out.sort_by(|a, b| a.path.cmp(&b.path));
         Ok(out)

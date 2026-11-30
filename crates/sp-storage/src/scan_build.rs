@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use sp_model::{Cause, Cursor, Fault, Id, Payload, Record, Signal, Value};
 
+use crate::access::Reader;
 use crate::deny::DenySet;
 use crate::entry::decode_batch;
 use crate::scan::{Bodies, ColumnValues, Loss, Page, ReadEnv, RowId, Selector};
@@ -33,7 +34,9 @@ pub(crate) struct PinnedGroup {
 /// What a read selects.
 pub(crate) struct Query {
     pub org: Id,
+    /// The projects of the request the reader may read rows of the signal in.
     pub projects: BTreeSet<Id>,
+    pub reader: Reader,
     pub signal: Signal,
     /// The `[start, end)` range of the row's time (`None`: every time).
     pub time: Option<(i64, i64)>,
@@ -115,7 +118,12 @@ pub(crate) fn select(
             for (entry_ix, entry) in segment.index.iter().enumerate() {
                 // the key is the org, the project, the kind, the owner key and the time (eight bytes, big endian)
                 let key = &entry.key;
-                if key.len() < 41 || !in_entries(entry.index) {
+                if key.len() < 41
+                    || !in_entries(entry.index)
+                    || !query
+                        .reader
+                        .may_read(h.project, h.kind, h.source_class, entry.source)
+                {
                     continue;
                 }
                 let split = key.len() - 8;
@@ -145,6 +153,9 @@ pub(crate) fn select(
             if row.org != query.org
                 || row.kind != query.signal
                 || !query.projects.contains(&row.project)
+                || !query
+                    .reader
+                    .may_read(row.project, row.kind, row.source_class, row.source)
                 || !in_entries(row.index)
                 || !query.in_time(row.time_ns)
                 || !query.matches(&row.owner_key)
@@ -412,27 +423,39 @@ pub(crate) struct Survey {
     pub below: Option<u64>,
 }
 
-/// Calls `note` with the entry index of every row of `view` that a scope of `org` over `projects` may read and no set of
-/// `sets` hides, among the entries above `above` (a row is `hidden` by a denied project or range, row `D12-3`).
+/// Calls `note` with the entry index of every row of `view` that the reader of `query` may read (the permission that
+/// names its signal, ruling R-28) among the projects of `query`, that no set of `sets` hides, among the entries above
+/// `above` (a row is `hidden` by a denied project or range, row `D12-3`). With `narrow` only the rows the query itself
+/// selects count: those of its signal that its selectors match (row `C05-13`).
 fn for_each_visible(
     view: &View,
-    org: Id,
-    projects: &BTreeSet<Id>,
+    query: &Query,
+    narrow: bool,
     sets: &[Arc<DenySet>],
     above: u64,
     mut note: impl FnMut(u64),
 ) {
+    let org = query.org;
     let hidden = |project: Id, kind: Signal, time_ns: i64| {
         sets.iter().any(|s| s.hides(org, project, kind, time_ns))
     };
+    let counts = |kind: Signal, owner_key: &[u8]| {
+        !narrow || (kind == query.signal && query.matches(owner_key))
+    };
     for segment in &view.segments.segments {
         let h = &segment.header;
-        if h.org != org || !projects.contains(&h.project) || h.last_index <= above {
+        if h.org != org || !query.projects.contains(&h.project) || h.last_index <= above {
             continue;
         }
         for entry in &segment.index {
             let key = &entry.key;
-            if key.len() < 41 || entry.index <= above {
+            if key.len() < 41
+                || entry.index <= above
+                || !query
+                    .reader
+                    .may_read(h.project, h.kind, h.source_class, entry.source)
+                || !counts(h.kind, &key[33..key.len() - 8])
+            {
                 continue;
             }
             // the key ends with the time of the row (eight bytes, big endian)
@@ -446,7 +469,11 @@ fn for_each_visible(
     for row in view.window.rows() {
         if row.org == org
             && row.index > above
-            && projects.contains(&row.project)
+            && query.projects.contains(&row.project)
+            && query
+                .reader
+                .may_read(row.project, row.kind, row.source_class, row.source)
+            && counts(row.kind, &row.owner_key)
             && !hidden(row.project, row.kind, row.time_ns)
         {
             note(row.index);
@@ -454,27 +481,22 @@ fn for_each_visible(
     }
 }
 
-/// The last entry of `view` that holds a row (of any signal) of a project in `projects` of `org` that no set hides, or
-/// `None`: the progress of what a scope may read, never of the traffic it may not (what watermarks are made of).
-pub(crate) fn visible_last(
-    view: &View,
-    org: Id,
-    projects: &BTreeSet<Id>,
-    sets: &[Arc<DenySet>],
-) -> Option<u64> {
+/// The last entry of `view` that holds a row of a project of `query` that its reader may read (of any signal it may
+/// read) and no set hides, or `None`: the progress of what a scope may read, never of the traffic it may not (what
+/// watermarks are made of).
+pub(crate) fn visible_last(view: &View, query: &Query, sets: &[Arc<DenySet>]) -> Option<u64> {
     let mut last = None;
-    for_each_visible(view, org, projects, sets, 0, |index| {
+    for_each_visible(view, query, false, sets, 0, |index| {
         last = last.max(Some(index));
     });
     last
 }
 
 /// The visible commits of `view` above `after`, and the newest one in `(floor, after]` (what a live feed's progress, lag
-/// and gaps are made of).
+/// and gaps are made of). A query with selectors counts only the rows it selects.
 pub(crate) fn survey(
     view: &View,
-    org: Id,
-    projects: &BTreeSet<Id>,
+    query: &Query,
     sets: &[Arc<DenySet>],
     floor: u64,
     after: u64,
@@ -483,12 +505,19 @@ pub(crate) fn survey(
         above: BTreeSet::new(),
         below: None,
     };
-    for_each_visible(view, org, projects, sets, floor, |index| {
-        if index > after {
-            out.above.insert(index);
-        } else {
-            out.below = out.below.max(Some(index));
-        }
-    });
+    for_each_visible(
+        view,
+        query,
+        !query.selectors.is_empty(),
+        sets,
+        floor,
+        |index| {
+            if index > after {
+                out.above.insert(index);
+            } else {
+                out.below = out.below.max(Some(index));
+            }
+        },
+    );
     out
 }

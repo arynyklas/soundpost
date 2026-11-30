@@ -26,6 +26,11 @@ pub const MAX_OWNER_KEY: usize = 64 * 1024;
 /// The longest body of a record: 256 KiB (design section 6).
 pub const MAX_BODY: usize = 256 * 1024;
 
+/// The source class code of a named `restricted_raw` source (design section 5): the rows of such a batch are read only by
+/// a scope that holds `raw.read` together with the reader grant of the source (controller ruling R-28). Every other
+/// class code is an ordinary source class.
+pub const SOURCE_CLASS_RESTRICTED_RAW: u8 = 3;
+
 fn invalid(reason: InvalidReason) -> Fault {
     Fault::from(Cause::Invalid(reason))
 }
