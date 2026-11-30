@@ -52,6 +52,19 @@ d496cbd3caa1bbab32f31fc28b464f16ca4cb66c0d1b53a9825a3ea6aa90d260  rust-src-night
 
 Install with the same recipe into `$HOME/.rust/nightly-2026-11-28` (`rust-nightly-x86_64-unknown-linux-gnu` and `rust-src-nightly` directories; the second install adds `rust-src`). The nightly prefix is never put on `PATH` for ordinary builds; the sanitizer task invokes its `cargo` explicitly.
 
+### ThreadSanitizer run, offline
+
+`-Zbuild-std` builds the standard library from `rust-src`, and the 31 registry crates that library depends on (the `[[package]]` entries with a `source` in `lib/rustlib/src/rust/library/Cargo.lock` of the nightly prefix) are not in `vendor-rust/`. They are fetched once, outside the repository, on a machine with egress: for each entry download `https://static.crates.io/crates/<name>/<name>-<version>.crate`, refuse it unless its sha256 equals the `checksum` of the lock entry, unpack it to `<scratch>/vendor-all/<name>-<version>/` beside a copy of `vendor-rust/`, and write `{"files":{},"package":"<checksum>"}` as `.cargo-checksum.json` in each new directory. The run names that directory through `--config`, so `.cargo/config.toml` and `Cargo.lock` stay as they are; the target is given explicitly so that build scripts and proc macros are not instrumented:
+
+```
+NB=$HOME/.rust/nightly-2026-11-28/bin
+PATH=$NB:$PATH RUSTC=$NB/rustc RUSTFLAGS=-Zsanitizer=thread RUSTDOCFLAGS=-Zsanitizer=thread CARGO_TARGET_DIR=<scratch>/target \
+  cargo test -Zbuild-std --target x86_64-unknown-linux-gnu --release --locked --offline \
+  --config 'source.vendored-sources.directory="<scratch>/vendor-all"' -p sp-storage
+```
+
+The same for `-p sp-durablefs`. `RUSTDOCFLAGS` carries the flag to the doctests: without it rustdoc builds them uninstrumented and fails with an ABI-mismatch error. A run is clean when the output holds no `WARNING: ThreadSanitizer` line and every test passes.
+
 ## Lab-only verification tools
 
 Not part of any shipped build. Archives are fetched on a VM with egress, kept in `~/dist/tools/` on a build VM, and installed by the task that uses them, at user level only.
