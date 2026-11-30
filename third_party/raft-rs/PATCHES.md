@@ -18,7 +18,9 @@ generated prost code in under `proto/src/generated/` and removes the build scrip
 build edge and the `protobuf-codec` feature: `prost-codec` is the only codec and a marker feature with no effect, so no
 default, harness or dev profile can re-enable the protobuf codec. `regen/` regenerates the three files with the pinned
 `protoc` (`docs/support/rust-toolchain.md`) and the pinned generator (`protobuf-build` 0.15.1, `regen/Cargo.lock`) and
-`regen/check.sh` requires the result to equal the checked-in files byte for byte. The product never runs it.
+`regen/check.sh` requires the result to equal the checked-in files byte for byte. The product never runs it. The gate is
+`cargo xtask raft regen-check --protoc <protoc 36.2>` on the lab VM with egress: it fails without a `protoc`, never skips,
+and writes the record `qualification/evidence/phase2/raft-regen-check.json` that `audit_lock.rs` compares with this tree.
 
 ## P2: the election-timeout draw is injected
 
@@ -37,10 +39,14 @@ must be in `min..max`; the library asserts it, as `set_randomized_election_timeo
   `crates/sp-replica/tests/audit_lock.rs::no_audited_profile_resolves_the_protobuf_codec`.
 - `proto/src/lib.rs`: P1. The prost `protoimpl` is unconditional, the `protobuf` one and the two codec `compile_error!`
   guards are removed, and `protos` includes `generated/mod.rs` instead of `OUT_DIR`. Tests:
-  `crates/sp-replica/tests/audit_lock.rs::the_regeneration_check_reproduces_the_checked_in_code`.
-- `raft/Cargo.toml`: P1 and P2. Features are `prost-codec` (a marker, the only default) and `default-logger` (not a
-  default: it pulls the `slog-*` terminal crates, which no product build wants); no `protobuf-codec`, no `bytes`, no
-  `rand`, no `criterion` (benches are not vendored). Tests:
+  `crates/sp-replica/tests/audit_lock.rs::the_regeneration_pins_are_recorded_and_the_lab_evidence_describes_this_tree`.
+- `raft/Cargo.toml`: P1 and P2, and the relocation to this layout. Features are `prost-codec` (a marker, the only
+  default) and `default-logger` (not a default: it pulls the `slog-*` terminal crates, which no product build wants); no
+  `protobuf-codec`, no `bytes`, no `rand`, no `criterion`. The relocation: upstream's root manifest (the `raft` package
+  next to the `[workspace]` of `proto`, `harness` and `datadriven`) becomes `raft/Cargo.toml` of the vendored layout, so
+  its `[workspace]` table is gone (this directory's `Cargo.toml` is the lab workspace), the path dependencies read
+  `../proto` and `../datadriven`, `readme` and the obsolete `[badges]` table are removed, and so are the `[[bench]]` and
+  both `[[example]]` targets together with their directories (not vendored, see "Not vendored"). Tests:
   `crates/sp-replica/tests/audit_lock.rs::the_product_lock_has_no_protobuf_no_prost_build_no_rand_and_no_protoc_crate`,
   `crates/sp-replica/tests/seam.rs::the_draw_has_one_call_site_and_no_ambient_randomness_or_clock_remains`.
 - `raft/src/lib.rs`: P2. `mod timeout;` and `pub use timeout::{DefaultTimeoutSource, TimeoutSource};`. Tests:
@@ -63,19 +69,19 @@ must be in `min..max`; the library asserts it, as `set_randomized_election_timeo
 
 - `raft/src/timeout.rs`: P2, the seam. Tests: `crates/sp-replica/tests/seam.rs::the_same_seed_gives_the_same_message_trace_over_1000_seeds`.
 - `proto/src/generated/eraftpb.rs`: P1, generated with `protoc` 36.2 by `regen/`. Tests:
-  `crates/sp-replica/tests/audit_lock.rs::the_regeneration_check_reproduces_the_checked_in_code`.
+  `crates/sp-replica/tests/audit_lock.rs::the_regeneration_pins_are_recorded_and_the_lab_evidence_describes_this_tree`.
 - `proto/src/generated/mod.rs`: P1, generated with `protoc` 36.2 by `regen/`. Tests:
-  `crates/sp-replica/tests/audit_lock.rs::the_regeneration_check_reproduces_the_checked_in_code`.
+  `crates/sp-replica/tests/audit_lock.rs::the_regeneration_pins_are_recorded_and_the_lab_evidence_describes_this_tree`.
 - `proto/src/generated/wrapper_eraftpb.rs`: P1, generated with `protoc` 36.2 by `regen/`. Tests:
-  `crates/sp-replica/tests/audit_lock.rs::the_regeneration_check_reproduces_the_checked_in_code`.
+  `crates/sp-replica/tests/audit_lock.rs::the_regeneration_pins_are_recorded_and_the_lab_evidence_describes_this_tree`.
 - `regen/Cargo.toml`: P1, the regeneration tool (lab only, a workspace of its own, no build script). Tests:
-  `crates/sp-replica/tests/audit_lock.rs::the_regeneration_check_reproduces_the_checked_in_code`.
+  `crates/sp-replica/tests/audit_lock.rs::the_regeneration_pins_are_recorded_and_the_lab_evidence_describes_this_tree`.
 - `regen/Cargo.lock`: P1, the pinned generator and its dependencies. Tests:
   `crates/sp-replica/tests/audit_lock.rs::the_product_lock_has_no_protobuf_no_prost_build_no_rand_and_no_protoc_crate`.
 - `regen/check.sh`: P1, the regeneration check. Tests:
-  `crates/sp-replica/tests/audit_lock.rs::the_regeneration_check_reproduces_the_checked_in_code`.
+  `crates/sp-replica/tests/audit_lock.rs::the_regeneration_pins_are_recorded_and_the_lab_evidence_describes_this_tree`.
 - `regen/src/main.rs`: P1, upstream's `build.rs` options as a binary. Tests:
-  `crates/sp-replica/tests/audit_lock.rs::the_regeneration_check_reproduces_the_checked_in_code`.
+  `crates/sp-replica/tests/audit_lock.rs::the_regeneration_pins_are_recorded_and_the_lab_evidence_describes_this_tree`.
 - `Cargo.toml`: the lab workspace of this directory (`raft`, `proto`, `harness`, `datadriven`), to run upstream's suites
   with `--locked`; not in the product graph (the repository workspace excludes this directory). Tests:
   `crates/sp-replica/tests/audit_lock.rs::the_product_lock_has_no_protobuf_no_prost_build_no_rand_and_no_protoc_crate`.

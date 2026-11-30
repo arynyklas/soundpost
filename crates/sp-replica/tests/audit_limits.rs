@@ -231,7 +231,7 @@ fn the_unstable_entry_buffer_shrinks_after_a_burst_over_ten_million_entries() {
     println!("unstable buffer capacity: peak {peak} entries, after the drain at most {after}");
     assert!(peak >= BURST, "the burst did grow the buffer: {peak}");
     assert!(
-        after <= 1024,
+        after <= 64,
         "the buffer kept {after} entries of capacity after the burst was persisted"
     );
 }

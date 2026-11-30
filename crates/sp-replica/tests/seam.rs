@@ -20,7 +20,7 @@ use raft::{Config, INVALID_ID, RawNode, ReadOnlyOption, StateRole};
 use sp_replica::audit_storage::AuditStorage;
 use sp_replica::seam::{
     DefaultTimeoutSource, Draw, DrawLog, ProfileRefusal, Recording, RngTimeouts, SeamError,
-    SeamedNode, TimeoutSource, validate_profile,
+    SeamedNode, TimeoutSource, audited_config, validate_profile,
 };
 use sp_sim::Seed;
 
@@ -249,25 +249,27 @@ fn draw_count_and_order_across_construction_same_term_reset_and_campaign() {
         "the drawn value is the field"
     );
 
-    // A same-term reset draws again (and tells the term it reset to).
-    node.raw_mut().raft.become_follower(1, INVALID_ID);
-    assert_eq!(terms(&draws.all()), [1, 1]);
+    // A same-term reset draws again (and tells the term it reset to). That is a call of the library's `Raft` that the
+    // seam does not offer, so it is shown on a bare node built the same way.
+    let (mut bare, _bare_store, bare_draws) = standalone(1, &[1, 2, 3], &[(1, 1)], hs(1, 0, 1));
+    assert_eq!(terms(&bare_draws.all()), [1]);
+    bare.raft.become_follower(1, INVALID_ID);
+    assert_eq!(terms(&bare_draws.all()), [1, 1]);
 
     // A campaign with pre-vote: the pre-candidate does not reset; the candidate (term 2) and the leader (term 2) do.
-    node.raw_mut().campaign().expect("campaign");
-    assert_eq!(draws.len(), 2, "becoming a pre-candidate draws nothing");
+    node.campaign().expect("campaign");
+    assert_eq!(draws.len(), 1, "becoming a pre-candidate draws nothing");
     let mut granted = msg(MessageType::MsgRequestPreVoteResponse, 2, 1, 2);
     granted.reject = false;
-    node.raw_mut().step(granted).expect("step");
+    node.step(granted).expect("step");
     assert_eq!(node.raw().raft.state, StateRole::Candidate);
-    assert_eq!(terms(&draws.all()), [1, 1, 2]);
-    node.raw_mut()
-        .step(msg(MessageType::MsgRequestVoteResponse, 2, 1, 2))
+    assert_eq!(terms(&draws.all()), [1, 2]);
+    node.step(msg(MessageType::MsgRequestVoteResponse, 2, 1, 2))
         .expect("step");
     assert_eq!(node.raw().raft.state, StateRole::Leader);
     assert_eq!(
         terms(&draws.all()),
-        [1, 1, 2, 2],
+        [1, 2, 2],
         "becoming leader resets once more"
     );
     drop(store);
@@ -320,21 +322,21 @@ fn draw_count_and_order_across_leader_transfer_repeated_traffic_and_a_quiet_tick
     let (mut node, _store, draws) = seamed(7, 5, &[(1, 1)], hs(1, 0, 1));
     let d = draws.all()[0].value;
     for _ in 0..d - 1 {
-        node.raw_mut().tick();
+        node.tick().expect("tick");
     }
     assert!(
-        !node.raw_mut().has_ready(),
+        !node.has_ready(),
         "{} quiet ticks and nothing happened",
         d - 1
     );
-    node.raw_mut().tick();
+    node.tick().expect("tick");
     assert_eq!(
         node.raw().raft.state,
         StateRole::PreCandidate,
         "the tick that reaches the drawn timeout campaigns"
     );
     for _ in 0..3 * d {
-        node.raw_mut().tick();
+        node.tick().expect("tick");
     }
     assert_eq!(
         draws.len(),
@@ -350,14 +352,14 @@ fn the_timeout_drawn_is_the_timeout_used() {
         let (mut node, _store, draws) = seamed(1, seed, &[(1, 1)], hs(1, 0, 1));
         let d = draws.all()[0].value;
         for _ in 0..d - 1 {
-            node.raw_mut().tick();
+            node.tick().expect("tick");
             assert_eq!(
                 node.raw().raft.state,
                 StateRole::Follower,
                 "seed {seed}: campaigned early"
             );
         }
-        node.raw_mut().tick();
+        node.tick().expect("tick");
         assert_eq!(
             node.raw().raft.state,
             StateRole::PreCandidate,
@@ -408,23 +410,46 @@ fn a_draw_outside_its_range_is_refused_inside_the_library() {
 /// each node.
 type Trace = (Vec<String>, Vec<Vec<Draw>>, Vec<(u64, u64, u64)>);
 
+/// Ticks the cluster one tick at a time until exactly one node leads and `accept` holds for it; panics after 300 ticks:
+/// a run that fails to reach its milestone is a failure of the run, not a shorter run.
+fn tick_until_leader(net: &mut Net, seed: u64, what: &str, accept: impl Fn(u64) -> bool) -> u64 {
+    for _ in 0..300 {
+        if let Some(l) = net.leader().filter(|&l| accept(l)) {
+            return l;
+        }
+        net.tick_all(1);
+    }
+    panic!("seed {seed}: no leader for the milestone `{what}` within 300 ticks");
+}
+
 /// The whole run of a three-node cluster under `seed`: elections by timeout, proposals, a partition of the leader, a
-/// heal and a second election.
+/// heal and a second election. Every milestone is asserted: a first leader, three accepted proposals, the isolated
+/// leader deposed and another node elected, the heal, a leader again and one more accepted proposal.
 fn run(seed: u64) -> Trace {
     let mut net = Net::new(&[1, 2, 3], seed);
-    net.tick_all(45);
-    if let Some(l) = net.leader() {
-        for i in 0..3u8 {
-            let _ = net.propose(l, &[i]);
-        }
-        net.isolate(l);
-        net.tick_all(45);
-        net.heal();
+    let first = tick_until_leader(&mut net, seed, "first election", |_| true);
+    for i in 0..3u8 {
+        net.propose(first, &[i])
+            .unwrap_or_else(|e| panic!("seed {seed}: proposal {i} refused: {e}"));
     }
+    net.isolate(first);
+    let second = tick_until_leader(&mut net, seed, "election after the partition", |l| {
+        l != first
+    });
+    assert_ne!(
+        net.node(first).role(),
+        StateRole::Leader,
+        "seed {seed}: the isolated leader must have stepped down"
+    );
+    net.heal();
     net.tick_all(45);
-    if let Some(l) = net.leader() {
-        let _ = net.propose(l, b"end");
-    }
+    let last = tick_until_leader(&mut net, seed, "leader after the heal", |_| true);
+    assert!(
+        net.node(last).term() >= net.node(second).term(),
+        "seed {seed}: terms never go back"
+    );
+    net.propose(last, b"end")
+        .unwrap_or_else(|e| panic!("seed {seed}: the last proposal was refused: {e}"));
     net.tick_all(5);
     let draws = [1u64, 2, 3]
         .iter()
@@ -477,6 +502,7 @@ fn different_seeds_draw_differently() {
 #[test]
 fn the_profile_accepts_the_audited_configuration_and_refuses_everything_outside_it() {
     assert_eq!(validate_profile(&cfg(1)), Ok(()));
+    assert_eq!(validate_profile(&audited_config(1)), Ok(()));
     let refuse = |tweak: &dyn Fn(&mut Config), want: ProfileRefusal| {
         let mut c = cfg(1);
         tweak(&mut c);
@@ -496,6 +522,7 @@ fn the_profile_accepts_the_audited_configuration_and_refuses_everything_outside_
         &|c| c.skip_bcast_commit = true,
         ProfileRefusal::SkipBcastCommit,
     );
+    refuse(&|c| c.batch_append = true, ProfileRefusal::BatchAppend);
     refuse(
         &|c| c.max_inflight_msgs = 0,
         ProfileRefusal::InflightUnbounded(0),

@@ -19,6 +19,12 @@ use sp_replica::audit_storage::AuditStorage;
 
 pub use construct::new_node;
 
+/// A message filter of a `Net`: it may change the message, and `false` drops it.
+pub type Filter = Box<dyn FnMut(&mut Message) -> bool>;
+
+/// The restart state of one node: its id, its log as `(index, term)` pairs and its hard state.
+pub type NodeState<'a> = (u64, &'a [(u64, u64)], HardState);
+
 /// The audited profile of the adapter (`docs/support/raft-audit.md`, claim 10).
 pub fn cfg(id: u64) -> Config {
     Config {
@@ -31,7 +37,7 @@ pub fn cfg(id: u64) -> Config {
         pre_vote: true,
         read_only_option: ReadOnlyOption::Safe,
         skip_bcast_commit: false,
-        batch_append: true,
+        batch_append: false,
         max_uncommitted_size: 64 << 20,
         max_committed_size_per_ready: 1 << 20,
         #[cfg(not(raft070))]
@@ -272,6 +278,9 @@ pub struct Net {
     pub dropped: BTreeSet<(u64, u64)>,
     /// Message types that are dropped on every link.
     pub drop_types: BTreeSet<MessageType>,
+    /// Called on every message about to be delivered, after the drop rules: it may change the message, and a `false`
+    /// drops it.
+    pub filter: Option<Filter>,
     pub trace: Vec<String>,
     /// `(from, to, type, entry count)` of every delivered message, in order.
     pub log: Vec<(u64, u64, MessageType, usize)>,
@@ -315,11 +324,46 @@ impl Net {
             inflight: VecDeque::new(),
             dropped: BTreeSet::new(),
             drop_types: BTreeSet::new(),
+            filter: None,
             trace: Vec::new(),
             log: Vec::new(),
             snapshot_msgs: Vec::new(),
             ticks: 0,
         }
+    }
+
+    /// Nodes that restarted on stores holding `states` (`(id, log as (index, term) pairs, hard state)`), over the voters
+    /// `ids`: everything committed was applied before the stop.
+    pub fn from_states(ids: &[u64], states: &[NodeState<'_>], seed: u64) -> Net {
+        let mut net = Net::new(ids, seed);
+        net.nodes.clear();
+        for (id, log, hard) in states {
+            let store = AuditStorage::new(ids);
+            let ents: Vec<Entry> = log.iter().map(|&(i, t)| ent(i, t)).collect();
+            store.append(&ents).expect("preload");
+            store.set_hard_state(hard.clone());
+            store.note_committed(hard.commit);
+            let mut config = cfg(*id);
+            config.applied = hard.commit;
+            let (raw, draws) = new_node(&config, store.clone(), 1, seed);
+            net.nodes.insert(
+                *id,
+                Node {
+                    id: *id,
+                    raw,
+                    store,
+                    draws,
+                    applied: Vec::new(),
+                    read_states: Vec::new(),
+                    conf_states: Vec::new(),
+                    snapshots: Vec::new(),
+                    hold_apply: false,
+                    manual: false,
+                    unapplied: Vec::new(),
+                },
+            );
+        }
+        net
     }
 
     pub fn node(&mut self, id: u64) -> &mut Node {
@@ -371,7 +415,7 @@ impl Net {
         panic!("the cluster does not settle");
     }
 
-    fn deliver(&mut self, m: Message) {
+    fn deliver(&mut self, mut m: Message) {
         let line = format!(
             "t{} {}->{} {:?} term={} idx={} lt={} commit={} rej={} n={}",
             self.ticks,
@@ -388,6 +432,7 @@ impl Net {
         if self.dropped.contains(&(m.from, m.to))
             || self.drop_types.contains(&m.get_msg_type())
             || !self.nodes.contains_key(&m.to)
+            || self.filter.as_mut().is_some_and(|f| !f(&mut m))
         {
             self.trace.push(format!("{line} DROPPED"));
             return;

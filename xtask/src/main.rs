@@ -7,6 +7,7 @@ mod models;
 mod notices;
 mod obligations;
 mod qualification;
+mod raft;
 mod release;
 mod rustmods;
 mod sha256;
@@ -14,7 +15,7 @@ mod toolchain;
 
 use std::path::{Path, PathBuf};
 
-const USAGE: &str = "usage: cargo xtask <command>\n  toolchain verify\n  deps check\n  notices [--check]\n  obligations check | run --phase N | campaign [--suite NAME]... [--jobs N]\n  models check | export <config>\n  lint-seams\n  source-digest [--root DIR]\n  release --version V --out DIR (refuses --all-features)";
+const USAGE: &str = "usage: cargo xtask <command>\n  toolchain verify\n  deps check\n  notices [--check]\n  obligations check | run --phase N | campaign [--suite NAME]... [--jobs N]\n  models check | export <config>\n  raft regen-check --protoc BIN [--archive ZIP] [--evidence FILE] (lab gate; fails without protoc)\n  lint-seams\n  source-digest [--root DIR]\n  release --version V --out DIR (refuses --all-features)";
 
 /// The repository root: the nearest directory at or above the working directory that holds `rust-toolchain.toml` and
 /// the `xtask` crate. It is looked up at run time: `env!("CARGO_MANIFEST_DIR")` would put the path of the checkout
@@ -41,6 +42,7 @@ fn execute(args: &[String]) -> Result<String, String> {
         "obligations" => obligations::run(&root(), rest),
         "lint-seams" => lint_seams::run(&root(), rest),
         "models" => models::run(&root(), rest),
+        "raft" => raft::run(&root(), rest),
         _ => Err(USAGE.to_owned()),
     }
 }

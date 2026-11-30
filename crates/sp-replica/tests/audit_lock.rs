@@ -311,7 +311,10 @@ fn the_tree_hash_list_matches_the_tree() {
 
 // obligation: I-rep-3
 #[test]
-fn the_regeneration_check_reproduces_the_checked_in_code() {
+fn the_regeneration_pins_are_recorded_and_the_lab_evidence_describes_this_tree() {
+    // This test regenerates nothing: regeneration needs the pinned `protoc` and a registry, so it is the lab gate
+    // `cargo xtask raft regen-check --protoc <binary>` (xtask/src/raft.rs), which fails without a protoc and is never
+    // skipped. What runs here is the pins and the record of that gate's last passing run.
     let check = read(&tree().join("regen/check.sh"));
     assert!(check.contains("libprotoc 36.2"), "the script pins protoc");
     let regen = read(&tree().join("regen/Cargo.toml"));
@@ -323,27 +326,26 @@ fn the_regeneration_check_reproduces_the_checked_in_code() {
     );
     assert!(toolchain.contains("protoc-36.2-linux-x86_64.zip"));
 
-    // The check itself needs the pinned protoc and a registry: it runs on the lab VM with egress, with SP_PROTOC set.
-    match std::env::var("SP_PROTOC") {
-        Ok(protoc) => {
-            let out = Command::new("sh")
-                .arg(tree().join("regen/check.sh"))
-                .env("PROTOC", protoc)
-                .output()
-                .expect("run check.sh");
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            assert!(
-                out.status.success(),
-                "regeneration differs:\n{stdout}\n{}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-            for file in ["eraftpb.rs", "wrapper_eraftpb.rs", "mod.rs"] {
-                assert!(stdout.contains(&format!("same {file}")), "{stdout}");
-            }
-        }
-        Err(_) => println!(
-            "regeneration not run here: SP_PROTOC is not set (the lab VM with egress runs it)"
-        ),
+    // The record the gate wrote on the lab VM, bound to the checked-in tree: a record of another tree (the generated
+    // code or the tree hash list changed since) is stale and fails here until the gate is run again.
+    let record_path = root().join("qualification/evidence/phase2/raft-regen-check.json");
+    let record = read(&record_path);
+    assert!(record.contains("\"verdict\": \"PASS\""), "{record}");
+    assert!(
+        record.contains("\"protoc\": \"libprotoc 36.2\""),
+        "{record}"
+    );
+    let tree_hash = sha256_hex(&fs::read(tree().join("TREE.sha256")).expect("TREE.sha256"));
+    assert!(
+        record.contains(&format!("\"tree_sha256\": \"{tree_hash}\"")),
+        "the regeneration evidence is of another tree: rerun `cargo xtask raft regen-check` on the lab VM"
+    );
+    for file in ["eraftpb.rs", "wrapper_eraftpb.rs", "mod.rs"] {
+        let bytes = fs::read(tree().join("proto/src/generated").join(file)).expect("generated");
+        assert!(
+            record.contains(&format!("\"{file}\": \"{}\"", sha256_hex(&bytes))),
+            "the regeneration evidence does not describe {file}: rerun `cargo xtask raft regen-check`"
+        );
     }
 }
 
@@ -412,21 +414,64 @@ fn no_audited_profile_resolves_the_protobuf_codec() {
     assert!(!raft_text.contains("protobuf"), "{raft_text}");
 }
 
+/// The `file.rs::name` citations of a table cell: every backticked token of that shape.
+fn cited(cell: &str) -> Vec<(String, String)> {
+    cell.split('`')
+        .skip(1)
+        .step_by(2)
+        .filter_map(|token| token.split_once("::"))
+        .filter(|(file, _)| file.ends_with(".rs") && !file.contains('/'))
+        .map(|(file, name)| (file.to_owned(), name.to_owned()))
+        .collect()
+}
+
 // obligation: I-rep-3, O112-1
 #[test]
-fn the_decision_and_every_criterion_are_recorded() {
+fn the_decision_follows_from_the_criteria_and_every_cited_test_exists() {
     let doc = read(&root().join("docs/support/raft-audit.md"));
-    assert!(doc.contains("## Decision"));
-    assert!(doc.contains("GO") || doc.contains("NO-GO"));
-    let mut rows = 0;
+    let decision = doc
+        .split("## Decision")
+        .nth(1)
+        .and_then(|rest| rest.lines().find(|l| !l.trim().is_empty()))
+        .expect("a Decision section with a verdict line");
+
+    let mut ids = Vec::new();
+    let mut failed = Vec::new();
     for line in doc.lines().filter(|l| l.starts_with("| G")) {
         let cells: Vec<&str> = line.split('|').map(str::trim).collect();
-        assert!(cells.len() >= 5 && !cells[3].is_empty(), "{line}");
+        assert!(cells.len() >= 6 && !cells[4].is_empty(), "{line}");
+        ids.push(cells[1].to_owned());
         assert!(
             cells[3].starts_with("pass") || cells[3].starts_with("fail"),
             "{line}"
         );
-        rows += 1;
+        if cells[3].starts_with("fail") {
+            failed.push(cells[1].to_owned());
+        }
+        // Every test the evidence cell cites exists in the named test file.
+        for (file, name) in cited(cells[4]) {
+            let path = root().join("crates/sp-replica/tests").join(&file);
+            assert!(path.is_file(), "{} cites a missing file {file}", cells[1]);
+            assert!(
+                read(&path).contains(&format!("fn {name}(")),
+                "{} cites {file}::{name}, which does not exist",
+                cells[1]
+            );
+        }
     }
-    assert!(rows >= 10, "every go/no-go criterion has a row: {rows}");
+    let want: Vec<String> = (1..=12).map(|n| format!("G{n}")).collect();
+    assert_eq!(ids, want, "every go/no-go criterion has exactly one row");
+
+    // The verdict is the one the criteria give: GO only when every criterion passes, NO-GO as soon as one fails.
+    if failed.is_empty() {
+        assert!(
+            decision.starts_with("**GO"),
+            "all criteria pass: {decision}"
+        );
+    } else {
+        assert!(
+            decision.starts_with("**NO-GO"),
+            "{failed:?} fail: {decision}"
+        );
+    }
 }

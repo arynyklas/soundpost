@@ -272,13 +272,56 @@ fn an_explicit_joint_state_stays_until_the_controller_proposes_the_leave() {
     }
 }
 
-/// One run of the `TODO` case of `raft.rs` (`commit_apply_internal`: "it may never auto_leave if leader steps down
-/// before enter joint is applied"): the leader commits an auto-leave joint change but steps down before it applies it
-/// (`apply_first`: it applies it and is cut off before the leave replicates). Returns the nodes still in the joint state
-/// once the cluster has healed and run for a long time.
-fn deposed_around_a_joint_change(seed: u64, apply_first: bool) -> Vec<u64> {
+/// The empty `ConfChangeV2` entries of a node's log: the leave entries.
+fn leave_entries(n: &Node) -> Vec<raft::eraftpb::Entry> {
+    n.store
+        .all_entries()
+        .into_iter()
+        .filter(|e| e.get_entry_type() == EntryType::EntryConfChangeV2 && e.data.is_empty())
+        .collect()
+}
+
+/// The nodes in a joint configuration.
+fn joint_nodes(net: &Net) -> Vec<u64> {
+    net.nodes
+        .values()
+        .filter(|n| !conf(&n.conf_state()).outgoing.is_empty())
+        .map(|n| n.id)
+        .collect()
+}
+
+/// The state the `TODO` of `Raft::commit_apply_internal` ("it may never auto_leave if leader steps down before enter joint
+/// is applied") would leave a cluster in: a node that leads, is in a joint configuration with `auto_leave` set, has applied
+/// an entry of its own term and has no configuration change in flight, so that nothing will ever append the leave.
+fn stuck_leaders(net: &Net) -> Vec<u64> {
+    net.nodes
+        .values()
+        .filter(|n| {
+            let raft = &n.raw.raft;
+            let c = conf(&n.conf_state());
+            raft.state == StateRole::Leader
+                && !c.outgoing.is_empty()
+                && c.auto_leave
+                && raft.apply_to_current_term()
+                && !raft.has_pending_conf()
+        })
+        .map(|n| n.id)
+        .collect()
+}
+
+/// The documented case, constructed: leader 1 commits an auto-leave joint change and steps down before the leave can
+/// leave its log. With `apply_first` it applies the change first (so it enters the joint state as the leader and appends
+/// the leave locally, where nothing replicates it before it is cut off); without, it is cut off before its applier has
+/// run, so the change reaches it as a follower's apply, which appends nothing. The majority elects another leader.
+///
+/// Asserted: while the old leader is cut off the new leader's own first applied entry makes the library append the leave
+/// (an empty entry of a later term), the followers leave the joint state without any caller proposing anything, and after
+/// the heal the old leader leaves it too, by the new leader's leave and not its own.
+fn documented_case(seed: u64, apply_first: bool) {
+    let at = format!("seed {seed}, apply_first {apply_first}");
     let mut net = Net::new(&[1, 2, 3], seed);
     net.elect(1);
+    let enter_term = net.node(1).term();
     let change = cc(vec![
         single(ConfChangeType::AddLearnerNode, 4),
         single(ConfChangeType::AddLearnerNode, 5),
@@ -289,36 +332,122 @@ fn deposed_around_a_joint_change(seed: u64, apply_first: bool) -> Vec<u64> {
         .propose_conf_change(vec![], change)
         .expect("propose");
     net.settle();
+    let enter_index = net.node(1).last_index();
+    for id in [2u64, 3] {
+        let c = conf(&net.node(id).conf_state());
+        assert!(
+            !c.outgoing.is_empty() && c.auto_leave,
+            "{at}: node {id} applied the change and is joint with auto_leave"
+        );
+    }
+    assert!(
+        conf(&net.node(1).conf_state()).outgoing.is_empty(),
+        "{at}: the leader's applier has not run"
+    );
+
+    net.isolate(1);
     if apply_first {
-        net.isolate(1);
         net.node(1).hold_apply = false;
         net.node(1).release_apply();
         net.settle();
-    } else {
-        net.isolate(1);
+        let c = conf(&net.node(1).conf_state());
+        assert!(
+            !c.outgoing.is_empty() && c.auto_leave,
+            "{at}: the leader entered the joint state"
+        );
+        assert_eq!(
+            net.node(1).last_index(),
+            enter_index + 1,
+            "{at}: the leave is appended on the cut-off leader only"
+        );
+        let own = leave_entries(net.node(1));
+        assert_eq!(own.len(), 1, "{at}");
+        assert_eq!((own[0].index, own[0].term), (enter_index + 1, enter_term));
     }
-    net.tick_all(35);
+
+    // The majority elects a leader; the cut-off one steps down (check_quorum).
+    net.tick_all(40);
+    let x = net
+        .leader()
+        .unwrap_or_else(|| panic!("{at}: exactly one leader among the connected nodes"));
+    assert_ne!(x, 1, "{at}");
+    assert_ne!(net.node(1).role(), StateRole::Leader, "{at}");
+    for id in [2u64, 3] {
+        let c = conf(&net.node(id).conf_state());
+        assert!(
+            c.outgoing.is_empty(),
+            "{at}: node {id} is still joint although node {x} leads: the leave never came"
+        );
+        assert_eq!(c.learners, [4, 5], "{at}");
+    }
+    let leaves = leave_entries(net.node(x));
+    assert_eq!(leaves.len(), 1, "{at}: one leave in the new leader's log");
+    assert!(
+        leaves[0].term > enter_term,
+        "{at}: the leave was appended by the new leader, in its own term"
+    );
+    assert!(
+        stuck_leaders(&net).is_empty(),
+        "{at}: {:?}",
+        stuck_leaders(&net)
+    );
+
     net.heal();
     net.node(1).hold_apply = false;
     net.node(1).release_apply();
     net.tick_all(80);
-    net.nodes
-        .values()
-        .filter(|n| !conf(&n.conf_state()).outgoing.is_empty())
-        .map(|n| n.id)
-        .collect()
+    for id in [1u64, 2, 3] {
+        let c = conf(&net.node(id).conf_state());
+        assert!(
+            c.outgoing.is_empty(),
+            "{at}: node {id} left the joint state"
+        );
+        assert_eq!(c.voters, [1, 2, 3], "{at}");
+        assert_eq!(c.learners, [4, 5], "{at}");
+    }
+    let leaves = leave_entries(net.node(1));
+    assert_eq!(
+        leaves.len(),
+        1,
+        "{at}: the old leader's own leave was replaced by the new leader's"
+    );
+    assert!(leaves[0].term > enter_term, "{at}");
+}
+
+/// What a random schedule showed: the nodes still joint after a long, fully connected run, the quiescent points at which
+/// a leader was in the stuck state, and whether any node was ever joint.
+struct Observed {
+    still_joint: Vec<u64>,
+    stuck: Vec<(usize, u64)>,
+    joint_seen: bool,
+}
+
+impl Observed {
+    fn record(&mut self, net: &Net, step: usize) {
+        self.stuck
+            .extend(stuck_leaders(net).into_iter().map(|id| (step, id)));
+        self.joint_seen |= !joint_nodes(net).is_empty();
+    }
 }
 
 /// A seeded random schedule: partitions, heals, leader transfers, campaigns, ticks, proposals, one auto-leave joint change
-/// proposed on whoever leads, node 1 holding its apply for a while. Returns the nodes still in the joint state after a
-/// long, fully connected run.
-fn chaos(seed: u64) -> Vec<u64> {
+/// proposed on whoever leads, node 1 holding its apply for a while. The stuck-leader predicate is checked at every
+/// quiescent point (after every tick and every action).
+fn chaos(seed: u64) -> Observed {
     use sp_sim::Rng;
     let mut rng = sp_sim::Seed(seed).fork("chaos").rng();
     let mut net = Net::new(&[1, 2, 3], seed);
-    net.tick_all(25);
+    let mut seen = Observed {
+        still_joint: Vec::new(),
+        stuck: Vec::new(),
+        joint_seen: false,
+    };
+    for _ in 0..25 {
+        net.tick_all(1);
+        seen.record(&net, 0);
+    }
     let mut proposed = false;
-    for _ in 0..40 {
+    for step in 1..=40 {
         match rng.below(8) {
             0 => {
                 let id = 1 + rng.below(3);
@@ -357,81 +486,57 @@ fn chaos(seed: u64) -> Vec<u64> {
                     net.node(id).release_apply();
                 }
             }
-            _ => net.tick_all(1 + rng.below(12) as usize),
+            _ => {
+                for _ in 0..1 + rng.below(12) {
+                    net.tick_all(1);
+                    seen.record(&net, step);
+                }
+            }
         }
+        seen.record(&net, step);
     }
     net.heal();
     for id in [1u64, 2, 3] {
         net.node(id).hold_apply = false;
         net.node(id).release_apply();
     }
-    net.tick_all(120);
-    net.nodes
-        .values()
-        .filter(|n| !conf(&n.conf_state()).outgoing.is_empty())
-        .map(|n| n.id)
-        .collect()
+    for _ in 0..120 {
+        net.tick_all(1);
+        seen.record(&net, 99);
+    }
+    seen.still_joint = joint_nodes(&net);
+    seen
 }
 
 // obligation: I-rep-2
 #[test]
-fn a_leader_deposed_around_an_auto_leave_change_and_the_controller_leave_that_covers_it() {
-    let mut stuck = Vec::new();
+fn a_leader_stepping_down_around_an_auto_leave_change_never_leaves_the_joint_state_stuck() {
+    // The documented case, constructed (finding F4): the library recovers it by itself, 120 times.
     for seed in 0..60u64 {
         for apply_first in [false, true] {
-            let still_joint = deposed_around_a_joint_change(seed, apply_first);
-            if !still_joint.is_empty() {
-                stuck.push((seed, apply_first, still_joint));
-            }
+            documented_case(seed, apply_first);
         }
     }
-    println!("stuck joint states over 120 runs: {stuck:?}");
-    let mut chaos_stuck = Vec::new();
+    // And no schedule of partitions, transfers, campaigns and held applies reaches the stuck state at any quiescent
+    // point, or ends joint.
+    let mut joint_runs = 0;
     for seed in 0..400u64 {
-        let still_joint = chaos(seed);
-        if !still_joint.is_empty() {
-            chaos_stuck.push((seed, still_joint));
-        }
-    }
-    println!("stuck joint states over 400 chaos runs: {chaos_stuck:?}");
-
-    // Whatever the library did, the controller's rule closes it: a leader that is in a joint state with auto_leave and
-    // sees no leave in its log proposes the empty change itself. Drive one run that is left in the joint state by
-    // construction (explicit) and show the controller's rule leaves it on the leader the cluster has now.
-    let mut net = Net::new(&[1, 2, 3], 35);
-    net.elect(1);
-    net.node(1)
-        .raw
-        .propose_conf_change(
-            vec![],
-            explicit(vec![
-                single(ConfChangeType::AddLearnerNode, 4),
-                single(ConfChangeType::AddLearnerNode, 5),
-            ]),
-        )
-        .expect("enter");
-    net.settle();
-    net.isolate(1);
-    net.tick_all(35);
-    net.heal();
-    net.tick_all(60);
-    let leader = net.leader().expect("a leader");
-    assert_ne!(leader, 0);
-    assert_eq!(net.node(leader).role(), StateRole::Leader);
-    assert!(
-        !conf(&net.node(leader).conf_state()).outgoing.is_empty(),
-        "still joint after the change of leader"
-    );
-    net.node(leader)
-        .raw
-        .propose_conf_change(vec![], cc(vec![]))
-        .expect("controller leave");
-    net.settle();
-    net.tick_all(10);
-    for id in [1u64, 2, 3] {
+        let seen = chaos(seed);
         assert!(
-            conf(&net.node(id).conf_state()).outgoing.is_empty(),
-            "node {id}"
+            seen.stuck.is_empty(),
+            "seed {seed}: a leader was left in the joint state with nothing to leave it: {:?}",
+            seen.stuck
         );
+        assert!(
+            seen.still_joint.is_empty(),
+            "seed {seed}: nodes {:?} ended joint",
+            seen.still_joint
+        );
+        joint_runs += usize::from(seen.joint_seen);
     }
+    println!("chaos runs that reached a joint state: {joint_runs} of 400");
+    assert!(
+        joint_runs > 200,
+        "the schedules reach the joint state (not vacuous)"
+    );
 }

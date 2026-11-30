@@ -651,3 +651,148 @@ fn the_truth_table_by_role_message_term_ready_number_and_hard_state_delta() {
     }
     let _ = StateRole::Leader;
 }
+
+/// A follower completed through the asynchronous lifecycle the adapter uses: take the `Ready`, write what it holds to the
+/// store, `advance_append_async`, tell the library the write is durable (`on_persist_ready`), and only then hand back
+/// the messages the `Ready` kept for after the write. Nothing a follower says is sent before that.
+fn persist_async(n: &mut Node) -> Vec<raft::eraftpb::Message> {
+    let mut rd = n.raw.ready();
+    let number = rd.number();
+    let immediate = rd.take_messages();
+    assert!(
+        immediate.is_empty(),
+        "a follower's replies wait for the write: {:?}",
+        types(&immediate)
+    );
+    n.read_states.extend(rd.take_read_states());
+    let entries = rd.take_entries();
+    if !entries.is_empty() {
+        n.store.append(&entries).expect("append");
+    }
+    if let Some(h) = rd.hs() {
+        n.store.set_hard_state(h.clone());
+    }
+    let held = rd.take_persisted_messages();
+    let committed = rd.take_committed_entries();
+    let applied_to = committed.last().map(|e| e.index);
+    n.apply(committed);
+    n.raw.advance_append_async(rd);
+    let last = entries.last().map(|e| e.index);
+    if let Some(last) = last {
+        assert!(
+            n.persisted() < last,
+            "the library does not count the write before it is told it is durable"
+        );
+    }
+    n.raw.on_persist_ready(number);
+    if let Some(last) = last {
+        assert_eq!(n.persisted(), last, "told durable: persisted now");
+    }
+    if let Some(i) = applied_to {
+        n.raw.advance_apply_to(i);
+    }
+    held
+}
+
+/// Delivers messages and runs the asynchronous lifecycle of the `manual` nodes until nothing moves.
+fn pump(net: &mut Net, manual: &[u64]) {
+    for _ in 0..1000 {
+        net.settle();
+        let mut moved = false;
+        for &id in manual {
+            while net.node(id).has_ready() {
+                let out = persist_async(net.node(id));
+                if !out.is_empty() {
+                    net.send(out);
+                    moved = true;
+                }
+            }
+        }
+        if !moved {
+            return;
+        }
+    }
+    panic!("the cluster does not settle");
+}
+
+// obligation: I-rep-2
+#[test]
+fn figure_8_a_previous_term_entry_commits_only_with_a_durable_current_term_entry() {
+    // The paper's Figure 8 (c) after the restart of S1: entry 2 of term 2 is on S1, S2 and (after S1's election) S3,
+    // while S5 holds a different entry 2 (term 3) and S3 and S4 voted for S5 in term 3. S4 and S5 are down.
+    let ids = [1u64, 2, 3, 4, 5];
+    let both: &[(u64, u64)] = &[(1, 1), (2, 2)];
+    let first: &[(u64, u64)] = &[(1, 1)];
+    let s5: &[(u64, u64)] = &[(1, 1), (2, 3)];
+    let states: Vec<NodeState<'_>> = vec![
+        (1, both, hs(2, 1, 1)),
+        (2, both, hs(2, 1, 1)),
+        (3, first, hs(3, 5, 1)),
+        (4, first, hs(3, 5, 1)),
+        (5, s5, hs(3, 5, 1)),
+    ];
+    let mut net = Net::from_states(&ids, &states, 8);
+    net.isolate(4);
+    net.isolate(5);
+    // The followers answer only through the asynchronous lifecycle, and the leader's term-4 entry reaches nobody: every
+    // append is cut to the entries up to index 2, which S1 already had at its election.
+    net.node(2).manual = true;
+    net.node(3).manual = true;
+    net.filter = Some(Box::new(|m| {
+        if m.get_msg_type() == MessageType::MsgAppend {
+            m.entries.retain(|e| e.index <= 2);
+        }
+        true
+    }));
+
+    // S1 restarts and campaigns: S3 refuses (it voted in term 3), S1 learns term 3 and wins term 4 with S2 and S3.
+    let mut attempts = 0;
+    while net.node(1).role() != StateRole::Leader && attempts < 4 {
+        net.node(1).raw.campaign().expect("campaign");
+        pump(&mut net, &[2, 3]);
+        attempts += 1;
+    }
+    assert_eq!(net.node(1).role(), StateRole::Leader, "S1 wins");
+    assert_eq!(net.node(1).term(), 4, "in term 4");
+
+    // Entry 2 (term 2) is now durable on S1, S2 and S3 (their responses were released after on_persist_ready) and a
+    // majority holds it, but it is an old-term entry: it is not committed by counting replicas.
+    assert_eq!(net.node(2).last_index(), 2);
+    assert_eq!(net.node(3).last_index(), 2);
+    assert_eq!(net.node(3).persisted(), 2);
+    assert_eq!(net.node(3).store.entry(2).map(|e| e.term), Some(2));
+    assert_eq!(
+        net.node(1).last_index(),
+        3,
+        "the term-4 entry is S1's alone"
+    );
+    assert_eq!(matched(net.node(1), 1), 3);
+    assert_eq!(matched(net.node(1), 2), 2);
+    assert_eq!(matched(net.node(1), 3), 2);
+    let (majority_index, _) = net.node(1).raw.raft.mut_prs().maximal_committed_index();
+    assert_eq!(majority_index, 2, "a majority holds index 2");
+    assert_eq!(
+        net.node(1).committed(),
+        1,
+        "an old-term entry on a durable majority is not committed"
+    );
+    assert!(net.node(1).applied.is_empty());
+
+    // The term-4 entry now reaches S2 and S3, is persisted there and acknowledged: it commits, and index 2 with it.
+    net.filter = None;
+    for _ in 0..6 {
+        net.node(1).tick();
+        pump(&mut net, &[2, 3]);
+    }
+    assert_eq!(net.node(1).committed(), 3);
+    let applied: Vec<(u64, u64)> = net
+        .node(1)
+        .applied
+        .iter()
+        .map(|e| (e.index, e.term))
+        .collect();
+    assert_eq!(applied, [(2, 2), (3, 4)], "the prefix commits in order");
+    assert_eq!(net.node(3).persisted(), 3);
+    assert_eq!(net.node(3).committed(), 3, "followers learn the commit");
+    assert_eq!(net.node(2).committed(), 3);
+}

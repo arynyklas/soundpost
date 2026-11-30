@@ -2,11 +2,11 @@
 //! `Cargo.lock` and the license files vendored under `vendor-rust/`. The Go notices file is owned by
 //! `go run ./build notices` and is not touched.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-const MARKER: &str = "== Rust crates (Cargo.lock, vendor-rust/) ==";
+const MARKER: &str = "== Rust crates (Cargo.lock, vendor-rust/, third_party/) ==";
 
 /// A vendored crate as the notices list it.
 struct Crate {
@@ -94,12 +94,98 @@ fn license_files(dir: &Path) -> Result<Vec<String>, String> {
     Ok(files)
 }
 
-/// The vendored crates named by `Cargo.lock`, sorted by name and version.
+/// The license and notice files of a crate that lives under `third_party/<vendor>/`, as paths relative to the repository
+/// root: the crate's own (`license_files`) and the top-level license files of every directory from its parent up to the
+/// vendor directory (a vendored workspace keeps one `LICENSE` above its crates), mapped to their absolute paths.
+fn path_crate_license_files(
+    root: &Path,
+    dir: &Path,
+    license_file: Option<&str>,
+) -> Result<BTreeMap<String, PathBuf>, String> {
+    let rel_of = |path: &Path| -> Result<String, String> {
+        let rel = path
+            .strip_prefix(root)
+            .map_err(|_| format!("{} is outside the repository", path.display()))?;
+        Ok(rel.to_string_lossy().replace('\\', "/"))
+    };
+    let mut files = BTreeMap::new();
+    let own = rel_of(dir)?;
+    for file in license_files(dir)? {
+        files.insert(format!("{own}/{file}"), dir.join(&file));
+    }
+    if let Some(extra) = license_file {
+        if !safe_license_path(extra) {
+            return Err(format!(
+                "{own}/Cargo.toml names license-file `{extra}`, which is not a path inside the crate"
+            ));
+        }
+        if dir.join(extra).is_file() {
+            files.insert(format!("{own}/{extra}"), dir.join(extra));
+        }
+    }
+    let third_party = root.join("third_party");
+    let mut up = dir.parent();
+    while let Some(parent) = up {
+        if parent == third_party || !parent.starts_with(&third_party) {
+            break;
+        }
+        let entries =
+            fs::read_dir(parent).map_err(|e| format!("cannot read {}: {e}", parent.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if entry.path().is_file() && is_license_file(&name) {
+                files.insert(format!("{}/{name}", rel_of(parent)?), entry.path());
+            }
+        }
+        up = parent.parent();
+    }
+    Ok(files)
+}
+
+/// The directories under `dir` that hold a `Cargo.toml` with a `[package]`, in path order. Source, test and build
+/// directories are not searched.
+fn package_dirs(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    let mut entries: Vec<PathBuf> = fs::read_dir(dir)
+        .map_err(|e| format!("cannot read {}: {e}", dir.display()))?
+        .map(|e| e.map(|e| e.path()).map_err(|e| e.to_string()))
+        .collect::<Result<_, _>>()?;
+    entries.sort();
+    let manifest = dir.join("Cargo.toml");
+    if manifest.is_file() {
+        let text = fs::read_to_string(&manifest)
+            .map_err(|e| format!("cannot read {}: {e}", manifest.display()))?;
+        let parsed: toml::Table = text
+            .parse()
+            .map_err(|e| format!("{} is not valid TOML: {e}", manifest.display()))?;
+        if parsed.contains_key("package") {
+            out.push(dir.to_path_buf());
+        }
+    }
+    for path in entries {
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default();
+        if path.is_dir()
+            && !name.starts_with('.')
+            && !matches!(name, "src" | "tests" | "benches" | "examples" | "target")
+        {
+            package_dirs(&path, out)?;
+        }
+    }
+    Ok(())
+}
+
+/// The crates named by `Cargo.lock` that a Rust build compiles from the repository: the registry packages, vendored
+/// under `vendor-rust/`, and the path packages that live under `third_party/` (the audited raft-rs). The repository's
+/// own workspace members are the project's code, not a notice.
 fn vendored_crates(root: &Path, lock: &str) -> Result<Vec<Crate>, String> {
     let table: toml::Table = lock
         .parse()
         .map_err(|e| format!("Cargo.lock is not valid TOML: {e}"))?;
     let mut wanted: BTreeMap<(String, String), Option<Crate>> = BTreeMap::new();
+    let mut path_packages: BTreeSet<(String, String)> = BTreeSet::new();
     for p in table
         .get("package")
         .and_then(toml::Value::as_array)
@@ -107,17 +193,45 @@ fn vendored_crates(root: &Path, lock: &str) -> Result<Vec<Crate>, String> {
         .flatten()
     {
         let field = |k: &str| p.get(k).and_then(toml::Value::as_str);
-        if let (Some(name), Some(version), Some(_)) =
-            (field("name"), field("version"), field("source"))
-        {
-            wanted.insert((name.to_owned(), version.to_owned()), None);
+        if let (Some(name), Some(version)) = (field("name"), field("version")) {
+            let key = (name.to_owned(), version.to_owned());
+            if field("source").is_some() {
+                wanted.insert(key, None);
+            } else {
+                path_packages.insert(key);
+            }
         }
     }
+
+    let mut candidates: Vec<(PathBuf, String)> = Vec::new();
     let vendor = root.join("vendor-rust");
     let dirs =
         fs::read_dir(&vendor).map_err(|e| format!("cannot read {}: {e}", vendor.display()))?;
     for entry in dirs {
         let dir = entry.map_err(|e| e.to_string())?.path();
+        let dir_name = dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+            .to_owned();
+        candidates.push((dir, format!("vendor-rust/{dir_name}")));
+    }
+    let third_party = root.join("third_party");
+    if third_party.is_dir() {
+        let mut dirs = Vec::new();
+        package_dirs(&third_party, &mut dirs)?;
+        for dir in dirs {
+            let rel = dir
+                .strip_prefix(root)
+                .map_err(|_| format!("{} is outside the repository", dir.display()))?
+                .to_string_lossy()
+                .replace('\\', "/");
+            candidates.push((dir, rel));
+        }
+    }
+
+    let mut found_paths: BTreeMap<(String, String), Crate> = BTreeMap::new();
+    for (dir, rel) in candidates {
         let manifest = dir.join("Cargo.toml");
         if !manifest.is_file() {
             continue;
@@ -135,61 +249,73 @@ fn vendored_crates(root: &Path, lock: &str) -> Result<Vec<Crate>, String> {
         let (Some(name), Some(version)) = (field("name"), field("version")) else {
             return Err(format!("{} has no name or version", manifest.display()));
         };
-        let Some(slot) = wanted.get_mut(&(name.to_owned(), version.to_owned())) else {
+        let key = (name.to_owned(), version.to_owned());
+        let is_vendored = rel.starts_with("vendor-rust/");
+        if is_vendored && !wanted.contains_key(&key) {
             continue;
+        }
+        if !is_vendored && !path_packages.contains(&key) {
+            continue;
+        }
+        let files: BTreeMap<String, PathBuf> = if is_vendored {
+            let mut files = license_files(&dir)?;
+            if let Some(extra) = field("license-file") {
+                if !safe_license_path(extra) {
+                    return Err(format!(
+                        "{} names license-file `{extra}`, which is not a path inside the crate",
+                        manifest.display()
+                    ));
+                }
+                if dir.join(extra).is_file() && !files.iter().any(|f| f == extra) {
+                    files.push(extra.to_owned());
+                }
+            }
+            files
+                .into_iter()
+                .map(|f| (format!("{rel}/{f}"), dir.join(&f)))
+                .collect()
+        } else {
+            path_crate_license_files(root, &dir, field("license-file"))?
         };
-        let mut files = license_files(&dir)?;
-        if let Some(extra) = field("license-file") {
-            if !safe_license_path(extra) {
-                return Err(format!(
-                    "{} names license-file `{extra}`, which is not a path inside the crate",
-                    manifest.display()
-                ));
-            }
-            if dir.join(extra).is_file() && !files.iter().any(|f| f == extra) {
-                files.push(extra.to_owned());
-            }
-        }
-        files.sort();
-        let dir_name = dir
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or_default()
-            .to_owned();
         let mut texts = Vec::new();
-        for file in files {
-            let bytes =
-                fs::read(dir.join(&file)).map_err(|e| format!("cannot read {file}: {e}"))?;
-            let body = String::from_utf8(bytes)
-                .map_err(|_| format!("vendor-rust/{dir_name}/{file} is not UTF-8"))?;
-            texts.push((format!("vendor-rust/{dir_name}/{file}"), lf(&body)));
+        for (path, file) in files {
+            let bytes = fs::read(&file).map_err(|e| format!("cannot read {path}: {e}"))?;
+            let body = String::from_utf8(bytes).map_err(|_| format!("{path} is not UTF-8"))?;
+            texts.push((path, lf(&body)));
         }
-        *slot = Some(Crate {
+        let krate = Crate {
             name: name.to_owned(),
             version: version.to_owned(),
             license: field("license").map(str::to_owned),
             texts,
-        });
+        };
+        if is_vendored {
+            if let Some(slot) = wanted.get_mut(&key) {
+                *slot = Some(krate);
+            }
+        } else {
+            found_paths.insert(key, krate);
+        }
     }
-    wanted
-        .into_iter()
-        .map(|((name, version), found)| {
-            found.ok_or_else(|| {
-                format!("Cargo.lock package {name} {version} is not vendored under vendor-rust/")
-            })
-        })
-        .collect()
+    let mut all: BTreeMap<(String, String), Crate> = found_paths;
+    for ((name, version), found) in wanted {
+        let krate = found.ok_or_else(|| {
+            format!("Cargo.lock package {name} {version} is not vendored under vendor-rust/")
+        })?;
+        all.insert((name, version), krate);
+    }
+    Ok(all.into_values().collect())
 }
 
 /// The section text, from the marker line to the end, for `crates`.
 fn render_section(crates: &[Crate]) -> String {
     let mut out = String::new();
     out.push_str(MARKER);
-    out.push_str("\nGenerated by `cargo xtask notices` from Cargo.lock and the license files under vendor-rust/. Do not edit by hand;\n");
+    out.push_str("\nGenerated by `cargo xtask notices` from Cargo.lock, the license files under vendor-rust/ and those of the path crates under third_party/. Do not edit by hand;\n");
     out.push_str(
         "`cargo xtask notices --check` fails when this section differs from a fresh generation.\n",
     );
-    out.push_str("These crates are the vendored sources every Rust build uses; docs/support/rust-dependencies.md records what each\n");
+    out.push_str("These crates are the vendored sources every Rust build uses (vendor-rust/ and the audited path crates of third_party/); docs/support/rust-dependencies.md records what each\n");
     out.push_str("is for. A row reads \"text no\" when the crate carries no license file (its license is then only the manifest's\n");
     out.push_str("SPDX expression).\n\n");
     for c in crates {
@@ -200,12 +326,17 @@ fn render_section(crates: &[Crate]) -> String {
             c.name, c.version
         ));
     }
-    // identical texts are carried once, listed under every file that has them
+    // identical texts are carried once, listed under every file that has them (a file two crates share, as the license
+    // of a vendored workspace, once)
     let mut bodies: Vec<(&str, Vec<&str>)> = Vec::new();
     for c in crates {
         for (path, body) in &c.texts {
             match bodies.iter_mut().find(|entry| entry.0 == body.as_str()) {
-                Some(entry) => entry.1.push(path.as_str()),
+                Some(entry) => {
+                    if !entry.1.contains(&path.as_str()) {
+                        entry.1.push(path.as_str());
+                    }
+                }
                 None => bodies.push((body.as_str(), vec![path.as_str()])),
             }
         }
@@ -348,5 +479,77 @@ mod tests {
         for bad in ["../LICENSE", "a/../../LICENSE", "/etc/passwd", "C:/x", ""] {
             assert!(!safe_license_path(bad), "{bad}");
         }
+    }
+
+    // obligation: I-notice-1
+    #[test]
+    fn path_crates_under_third_party_carry_the_license_of_their_vendor_directory() {
+        let root = std::env::temp_dir().join(format!("xtask-notices-path-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let files: [(&str, &str); 7] = [
+            (
+                "vendor-rust/reg-2.0.0/Cargo.toml",
+                "[package]\nname = \"reg\"\nversion = \"2.0.0\"\nlicense = \"MIT\"\n",
+            ),
+            ("vendor-rust/reg-2.0.0/LICENSE-MIT", "MIT text\n"),
+            ("third_party/v/LICENSE", "Apache text\r\n"),
+            (
+                "third_party/v/pc/Cargo.toml",
+                "[package]\nname = \"pc\"\nversion = \"1.0.0\"\nlicense = \"Apache-2.0\"\n",
+            ),
+            (
+                "third_party/v/unused/Cargo.toml",
+                "[package]\nname = \"unused\"\nversion = \"1.0.0\"\n",
+            ),
+            (
+                "third_party/v/Cargo.toml",
+                "[workspace]\nmembers = [\"pc\"]\n",
+            ),
+            ("third_party/golib/LICENSE", "not a crate\n"),
+        ];
+        for (file, body) in files {
+            let path = root.join(file);
+            fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+            fs::write(path, body).expect("write");
+        }
+        let lock = "[[package]]\nname = \"m\"\nversion = \"0.0.0\"\n\n[[package]]\nname = \"pc\"\nversion = \"1.0.0\"\n\n[[package]]\nname = \"reg\"\nversion = \"2.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n";
+        let crates = vendored_crates(&root, lock).expect("crates");
+        fs::remove_dir_all(&root).expect("cleanup");
+        let names: Vec<String> = crates
+            .iter()
+            .map(|c| format!("{} {}", c.name, c.version))
+            .collect();
+        assert_eq!(
+            names,
+            ["pc 1.0.0", "reg 2.0.0"],
+            "the workspace member `m` and the unlocked `unused` are not listed"
+        );
+        assert_eq!(crates[0].license.as_deref(), Some("Apache-2.0"));
+        assert_eq!(
+            crates[0].texts,
+            [(
+                "third_party/v/LICENSE".to_owned(),
+                "Apache text\n".to_owned()
+            )]
+        );
+        assert_eq!(
+            crates[1].texts,
+            [(
+                "vendor-rust/reg-2.0.0/LICENSE-MIT".to_owned(),
+                "MIT text\n".to_owned()
+            )]
+        );
+    }
+
+    // obligation: I-notice-1
+    #[test]
+    fn two_crates_sharing_one_license_file_list_its_path_once() {
+        let shared = ("third_party/v/LICENSE", "Apache text\n");
+        let section = render_section(&[
+            krate("pc", Some("Apache-2.0"), &[shared]),
+            krate("pd", Some("Apache-2.0"), &[shared]),
+        ]);
+        assert!(section.contains("\n----- third_party/v/LICENSE -----\nApache text\n"));
+        assert_eq!(section.matches("Apache text").count(), 1);
     }
 }
