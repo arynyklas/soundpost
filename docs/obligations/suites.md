@@ -12,40 +12,40 @@ Add a suite by adding a row to the first table and one row per test to the secon
 
 Registration is bound to execution: a `sim` test runs its suite through `sp_sim::sim::evidence(&suite, seeds)`, which ignores `SP_SIM_SEED` and `SP_SIM_SUITE`, refuses an empty budget and records `suite=<name> runs=<n> seeds=<a>..<b> digest=<build digest>` in the file `SP_SIM_EVIDENCE` names. The phase gate runs each `sim` test in its own Cargo invocation with its own evidence file, exports the resolved `SP_BUILD_DIGEST`, removes `SP_SIM_SEED`, `SP_SIM_SUITE` and `SP_SIM_CAMPAIGN`, and credits the test only if that test recorded a campaign of the suite its citation names, with at least the suite's `seeds` runs, under the digest the gate evaluates (a record without a digest is `unbound` and credits nothing). `process-kill` suites are bound by the `CrashPoints` harness of task 1.3. To replay a failure use `SP_SIM_SEED` and `SP_SIM_SUITE` with `sp_sim::sim::campaign` or `sp_sim::sim::seeds`, never in an evidence run; a failure outside the gate prints `SP_BUILD_DIGEST=unbound` and says so.
 
-**Campaign budgets (Task 1.9).** The `seeds` column is what one run of a suite records for the gate and a per-commit smoke run. A seed *campaign* is far larger, and its size is the `campaign` column: the number of seeds, `0..campaign`, that every registered test of the suite runs. It is set from the measured throughput, never guessed. With `r_t` the throughput of test `t` in seeds per second on one core of a 16-core lab VM (release build, one process, a shard of at least 10 s of run time), the cost of a seed of the suite is `c = Σ_t 1/r_t` seconds, and `campaign = ceil2(max(100000, ceil(1800 × 16 / c)))`, where `ceil2` rounds up to two significant digits: at least 10^5 seeds and at least 30 minutes of wall time on 16 cores (`campaign × c / 16 ≥ 1800 s`), whichever is larger. The measured rates and the wall time of each campaign are in the Task 1.9 report. A suite that gets slower is re-measured and its budget recomputed by the same formula; a budget is never lowered to make a campaign finish.
+**Campaign budgets (Task 1.9, ruling R-33).** The `seeds` column is what one run of a suite records for the gate and a per-commit smoke run. A seed *campaign* is far larger, and its size is the `campaign` column: the number of seeds, `0..campaign`, that every registered test of the suite runs. It is set from the measured throughput, never guessed. With `r_t` the throughput of test `t` in seeds per second on one core of a lab VM (release build, one process, a shard of at least 10 s of run time), the cost of a seed of the suite is `c = Σ_t 1/r_t` seconds, and `campaign = ceil2(max(10000, ceil(1800 × cores / c)))`, where `cores` is the core count of the VM that runs the suite's campaign (16 or 8, listed below) and `ceil2` rounds up to two significant digits: at least 10^4 seeds and at least 30 minutes of wall time on that VM (`campaign × c / cores ≥ 1800 s`), whichever is larger. R-33 replaced the first brief (at least 10^5 seeds, 30 minutes on 16 cores for every suite, about 14 hours of 16-core time in all) with this one. Every suite reached 30 minutes before 10^4 seeds, so each campaign is the 30-minute one; the slowest suites (about 1 seed per second per core) run 34 000 to 88 000 seeds. The measured rates of every test and the wall time of each campaign are in the Task 1.9 report. A suite that gets slower is re-measured and its budget recomputed by the same formula; a budget is never lowered to make a campaign finish.
 
-`cargo xtask obligations campaign [--suite NAME]... [--jobs N]` runs the campaigns: each registered test of each `sim` suite (or of the named suites) over `0..campaign`, split into shards, each shard one process of the release test binary with `SP_SIM_CAMPAIGN=<first>..<end>`, `N` at a time (default: every core). `sp_sim::sim::evidence` takes its seeds from that variable when it is set, and records the shard it ran; a malformed or empty shard is a failure. A shard counts only if its record names its suite, its seeds, as many runs as seeds and the source digest of the tree under test. A failing seed prints the repro line (`SP_SIM_SEED=<seed> SP_SIM_SUITE=<suite>`) and the command exits non-zero. It refuses a `sim` suite without a `campaign` budget.
+`cargo xtask obligations campaign [--suite NAME]... [--jobs N]` runs the campaigns: each registered test of each `sim` suite (or of the named suites) over `0..campaign`, split into shards, each shard one process of the release test binary with `SP_SIM_CAMPAIGN=<first>..<end>`, `N` at a time (default: every core; pass the core count the budget was computed with). `sp_sim::sim::evidence` takes its seeds from that variable when it is set, and records the shard it ran; a malformed or empty shard is a failure. A shard counts only if its record names its suite, its seeds, as many runs as seeds and the source digest of the tree under test. A failing seed prints the repro line (`SP_SIM_SEED=<seed> SP_SIM_SUITE=<suite>`) and the command exits non-zero. It refuses a `sim` suite without a `campaign` budget. The suites of the first campaign ran as two invocations, one per VM: on the 8-core VM `durablefs-replace-sim`, `durablefs-ack-sim`, `durablefs-manifest-model-sim`, `wal-order-sim`, `group-order-sim`, `group-early-ack-sim`, `group-replay-sim`, `group-selector-sim`, `group-latch-sim`, `group-fence-sim` and `group-fence-latch-sim` (their budgets use 8 cores), on the 16-core VM all the others.
 
 | suite | evidence kind | owning crate | seeds | campaign |
 |---|---|---|---|---|
-| durablefs-replace-sim | sim | sp-durablefs | 64 | 34000000 |
+| durablefs-replace-sim | sim | sp-durablefs | 64 | 17000000 |
 | durablefs-replace-kill | process-kill | sp-durablefs | — | — |
 | durablefs-generation-sim | sim | sp-durablefs | 32 | 1100000 |
-| durablefs-ack-sim | sim | sp-durablefs | 16 | 4100000 |
+| durablefs-ack-sim | sim | sp-durablefs | 16 | 2100000 |
 | durablefs-generation-kill | process-kill | sp-durablefs | — | — |
 | durablefs-manifest-sim | sim | sp-durablefs | 16 | 380000 |
 | durablefs-manifest-kill | process-kill | sp-durablefs | — | — |
-| durablefs-manifest-model-sim | sim | sp-durablefs | 16 | 7600000 |
+| durablefs-manifest-model-sim | sim | sp-durablefs | 16 | 3800000 |
 | wal-crash-sim | sim | sp-storage | 16 | 640000 |
-| wal-order-sim | sim | sp-storage | 8 | 400000000 |
+| wal-order-sim | sim | sp-storage | 8 | 200000000 |
 | wal-kill | process-kill | sp-storage | — | — |
 | wal-barrier-kill | process-kill | sp-storage | — | — |
-| meta-crash-sim | sim | sp-storage | 16 | 100000 |
-| meta-sync-sim | sim | sp-storage | 16 | 100000 |
+| meta-crash-sim | sim | sp-storage | 16 | 36000 |
+| meta-sync-sim | sim | sp-storage | 16 | 56000 |
 | meta-sync-persist-sim | sim | sp-storage | 16 | 190000 |
 | meta-create-sim | sim | sp-storage | 16 | 210000 |
 | meta-kill | process-kill | sp-storage | — | — |
-| group-crash-sim | sim | sp-storage | 16 | 100000 |
-| group-order-sim | sim | sp-storage | 8 | 9800000 |
-| group-early-ack-sim | sim | sp-storage | 4 | 1600000000 |
-| group-replay-sim | sim | sp-storage | 8 | 3100000 |
-| group-selector-sim | sim | sp-storage | 4 | 18000000 |
-| group-latch-sim | sim | sp-storage | 8 | 9700000 |
-| group-fence-sim | sim | sp-storage | 8 | 25000000 |
-| group-fence-latch-sim | sim | sp-storage | 8 | 52000000 |
+| group-crash-sim | sim | sp-storage | 16 | 34000 |
+| group-order-sim | sim | sp-storage | 8 | 4900000 |
+| group-early-ack-sim | sim | sp-storage | 4 | 780000000 |
+| group-replay-sim | sim | sp-storage | 8 | 1600000 |
+| group-selector-sim | sim | sp-storage | 4 | 8600000 |
+| group-latch-sim | sim | sp-storage | 8 | 4900000 |
+| group-fence-sim | sim | sp-storage | 8 | 13000000 |
+| group-fence-latch-sim | sim | sp-storage | 8 | 26000000 |
 | group-kill | process-kill | sp-storage | — | — |
-| erase-crash-sim | sim | sp-storage | 4 | 100000 |
-| erase-partial-cut-sim | sim | sp-storage | 4 | 100000 |
+| erase-crash-sim | sim | sp-storage | 4 | 53000 |
+| erase-partial-cut-sim | sim | sp-storage | 4 | 88000 |
 | stall-sim | sim | sp-storage | 4 | 360000 |
 | erase-kill | process-kill | sp-storage | — | — |
 
