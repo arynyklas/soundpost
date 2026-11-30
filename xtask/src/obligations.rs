@@ -1946,15 +1946,7 @@ impl Runner for CargoRunner {
                 };
                 let stdout = String::from_utf8_lossy(&output.stdout);
                 let stderr = String::from_utf8_lossy(&output.stderr);
-                let mut results: Vec<(&str, &str)> = Vec::new();
-                for line in stdout.lines() {
-                    if let Some(rest) = line.strip_prefix("test ")
-                        && let Some((path, status)) = rest.split_once(" ... ")
-                    {
-                        let status = status.split_whitespace().next().unwrap_or("");
-                        results.push((path.trim(), status.trim_end_matches(',')));
-                    }
-                }
+                let results = libtest_results(&stdout);
                 let succeeded = output.status.success();
                 let records =
                     campaign_records(&fs::read_to_string(&evidence_file).unwrap_or_default());
@@ -2291,5 +2283,40 @@ pub fn run(root: &Path, args: &[String]) -> Result<String, String> {
         Some((cmd, more)) if cmd == "run" => run_phase(&root, more),
         Some((cmd, more)) if cmd == "campaign" => crate::campaign::run(&root, more),
         _ => Err(USAGE.to_owned()),
+    }
+}
+
+/// The `(path, status)` of every `test <path> ... <status>` line of libtest output.
+fn libtest_results(stdout: &str) -> Vec<(&str, &str)> {
+    let mut results: Vec<(&str, &str)> = Vec::new();
+    for line in stdout.lines() {
+        if let Some(rest) = line.strip_prefix("test ")
+            && let Some((path, status)) = rest.split_once(" ... ")
+        {
+            let status = status.split_whitespace().next().unwrap_or("");
+            results.push((path.trim(), status.trim_end_matches(',')));
+        }
+    }
+    results
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_libtest_line_with_a_suffix_matches_the_exact_test_path() {
+        let stdout = "running 3 tests\n\
+            test a::plain ... ok\n\
+            test a::guarded - should panic ... ok\n\
+            test a::broken - compile fail ... ok\n\
+            test result: ok. 3 passed\n";
+        let results = libtest_results(stdout);
+        for path in ["a::plain", "a::guarded", "a::broken"] {
+            assert!(
+                judge(path, &results, true, "").pass,
+                "`{path}` must be matched: {results:?}"
+            );
+        }
     }
 }
