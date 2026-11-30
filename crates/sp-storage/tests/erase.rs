@@ -1243,6 +1243,227 @@ fn a_feed_spanning_an_erasure_delivers_each_kept_row_once_and_no_erased_row() {
     engine.close().ok();
 }
 
+// R-22 after an erasure: missing metadata is rebuilt from the generation's verified snapshot plus the certified suffix
+// (exact receipts, hashes, cursors and rows); with that source incomplete the open refuses and creates nothing.
+// obligation: O110-12 kind=production
+#[test]
+fn a_lost_metadata_database_after_an_erasure_is_rebuilt_from_the_snapshot_and_the_suffix() {
+    let rig = Rig::new(923);
+    let t = Tenant::new();
+    let dead = project_tenant(&t, project_id(7));
+    let engine = rig.open(&[S], limits(), 1);
+    put_log(&engine, &dead, 1, DEAD, 10);
+    let mut kept = vec![(
+        log_batch(&t, 2, KEEP, 20),
+        put_log(&engine, &t, 2, KEEP, 20),
+    )];
+    deny(&engine, &t, &[retire(&dead)]);
+    engine
+        .erase(&ctx(), &admin(&t, 1), &NoGuard)
+        .expect("erased");
+    // a certified suffix above the snapshot's cut
+    for no in 3..=4u64 {
+        kept.push((
+            log_batch(&t, no, KEEP, 10 * no as i64),
+            put_log(&engine, &t, no, KEEP, 10 * no as i64),
+        ));
+    }
+    engine.close().ok();
+    let meta = "data/g30/meta-2/meta.redb";
+    rig.disk
+        .with(|d| sp_sim::Disk::remove(d, std::path::Path::new(meta)).expect("remove the metadata"));
+    let engine = rig.open(&[S], limits(), 2);
+    for (batch, receipt) in &kept {
+        let again = engine
+            .lookup_receipt(&ctx(), &t.scope(), &request(&t, batch))
+            .expect("a receipt");
+        assert_eq!(again.cursor, receipt.cursor);
+        assert_eq!(again.hash, receipt.hash);
+    }
+    assert_eq!(
+        read_bodies(&engine, &t, i64::MIN, i64::MAX)
+            .expect("rows")
+            .len(),
+        3
+    );
+    engine.close().ok();
+}
+
+// obligation: O110-12 kind=production
+#[test]
+fn a_lost_metadata_database_without_a_complete_source_is_refused_and_nothing_is_created() {
+    let rig = Rig::new(924);
+    let t = Tenant::new();
+    let dead = project_tenant(&t, project_id(7));
+    let engine = rig.open(&[S], limits(), 1);
+    put_log(&engine, &dead, 1, DEAD, 10);
+    put_log(&engine, &t, 2, KEEP, 20);
+    deny(&engine, &t, &[retire(&dead)]);
+    engine
+        .erase(&ctx(), &admin(&t, 1), &NoGuard)
+        .expect("erased");
+    let snapshot = engine
+        .residual()
+        .files
+        .iter()
+        .find(|f| f.live && f.class == FileClass::Snapshot)
+        .map(|f| f.path.clone())
+        .expect("the snapshot");
+    engine.close().ok();
+    let meta = "data/g30/meta-2/meta.redb";
+    rig.disk.with(|d| {
+        sp_sim::Disk::remove(d, std::path::Path::new(meta)).expect("remove the metadata");
+        sp_sim::Disk::remove(d, &std::path::Path::new("data/g30").join(&snapshot))
+            .expect("remove the snapshot");
+    });
+    match Engine::open(rig.config(&[S], limits(), 2)) {
+        Err(fault) => assert_eq!(fault.code(), Code::Corrupt, "{fault:?}"),
+        Ok(_) => panic!("an open served a domain whose metadata and snapshot are lost"),
+    }
+    assert!(
+        !data(&rig).iter().any(|(path, _)| path.ends_with("meta-2/meta.redb")),
+        "the refusing open created a metadata database"
+    );
+}
+
+// G6: a handoff that fails mid-restage (the swap came after the page was built) re-stages: every kept row once, no
+// erased row.
+// obligation: O110-14 kind=production
+#[test]
+fn a_feed_whose_handoff_fails_after_an_erasure_restages_without_loss_or_duplicates() {
+    let rig = Rig::new(925);
+    let t = Tenant::new();
+    let s = slot(S);
+    let engine = open_reads(
+        &rig,
+        &[S],
+        ReadLimits {
+            page_rows: 2,
+            ..ReadLimits::default()
+        },
+        1,
+    );
+    for no in 1..=6u64 {
+        put(&engine, &t, s, no, 0, 100 * no as i64, no);
+    }
+    engine
+        .cut_now(&ctx(), s)
+        .expect("a cut")
+        .expect("something to seal");
+    let mut feed = engine
+        .subscribe(
+            &ctx(),
+            &t.scope(),
+            SubscribeRequest {
+                projects: vec![t.project],
+                signal: Signal::Metric,
+                selectors: Vec::new(),
+                after: vec![sp_model::Cursor {
+                    group: E::group_of(s),
+                    index: 0,
+                }],
+            },
+        )
+        .expect("a feed");
+    let (at_handoff, go) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    engine.set_read_hook(Some(Arc::new({
+        let (at_handoff, go) = (at_handoff.clone(), go.clone());
+        move |site| {
+            if matches!(site, ReadSite::FeedBeforeHandoff { .. }) {
+                at_handoff.store(true, Ordering::SeqCst);
+                wait_until("the erasure to be over", || go.load(Ordering::SeqCst));
+            }
+        }
+    })));
+    let clock = rig.clock.clone();
+    let poller = thread::spawn(move || {
+        let first = {
+            let ctx = Ctx::background().child(&*clock, Duration::ZERO);
+            match feed.next_item(&ctx) {
+                Ok(Some(sp_storage::live::FeedItem::Stale(fault))) => Err(fault),
+                Ok(Some(sp_storage::live::FeedItem::Rows(_))) => Ok(()),
+                other => panic!("unexpected {:?}", other.map(|_| ())),
+            }
+        };
+        (feed, first)
+    });
+    wait_until("the page to be built", || at_handoff.load(Ordering::SeqCst));
+    deny(
+        &engine,
+        &t,
+        &[DeletePredicate::Range {
+            project: t.project,
+            signal: Signal::Metric,
+            start_ns: 250,
+            end_ns: 450,
+        }],
+    );
+    engine
+        .erase(&ctx(), &admin(&t, 1), &NoGuard)
+        .expect("erased");
+    go.store(true, Ordering::SeqCst);
+    let (mut feed, first) = poller.join().expect("the poller");
+    engine.set_read_hook(None);
+    let fault = first.expect_err("the page built before the swap was handed over");
+    assert_eq!(fault.code(), Code::Stale, "{fault:?}");
+    // the feed goes on from where it stood: the staging was let go, the rest is selected again
+    let mut values: Vec<u64> = Vec::new();
+    loop {
+        match poll(&mut feed, &rig) {
+            Polled::Rows(d) => values.extend(d.rows.iter().map(|r| r.value)),
+            Polled::Idle | Polled::End => break,
+            Polled::Gap(_) | Polled::Stale(_) => {}
+            Polled::Revoked => panic!("revoked"),
+        }
+    }
+    values.sort_unstable();
+    assert_eq!(values, vec![1, 2, 5, 6], "every kept row once, no erased row");
+    engine.close().ok();
+}
+
+// Canary and residual coverage: every file the store writes has a decoder or an explicit opaque classification, and
+// a file of no known format fails the gate; the residual report has no unknown file after a full workload.
+// obligation: O110-1 kind=production
+#[test]
+#[should_panic(expected = "canary gate")]
+fn the_canary_gate_fails_closed_on_a_file_of_no_known_format() {
+    let files = vec![("data/g30/mystery.bin".to_owned(), b"?".to_vec())];
+    let _ = scan(&files, DEAD);
+}
+
+// obligation: O110-1 kind=production
+#[test]
+fn every_file_the_store_writes_has_a_classification_and_the_residual_report_knows_it() {
+    let rig = Rig::new(926);
+    let t = Tenant::new();
+    let dead = project_tenant(&t, project_id(7));
+    let engine = rig.open(&[S], limits(), 1);
+    put_log(&engine, &dead, 1, DEAD, 10);
+    put_log(&engine, &t, 2, KEEP, 20);
+    engine
+        .cut_now(&ctx(), slot(S))
+        .expect("a cut")
+        .expect("something to seal");
+    deny(&engine, &t, &[retire(&dead)]);
+    engine
+        .erase(&ctx(), &admin(&t, 1), &NoGuard)
+        .expect("erased");
+    let found = scan(&data(&rig), DEAD);
+    assert!(found.nowhere(), "{found:?}");
+    let unknown: Vec<String> = engine
+        .residual()
+        .files
+        .iter()
+        .filter(|f| f.class == FileClass::Other)
+        .map(|f| f.path.clone())
+        .collect();
+    assert!(unknown.is_empty(), "files of no known class: {unknown:?}");
+    engine.close().ok();
+}
+
 // obligation: O15-2 kind=production
 #[test]
 fn the_production_driver_schedules_the_background_verification_pass() {

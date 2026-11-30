@@ -208,9 +208,6 @@ fn run_all(make: &dyn Fn(u64) -> Box<dyn Medium>) {
     refused_after(&*make(4), "frontier lost", &|m, _| {
         m.remove(&format!("{DIR}/wal/frontier"));
     });
-    refused_after(&*make(5), "metadata lost", &|m, _| {
-        m.remove(&format!("{DIR}/meta/meta.redb"));
-    });
 }
 
 /// The log is older than the metadata and the sealed cut that were made after it (a rolled-back log).
@@ -289,5 +286,36 @@ fn a_domain_whose_creation_never_finished_is_created_again_on_real_files() {
     {
         let _serial = common::serial();
         created_again_without_the_mark(&Real(common::scratch("domain-loss-created")));
+    }
+}
+
+/// Derived state (rulings R-20, R-22): metadata that is missing is rebuilt from the complete authoritative source (here
+/// the whole log from index 0), never taken for a lost domain.
+fn lost_metadata_is_rebuilt(m: &dyn Medium) {
+    m.populate(1, 1..=3);
+    m.remove(&format!("{DIR}/meta/meta.redb"));
+    m.open(2)
+        .expect("missing metadata is rebuilt from the complete log");
+    assert!(
+        m.files()
+            .iter()
+            .any(|(path, _)| path == &format!("{DIR}/meta/meta.redb")),
+        "the metadata database was not rebuilt"
+    );
+}
+
+// obligation: O110-12 kind=production
+#[test]
+fn a_lost_metadata_database_is_rebuilt_from_the_complete_log_on_the_simulator() {
+    lost_metadata_is_rebuilt(&Sim(Rig::new(950)));
+}
+
+// obligation: O110-12 kind=production
+#[test]
+fn a_lost_metadata_database_is_rebuilt_from_the_complete_log_on_real_files() {
+    #[cfg(target_os = "linux")]
+    {
+        let _serial = common::serial();
+        lost_metadata_is_rebuilt(&Real(common::scratch("domain-loss-meta")));
     }
 }
