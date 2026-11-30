@@ -974,12 +974,14 @@ where
         // the verification passes (rulings R-2 and R-23): every sealed file is read again at every startup and at least
         // daily, one file of one group per step, never while that group's metadata worker holds its store. The first
         // pass starts [`VERIFY_START_DELAY`] after the engine opened, on its own clock.
+        let born = shared.clock.now_mono();
         let verify = shared.clone();
         threads.push(
             std::thread::Builder::new()
                 .name("sp-verify".to_owned())
                 .spawn(move || {
-                    let born = verify.clock.now_mono();
+                    // `born` was read by `open`: a thread that is scheduled late (a loaded host) must not start its
+                    // delay after the clock has already moved
                     while !verify.closing.load(Ordering::SeqCst) {
                         if verify.clock.now_mono().since(born) >= VERIFY_START_DELAY {
                             let now_ms = verify.clock.now_wall().as_nanos() / 1_000_000;
