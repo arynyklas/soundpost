@@ -837,7 +837,7 @@ fn a_reclamation_that_fails_keeps_tracking_the_readers_it_waits_for() {
     engine.close().ok();
 }
 
-// obligation: D7.1-11, O110-4 kind=production
+// obligation: D7.1-11, O110-4, O110-14 kind=production
 #[test]
 fn a_page_built_before_an_erasure_is_not_handed_over_after_it() {
     let rig = Rig::new(915);
