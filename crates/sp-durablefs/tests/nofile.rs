@@ -12,6 +12,7 @@ use sp_sim::Disk;
 
 const CHILD: &str = "SP_NOFILE_CHILD";
 
+// obligation: O110-18 kind=production
 #[test]
 fn running_out_of_descriptors_is_exhausted_not_a_lost_disk() {
     let exe = std::env::current_exe().expect("this test binary");

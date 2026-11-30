@@ -442,6 +442,9 @@ impl Drop for ProbeReader {
 }
 
 impl<X: DurableDisk> DurableDisk for Probe<X> {
+    fn require_descriptors(&self, needed: u64) -> Result<(), sp_durablefs::NofileError> {
+        self.inner.require_descriptors(needed)
+    }
     fn close(&mut self, file: Self::File) {
         self.inner.close(file.inner);
     }

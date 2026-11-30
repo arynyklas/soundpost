@@ -75,6 +75,7 @@ fn limits_of_this_process() -> (u64, u64) {
     (next(), next())
 }
 
+// obligation: O110-18 kind=production
 #[test]
 fn a_hard_limit_below_the_ceiling_refuses_to_open_unsupported() {
     must_pass(in_child("-n 256", "child_refuses"));
@@ -92,6 +93,7 @@ fn child_refuses() {
     assert!(!refused.retryable());
 }
 
+// obligation: O110-18 kind=production
 #[test]
 fn a_soft_limit_below_the_ceiling_is_raised_to_what_the_hard_limit_allows() {
     must_pass(in_child("-S -n 256", "child_raises"));

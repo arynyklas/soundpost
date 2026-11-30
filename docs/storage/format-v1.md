@@ -154,6 +154,17 @@ proves it. The layout does the following to keep the assumption small:
   missing. This is one virtual disk of one platform, not the Phase 8 power-cut drill of a physical device. A build that
   leaves out the frontier sync failed the one cycle it was given (the open refused `corrupt`): the drill detects a missing sync.
 
+### Descriptor ceiling (controller ruling R-34)
+
+A store holds a bounded number of file descriptors: per group up to `MAX_OPEN_HANDLES` (16) sealed-segment handles and
+`MAX_OPEN_READERS` (16) WAL read handles, plus about 8 files of its write domain (WAL segment, frontier, metadata
+database and lock, domain lock and identity, a generation being staged), and 512 for the rest of the process:
+`engine::descriptor_ceiling(64)` = 3,072. `Engine::open` reads `RLIMIT_NOFILE`, raises the soft limit up to the hard limit
+when it is below that (through `prlimit(1)` on its own process: the workspace forbids `unsafe`, so there is no
+`setrlimit`), and refuses with `unsupported` when the hard limit is below it. A deployment sets `LimitNOFILE` of the service
+(for example `LimitNOFILE=65536`) at least that high. A refused open of a file because the limit is reached is
+`DiskError::Exhausted` and a retryable `unavailable` for the read; it is never `corrupt`.
+
 ### Certification
 
 A batch of frames (entries and hard state) is certified, and may be sent, replicated or acknowledged, only after:

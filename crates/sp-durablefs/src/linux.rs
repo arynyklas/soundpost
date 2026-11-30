@@ -50,9 +50,13 @@ pub struct LinuxDisk {
 }
 
 /// What a failed call means for the [`Disk`] contract. An error that no variant names (an I/O error, a full disk, no
-/// permission, too many open files) is [`DiskError::DiskLost`]: the device cannot be trusted with the call, and the
-/// callers treat it as fatal for what depends on it.
+/// permission) is [`DiskError::DiskLost`]: the device cannot be trusted with the call, and the callers treat it as fatal
+/// for what depends on it. A resource limit (`ENOMEM`, `ENFILE`, `EMFILE`) is [`DiskError::Exhausted`] (ruling R-34).
 fn map_io(e: &std::io::Error) -> DiskError {
+    // no descriptors or memory left (ENOMEM, ENFILE, EMFILE): a resource limit, not a lost device (ruling R-34)
+    if matches!(e.raw_os_error(), Some(12 | 23 | 24)) {
+        return DiskError::Exhausted;
+    }
     match e.kind() {
         ErrorKind::NotFound => DiskError::NotFound,
         ErrorKind::AlreadyExists => DiskError::AlreadyExists,
@@ -219,6 +223,10 @@ impl PositionalRead for LinuxReader {
 }
 
 impl DurableDisk for LinuxDisk {
+    fn require_descriptors(&self, needed: u64) -> Result<(), crate::NofileError> {
+        crate::ensure_descriptors(needed)
+    }
+
     fn close(&mut self, file: LinuxFile) {
         if self.slot(file).is_err() {
             return;

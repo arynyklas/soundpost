@@ -136,6 +136,7 @@ impl From<LeaseError> for Fault {
             LeaseError::Refused => Cause::RetryableRefusal(Refusal::Overloaded),
             LeaseError::Retired => Cause::ReadBehind,
             LeaseError::Open(DiskError::Latched) => Cause::Latched,
+            LeaseError::Open(DiskError::Exhausted) => Cause::RetryableRefusal(Refusal::Overloaded),
             LeaseError::Open(_) => Cause::Corrupt,
         })
     }

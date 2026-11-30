@@ -382,6 +382,7 @@ impl<D: ReadableMember + Clone> WalReader<D> {
                         segment: at.segment,
                     }))
                 }
+                LeaseError::Open(DiskError::Exhausted) => GroupError::HandlesBusy,
                 LeaseError::Open(e) => GroupError::Read(ReadError::Io(e)),
             })?;
         read_frame_via(lease.reader(), self.unit, at).map_err(|e| match e {

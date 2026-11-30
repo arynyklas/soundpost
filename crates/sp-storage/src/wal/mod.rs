@@ -33,7 +33,7 @@ pub(crate) mod segment;
 pub use self::core::{AppendError, CertifiedFrame, Input, Latch, Status, WalEvent};
 pub use frame::{Frame, FrameError, HARD_STATE_LEN, HEADER_LEN, HardState, Kind, MAX_PAYLOAD};
 pub use group::{GroupConfig, GroupError, GroupWal};
-pub use io::{WalIo, WalReader};
+pub use io::{MAX_OPEN_READERS, WalIo, WalReader};
 pub use recover::{Corruption, FrameRef, OpenError, Proven, Recovered, Truncated};
 pub use segment::{CreateError, Locator, ReadError};
 
