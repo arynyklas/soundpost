@@ -806,17 +806,10 @@ impl GroupStore {
                 _ => return Err(Fault::from(Cause::Corrupt)),
             },
         };
-        // with the mark, the files a completed creation made are all there: the log's frontier and the metadata database
-        // (damage is another matter, repaired or refused by the rules below; absence is a loss)
-        if marked {
-            for (dir, name) in [
-                (wal_child(file_generation), "frontier"),
-                (meta_child(file_generation), "meta.redb"),
-            ] {
-                if !member_present(&disk, &dir, name)? {
-                    return Err(Fault::from(Cause::Corrupt));
-                }
-            }
+        // with the mark, the log's frontier a completed creation made is there (the metadata database is derived state
+        // and is handled with the rebuild rules below)
+        if marked && !member_present(&disk, &wal_child(file_generation), "frontier")? {
+            return Err(Fault::from(Cause::Corrupt));
         }
         let wal_config = GroupConfig {
             group: wal_group,
@@ -877,6 +870,14 @@ impl GroupStore {
         // source: the whole WAL while it starts at index 0, replayed from its first entry (apply makes it identical), else
         // the snapshot of the live generation plus the certified WAL suffix. [`rebuild_source`] refuses (`corrupt`)
         // before anything is deleted when neither is complete.
+        // Missing metadata is damage: with the creation mark it is rebuilt when the source is complete (checked before
+        // anything is created) and refused otherwise.
+        if marked && !member_present(&disk, &meta_dir, "meta.redb")? {
+            rebuild_source(
+                proven.base_index,
+                snapshot.as_ref().map(|(_, snapshot)| snapshot),
+            )?;
+        }
         let first = probe_meta(&disk, &crash, &config.group, &meta_dir);
         let rebuild = opened.is_some()
             && match &first {

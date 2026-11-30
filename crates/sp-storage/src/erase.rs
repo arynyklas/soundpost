@@ -693,6 +693,7 @@ where
                 || name == UNCERTAIN_FILE
                 || name == "LOCK"
                 || name == "DOMAIN"
+                || name == "CREATED"
                 || name.starts_with("BURNED-")
             {
                 add(&mut disk, name, live.generation, FileClass::Pointer, true);

@@ -470,6 +470,15 @@ impl Feed {
                     Ok(Step::Idle) => {}
                     Ok(Step::Moved) => moved = true,
                     Ok(item) => {
+                        // a stale handoff (the swap came after the page was built) lets the staging go as well: the
+                        // next look selects again from the views now published, the delivery cursors unchanged
+                        if matches!(item, Step::Stale(_)) {
+                            let staged = self.groups[g].staged.clone();
+                            *staged
+                                .slot
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner) = Staged::default();
+                        }
                         self.next_group = (g + 1) % n;
                         return Ok(item);
                     }

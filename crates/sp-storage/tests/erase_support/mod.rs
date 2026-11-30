@@ -261,9 +261,32 @@ pub fn scan(files: &[(String, Vec<u8>)], needle: &[u8]) -> Found {
             GenerationSnapshot::decode(bytes)
                 .unwrap_or_else(|e| panic!("canary gate: undecodable snapshot {path}: {e:?}"));
             found.snapshots += 1;
-        } else if raw {
-            found.other_raw.push(path.clone());
+        } else if is_opaque(path, name) {
+            // opaque, raw-scanned: formats that hold no record payload by construction (the frontier is indices and a hard
+            // state, a manifest names files and digests, the metadata database holds identifiers, hashes and integers,
+            // the roots, pointers and marks name generations and identities, staged and temporary files are what a stage
+            // or a creation has not finished)
+            if raw {
+                found.other_raw.push(path.clone());
+            }
+        } else {
+            panic!("canary gate: no known format for {path}");
         }
     }
     found
+}
+
+/// The files of the store's formats that are scanned raw only (see [`scan`]): every file of a payload-bearing format has
+/// a decoder, and a file of no known format fails the gate.
+fn is_opaque(path: &str, name: &str) -> bool {
+    name == "frontier"
+        || name == "MANIFEST"
+        || name.starts_with("meta.redb")
+        || name.starts_with("root-")
+        || name.starts_with("BURNED-")
+        || matches!(
+            name,
+            "CURRENT" | "VERIFIED" | "LOCK" | "UNCERTAIN" | "DOMAIN" | "CREATED"
+        )
+        || path.contains("/staging/")
 }
