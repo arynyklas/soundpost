@@ -2315,6 +2315,7 @@ fn libtest_results(stdout: &str) -> Vec<(&str, &str)> {
 mod tests {
     use super::*;
 
+    // obligation: I-oblig-16
     #[test]
     fn a_libtest_line_with_a_suffix_matches_the_exact_test_path() {
         let stdout = "running 3 tests\n\

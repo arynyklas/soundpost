@@ -1,8 +1,10 @@
 {
   "version": 1,
   "tools": {
-    "cargo-fuzz": "nightly-2026-11-28",
-    "libfuzzer-sys": "0.4.13"
+    "cargo-fuzz": "0.13.2 on nightly-2026-11-28",
+    "libfuzzer-sys": "0.4.13",
+    "executions": "wal_frame 1,287,487; frontier_slot 5,626,842; segment_decode 3,519,832; snapshot_decode 5,861,695; generation_decode 14,224,814; wal_recover 276,226",
+    "note": "the run tree 62f6b20 differs from 905273d only in docs/obligations; the crates are the same"
   },
   "records": [
     {
@@ -10,7 +12,7 @@
       "kind": "fuzz",
       "verdict": "PASS",
       "digest": "",
-      "commit": "0709ee193d7bc41d5b80387d8876af3908398423",
+      "commit": "62f6b208fbac27912aa874cce2ef9bb799de81e2",
       "packages": [
         "sp-storage",
         "sp-durablefs"

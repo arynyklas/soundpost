@@ -2,38 +2,23 @@
   "version": 1,
   "tools": {
     "rustc": "1.100.1",
-    "cargo-mutants": "27.1.0"
+    "cargo-mutants": "27.1.0",
+    "ordering.py": "qualification/mutants/ordering.py at 905273d; a mutant is CAUGHT when any test fails under it; wrong_cursor_receipt also had 5 tests that hung until the 2400 s kill, they are listed in the run's output (step6-logs/ordering.log)",
+    "note": "the run tree 62f6b20 differs from 905273d only in docs/obligations; the crates are the same. The cargo-mutants passes over apply, erase, group, generation and wal ran on earlier trees only (phase1-step4.md) and are not part of this record"
   },
   "records": [
     {
-      "id": "ordering-9-of-10",
+      "id": "ordering-10-of-10",
       "kind": "mutation",
       "verdict": "PASS",
       "digest": "",
-      "commit": "9a28972227dadcd0c59d55c3ee033eaac06a1e0e",
+      "commit": "62f6b208fbac27912aa874cce2ef9bb799de81e2",
       "packages": [
         "sp-storage"
       ],
       "counts": {
-        "mutants": 9,
-        "caught": 9,
-        "unexplained_survivors": 0,
-        "unclassified_timeouts": 0,
-        "hung": 0
-      }
-    },
-    {
-      "id": "ordering-wrong_cursor_receipt",
-      "kind": "mutation",
-      "verdict": "PASS",
-      "digest": "",
-      "commit": "f62e41fe95029fe20ac6596a3e94c3fe084869d5",
-      "packages": [
-        "sp-storage"
-      ],
-      "counts": {
-        "mutants": 1,
-        "caught": 1,
+        "mutants": 10,
+        "caught": 10,
         "unexplained_survivors": 0,
         "unclassified_timeouts": 0,
         "hung": 0
@@ -44,13 +29,30 @@
       "kind": "mutation",
       "verdict": "PASS",
       "digest": "",
-      "commit": "f62e41fe95029fe20ac6596a3e94c3fe084869d5",
+      "commit": "62f6b208fbac27912aa874cce2ef9bb799de81e2",
       "packages": [
         "sp-storage"
       ],
       "counts": {
         "mutants": 5,
         "caught": 5,
+        "unexplained_survivors": 0,
+        "unclassified_timeouts": 0,
+        "hung": 0
+      }
+    },
+    {
+      "id": "cargo-mutants-handoff-33-40",
+      "kind": "mutation",
+      "verdict": "PASS",
+      "digest": "",
+      "commit": "62f6b208fbac27912aa874cce2ef9bb799de81e2",
+      "packages": [
+        "sp-storage"
+      ],
+      "counts": {
+        "mutants": 3,
+        "caught": 3,
         "unexplained_survivors": 0,
         "unclassified_timeouts": 0,
         "hung": 0

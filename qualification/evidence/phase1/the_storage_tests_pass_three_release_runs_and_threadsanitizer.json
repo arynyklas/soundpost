@@ -2,7 +2,8 @@
   "version": 1,
   "tools": {
     "rustc": "1.100.1",
-    "nightly": "rustc 1.102.0-nightly (c82ce1563 2026-11-27)"
+    "nightly": "rustc 1.102.0-nightly (c82ce1563 2026-11-27)",
+    "procedure": "cargo test -p sp-storage --release x3; TSAN: -Zsanitizer=thread -Zbuild-std --target x86_64-unknown-linux-gnu, RUSTDOCFLAGS=-Zsanitizer=thread, vendored sources (docs/support/rust-toolchain.md)"
   },
   "records": [
     {
@@ -10,7 +11,7 @@
       "kind": "repeat",
       "verdict": "PASS",
       "digest": "",
-      "commit": "f62e41fe95029fe20ac6596a3e94c3fe084869d5",
+      "commit": "905273d8adb5ed30c2ed8a0651d38908fec27b64",
       "packages": [
         "sp-storage"
       ],
@@ -25,7 +26,7 @@
       "kind": "sanitizer",
       "verdict": "PASS",
       "digest": "",
-      "commit": "f62e41fe95029fe20ac6596a3e94c3fe084869d5",
+      "commit": "905273d8adb5ed30c2ed8a0651d38908fec27b64",
       "packages": [
         "sp-storage"
       ],
@@ -41,7 +42,7 @@
       "kind": "sanitizer",
       "verdict": "PASS",
       "digest": "",
-      "commit": "f62e41fe95029fe20ac6596a3e94c3fe084869d5",
+      "commit": "905273d8adb5ed30c2ed8a0651d38908fec27b64",
       "packages": [
         "sp-durablefs"
       ],

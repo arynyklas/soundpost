@@ -1,7 +1,8 @@
 {
   "version": 1,
   "tools": {
-    "report": ".superpowers/sdd/rust/phase1-report.md (controller ledger)"
+    "report": ".superpowers/sdd/rust/phase1-report.md (controller ledger)",
+    "recheck": "R-38: the mapping is the ledger's and was not touched since f62e41f; the only crate change since is the seed counts of three tests in crates/sp-storage/tests/group_sim.rs (git diff f62e41f..62f6b20 -- crates), and cargo xtask obligations check passes on the gated tree"
   },
   "records": [
     {
@@ -9,7 +10,7 @@
       "kind": "inventory",
       "verdict": "PASS",
       "digest": "",
-      "commit": "f62e41fe95029fe20ac6596a3e94c3fe084869d5",
+      "commit": "62f6b208fbac27912aa874cce2ef9bb799de81e2",
       "packages": [
         "sp-storage",
         "sp-durablefs"
