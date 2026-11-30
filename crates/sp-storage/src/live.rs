@@ -474,10 +474,8 @@ impl Feed {
                         // next look selects again from the views now published, the delivery cursors unchanged
                         if matches!(item, Step::Stale(_)) {
                             let staged = self.groups[g].staged.clone();
-                            *staged
-                                .slot
-                                .lock()
-                                .unwrap_or_else(PoisonError::into_inner) = Staged::default();
+                            *staged.slot.lock().unwrap_or_else(PoisonError::into_inner) =
+                                Staged::default();
                         }
                         self.next_group = (g + 1) % n;
                         return Ok(item);

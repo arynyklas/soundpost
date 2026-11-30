@@ -1270,8 +1270,9 @@ fn a_lost_metadata_database_after_an_erasure_is_rebuilt_from_the_snapshot_and_th
     }
     engine.close().ok();
     let meta = "data/g30/meta-2/meta.redb";
-    rig.disk
-        .with(|d| sp_sim::Disk::remove(d, std::path::Path::new(meta)).expect("remove the metadata"));
+    rig.disk.with(|d| {
+        sp_sim::Disk::remove(d, std::path::Path::new(meta)).expect("remove the metadata")
+    });
     let engine = rig.open(&[S], limits(), 2);
     for (batch, receipt) in &kept {
         let again = engine
@@ -1321,7 +1322,9 @@ fn a_lost_metadata_database_without_a_complete_source_is_refused_and_nothing_is_
         Ok(_) => panic!("an open served a domain whose metadata and snapshot are lost"),
     }
     assert!(
-        !data(&rig).iter().any(|(path, _)| path.ends_with("meta-2/meta.redb")),
+        !data(&rig)
+            .iter()
+            .any(|(path, _)| path.ends_with("meta-2/meta.redb")),
         "the refusing open created a metadata database"
     );
 }
@@ -1420,7 +1423,11 @@ fn a_feed_whose_handoff_fails_after_an_erasure_restages_without_loss_or_duplicat
         }
     }
     values.sort_unstable();
-    assert_eq!(values, vec![1, 2, 5, 6], "every kept row once, no erased row");
+    assert_eq!(
+        values,
+        vec![1, 2, 5, 6],
+        "every kept row once, no erased row"
+    );
     engine.close().ok();
 }
 
