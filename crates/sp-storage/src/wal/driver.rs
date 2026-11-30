@@ -100,7 +100,11 @@ impl<D: DurableDisk, C: CrashPoints> WalDriver<D, C> {
             }
             Action::SyncFrontier { .. } => {
                 let file = self.frontier(disk)?;
-                disk.sync_data(file)?;
+                // Task 1.9 Step 5b only: the feature measures the cost of the frontier sync by leaving it out. A build
+                // with it never certifies anything durably and is never a product or a drill build.
+                if !cfg!(feature = "measure-no-frontier-sync") {
+                    disk.sync_data(file)?;
+                }
                 self.crash.hit("frontier_synced");
             }
         }

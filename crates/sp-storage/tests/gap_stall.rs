@@ -159,6 +159,16 @@ fn run(seed: u64, worker: Worker) -> Result<(), String> {
             .map_err(|e| format!("the scan before the stall: {e}"))?;
         drain(&mut warm).map_err(|e| format!("the scan before the stall: {e}"))?;
     }
+    // and it did: a stalled group whose rows were sealed has the handle of its sealed file open now. (A cut is answered
+    // after its view is published, so this scan reads the sealed file and not the WAL frames the cut replaced; without
+    // it the stalled phase would open the file for the first time under the domain's mutex, behind the stall.)
+    if matches!(worker, Worker::Merge | Worker::Verify)
+        && engine.open_file_handles(a).is_none_or(|open| open == 0)
+    {
+        return Err(format!(
+            "{worker:?}: the scan before the stall opened no sealed file of the stalled group"
+        ));
+    }
     // the stall
     let release = {
         let stalled = stalled.clone();

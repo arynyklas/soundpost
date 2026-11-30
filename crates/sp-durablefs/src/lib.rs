@@ -22,6 +22,8 @@ use std::sync::Arc;
 use sp_sim::{Disk, DiskError, DiskResult, SimDisk, SimFile};
 
 mod crashpoints;
+mod nofile;
+pub use nofile::{NofileError, ensure_descriptors};
 mod domain;
 mod generation;
 #[cfg(target_os = "linux")]
@@ -122,6 +124,14 @@ pub trait DurableDisk: Disk {
     fn logical_block_size(&self, dir: &Path) -> DiskResult<Option<u32>> {
         let _ = dir;
         Ok(None)
+    }
+
+    /// Makes sure this process may hold `needed` file descriptors (ruling R-34): raises the soft limit up to the lower of
+    /// the hard limit and `needed` when it is below, and refuses with the numbers when the hard limit is below `needed`.
+    /// The simulator has no limit.
+    fn require_descriptors(&self, needed: u64) -> Result<(), NofileError> {
+        let _ = needed;
+        Ok(())
     }
 
     /// Whether `path` can be used without following a symbolic link: `Err(InvalidPath)` when any existing component

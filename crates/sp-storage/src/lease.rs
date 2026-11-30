@@ -136,6 +136,7 @@ impl From<LeaseError> for Fault {
             LeaseError::Refused => Cause::RetryableRefusal(Refusal::Overloaded),
             LeaseError::Retired => Cause::ReadBehind,
             LeaseError::Open(DiskError::Latched) => Cause::Latched,
+            LeaseError::Open(DiskError::Exhausted) => Cause::RetryableRefusal(Refusal::Overloaded),
             LeaseError::Open(_) => Cause::Corrupt,
         })
     }
@@ -335,5 +336,16 @@ mod tests {
             leased.err()
         );
         assert!(!called, "a retired table opened a file");
+    }
+
+    /// A read that meets the descriptor limit is a retryable unavailable, never `corrupt` (ruling R-34).
+    #[test]
+    fn a_read_refused_for_descriptors_is_overloaded_never_corrupt() {
+        let table = FileLeases::new(4);
+        let leased = table.lease("gen-1/a.seg", || Err(DiskError::Exhausted));
+        let fault = Fault::from(leased.err().expect("a refusal"));
+        assert_ne!(fault.code(), sp_model::Code::Corrupt);
+        assert_eq!(fault.code(), sp_model::Code::Unavailable);
+        assert!(fault.retryable());
     }
 }

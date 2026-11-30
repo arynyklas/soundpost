@@ -142,6 +142,28 @@ proves it. The layout does the following to keep the assumption small:
   `a_corrupt_frontier_slot_refuses_service_and_never_rolls_back` and
   `every_certified_frame_survives_a_crash_at_any_operation` assert the refusal. Until the Phase 8 drill passes for a
   device and file system, the assumption is stated, not proven, for them.
+* **Guest power-loss drill (Task 1.9 Step 5; `drills/power-loss/`).** `echo b > /proc/sysrq-trigger` (an immediate
+  reboot: no sync, no unmount) under the design §13 single-host load (50 batches per second, 2,000 records per second over
+  the 64 groups), two series of 10 cycles on a KVM guest (ext4 on a virtual disk with 512-byte logical and physical
+  blocks), every ACKed receipt recorded on another host. After every cycle both slots of all 64 frontier files decode, and
+  every ACKed record is read back by receipt and by scan: 0 failed slots, 0 missing records. What the reboot drops is the
+  guest's page cache; it does not drop the hypervisor's or the device's cache, so it qualifies the sync order of the
+  write path, not the atomic write unit on the medium. That is what the 10 hypervisor hard stops (`qm stop` of the guest,
+  restart 30 s later, 6 minutes apart, unattended `drills/power-loss/autoloop.sh`) add: after each, both slots of all 64
+  frontier files decoded and all ACKed records (up to 133,342 batches, 5.3 million rows) were read back, 0 failed slots, 0
+  missing. This is one virtual disk of one platform, not the Phase 8 power-cut drill of a physical device. A build that
+  leaves out the frontier sync failed the one cycle it was given (the open refused `corrupt`): the drill detects a missing sync.
+
+### Descriptor ceiling (controller ruling R-34)
+
+A store holds a bounded number of file descriptors: per group up to `MAX_OPEN_HANDLES` (16) sealed-segment handles and
+`MAX_OPEN_READERS` (16) WAL read handles, plus about 8 files of its write domain (WAL segment, frontier, metadata
+database and lock, domain lock and identity, a generation being staged), and 512 for the rest of the process:
+`engine::descriptor_ceiling(64)` = 3,072. `Engine::open` reads `RLIMIT_NOFILE`, raises the soft limit up to the lower of the
+hard limit and that ceiling when it is below it (in process, by `rustix::process::setrlimit`: no subprocess, no `PATH`,
+no `unsafe`), and refuses with `unsupported` when the hard limit is below it. A deployment sets `LimitNOFILE` of the service
+(for example `LimitNOFILE=65536`) at least that high. A refused open of a file because the limit is reached is
+`DiskError::Exhausted` and a retryable `unavailable` for the read; it is never `corrupt`.
 
 ### Certification
 

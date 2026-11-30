@@ -70,6 +70,9 @@ pub enum DiskError {
     SyncFailed,
     /// An earlier `sync_data` of this file failed; it is never retried.
     Latched,
+    /// A resource limit refused the call (no descriptors left, no memory): nothing is known to be damaged and the call
+    /// may succeed later (ruling R-34). Never a reason to call a file or a disk corrupt.
+    Exhausted,
 }
 
 impl fmt::Display for DiskError {
@@ -87,6 +90,7 @@ impl fmt::Display for DiskError {
                 write!(f, "sync failed: the covered data is in an unknown state")
             }
             DiskError::Latched => write!(f, "an earlier sync of this file failed"),
+            DiskError::Exhausted => write!(f, "a resource limit refused the call"),
         }
     }
 }

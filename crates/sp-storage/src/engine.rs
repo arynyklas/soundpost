@@ -617,19 +617,23 @@ fn run_loop<X: DurableDisk + Send + 'static>(
                     Ok(None) => Ok(None),
                     Err(e) => Err(*e),
                 };
-                if let Ok(Some(report)) = &report {
-                    lock(&shared.cuts).push((slot.slot, report.clone()));
-                }
-                for waiter in cut_waiters.remove(&ix).unwrap_or_default() {
-                    let _ = waiter.send(report.clone());
-                }
+                let route = slot.slot;
                 let mut fx = Effects {
                     shared: &shared,
                     slot,
                     waiters: &mut waiters,
                     ix,
                 };
+                // the view that holds the sealed segments is published before anyone is told of the cut: a reader that
+                // starts at the answer pins it, never the view the cut replaced (an erasure answers in the same order)
                 rt.on_cut(&mut fx, result);
+                shared.crash.hit("cut_view_published");
+                if let Ok(Some(report)) = &report {
+                    lock(&shared.cuts).push((route, report.clone()));
+                }
+                for waiter in cut_waiters.remove(&ix).unwrap_or_default() {
+                    let _ = waiter.send(report.clone());
+                }
             }
             LoopMsg::CutNow { reply, .. } => {
                 // an erasure stops admission and owns the group until it has installed the new files: a cut asked for
@@ -753,6 +757,24 @@ fn cause_of(fault: &Fault) -> Cause {
     }
 }
 
+/// The files of a write domain a group holds open besides its read handles: the WAL segment, the frontier, the metadata
+/// database and its lock, the domain lock and identity, a generation being staged.
+const DOMAIN_FILES: u64 = 8;
+
+/// What the rest of the process needs (sockets, pools, standard streams, the host's own files).
+const PROCESS_HEADROOM: u64 = 512;
+
+/// The most file descriptors an engine over `groups` groups may hold (ruling R-34): per group the sealed-segment handles,
+/// the WAL read handles and the files of its write domain, plus the headroom of the process. The limit of the process
+/// must be at least this; `Engine::open` raises the soft limit up to the ceiling (when the hard limit allows) or refuses.
+pub fn descriptor_ceiling(groups: usize) -> u64 {
+    groups as u64
+        * (crate::store::MAX_OPEN_HANDLES as u64
+            + crate::wal::MAX_OPEN_READERS as u64
+            + DOMAIN_FILES)
+        + PROCESS_HEADROOM
+}
+
 impl<X: DurableDisk + Send + 'static> Engine<X>
 where
     X::File: Send + Sync + 'static,
@@ -772,6 +794,13 @@ where
             #[cfg(feature = "testing")]
             on_reply,
         } = config;
+        // ruling R-34: the descriptors this store may need are known; the soft limit is raised up to them, or the
+        // open is refused (`unsupported`; the numbers are `sp_durablefs::NofileError`, see `descriptor_ceiling`)
+        if let Some(first) = slots.first().copied() {
+            (disks)(first)
+                .require_descriptors(descriptor_ceiling(slots.len()))
+                .map_err(|_| Fault::from(Cause::Unsupported))?;
+        }
         let loops = limits.loops.max(1);
         let read_pool = Arc::new(Pool::new(
             "sp-read",
@@ -955,12 +984,14 @@ where
         // the verification passes (rulings R-2 and R-23): every sealed file is read again at every startup and at least
         // daily, one file of one group per step, never while that group's metadata worker holds its store. The first
         // pass starts [`VERIFY_START_DELAY`] after the engine opened, on its own clock.
+        let born = shared.clock.now_mono();
         let verify = shared.clone();
         threads.push(
             std::thread::Builder::new()
                 .name("sp-verify".to_owned())
                 .spawn(move || {
-                    let born = verify.clock.now_mono();
+                    // `born` was read by `open`: a thread that is scheduled late (a loaded host) must not start its
+                    // delay after the clock has already moved
                     while !verify.closing.load(Ordering::SeqCst) {
                         if verify.clock.now_mono().since(born) >= VERIFY_START_DELAY {
                             let now_ms = verify.clock.now_wall().as_nanos() / 1_000_000;
@@ -1392,7 +1423,8 @@ where
         }
     }
 
-    /// Seals the window of `slot` now (a cut), returning what it did.
+    /// Seals the window of `slot` now (a cut), returning what it did. The answer comes after the view that holds the
+    /// sealed segments is published: a read that starts at the answer is served from them.
     pub fn cut_now(&self, ctx: &Ctx, slot: RouteSlot) -> Result<Option<CutReport>, Fault> {
         let shared = &self.shared;
         let Some(group) = shared.slot(slot) else {
