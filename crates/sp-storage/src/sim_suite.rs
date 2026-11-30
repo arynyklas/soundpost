@@ -64,6 +64,8 @@ pub struct ProbeState {
     peak_readers: AtomicUsize,
     /// The next `remove` fails once.
     fail_remove: AtomicBool,
+    /// A write to a file with this path suffix stores an altered byte once.
+    corrupt_suffix: Mutex<Option<String>>,
 }
 
 impl ProbeState {
@@ -87,6 +89,30 @@ impl ProbeState {
     /// The next `remove` the probe is asked for fails once (`DiskLost`) and leaves the file where it is.
     pub fn fail_next_remove(&self) {
         self.fail_remove.store(true, Ordering::SeqCst);
+    }
+
+    /// The next `write_all_at` to a file whose path ends with `suffix` stores one altered byte instead of the data
+    /// (and reports success): a write that did not take.
+    pub fn corrupt_next_write_of(&self, suffix: &str) {
+        *lock(&self.corrupt_suffix) = Some(suffix.to_owned());
+    }
+
+    /// The data a write to the file at position `name` stores in place of `data`, once, when a corruption is armed for
+    /// its path.
+    fn altered(&self, name: u32, data: &[u8]) -> Option<Vec<u8>> {
+        let mut armed = lock(&self.corrupt_suffix);
+        let suffix = armed.as_ref()?;
+        let hit = lock(&self.names)
+            .get(name as usize)
+            .is_some_and(|path| path.ends_with(suffix.as_str()));
+        if !hit || data.is_empty() {
+            return None;
+        }
+        *armed = None;
+        let mut altered = data.to_vec();
+        let at = altered.len() / 2;
+        altered[at] ^= 0xA5;
+        Some(altered)
     }
 
     /// The most file handles that were ever open at once.
@@ -286,6 +312,9 @@ impl<X: DurableDisk> Disk for Probe<X> {
     }
     fn write_all_at(&mut self, file: Self::File, offset: u64, data: &[u8]) -> DiskResult<()> {
         self.state.mutate()?;
+        if let Some(altered) = self.state.altered(file.name, data) {
+            return self.inner.write_all_at(file.inner, offset, &altered);
+        }
         self.inner.write_all_at(file.inner, offset, data)
     }
     fn sync_data(&mut self, file: Self::File) -> DiskResult<()> {

@@ -294,50 +294,29 @@ impl FileLeases {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::mpsc;
-    use std::thread;
     use std::time::Duration;
 
-    /// An open that is going on holds a file as much as a handle does: it is listed, counted, and a drain waits for it.
+    /// An open that is going on holds a file as much as a handle does: it is listed, counted, and a drain whose context
+    /// ends meanwhile does not say the table is drained. (Observed from inside the open: nothing is spawned here.)
     #[test]
     fn an_open_in_progress_is_listed_counted_and_waited_for() {
-        let table = Arc::new(FileLeases::new(4));
-        let (started_tx, started_rx) = mpsc::channel();
-        let (release_tx, release_rx) = mpsc::channel::<()>();
-        let opener = {
-            let table = table.clone();
-            thread::spawn(move || {
-                let opened = table.lease("gen-1/a.seg", || {
-                    started_tx.send(()).expect("started");
-                    release_rx.recv().expect("released");
-                    Err(DiskError::NotFound)
-                });
-                assert!(matches!(opened, Err(LeaseError::Open(DiskError::NotFound))));
-            })
-        };
-        started_rx.recv().expect("the open began");
-        assert_eq!(table.open_paths(), vec!["gen-1/a.seg".to_owned()]);
-        assert_eq!(table.open_handles(), 1);
+        let table = FileLeases::new(4);
         let clock = sp_sim::SimClock::new(sp_sim::Wall::from_nanos(0));
-        let drained = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let drainer = {
-            let (table, drained) = (table.clone(), drained.clone());
-            thread::spawn(move || {
-                let drain = table.drain(&Ctx::background(), &clock);
-                assert!(
-                    drained.load(Ordering::SeqCst),
-                    "the drain returned before the open resolved"
-                );
-                drain.expect("drained");
-            })
-        };
-        thread::sleep(Duration::from_millis(50));
-        drained.store(true, Ordering::SeqCst);
-        release_tx.send(()).expect("release");
-        opener.join().expect("the opener");
-        drainer.join().expect("the drain");
+        let opened = table.lease("gen-1/a.seg", || {
+            assert_eq!(table.open_paths(), vec!["gen-1/a.seg".to_owned()]);
+            assert_eq!(table.open_handles(), 1);
+            let ctx = Ctx::background().child(&clock, Duration::from_secs(1));
+            clock.advance_to(clock.now_mono().plus(Duration::from_secs(120)));
+            assert!(
+                table.drain(&ctx, &clock).is_err(),
+                "a drain returned while an open was in progress"
+            );
+            Err(DiskError::NotFound)
+        });
+        assert!(matches!(opened, Err(LeaseError::Open(DiskError::NotFound))));
         assert!(table.open_paths().is_empty());
         assert_eq!(table.open_handles(), 0);
+        table.drain(&Ctx::background(), &clock).expect("drained");
     }
 
     /// A retired table (the readers of a replaced file generation) opens nothing and leases nothing, ever.

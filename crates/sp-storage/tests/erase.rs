@@ -25,6 +25,7 @@ use sp_storage::engine::Engine;
 use sp_storage::erase::{CLEANUP_TARGET_NS, NOT_GUARANTEED};
 use sp_storage::erase_guard::{EraseGuard, NoGuard};
 use sp_storage::residual::{FileClass, HeldReason};
+use sp_storage::live::SubscribeRequest;
 use sp_storage::scan::{ReadLimits, ReadSite};
 
 const S: u16 = 30;
@@ -983,6 +984,254 @@ fn the_canary_gate_fails_closed_on_a_directory_it_cannot_list() {
 #[should_panic(expected = "canary gate")]
 fn the_canary_gate_fails_closed_on_a_real_directory_it_cannot_read() {
     let _ = fs_files(std::path::Path::new("/definitely/not/a/directory"));
+}
+
+// G9: before the root names them, every new sealed file is read back and checked against what was meant to be written.
+// obligation: O110-15 kind=production
+#[test]
+fn a_new_sealed_file_that_does_not_read_back_is_never_named_by_a_cut() {
+    let rig = Rig::new(918);
+    let t = Tenant::new();
+    let engine = rig.open(&[S], limits(), 1);
+    put_log(&engine, &t, 1, KEEP, 10);
+    put_log(&engine, &t, 2, KEEP, 20);
+    // the write of the segment does not take (one byte is altered, success is reported)
+    rig.state.corrupt_next_write_of(".seg");
+    let cut = engine.cut_now(&ctx(), slot(S));
+    assert!(
+        cut.is_err(),
+        "a cut named a sealed file that does not read back: {cut:?}"
+    );
+    // the previous generation stays current: the rows are served and nothing of the staged generation is left
+    assert_eq!(
+        read_bodies(&engine, &t, i64::MIN, i64::MAX)
+            .expect("rows")
+            .len(),
+        2
+    );
+    assert!(engine.residual().is_clean(), "{:?}", engine.residual());
+    engine.close().ok();
+    // and a restart serves them from the log
+    let engine = rig.open(&[S], limits(), 2);
+    assert_eq!(
+        read_bodies(&engine, &t, i64::MIN, i64::MAX)
+            .expect("rows")
+            .len(),
+        2
+    );
+    // the next cut seals them
+    engine
+        .cut_now(&ctx(), slot(S))
+        .expect("a cut")
+        .expect("something to seal");
+    engine.close().ok();
+}
+
+// obligation: O110-15 kind=production
+#[test]
+fn a_new_file_of_an_erasure_that_does_not_read_back_leaves_the_previous_generation_current() {
+    for (seed, suffix) in [(919u64, ".seg"), (920, ".spsn")] {
+        let rig = Rig::new(seed);
+        let t = Tenant::new();
+        let dead = project_tenant(&t, project_id(7));
+        let engine = rig.open(&[S], limits(), 1);
+        put_log(&engine, &dead, 1, DEAD, 10);
+        put_log(&engine, &t, 2, KEEP, 20);
+        engine
+            .cut_now(&ctx(), slot(S))
+            .expect("a cut")
+            .expect("something to seal");
+        put_log(&engine, &t, 3, KEEP, 30);
+        deny(&engine, &t, &[retire(&dead)]);
+        rig.state.corrupt_next_write_of(suffix);
+        let erased = engine.erase(&ctx(), &admin(&t, 1), &NoGuard);
+        assert!(
+            erased.is_err(),
+            "{suffix}: an erasure named a file that does not read back: {erased:?}"
+        );
+        // the old generation still serves, the staged files are gone, and an erasure without the fault succeeds
+        assert_eq!(
+            read_bodies(&engine, &t, i64::MIN, i64::MAX)
+                .expect("rows")
+                .len(),
+            2,
+            "{suffix}"
+        );
+        assert!(
+            engine.residual().is_clean(),
+            "{suffix}: {:?}",
+            engine.residual()
+        );
+        let report = engine
+            .erase(&ctx(), &admin(&t, 1), &NoGuard)
+            .expect("erased");
+        assert!(report.complete, "{suffix}: {report:?}");
+        assert!(scan(&data(&rig), DEAD).nowhere(), "{suffix}");
+        engine.close().ok();
+    }
+}
+
+// G6 (a): an erasure and a cut of one group are serialized by the owner; a cut running when the erasure is asked
+// completes before the swap and nothing is published against the replaced generation.
+// obligation: O110-13 kind=production
+#[test]
+fn an_erasure_asked_while_a_cut_runs_waits_for_it_and_publishes_over_its_generation() {
+    let rig = Rig::new(921);
+    let t = Tenant::new();
+    let dead = project_tenant(&t, project_id(7));
+    let engine = rig.open(&[S], limits(), 1);
+    put_log(&engine, &dead, 1, DEAD, 10);
+    put_log(&engine, &t, 2, KEEP, 20);
+    deny(&engine, &t, &[retire(&dead)]);
+    rig.state.hold_syncs(true);
+    let cutter = {
+        let engine = engine.clone();
+        thread::spawn(move || engine.cut_now(&ctx(), slot(S)))
+    };
+    assert!(
+        rig.state.wait_blocked_syncs(1, WAIT),
+        "the cut never reached a sync"
+    );
+    let eraser = {
+        let engine = engine.clone();
+        let cap = admin(&t, 1);
+        thread::spawn(move || engine.erase(&ctx(), &cap, &NoGuard))
+    };
+    thread::sleep(Duration::from_millis(200));
+    rig.state.hold_syncs(false);
+    let cut = cutter.join().expect("the cutter");
+    let report = eraser
+        .join()
+        .expect("the eraser")
+        .expect("the erasure stands");
+    assert!(
+        matches!(cut, Ok(Some(_))),
+        "the cut that was running finished: {cut:?}"
+    );
+    assert!(report.complete, "{report:?}");
+    // no erased byte in any file, the retained row is served once, and a restart serves the same
+    assert!(scan(&data(&rig), DEAD).nowhere());
+    assert_eq!(
+        read_bodies(&engine, &t, i64::MIN, i64::MAX)
+            .expect("rows")
+            .len(),
+        1
+    );
+    engine.close().ok();
+    let engine = rig.open(&[S], limits(), 2);
+    assert_eq!(
+        read_bodies(&engine, &t, i64::MIN, i64::MAX)
+            .expect("rows")
+            .len(),
+        1
+    );
+    assert!(scan(&data(&rig), DEAD).nowhere());
+    engine.close().ok();
+}
+
+// G6 (b): a feed spanning an erasure delivers every kept row once and no erased row, and says so with a typed stale (or
+// a gap) when it cannot go on; a new feed from where the old one stopped completes the walk.
+// obligation: O110-14 kind=production
+#[test]
+fn a_feed_spanning_an_erasure_delivers_each_kept_row_once_and_no_erased_row() {
+    let rig = Rig::new(922);
+    let t = Tenant::new();
+    let s = slot(S);
+    let engine = open_reads(
+        &rig,
+        &[S],
+        ReadLimits {
+            page_rows: 2,
+            ..ReadLimits::default()
+        },
+        1,
+    );
+    for no in 1..=3u64 {
+        put(&engine, &t, s, no, 0, 100 * no as i64, no);
+    }
+    engine
+        .cut_now(&ctx(), s)
+        .expect("a cut")
+        .expect("something to seal");
+    for no in 4..=6u64 {
+        put(&engine, &t, s, no, 0, 100 * no as i64, no);
+    }
+    let request = |after: Vec<sp_model::Cursor>| SubscribeRequest {
+        projects: vec![t.project],
+        signal: Signal::Metric,
+        selectors: Vec::new(),
+        after,
+    };
+    let mut feed = engine
+        .subscribe(
+            &ctx(),
+            &t.scope(),
+            request(vec![sp_model::Cursor {
+                group: E::group_of(s),
+                index: 0,
+            }]),
+        )
+        .expect("a feed");
+    let mut values: Vec<u64> = Vec::new();
+    let mut through = None;
+    match poll(&mut feed, &rig) {
+        Polled::Rows(d) => {
+            values.extend(d.rows.iter().map(|r| r.value));
+            through = Some(d.through);
+        }
+        other => panic!("expected rows, got {other:?}"),
+    }
+    // the rows of 250..450 (values 3 and 4) are erased while the feed is mid-walk
+    deny(
+        &engine,
+        &t,
+        &[DeletePredicate::Range {
+            project: t.project,
+            signal: Signal::Metric,
+            start_ns: 250,
+            end_ns: 450,
+        }],
+    );
+    let report = engine
+        .erase(&ctx(), &admin(&t, 1), &NoGuard)
+        .expect("erased");
+    assert!(report.complete, "{report:?}");
+    let mut stale = false;
+    loop {
+        match poll(&mut feed, &rig) {
+            Polled::Rows(d) => {
+                values.extend(d.rows.iter().map(|r| r.value));
+                through = Some(d.through);
+            }
+            Polled::Gap(_) => {}
+            Polled::Stale(fault) => {
+                assert_eq!(fault.code(), Code::Stale, "{fault:?}");
+                assert!(fault.retryable(), "{fault:?}");
+                stale = true;
+                break;
+            }
+            Polled::Idle | Polled::End => break,
+            Polled::Revoked => panic!("a feed of a kept project was revoked"),
+        }
+    }
+    if stale {
+        // the walk goes on from where the old feed stopped
+        let mut again = engine
+            .subscribe(
+                &ctx(),
+                &t.scope(),
+                request(vec![through.expect("the first page was delivered")]),
+            )
+            .expect("a new feed");
+        values.extend(ready_rows(&mut again, &rig).iter().map(|r| r.value));
+    }
+    values.sort_unstable();
+    assert_eq!(
+        values,
+        vec![1, 2, 5, 6],
+        "every kept row once, no erased row"
+    );
+    engine.close().ok();
 }
 
 // obligation: O15-2 kind=production
