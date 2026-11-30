@@ -659,16 +659,38 @@ fn commit_copy_of_this_repository(dest: &Path) -> Repo {
     copy
 }
 
+/// A byte-for-byte copy of the checkout at `from` (working tree and `.git`) at `dest`: the same commit and the same
+/// files at another path.
+fn clone_checkout(from: &Path, dest: &Path) -> Repo {
+    let _ = fs::remove_dir_all(dest);
+    fs::create_dir_all(dest.parent().expect("parent")).expect("create the parent");
+    let copied = Command::new("cp")
+        .arg("-a")
+        .arg(from)
+        .arg(dest)
+        .output()
+        .expect("run cp");
+    assert!(copied.status.success(), "{copied:?}");
+    Repo {
+        dir: dest.to_path_buf(),
+    }
+}
+
 // obligation: I-digest-5, I-release-2
 #[test]
 fn two_release_builds_of_one_commit_from_two_checkouts_are_identical() {
     let base = std::env::temp_dir().join(format!("xtask-release-{}", std::process::id()));
     let _ = fs::remove_dir_all(&base);
     let mut results = Vec::new();
+    // one snapshot of the live tree only: the second checkout is a clone of the first (the same commit by
+    // construction), both made before either is built, so a file that changes in the working tree meanwhile cannot
+    // make two commits
+    let names = ["a", "a-checkout-with-a-much-longer-name"];
+    let first_copy = commit_copy_of_this_repository(&base.join(names[0]).join("src"));
+    let second_copy = clone_checkout(&first_copy.dir, &base.join(names[1]).join("src"));
     // two checkout paths of different length, and nothing shared between the two builds (own target directory)
-    for name in ["a", "a-checkout-with-a-much-longer-name"] {
+    for (name, copy) in names.into_iter().zip([first_copy, second_copy]) {
         let src = base.join(name).join("src");
-        let copy = commit_copy_of_this_repository(&src);
         let out = base.join(name).join("out");
         let target = base.join(name).join("target");
         let (ok, text) = copy.xtask(
