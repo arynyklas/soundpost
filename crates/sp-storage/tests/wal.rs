@@ -20,9 +20,11 @@ use sp_sim::{
 };
 use sp_storage::wal::{
     Action, AppendError, CertifiedFrame, CoreConfig, Corruption, CreateError, CreateParams,
-    FrameError, HardState, Input, IoResult, Kind, Locator, MAX_PAYLOAD, OpenError, Position,
-    REGION, ReadError, Status, WAL_POINTS, WalCore, WalDriver, WalEvent, crc32c, create, decode,
-    decode_frontier_header, decode_header, encode, frame_len, read_frame, slot_offset,
+    FrameError, FrontierError, FrontierHeader, HardState, Input, IoResult, Kind, Locator,
+    MAX_PAYLOAD, OpenError, Position, RECORD_LEN, REGION, ReadError, Slot, Status, WAL_POINTS,
+    WalCore, WalDriver, WalEvent, crc32c, create, decode, decode_frontier_header, decode_header,
+    decode_slot, encode, encode_frontier_header, encode_slot_region, frame_len, read_frame,
+    slot_offset,
 };
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -840,6 +842,50 @@ fn a_certified_frame_missing_at_a_segment_boundary_is_corrupt_not_a_shorter_log(
             before,
             "segment {cut}: nothing truncated"
         );
+    }
+}
+
+// A segment that ends where a certified frame should be is corruption, never a shorter log: found by a hand-written
+// ordering mutant (Task 1.9 Step 4, `tail_as_torn_without_proof_short`) that no test killed.
+// obligation: I-mut-6
+#[test]
+fn a_last_segment_that_ends_before_a_certified_frame_is_corrupt_not_a_shorter_log() {
+    let unit = 4096usize;
+    let build = || {
+        let mut rig = Rig::new(
+            sim_disk(unit, 78),
+            params(0, 0, HardState::default()),
+            1 << 20,
+            1,
+        );
+        let mut frames = rig.certify(vec![e(1, 1, 7, 10), e(2, 1, 8, 10)]);
+        frames.extend(rig.certify(vec![e(3, 1, 9, 10)]));
+        (rig.into_disk(), frames)
+    };
+    let (mut control, frames) = build();
+    let rec = open_wal(&mut control).expect("the intact log opens");
+    assert_eq!(rec.proven.frames, 3);
+    let last = frames[2].locator;
+    assert_eq!(last.segment, 0, "one segment holds the whole log");
+    assert!(last.offset > 0);
+    for (what, keep) in [
+        ("at the start of the last certified frame", last.offset),
+        ("inside the last certified frame", last.offset + 100),
+        (
+            "at the start of the frame before it",
+            frames[1].locator.offset,
+        ),
+        ("emptied", 0),
+    ] {
+        let (mut disk, _) = build();
+        let file = disk.open(&paths().segment(last.segment)).expect("open");
+        disk.set_len(file, keep).expect("set_len");
+        let before = snapshot(&mut disk);
+        match open_wal(&mut disk) {
+            Err(OpenError::Corrupt(Corruption::SegmentShort { .. })) => {}
+            other => panic!("the segment ends {what}: {other:?}"),
+        }
+        assert_eq!(snapshot(&mut disk), before, "{what}: nothing was truncated");
     }
 }
 
@@ -2104,4 +2150,347 @@ fn a_checksummed_older_slot_that_disagrees_with_the_log_or_the_header_is_corrupt
         })),
         Err(OpenError::Corrupt(Corruption::FrontierSlot { slot: 1, .. }))
     ));
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Survivors of the reduced `cargo-mutants` pass over the durability-critical WAL code (Task 1.9 Step 4, ruling R-35)
+
+// obligation: I-mut-10
+#[test]
+fn the_core_reports_the_last_certified_entry_and_the_snapshot_base_before_any() {
+    let mut disk = sim_disk(4096, 21);
+    let created =
+        create(&mut disk, &paths(), &params(10, 3, HardState::default())).expect("create");
+    let mut rig = Rig::attach(disk, &created, 1 << 20, 1);
+    assert_eq!(rig.core.certified_last_index(), 10, "the snapshot base");
+    rig.certify(vec![e(11, 3, 1, 5), e(12, 3, 2, 5), h(3, 1, 11)]);
+    assert_eq!(rig.core.certified_last_index(), 12);
+    // a hard state alone moves no entry
+    rig.certify(vec![h(3, 1, 12)]);
+    assert_eq!(rig.core.certified_last_index(), 12);
+    rig.certify(vec![e(13, 3, 3, 5)]);
+    assert_eq!(rig.core.certified_last_index(), 13);
+    // a restart continues from what the proof found
+    let Rig { mut disk, .. } = rig;
+    let reopened = open_wal(&mut disk).expect("open");
+    let again = Rig::attach(disk, &reopened.proven, 1 << 20, 2);
+    assert_eq!(again.core.certified_last_index(), 13);
+}
+
+// obligation: I-mut-10
+#[test]
+fn a_frame_that_ends_exactly_at_the_segment_size_stays_and_the_next_one_starts_a_segment() {
+    let mut disk = sim_disk(4096, 22);
+    let created = create(&mut disk, &paths(), &params(0, 0, HardState::default())).expect("create");
+    let size = frame_len(100, created.unit);
+    // room for exactly two frames after what the segment holds already
+    let mut rig = Rig::attach(disk, &created, created.tail_offset + 2 * size, 1);
+    let frames = rig.certify(vec![e(1, 1, 1, 100), e(2, 1, 2, 100), e(3, 1, 3, 100)]);
+    let places: Vec<(u64, u64)> = frames
+        .iter()
+        .map(|frame| (frame.locator.segment, frame.locator.offset))
+        .collect();
+    assert_eq!(
+        places,
+        vec![
+            (created.tail_segment, created.tail_offset),
+            (created.tail_segment, created.tail_offset + size),
+            (created.tail_segment + 1, 0),
+        ]
+    );
+}
+
+// obligation: I-mut-10
+#[test]
+fn a_completion_of_an_earlier_group_commit_is_dropped_though_its_operation_number_is_the_same() {
+    let mut disk = sim_disk(4096, 23);
+    let created = create(&mut disk, &paths(), &params(0, 0, HardState::default())).expect("create");
+    let mut rig = Rig::attach(disk, &created, 1 << 20, 1);
+    // the first group commit runs to its certification; its completions are kept
+    let (_, first) = rig.core.append(vec![e(1, 1, 1, 10)]).expect("append");
+    let mut earlier = Vec::new();
+    let mut next = first.actions;
+    while let Some(action) = next.pop() {
+        let completion = rig.driver.execute(&mut rig.disk, &action);
+        earlier.push(completion.clone());
+        next = rig.core.on_completion(completion).actions;
+    }
+    assert_eq!(
+        earlier.len(),
+        4,
+        "write, sync, frontier write, frontier sync"
+    );
+    assert_eq!(rig.core.dropped_completions(), 0);
+    // the second one waits for its first operation; the first operation of the earlier one is not its answer
+    let (_, second) = rig.core.append(vec![e(2, 1, 2, 10)]).expect("append");
+    assert_eq!(second.actions.len(), 1);
+    assert_ne!(second.actions[0].id(), earlier[0].id);
+    let stale = rig.core.on_completion(earlier[0].clone());
+    assert!(stale.actions.is_empty() && stale.events.is_empty());
+    assert_eq!(rig.core.dropped_completions(), 1);
+    assert!(!rig.core.is_idle(), "the second commit is still waiting");
+}
+
+// obligation: I-mut-10
+#[test]
+fn a_frontier_header_is_valid_as_its_record_alone_and_shorter_than_that_is_short() {
+    let header = FrontierHeader {
+        unit: 4096,
+        group: 7,
+        generation: 3,
+        base_index: 10,
+        base_term: 2,
+        hard_state: HardState {
+            term: 1,
+            vote: 2,
+            commit: 3,
+        },
+    };
+    let block = encode_frontier_header(&header);
+    assert_eq!(decode_frontier_header(&block), Ok(header));
+    // the record without the zeros after it is a header
+    assert_eq!(decode_frontier_header(&block[..RECORD_LEN]), Ok(header));
+    for len in [0, 1, RECORD_LEN - 1] {
+        assert_eq!(
+            decode_frontier_header(&block[..len]),
+            Err(FrontierError::Short),
+            "{len} bytes"
+        );
+    }
+}
+
+/// `block` with byte `at` set and the record's checksum made right again: a damaged record that only the structure
+/// checks can refuse.
+fn set_and_reseal(mut block: Vec<u8>, at: usize) -> Vec<u8> {
+    block[at] = 1;
+    let crc = crc32c(&block[..RECORD_LEN - 4]);
+    block[RECORD_LEN - 4..RECORD_LEN].copy_from_slice(&crc.to_le_bytes());
+    block
+}
+
+// obligation: I-mut-10
+#[test]
+fn a_frontier_record_with_a_padding_byte_set_is_padding_and_unused_frame_fields_are_shape() {
+    let hard_state = HardState {
+        term: 1,
+        vote: 2,
+        commit: 3,
+    };
+    let header = FrontierHeader {
+        unit: 4096,
+        group: 7,
+        generation: 3,
+        base_index: 10,
+        base_term: 2,
+        hard_state,
+    };
+    let block = encode_frontier_header(&header);
+    // the reserved bytes 12 to 15 and the zeros 72 to 123: either region alone is a refusal
+    for at in [12, 15, 72, 100, 123] {
+        assert_eq!(
+            decode_frontier_header(&set_and_reseal(block.clone(), at)),
+            Err(FrontierError::Padding),
+            "header byte {at}"
+        );
+    }
+    let slot = Slot {
+        slot: 0,
+        seq: 0,
+        group: 7,
+        generation: 3,
+        base_index: 10,
+        base_term: 2,
+        last: None,
+        hard_state,
+    };
+    let region = encode_slot_region(&slot);
+    assert_eq!(decode_slot(&region, 0), Ok(slot));
+    // the reserved bytes 6 and 7 and the zeros 120 to 123
+    for at in [6, 7, 120, 123] {
+        assert_eq!(
+            decode_slot(&set_and_reseal(region.clone(), at), 0),
+            Err(FrontierError::Padding),
+            "slot byte {at}"
+        );
+    }
+    // no frame is certified, so the fields of a frame (48 to 87, and the ordinal 112 to 119) are zero
+    for at in [48, 87, 112, 119] {
+        assert_eq!(
+            decode_slot(&set_and_reseal(region.clone(), at), 0),
+            Err(FrontierError::Shape),
+            "slot byte {at}"
+        );
+    }
+}
+
+// obligation: I-mut-10
+#[test]
+fn a_slot_that_names_a_frame_at_an_impossible_position_is_a_slot_corruption_of_its_own() {
+    let unit = 4096usize;
+    let two_batches = || {
+        let mut rig = Rig::new(
+            sim_disk(unit, 53),
+            params(0, 0, HardState::default()),
+            16 * unit as u64,
+            1,
+        );
+        rig.certify(vec![e(1, 1, 0xA1, 100), h(1, 2, 1)]);
+        rig.certify(vec![e(2, 2, 0xB1, 100), h(2, 3, 2)]);
+        rig.into_disk()
+    };
+    type SlotEdit = Box<dyn Fn(&mut sp_storage::wal::Slot)>;
+    let cases: Vec<(&str, SlotEdit)> = vec![
+        (
+            "an offset that is not a multiple of the alignment",
+            Box::new(|s| {
+                if let Some(last) = s.last.as_mut() {
+                    last.offset += 1;
+                }
+            }),
+        ),
+        (
+            "the frame of ordinal 0 anywhere but at the start of segment 0",
+            Box::new(|s| {
+                if let Some(last) = s.last.as_mut() {
+                    last.ordinal = 0;
+                    last.segment = 1;
+                    last.offset = 0;
+                }
+            }),
+        ),
+    ];
+    for (what, edit) in &cases {
+        for slot in [0u8, 1] {
+            let mut disk = two_batches();
+            rewrite_slot(&mut disk, slot, edit.as_ref());
+            match open_wal(&mut disk) {
+                Err(OpenError::Corrupt(Corruption::FrontierSlot {
+                    slot: found,
+                    reason,
+                })) => {
+                    assert_eq!(found, slot, "{what}");
+                    assert!(reason.contains("possible position"), "{what}: {reason}");
+                }
+                got => panic!("{what}, slot {slot}: {got:?}"),
+            }
+        }
+    }
+}
+
+// obligation: I-mut-10
+#[test]
+fn an_older_slot_that_does_not_name_an_earlier_frame_is_a_pair_corruption() {
+    let unit = 4096usize;
+    let two_batches = || {
+        let mut rig = Rig::new(
+            sim_disk(unit, 54),
+            params(0, 0, HardState::default()),
+            16 * unit as u64,
+            1,
+        );
+        rig.certify(vec![e(1, 1, 0xA1, 100), h(1, 2, 1)]);
+        rig.certify(vec![e(2, 2, 0xB1, 100), h(2, 3, 2)]);
+        rig.into_disk()
+    };
+    // slot 0 (sequence 2) names the frame of ordinal 1, slot 1 (sequence 3, the proven prefix) the frame of ordinal 3
+    let control = open_wal(&mut two_batches()).expect("the intact log opens");
+    assert_eq!((control.proven.seq, control.proven.frames), (3, 4));
+    for ordinal in [3u64, 4, 9] {
+        let mut disk = two_batches();
+        rewrite_slot(&mut disk, 0, &|s| {
+            if let Some(last) = s.last.as_mut() {
+                last.ordinal = ordinal;
+            }
+        });
+        let before = snapshot(&mut disk);
+        match open_wal(&mut disk) {
+            Err(OpenError::Corrupt(Corruption::FrontierPair(why))) => {
+                assert!(why.contains("earlier frame"), "ordinal {ordinal}: {why}");
+            }
+            got => panic!("ordinal {ordinal}: {got:?}"),
+        }
+        assert_eq!(snapshot(&mut disk), before, "nothing was changed");
+    }
+}
+
+// obligation: I-mut-10
+#[test]
+fn a_slot_that_differs_from_the_frame_it_names_in_any_one_field_is_a_frontier_mismatch() {
+    let unit = 4096usize;
+    let two_batches = || {
+        let mut rig = Rig::new(
+            sim_disk(unit, 55),
+            params(0, 0, HardState::default()),
+            16 * unit as u64,
+            1,
+        );
+        rig.certify(vec![e(1, 1, 0xA1, 100), h(1, 2, 1)]);
+        rig.certify(vec![e(2, 2, 0xB1, 100), h(2, 3, 2)]);
+        rig.into_disk()
+    };
+    type FrameEdit = Box<dyn Fn(&mut sp_storage::wal::SlotFrame)>;
+    let edits: Vec<(&str, FrameEdit)> = vec![
+        ("index", Box::new(|f| f.index += 1)),
+        ("term", Box::new(|f| f.term += 1)),
+        ("checksum", Box::new(|f| f.checksum ^= 1)),
+        ("length", Box::new(|f| f.length += 1)),
+        ("ordinal", Box::new(|f| f.ordinal += 1)),
+    ];
+    // slot 0 is the older record (the frame of ordinal 1), slot 1 the proven prefix (ordinal 3)
+    for (slot, text) in [
+        (0u8, "older frontier slot does not describe"),
+        (1, "is not the one the frontier describes"),
+    ] {
+        for (field, edit) in &edits {
+            let mut disk = two_batches();
+            rewrite_slot(&mut disk, slot, &|s| {
+                if let Some(last) = s.last.as_mut() {
+                    edit(last);
+                }
+            });
+            let before = snapshot(&mut disk);
+            match open_wal(&mut disk) {
+                Err(OpenError::Corrupt(Corruption::FrontierMismatch(why))) => {
+                    assert!(why.contains(text), "slot {slot} {field}: {why}");
+                }
+                got => panic!("slot {slot} {field}: {got:?}"),
+            }
+            assert_eq!(
+                snapshot(&mut disk),
+                before,
+                "slot {slot} {field}: nothing was changed"
+            );
+        }
+    }
+}
+
+// obligation: I-mut-10
+#[test]
+fn a_frontier_that_names_the_inside_of_a_frame_is_a_mismatch_not_a_short_segment() {
+    let unit = 4096usize;
+    // frames of 8192 bytes (a 5000-byte payload) and of 4096 (a hard state)
+    let mut rig = Rig::new(
+        sim_disk(unit, 56),
+        params(0, 0, HardState::default()),
+        16 * unit as u64,
+        1,
+    );
+    rig.certify(vec![e(1, 1, 0xA1, 5000), h(1, 2, 1)]);
+    rig.certify(vec![e(2, 2, 0xB1, 5000), h(2, 3, 2)]);
+    let intact = rig.into_disk();
+    // the proven slot names an offset that is a multiple of the alignment and inside the first frame
+    let mut disk = intact;
+    rewrite_slot(&mut disk, 1, &|s| {
+        if let Some(last) = s.last.as_mut() {
+            last.offset = unit as u64;
+        }
+    });
+    let before = snapshot(&mut disk);
+    match open_wal(&mut disk) {
+        Err(OpenError::Corrupt(Corruption::FrontierMismatch(why))) => {
+            assert!(why.contains("not the start of a frame"), "{why}");
+        }
+        got => panic!("{got:?}"),
+    }
+    assert_eq!(snapshot(&mut disk), before, "nothing was changed");
 }

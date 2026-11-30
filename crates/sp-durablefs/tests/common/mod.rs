@@ -221,14 +221,24 @@ impl CrashPoints for Recorder {
     }
 }
 
-/// The bytes read per path, shared between a [`ReadLog`] and the test.
+/// The bytes read per path, shared between a [`ReadLog`] and the test, and the shape of the reads: how many calls and
+/// the longest one.
 #[derive(Clone, Default)]
-pub struct Reads(Rc<RefCell<BTreeMap<String, u64>>>);
+pub struct Reads(
+    Rc<RefCell<BTreeMap<String, u64>>>,
+    Rc<RefCell<BTreeMap<String, (u64, u64)>>>,
+);
 
 impl Reads {
     /// The bytes read per path since the last call.
     pub fn take(&self) -> BTreeMap<String, u64> {
+        self.1.borrow_mut().clear();
         std::mem::take(&mut *self.0.borrow_mut())
+    }
+
+    /// The number of read calls and the length of the longest one, per path, since the last [`Reads::take`].
+    pub fn shape(&self) -> BTreeMap<String, (u64, u64)> {
+        self.1.borrow().clone()
     }
 }
 
@@ -297,6 +307,10 @@ where
         let result = self.inner.read_exact_at(file, offset, buf);
         if let Some((_, path)) = self.open.iter().find(|(f, _)| *f == file) {
             *self.reads.0.borrow_mut().entry(path.clone()).or_default() += buf.len() as u64;
+            let mut shape = self.reads.1.borrow_mut();
+            let (calls, longest) = shape.entry(path.clone()).or_default();
+            *calls += 1;
+            *longest = (*longest).max(buf.len() as u64);
         }
         result
     }
@@ -382,6 +396,7 @@ pub fn scratch(name: &str) -> PathBuf {
 /// replace-check|<root>            answers absent | old | new | torn for the replaced file
 /// generation|<root>|<point>       generation 1, then a commit of generation 2 that blocks at <point>
 /// generation-check|<root>         opens the domain; answers `empty`, `generation=<n> ok` or `error: ..`
+/// blocked|<millis>                a hook that nobody kills: the child ends itself, with status 124, after <millis>
 /// ```
 ///
 /// `<root>` is the directory of the `LinuxDisk`. A blocking scenario that returns without reaching its point

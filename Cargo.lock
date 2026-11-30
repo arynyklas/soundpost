@@ -162,6 +162,7 @@ name = "sp-durablefs"
 version = "0.0.0"
 dependencies = [
  "sha2",
+ "sp-durablefs",
  "sp-sim",
 ]
 

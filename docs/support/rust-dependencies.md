@@ -65,6 +65,23 @@ Locked at Task 0.4 for `xtask`, which parses `Cargo.lock` and the vendored manif
 |---|---|---|---|---|---|
 | `redb` | 5.0.0 | MIT OR Apache-2.0 | locked | typed metadata store of `sp-storage` (`applied`, `receipts`, `tombstones`, `deny`); `StorageBackend` is the simulation seam | controller under owner delegation, 2026-11-29, Task 1.5 |
 
+### Lab-only fuzz crate (Task 1.9 Step 4; not in `Cargo.lock`)
+
+`fuzz/` is the cargo-fuzz crate of the Task 1.9 fuzz targets. It is its own workspace (an empty `[workspace]` table in `fuzz/Cargo.toml`) with its own `fuzz/Cargo.lock`, so no `cargo build --workspace`, no `ReleasePlan` invocation and no `xtask deps check` product graph contains it, and nothing in the repository workspace depends on it; the fuzz targets enable the `testing` feature of `sp-storage` and `sp-durablefs`, which the feature rule allows because the edge belongs to a package outside the product graph. Its one new third-party crate is `libfuzzer-sys` (what `cargo fuzz` links the targets with) and what that pulls in. The sources are in `vendor-rust/` beside the others, vendored on the egress VM with `cargo vendor --manifest-path Cargo.toml --sync fuzz/Cargo.toml vendor-rust` (the source replacement moved aside for the run; the root crates came out unchanged and eight directories were added), and `fuzz/Cargo.lock` was written by that run from the repository's own lock. Licenses are read from each vendored crate's own manifest.
+
+`cargo deny --manifest-path fuzz/Cargo.toml --config fuzz/deny.toml check` is the check of this crate (advisories, bans, licenses and sources all pass against the RustSec copy of 2026-11-28). The repository policy `deny.toml` refuses `libfuzzer-sys`: its license is `(MIT OR Apache-2.0) AND NCSA` because it carries LLVM's libFuzzer source (`libfuzzer/`, which its README states is NCSA), and NCSA, the University of Illinois/NCSA Open Source License (permissive, BSD-style; OSI approved), is not on the allow list. `fuzz/deny.toml` is the repository policy plus one exception that allows NCSA for `libfuzzer-sys` alone. The crate ships `LICENSE-APACHE` and `LICENSE-MIT` and no NCSA text file. Nothing links `libfuzzer-sys` into a shipped binary. **Controller ruling R-32 accepts the NCSA license of `libfuzzer-sys` as a scoped exception, only in the lab-only `fuzz/` crate (excluded from the release set and from the product `cargo deny` check); the owner may veto.** The other crates are on the allow list. `getrandom` and `r-efi` are only dependencies of `jobserver` on Windows and of `getrandom` on UEFI (`r-efi` is `MIT OR Apache-2.0 OR LGPL-2.1-or-later`, an `OR` choice with allowed licenses); `find-msvc-tools` is compiled on Linux but only acts for the MSVC target.
+
+| Crate | Version | License | Scope | Purpose | Approver |
+|---|---|---|---|---|---|
+| `libfuzzer-sys` | 0.4.13 | (MIT OR Apache-2.0) AND NCSA | lab only (`fuzz/`) | links the fuzz targets with libFuzzer (`cargo fuzz`) | controller ruling R-32 (NCSA accepted for `fuzz/` only; the owner may veto), Task 1.9 Step 4 |
+| `arbitrary` | 1.5.0 | MIT OR Apache-2.0 | lab only (`fuzz/`) | structured inputs from the fuzzer's bytes (`libfuzzer-sys` re-exports it; the targets use `Unstructured`) | proposed by Task 1.9 Step 4 |
+| `cc` | 1.12.0 | MIT OR Apache-2.0 | lab only (`fuzz/`, build script of `libfuzzer-sys`) | compiles the vendored libFuzzer C++ | proposed by Task 1.9 Step 4 |
+| `find-msvc-tools` | 0.1.16 | MIT OR Apache-2.0 | lab only (`fuzz/`, under `cc`) | locates MSVC tools; inert on Linux | proposed by Task 1.9 Step 4 |
+| `jobserver` | 0.1.35 | MIT OR Apache-2.0 | lab only (`fuzz/`, under `cc`) | GNU jobserver client of `cc` | proposed by Task 1.9 Step 4 |
+| `shlex` | 2.0.1 | MIT OR Apache-2.0 | lab only (`fuzz/`, under `cc`) | shell-word splitting of `cc` flags | proposed by Task 1.9 Step 4 |
+| `getrandom` | 0.4.3 | MIT OR Apache-2.0 | lab only (`fuzz/`, under `jobserver` on Windows) | not compiled on Linux | proposed by Task 1.9 Step 4 |
+| `r-efi` | 6.0.0 | MIT OR Apache-2.0 OR LGPL-2.1-or-later | lab only (`fuzz/`, under `getrandom` on UEFI) | not compiled on Linux | proposed by Task 1.9 Step 4 |
+
 ### Candidates (proposed, not in `Cargo.lock`)
 
 The plan's candidate table, resolved on a lab VM with internet access at the versions below (latest stable; `rustls` 0.24-dev and `libc` 1.0-alpha excluded), license read from each crate's own manifest and license files. A candidate becomes `locked` only in the task that first uses it, with `cargo deny`, the license texts and the feature rule rerun then. Transitive packages get their own rows then; the notes record what the probe found.

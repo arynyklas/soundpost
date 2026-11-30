@@ -61,6 +61,8 @@ pub struct ProbeState {
     names: Mutex<Vec<String>>,
     /// The `sync_data` calls by path position.
     synced: Mutex<Vec<u64>>,
+    /// The `open` calls by path position.
+    opened: Mutex<Vec<u64>>,
     hold: Mutex<Hold>,
     wake: Condvar,
     /// The positional readers (file handles) the probe handed out that are alive now, and the most there ever were.
@@ -140,6 +142,18 @@ impl ProbeState {
         names
             .iter()
             .zip(synced.iter())
+            .filter(|(name, _)| name.ends_with(suffix))
+            .map(|(_, n)| *n)
+            .sum()
+    }
+
+    /// The `open` calls so far on files whose path ends with `suffix`.
+    pub fn opens_of(&self, suffix: &str) -> u64 {
+        let names = lock(&self.names);
+        let opened = lock(&self.opened);
+        names
+            .iter()
+            .zip(opened.iter())
             .filter(|(name, _)| name.ends_with(suffix))
             .map(|(_, n)| *n)
             .sum()
@@ -309,6 +323,7 @@ impl ProbeState {
             None => {
                 names.push(text);
                 lock(&self.synced).push(0);
+                lock(&self.opened).push(0);
                 names.len() - 1
             }
         };
@@ -357,10 +372,11 @@ impl<X: DurableDisk> Disk for Probe<X> {
     fn open(&mut self, path: &Path) -> DiskResult<Self::File> {
         self.state.alive()?;
         let inner = self.inner.open(path)?;
-        Ok(ProbeFile {
-            inner,
-            name: self.state.name(path),
-        })
+        let name = self.state.name(path);
+        if let Some(n) = lock(&self.state.opened).get_mut(name as usize) {
+            *n += 1;
+        }
+        Ok(ProbeFile { inner, name })
     }
     fn len(&self, file: Self::File) -> DiskResult<u64> {
         self.state.alive()?;
@@ -724,6 +740,19 @@ impl SimGroup {
         deny: Arc<DenyEpoch>,
         clock: Arc<dyn Clock + Send + Sync>,
     ) -> Result<SimGroup, Fault> {
+        SimGroup::open_with_crash(disk, dir, config, deny, clock, SharedCrash::none())
+    }
+
+    /// [`SimGroup::open`] with the crash points of the store's disk work (an erasure's `root_committed`, ...) reported to
+    /// `crash`.
+    pub fn open_with_crash(
+        disk: SimDiskHandle,
+        dir: &str,
+        config: &SimGroupConfig,
+        deny: Arc<DenyEpoch>,
+        clock: Arc<dyn Clock + Send + Sync>,
+        crash: SharedCrash,
+    ) -> Result<SimGroup, Fault> {
         let state = disk.state().clone();
         let domain = Domain::open(disk, dir).map_err(|_| Fault::from(Cause::Untyped))?;
         if config.acknowledge {
@@ -750,7 +779,7 @@ impl SimGroup {
             replayed,
             serving,
             deny: opened_deny,
-        } = GroupStore::open(domain.disk(), &store_config, SharedCrash::none(), None)?;
+        } = GroupStore::open(domain.disk(), &store_config, crash, None)?;
         let cell = Arc::new(ViewCell::new(view.clone()));
         let core = GroupCore::new(
             GroupCoreConfig {
@@ -799,6 +828,11 @@ impl SimGroup {
             _domain: domain,
             deny: handle_deny,
         })
+    }
+
+    /// Latches the group's write domain, as another member's failure would.
+    pub fn latch_domain(&self, note: &str) {
+        self._domain.disk().latch_domain(note);
     }
 
     pub fn report(&self) -> &OpenReport {

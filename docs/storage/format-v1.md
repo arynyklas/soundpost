@@ -593,14 +593,17 @@ live (the next erasure discards what was staged); a crash after leaves the new o
  32  8  base index           40  8  base term (the entry the new WAL starts after)
  48 24  hard state at the cut (term, vote, commit)
  72  4  receipts   76  4  denies   80  4  tombstones   84  4  organization epochs   88  4  segments   92  4  zero
- 96 ..  receipts, denies, tombstones, epochs (each key and value as the metadata store holds it, sorted), then the
-        segments: path length u16, the path, rows u64, first entry u64, last entry u64
+ 96 ..  receipts, denies, tombstones, epochs (each key and value as the metadata store holds it, strictly ascending by the
+        key's bytes), then the segments (strictly ascending by path): path length u16, the path, rows u64, first entry
+        u64, last entry u64
  ..  4  CRC-32C of everything before it
 ```
 
 It holds no record payload (every table value is identifiers, hashes and integers) and is one of the sealed files of
 the generation (length and SHA-256 in the root). A decode checks every length and count against the bytes left, every
-key and value with the metadata store's decoders and the checksum, and refuses a trailing byte.
+key and value with the metadata store's decoders, that every table is in the order above (an entry out of order or
+repeated makes the file `corrupt`, as does a damaged checksum), and refuses a trailing byte; a file that decodes
+encodes back to the same bytes.
 
 ### Open after an erasure, and the rebuild (ruling R-22)
 

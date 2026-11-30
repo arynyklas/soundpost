@@ -842,6 +842,46 @@ fn the_receipts_of_batches_past_their_dedup_window_leave_the_table_with_the_cuts
     );
 }
 
+// obligation: I-mut-2
+#[test]
+fn an_entry_that_breaks_the_routing_or_its_shape_is_an_ordered_rejection_with_its_own_cause() {
+    use sp_storage::meta::OutcomeKind;
+    // the engine refuses these before they reach a log; a forged proposal does reach it, and apply decides it the same
+    // way at its place in the order: the routing is `InvalidRoute`, the shape `InvalidBatch`, and neither is a row
+    let env = Env::new(331);
+    let mut world: World<SimEvent> = World::new(Seed(331), WorldConfig::default());
+    let state = ProbeState::new();
+    let mut group = env.open(&world, &state, false).expect("open");
+    // a batch that names another slot than the one its records route to
+    let mut misrouted = env.batch(1, 0, 1);
+    misrouted.slot = slot(SLOT + 1);
+    // a metric record that carries a body
+    let mut misshapen = env.batch(2, 1, 2);
+    misshapen.records[0].payload = sp_model::Payload::Body(vec![1, 2, 3]);
+    for (token, forged) in [(1, &misrouted), (2, &misshapen)] {
+        group.propose(
+            &mut world,
+            token,
+            env.meta(&group),
+            sp_storage::entry::encode_batch(forged),
+        );
+    }
+    group.run(&mut world);
+    let kinds: Vec<OutcomeKind> = (1..=2)
+        .map(|index| {
+            group
+                .outcome(index)
+                .expect("a read")
+                .expect("the entry has an outcome")
+                .kind
+        })
+        .collect();
+    assert_eq!(
+        kinds,
+        [OutcomeKind::InvalidRoute, OutcomeKind::InvalidBatch]
+    );
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // Milestone order on every trace
 
@@ -1423,6 +1463,77 @@ fn release_gate_suite(world: &mut World<SimEvent>) -> Result<(), String> {
 fn a_reply_is_never_released_as_applied_after_the_domain_latched() {
     let suite = Suite::new("group-latch-sim", release_gate_suite);
     sim::evidence(&suite, 0..8);
+}
+
+// The release check of the owner step refuses an operation whose scope is not the one that proposed it for the
+// organization, the source and the project of the operation: it is applied (the log decided it) and answered
+// `Ambiguous` with `forbidden` (found by `cargo-mutants`, Task 1.9 Step 4).
+// obligation: I-mut-4
+#[test]
+fn a_reply_is_released_only_for_a_scope_that_is_the_operations_own_in_org_source_and_project() {
+    let env = Env::new(731);
+    let mut world: World<SimEvent> = World::new(Seed(731), WorldConfig::default());
+    let mut group = env.open(&world, &ProbeState::new(), false).expect("open");
+    let stranger = id(0x55);
+    let own = env.meta(&group);
+    let cases = [
+        (1, "its own scope", own.clone(), true),
+        (
+            2,
+            "a scope of another organization",
+            OpMeta {
+                org: stranger,
+                ..own.clone()
+            },
+            false,
+        ),
+        (
+            3,
+            "a scope of another source",
+            OpMeta {
+                source: stranger,
+                ..own.clone()
+            },
+            false,
+        ),
+        (
+            4,
+            "a scope with no grant on the project",
+            OpMeta {
+                scope: env.t.scope_without_grant(),
+                ..own.clone()
+            },
+            false,
+        ),
+        (
+            5,
+            "a scope with its grants on another project",
+            OpMeta {
+                project: stranger,
+                ..own.clone()
+            },
+            false,
+        ),
+    ];
+    for (no, _, meta, _) in &cases {
+        let payload = sp_storage::entry::encode_batch(&env.batch(*no, (*no % 3) as u32, *no));
+        group.propose(&mut world, *no, meta.clone(), payload);
+    }
+    group.run(&mut world);
+    let replies = group.take_replies();
+    for (no, what, _, released) in &cases {
+        let reply = replies
+            .iter()
+            .find(|(token, _)| token == no)
+            .unwrap_or_else(|| panic!("{what}: no reply"));
+        match (&reply.1, released) {
+            (Outcome::Applied(_), true) => {}
+            (Outcome::Ambiguous(fault), false) => {
+                assert_eq!(fault.code(), Code::Forbidden, "{what}");
+            }
+            (other, _) => panic!("{what}: answered {other:?}"),
+        }
+    }
 }
 
 /// A batch identity reused after its dedup window is a new batch; a crash after both are certified (and one or both

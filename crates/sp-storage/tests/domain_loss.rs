@@ -26,6 +26,10 @@ trait Medium {
     fn populate(&self, inc: u64, batches: std::ops::RangeInclusive<u64>);
     /// Opens the engine and closes it: the refusal, or nothing.
     fn open(&self, inc: u64) -> Result<(), Fault>;
+    /// Opens the engine (incarnation `inc`), seals everything applied with a cut, closes it.
+    fn cut(&self, inc: u64);
+    /// Opens the engine (incarnation `inc`), counts the rows of the tenant and closes it.
+    fn rows(&self, inc: u64) -> usize;
     fn files(&self) -> Vec<(String, Vec<u8>)>;
     fn remove(&self, rel: &str);
     fn write(&self, rel: &str, bytes: &[u8]);
@@ -58,6 +62,17 @@ impl Medium for Sim {
         let engine = self.0.open(&[S], limits(), inc);
         put_all(&engine, batches);
         engine.close().expect("closed");
+    }
+    fn cut(&self, inc: u64) {
+        let engine = self.0.open(&[S], limits(), inc);
+        engine.cut_now(&ctx(), slot(S)).expect("a cut");
+        engine.close().expect("closed");
+    }
+    fn rows(&self, inc: u64) -> usize {
+        let engine = self.0.open(&[S], limits(), inc);
+        let rows = read_bodies(&engine, &Tenant::new(), i64::MIN, i64::MAX).expect("the rows");
+        engine.close().expect("closed");
+        rows.len()
     }
     fn open(&self, inc: u64) -> Result<(), Fault> {
         let engine = Engine::open(self.0.config(&[S], limits(), inc))?;
@@ -112,6 +127,17 @@ impl Medium for Real {
         let engine = Engine::open(self.config(inc)).unwrap_or_else(|e| panic!("open: {e}"));
         put_all(&engine, batches);
         engine.close().expect("closed");
+    }
+    fn cut(&self, inc: u64) {
+        let engine = Engine::open(self.config(inc)).unwrap_or_else(|e| panic!("open: {e}"));
+        engine.cut_now(&ctx(), slot(S)).expect("a cut");
+        engine.close().expect("closed");
+    }
+    fn rows(&self, inc: u64) -> usize {
+        let engine = Engine::open(self.config(inc)).unwrap_or_else(|e| panic!("open: {e}"));
+        let rows = read_bodies(&engine, &Tenant::new(), i64::MIN, i64::MAX).expect("the rows");
+        engine.close().expect("closed");
+        rows.len()
     }
     fn open(&self, inc: u64) -> Result<(), Fault> {
         let engine = Engine::open(self.config(inc))?;
@@ -317,5 +343,37 @@ fn a_lost_metadata_database_is_rebuilt_from_the_complete_log_on_real_files() {
     {
         let _serial = common::serial();
         lost_metadata_is_rebuilt(&Real(common::scratch("domain-loss-meta")));
+    }
+}
+
+/// A metadata database rebuilt from the log applies again entries a cut sealed already (the cut moved their rows into
+/// sealed segments): the rows stay in the segments and do not enter the window a second time, so each row is read once,
+/// including the row of the last sealed entry.
+fn lost_metadata_over_sealed_entries(m: &dyn Medium) {
+    m.populate(1, 1..=3);
+    m.cut(2);
+    assert_eq!(m.rows(3), 3, "the rows before the loss");
+    m.remove(&format!("{DIR}/meta/meta.redb"));
+    assert_eq!(
+        m.rows(4),
+        3,
+        "each row is read once after the rebuild: the sealed rows are not in the window again"
+    );
+}
+
+// obligation: O110-12 kind=production
+#[test]
+fn a_metadata_database_rebuilt_over_sealed_entries_does_not_read_their_rows_twice_on_the_simulator()
+{
+    lost_metadata_over_sealed_entries(&Sim(Rig::new(951)));
+}
+
+// obligation: O110-12 kind=production
+#[test]
+fn a_metadata_database_rebuilt_over_sealed_entries_does_not_read_their_rows_twice_on_real_files() {
+    #[cfg(target_os = "linux")]
+    {
+        let _serial = common::serial();
+        lost_metadata_over_sealed_entries(&Real(common::scratch("domain-loss-sealed")));
     }
 }

@@ -317,17 +317,23 @@ where
         self.slots.get(usize::from(slot.get()))?.as_ref()
     }
 
-    /// Takes room for one operation of `bytes` among the operations in flight, or refuses.
-    fn reserve(&self, bytes: u64) -> bool {
+    /// Takes room for one operation of `bytes` among the operations in flight, or refuses: with `closing` once the
+    /// engine is closing, `overloaded` when the bounds are full. The closing check is made under the lock `close` waits
+    /// under, so an operation is either counted before `close` looks (and `close` waits for its answer) or refused: none
+    /// is accepted after `close` saw nothing in flight, to be sent to a loop that has stopped and never answered.
+    fn reserve(&self, bytes: u64) -> Result<(), Cause> {
         let mut counts = lock(&self.counts);
+        if self.closing.load(Ordering::SeqCst) {
+            return Err(Cause::Closing);
+        }
         if counts.ops >= self.limits.max_ops
             || counts.bytes.saturating_add(bytes) > self.limits.max_bytes
         {
-            return false;
+            return Err(Cause::RetryableRefusal(Refusal::Overloaded));
         }
         counts.ops += 1;
         counts.bytes += bytes;
-        true
+        Ok(())
     }
 
     fn release(&self, bytes: u64) {
@@ -1081,12 +1087,8 @@ where
         let bytes = payload.len() as u64;
         let mut pending: Vec<(Arc<Waiter>, Id)> = Vec::new();
         for slot in shared.slots.iter().flatten() {
-            if !shared.reserve(bytes) {
-                return self.deny_unfinished(
-                    ctx,
-                    pending,
-                    Cause::RetryableRefusal(Refusal::Overloaded),
-                );
+            if let Err(cause) = shared.reserve(bytes) {
+                return self.deny_unfinished(ctx, pending, cause);
             }
             let waiter = Arc::new(Waiter {
                 answer: Mutex::new(None),
@@ -1213,8 +1215,8 @@ where
         }
         let payload = encode_batch(batch);
         let bytes = payload.len() as u64;
-        if !shared.reserve(bytes) {
-            return Outcome::not_committed(Cause::RetryableRefusal(Refusal::Overloaded));
+        if let Err(cause) = shared.reserve(bytes) {
+            return Outcome::not_committed(cause);
         }
         let waiter = Arc::new(Waiter {
             answer: Mutex::new(None),

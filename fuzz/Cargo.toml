@@ -1,0 +1,68 @@
+# The fuzz targets of Task 1.9 (cargo-fuzz): the decoders of the storage formats and WAL recovery over arbitrary bytes.
+#
+# A lab tool, not part of the product: this crate is its own workspace (the empty `[workspace]` table below keeps it out
+# of the repository workspace, so no `cargo build --workspace` or release plan sees it) with its own `Cargo.lock`, and
+# nothing in the release graph depends on it. Its one third-party crate beyond the repository's lock is `libfuzzer-sys`
+# (and what it pulls), recorded in `docs/support/rust-dependencies.md` under "Lab-only fuzz crate". Run with the pinned
+# nightly through `cargo fuzz` (`docs/support/rust-toolchain.md`).
+
+[package]
+name = "sp-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+sp-durablefs = { version = "0.0.0", path = "../crates/sp-durablefs", features = ["testing"] }
+sp-model = { version = "0.0.0", path = "../crates/sp-model" }
+sp-sim = { version = "0.0.0", path = "../crates/sp-sim" }
+sp-storage = { version = "0.0.0", path = "../crates/sp-storage", features = ["testing"] }
+
+[[bin]]
+name = "wal_frame"
+path = "fuzz_targets/wal_frame.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "frontier_slot"
+path = "fuzz_targets/frontier_slot.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "segment_decode"
+path = "fuzz_targets/segment_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "snapshot_decode"
+path = "fuzz_targets/snapshot_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "generation_decode"
+path = "fuzz_targets/generation_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "wal_recover"
+path = "fuzz_targets/wal_recover.rs"
+test = false
+doc = false
+bench = false

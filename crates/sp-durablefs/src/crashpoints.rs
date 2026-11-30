@@ -59,13 +59,20 @@ impl<T: CrashPoints + ?Sized> CrashPoints for &T {
     }
 }
 
-/// The test hook: at the armed point it writes the point name and a newline to `notify`, flushes, and blocks forever
-/// (the parent kills the process while it is blocked here). Every other point passes.
+/// How long a [`HookCrash`] child stays blocked at its point when nobody kills it. The parent of a crash child kills it
+/// within moments; a parent that was itself killed (a test run that timed out) would otherwise leave the child blocked
+/// for good.
+pub const BLOCK_LIMIT: Duration = Duration::from_secs(300);
+
+/// The test hook: at the armed point it writes the point name and a newline to `notify`, flushes, and blocks (the
+/// parent kills the process while it is blocked here; one nobody kills ends itself with status 124 after
+/// [`BLOCK_LIMIT`]). Every other point passes.
 pub struct HookCrash<W: Write + Send> {
     point: String,
     occurrence: usize,
     seen: AtomicUsize,
     notify: Mutex<W>,
+    limit: Duration,
 }
 
 impl<W: Write + Send> HookCrash<W> {
@@ -86,7 +93,14 @@ impl<W: Write + Send> HookCrash<W> {
             occurrence,
             seen: AtomicUsize::new(0),
             notify: Mutex::new(notify),
+            limit: BLOCK_LIMIT,
         }
+    }
+
+    /// The same hook, ending its process after `limit` instead of [`BLOCK_LIMIT`] when nobody kills it.
+    pub fn with_limit(mut self, limit: Duration) -> HookCrash<W> {
+        self.limit = limit;
+        self
     }
 }
 
@@ -97,14 +111,19 @@ impl<W: Write + Send> CrashPoints for HookCrash<W> {
         }
         {
             let mut out = self.notify.lock().unwrap_or_else(PoisonError::into_inner);
-            // If the parent is gone the write fails; the process then blocks all the same and is reaped with it. The
+            // If the parent is gone the write fails; the process then blocks until its limit, and ends itself. The
             // leading newline ends a half-written line of the test harness (`test <name> ... `), so the point name
             // is a line of its own.
             let _ = writeln!(out, "\n{point}");
             let _ = out.flush();
         }
+        let until = Instant::now() + self.limit;
         loop {
-            std::thread::park();
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                std::process::exit(124);
+            }
+            std::thread::park_timeout(left);
         }
     }
 }

@@ -18,7 +18,7 @@ use erase_support::*;
 use group_support::*;
 use read_support::*;
 use sp_durablefs::DurableDisk;
-use sp_model::{Code, Ctx, NormalizedBatch, Outcome, Receipt, Signal};
+use sp_model::{Code, Ctx, NormalizedBatch, Outcome, Receipt, Signal, Value};
 use sp_sim::{Clock, Wall};
 use sp_storage::deny::{DeletePredicate, DenyCursor};
 use sp_storage::engine::Engine;
@@ -520,6 +520,55 @@ fn erase_expired_erases_the_rows_past_their_deadline_and_keeps_every_receipt() {
             .expect("the receipt");
         assert_eq!(found, expected);
     }
+    engine.close().ok();
+}
+
+// obligation: D12-12 kind=production
+#[test]
+fn a_sample_erased_for_its_deadline_no_longer_decides_the_equal_time_rule() {
+    let rig = Rig::new(920);
+    let t = Tenant::new();
+    let engine = rig.open(&[S], limits(), 1);
+    let day = 24 * 3600 * 1_000_000_000u64;
+    let sample = |no: u64, value: u64, retain_until_ns: u64| {
+        batch(
+            &t,
+            slot(S),
+            no,
+            no,
+            vec![metric(
+                &t,
+                slot(S),
+                0,
+                30,
+                Value::Count(value),
+                retain_until_ns,
+            )],
+        )
+    };
+    // a sample with a short deadline: while its row exists, another value of the same series and time conflicts
+    applied(engine.append(&ctx(), &t.scope(), &sample(1, 7, ADMITTED + 2 * day)));
+    match engine.append(&ctx(), &t.scope(), &sample(2, 8, RETAIN)) {
+        Outcome::AppliedRejected(fault) => assert_eq!(fault.code(), Code::Conflict),
+        other => panic!("a conflicting sample was answered {other:?}"),
+    }
+    let report = engine
+        .erase_expired(
+            &ctx(),
+            Wall::from_nanos(ADMITTED + 3 * day),
+            &admin(&t, 1),
+            &NoGuard,
+        )
+        .expect("erased");
+    assert!(report.complete, "{report:?}");
+    assert_eq!(report.rows_erased, 1, "{report:?}");
+    // the row is gone from the series state too: the other value is admitted and is the one that is read
+    applied(engine.append(&ctx(), &t.scope(), &sample(3, 8, RETAIN)));
+    let mut scan_all = engine
+        .scan(&ctx(), &t.scope(), everything(&t))
+        .expect("a scan");
+    let rows = drain(&mut scan_all).expect("rows");
+    assert_eq!(values_of(&rows), [8]);
     engine.close().ok();
 }
 

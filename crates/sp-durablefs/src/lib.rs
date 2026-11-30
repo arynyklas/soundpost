@@ -28,13 +28,15 @@ mod generation;
 mod linux;
 
 pub use crashpoints::{
-    CHILD_ENV, CrashPoints, GENERATION_POINTS, HookCrash, KillHarness, NoCrash, REPLACE_POINTS,
-    RESULT_PREFIX, Running, child_scenario, report_result,
+    BLOCK_LIMIT, CHILD_ENV, CrashPoints, GENERATION_POINTS, HookCrash, KillHarness, NoCrash,
+    REPLACE_POINTS, RESULT_PREFIX, Running, child_scenario, report_result,
 };
 pub use domain::{
     ChildNameError, Domain, DomainDisk, FileReader, LatchPolicy, Member, MemberGate,
     ReadableMember, child_dir, validate_child,
 };
+#[cfg(feature = "testing")]
+pub use generation::raw;
 pub use generation::{
     BackgroundPass, CURRENT_FILE, Committed, CorruptKind, Corruption, Error, FULL_PASS_INTERVAL_MS,
     FullReason, Generation, GenerationRoot, LivePaths, MANIFEST_FANOUT, MANIFEST_FILE,

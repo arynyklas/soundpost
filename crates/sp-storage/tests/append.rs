@@ -461,6 +461,68 @@ fn equal_time_samples_collapse_conflicting_ones_reject_the_whole_batch_and_out_o
     engine.close().expect("close");
 }
 
+// obligation: D6-3
+#[test]
+fn the_equal_time_rule_holds_against_the_samples_a_cut_sealed_and_a_restart_loaded() {
+    let rig = Rig::new(48);
+    let t = Tenant::new();
+    let s = slot(17);
+    let sample = |series: usize, time: i64, v: Value| metric(&t, s, series, time, v, RETAIN);
+    let engine = rig.open(&[17], limits(), 1);
+    // two series at the same time, a counter and a float, sealed by a cut; the window is empty after it
+    applied(engine.append(
+        &ctx(),
+        &t.scope(),
+        &batch(
+            &t,
+            s,
+            1,
+            1,
+            vec![
+                sample(0, 100, Value::Count(5)),
+                sample(1, 100, Value::Float { bits: 7 }),
+            ],
+        ),
+    ));
+    engine.cut_now(&ctx(), s).expect("a cut");
+    engine.close().expect("close");
+    // after a restart the series state is what the sealed segment holds: the same bits of another type, and another value
+    // of the same type, conflict with it, whichever series they are in
+    let engine = rig.open(&[17], limits(), 2);
+    let put = |no: u64, records: Vec<sp_model::Record>| {
+        engine.append(&ctx(), &t.scope(), &batch(&t, s, no, no, records))
+    };
+    for (no, record) in [
+        (2, sample(0, 100, Value::Count(6))),
+        (3, sample(0, 100, Value::Float { bits: 5 })),
+        (4, sample(1, 100, Value::Count(7))),
+        (5, sample(1, 100, Value::Float { bits: 8 })),
+    ] {
+        match put(no, vec![record]) {
+            Outcome::AppliedRejected(fault) => assert_eq!(fault.code(), Code::Conflict, "{no}"),
+            other => panic!("batch {no} conflicts with a sealed sample and was answered {other:?}"),
+        }
+    }
+    // the same type and value collapse into the sealed row (no second row), and a time of its own is kept
+    let same = applied(put(
+        6,
+        vec![
+            sample(0, 100, Value::Count(5)),
+            sample(1, 100, Value::Float { bits: 7 }),
+            sample(0, 101, Value::Count(9)),
+        ],
+    ));
+    let times = |series: usize| -> Vec<i64> {
+        read_series(&engine, &t, s, series, same.cursor)
+            .iter()
+            .map(|r| r.record.time_ns)
+            .collect()
+    };
+    assert_eq!(times(0), vec![100, 101], "one row at 100, one at 101");
+    assert_eq!(times(1), vec![100]);
+    engine.close().expect("close");
+}
+
 // obligation: D7.2-1
 #[test]
 fn a_read_that_asks_for_a_cursor_not_yet_applied_waits_and_then_answers_stale() {
@@ -656,4 +718,46 @@ fn a_batch_larger_than_the_byte_bound_is_refused_with_a_retryable_refusal_and_no
         Code::NotFound
     );
     engine.close().expect("close");
+}
+
+// An append that passed the closing check while `close` looked at the operations in flight was accepted after `close`
+// saw none, and when it was sent to a loop that had just stopped nobody answered it: the caller waited for good (found
+// as a hang of `gap_cancel` under load, Task 1.9 Step 4). Now it is counted before `close` looks, or refused `closing`.
+// obligation: I-mut-7
+#[test]
+fn an_append_racing_with_close_is_answered_and_never_left_waiting() {
+    use std::sync::mpsc;
+    use std::thread;
+    let t = Tenant::new();
+    for round in 0..60u64 {
+        let rig = Rig::new(7000 + round);
+        let engine = rig.open(&[9], limits(), 1);
+        let (done, answers) = mpsc::channel();
+        let writers: Vec<_> = (0..4u64)
+            .map(|w| {
+                let (engine, done) = (engine.clone(), done.clone());
+                thread::spawn(move || {
+                    for no in 1..=10_000u64 {
+                        let b = one(&t, slot(9), w * 1_000_000 + no, 0, 100, no);
+                        if let Outcome::NotCommitted(fault) = engine.append(&ctx(), &t.scope(), &b)
+                            && fault.detail() == "closing"
+                        {
+                            break;
+                        }
+                    }
+                    let _ = done.send(());
+                })
+            })
+            .collect();
+        thread::sleep(Duration::from_millis(1 + round % 5));
+        engine.close().expect("close");
+        for _ in &writers {
+            answers
+                .recv_timeout(Duration::from_secs(60))
+                .unwrap_or_else(|_| panic!("round {round}: an append was never answered"));
+        }
+        for writer in writers {
+            writer.join().expect("a writer");
+        }
+    }
 }
