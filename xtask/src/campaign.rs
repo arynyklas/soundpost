@@ -22,7 +22,7 @@ use crate::obligations::{SimTest, cargo_program, sim_tests};
 use crate::sha256;
 
 const USAGE: &str =
-    "usage: cargo xtask obligations campaign [--suite NAME]... [--jobs N] [--root DIR]";
+    "usage: cargo xtask obligations campaign [--suite NAME]... [--jobs N] [--final-tree] [--root DIR]";
 
 /// Shards per job and test: enough that a slow shard does not leave the other jobs idle at the end of a test.
 const SHARDS_PER_JOB: u64 = 8;
@@ -151,9 +151,16 @@ fn run_shard(plan: &Plan, shard: &Range<u64>, digest: &str, record: &Path) -> Re
     }
 }
 
+/// The budget of a campaign on the tree the gate evaluates (ruling R-37): a third of the R-33 budget (30 minutes of
+/// wall time become 10), and never fewer than 1,000 seeds.
+pub(crate) fn final_tree_budget(campaign: u64) -> u64 {
+    campaign.div_ceil(3).max(1000)
+}
+
 pub fn run(root: &Path, args: &[String]) -> Result<String, String> {
     let mut suites: Vec<String> = Vec::new();
     let mut jobs = std::thread::available_parallelism().map_or(1, usize::from);
+    let mut final_tree = false;
     let mut root = root.to_path_buf();
     let mut it = args.iter();
     while let Some(arg) = it.next() {
@@ -171,12 +178,18 @@ pub fn run(root: &Path, args: &[String]) -> Result<String, String> {
                     .filter(|n| *n > 0)
                     .ok_or_else(|| format!("--jobs needs a positive number\n{USAGE}"))?;
             }
+            "--final-tree" => final_tree = true,
             "--root" => root = PathBuf::from(value(&mut it)?),
             _ => return Err(USAGE.to_owned()),
         }
     }
 
-    let tests = sim_tests(&root, &suites)?;
+    let mut tests = sim_tests(&root, &suites)?;
+    if final_tree {
+        for test in &mut tests {
+            test.campaign = final_tree_budget(test.campaign);
+        }
+    }
     if tests.is_empty() {
         return Err("no registered sim test to run a campaign of".to_owned());
     }
@@ -289,7 +302,16 @@ pub fn run(root: &Path, args: &[String]) -> Result<String, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::shards;
+    use super::{final_tree_budget, shards};
+
+    // obligation: I-camp-9
+    #[test]
+    fn the_final_tree_budget_is_a_third_of_the_campaign_and_at_least_a_thousand_seeds() {
+        assert_eq!(final_tree_budget(780_000_000), 260_000_000);
+        assert_eq!(final_tree_budget(10_000), 3334);
+        assert_eq!(final_tree_budget(1_500), 1000);
+        assert_eq!(final_tree_budget(1), 1000);
+    }
 
     // obligation: I-oblig-15
     #[test]
