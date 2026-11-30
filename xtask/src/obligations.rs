@@ -44,7 +44,7 @@ use crate::sha256;
 /// The ledger directory, relative to the repository root.
 pub const DIR: &str = "docs/obligations";
 
-const USAGE: &str = "usage: cargo xtask obligations check [--root DIR]\n       cargo xtask obligations run --phase N [--build-digest <64 lowercase hex>] [--root DIR]";
+const USAGE: &str = "usage: cargo xtask obligations check [--root DIR]\n       cargo xtask obligations run --phase N [--build-digest <64 lowercase hex>] [--root DIR]\n       cargo xtask obligations campaign [--suite NAME]... [--jobs N] [--root DIR]";
 
 /// Directories searched for citations, relative to the repository root.
 const CITATION_ROOTS: [&str; 3] = ["crates", "xtask", "models"];
@@ -473,11 +473,21 @@ fn parse_discrepancy(
     })
 }
 
-/// A registered suite: evidence kind, owning crate and seed budget.
-type SuiteRow = (Kind, String, Option<u64>);
+/// A registered suite: evidence kind, owning crate, the seed budget of its per-commit runs and the gate, and the
+/// seed budget of its campaign (Task 1.9).
+#[derive(Debug)]
+struct SuiteRow {
+    kind: Kind,
+    package: String,
+    seeds: Option<u64>,
+    campaign: Option<u64>,
+}
 
-/// `suites.md` row: `| suite | evidence kind | owning crate | seeds |`, kind `sim` or `process-kill`; `seeds` is the
-/// least number of seeds a campaign of the suite runs (required for `sim`, `—` for `process-kill`).
+/// `suites.md` row: `| suite | evidence kind | owning crate | seeds | campaign |`, kind `sim` or `process-kill`;
+/// `seeds` is the least number of seeds a run of the suite records for the gate (required for `sim`, `—` for
+/// `process-kill`); `campaign` is the number of seeds of the suite's seed campaign, measured per suite and never
+/// below `seeds` (`—` or absent for `process-kill`; `cargo xtask obligations campaign` refuses a `sim` suite
+/// without one).
 fn parse_suite(
     file: &str,
     line: usize,
@@ -485,12 +495,15 @@ fn parse_suite(
     errors: &mut Vec<String>,
 ) -> Option<(String, SuiteRow)> {
     let at = format!("{file}:{line}");
-    let (name, kind, package, budget) = match cells {
-        [name, kind, package] => (name, kind, package, ""),
-        [name, kind, package, budget] => (name, kind, package, budget.as_str()),
+    let (name, kind, package, budget, campaign) = match cells {
+        [name, kind, package] => (name, kind, package, "", ""),
+        [name, kind, package, budget] => (name, kind, package, budget.as_str(), ""),
+        [name, kind, package, budget, campaign] => {
+            (name, kind, package, budget.as_str(), campaign.as_str())
+        }
         _ => {
             errors.push(format!(
-                "{at}: a suite row has {} cells, expected 4 (suite, evidence kind, owning crate, seeds)",
+                "{at}: a suite row has {} cells, expected 4 or 5 (suite, evidence kind, owning crate, seeds, campaign)",
                 cells.len()
             ));
             return None;
@@ -510,6 +523,10 @@ fn parse_suite(
         "" | "—" | "-" => None,
         n => n.parse::<u64>().ok().filter(|n| *n > 0),
     };
+    let campaign = match campaign {
+        "" | "—" | "-" => Ok(None),
+        n => n.parse::<u64>().ok().filter(|n| *n > 0).map(Some).ok_or(()),
+    };
     match (name_ok, kind, package_ok) {
         (true, Some(Kind::Sim), true) if budget.is_none() => {
             errors.push(format!(
@@ -517,7 +534,33 @@ fn parse_suite(
             ));
             None
         }
-        (true, Some(kind), true) => Some((name.clone(), (kind, package.to_owned(), budget))),
+        (true, Some(kind), true) => match campaign {
+            Ok(campaign) if campaign.is_none() || kind == Kind::Sim => {
+                if let (Some(campaign), Some(seeds)) = (campaign, budget)
+                    && campaign < seeds
+                {
+                    errors.push(format!(
+                        "{at}: the campaign budget of suite {name} ({campaign}) is below its seeds ({seeds}): a campaign covers at least the seeds of a run"
+                    ));
+                    return None;
+                }
+                Some((
+                    name.clone(),
+                    SuiteRow {
+                        kind,
+                        package: package.to_owned(),
+                        seeds: budget,
+                        campaign,
+                    },
+                ))
+            }
+            _ => {
+                errors.push(format!(
+                    "{at}: the `campaign` column of a sim suite is a positive number of seeds, and `—` or absent for a process-kill suite"
+                ));
+                None
+            }
+        },
         _ => {
             errors.push(format!(
                 "{at}: a suite is a lowercase name, kind `sim` or `process-kill` and an owning crate"
@@ -1107,7 +1150,7 @@ fn validate_suite(
             c.kind.cell()
         )),
         (Kind::Sim | Kind::ProcessKill, Some(s)) => match ledger.suites.get(s) {
-            Some((k, _, _)) if *k == c.kind => {
+            Some(row) if row.kind == c.kind => {
                 if !registered.contains(&(s.as_str(), c.key().as_str())) {
                     errors.push(format!(
                         "{at}: {} is not registered in suite {s} (suites.md)",
@@ -1115,9 +1158,9 @@ fn validate_suite(
                     ));
                 }
             }
-            Some((k, _, _)) => errors.push(format!(
+            Some(row) => errors.push(format!(
                 "{at}: suite {s} is registered as {} evidence, not {}",
-                k.cell(),
+                row.kind.cell(),
                 c.kind.cell()
             )),
             None => errors.push(format!("{at}: suite {s} is not registered in suites.md")),
@@ -1165,7 +1208,7 @@ fn validate_registry(ledger: &Ledger, scan: &Scan, errors: &mut Vec<String>) {
 
 fn validate(root: &Path, ledger: &Ledger, scan: &Scan, targets: &Targets) -> Vec<String> {
     let mut errors = targets.errors.clone();
-    for (suite, (_, package, _)) in &ledger.suites {
+    for (suite, SuiteRow { package, .. }) in &ledger.suites {
         if !targets.has_package(package) {
             errors.push(format!(
                 "{DIR}/suites.md: suite {suite} names crate {package}, which is not a package of the workspace"
@@ -1447,7 +1490,7 @@ fn validate_discrepancy(
 }
 
 /// The cargo executable: `CARGO` as cargo sets it for build scripts and tests, else the one on the path.
-fn cargo_program() -> std::ffi::OsString {
+pub(crate) fn cargo_program() -> std::ffi::OsString {
     std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into())
 }
 
@@ -1471,6 +1514,58 @@ fn check_all(root: &Path) -> (Ledger, Scan, Vec<String>) {
 
 fn fail(errors: Vec<String>) -> String {
     errors.join("\n")
+}
+
+/// A registered `sim` test and the campaign budget of its suite: what `cargo xtask obligations campaign` runs.
+pub(crate) struct SimTest {
+    pub suite: String,
+    /// The seeds of the suite's campaign (`suites.md`, `campaign`); every test of the suite runs all of them.
+    pub campaign: u64,
+    /// The source file of the test (`crates/<package>/tests/<file>.rs`).
+    pub file: String,
+    /// The path of the test inside its file (`module::name`).
+    pub path: String,
+}
+
+/// The registered tests of every `sim` suite, or of the suites named in `only`, once the ledger check passes. A `sim`
+/// suite without a campaign budget is an error: the budget is part of the registration.
+pub(crate) fn sim_tests(root: &Path, only: &[String]) -> Result<Vec<SimTest>, String> {
+    let (ledger, _, errors) = check_all(root);
+    if !errors.is_empty() {
+        return Err(fail(errors));
+    }
+    if let Some(unknown) = only.iter().find(|s| {
+        ledger
+            .suites
+            .get(*s)
+            .is_none_or(|row| row.kind != Kind::Sim)
+    }) {
+        return Err(format!("`{unknown}` is not a registered sim suite"));
+    }
+    let mut out = Vec::new();
+    for (name, row) in &ledger.suites {
+        if row.kind != Kind::Sim || (!only.is_empty() && !only.contains(name)) {
+            continue;
+        }
+        let campaign = row.campaign.ok_or_else(|| {
+            format!(
+                "{DIR}/suites.md: sim suite {name} has no campaign budget (the `campaign` column)"
+            )
+        })?;
+        for r in ledger.registrations.iter().filter(|r| &r.suite == name) {
+            let (file, path) = r
+                .test
+                .split_once(".rs::")
+                .ok_or_else(|| format!("{DIR}/suites.md:{}: not a test path", r.line))?;
+            out.push(SimTest {
+                suite: name.clone(),
+                campaign,
+                file: format!("{file}.rs"),
+                path: path.to_owned(),
+            });
+        }
+    }
+    Ok(out)
 }
 
 fn check(root: &Path) -> Result<String, String> {
@@ -1796,7 +1891,7 @@ impl Runner for CargoRunner {
             for (batch_index, members) in batches.into_iter().enumerate() {
                 let paths: BTreeSet<&str> = members.iter().map(|(_, p)| p.as_str()).collect();
                 // The evidence run is not a replay: the digest of the evaluated build is exported, a developer's
-                // `SP_SIM_SEED` and `SP_SIM_SUITE` are removed, and the campaigns that run are recorded in a file.
+                // `SP_SIM_SEED`, `SP_SIM_SUITE` and `SP_SIM_CAMPAIGN` are removed, and the campaigns that run are recorded in a file.
                 let evidence_dir = std::path::absolute(root)
                     .unwrap_or_else(|_| root.to_path_buf())
                     .join("target");
@@ -1816,7 +1911,8 @@ impl Runner for CargoRunner {
                     .env("SP_BUILD_DIGEST", digest)
                     .env("SP_SIM_EVIDENCE", &evidence_file)
                     .env_remove("SP_SIM_SEED")
-                    .env_remove("SP_SIM_SUITE");
+                    .env_remove("SP_SIM_SUITE")
+                    .env_remove("SP_SIM_CAMPAIGN");
                 let output = match command.output() {
                     Ok(o) => o,
                     Err(e) => {
@@ -2050,7 +2146,7 @@ fn run_phase(root: &Path, args: &[String]) -> Result<String, String> {
                             .suite
                             .as_ref()
                             .and_then(|s| ledger.suites.get(s))
-                            .and_then(|(_, _, b)| *b),
+                            .and_then(|row| row.seeds),
                     });
                 }
             }
@@ -2103,7 +2199,7 @@ fn run_phase(root: &Path, args: &[String]) -> Result<String, String> {
                     .suite
                     .as_ref()
                     .and_then(|s| ledger.suites.get(s))
-                    .and_then(|(_, _, b)| *b),
+                    .and_then(|row| row.seeds),
             };
             let outcome = outcomes
                 .get(&job)
@@ -2172,6 +2268,7 @@ pub fn run(root: &Path, args: &[String]) -> Result<String, String> {
     match rest.split_first() {
         Some((cmd, more)) if cmd == "check" && more.is_empty() => check(&root),
         Some((cmd, more)) if cmd == "run" => run_phase(&root, more),
+        Some((cmd, more)) if cmd == "campaign" => crate::campaign::run(&root, more),
         _ => Err(USAGE.to_owned()),
     }
 }

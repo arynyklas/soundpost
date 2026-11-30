@@ -536,16 +536,35 @@ pub fn assert_campaign<R: Debug>(suite: &Suite<R>, seeds: Range<u64>) -> u64 {
     campaign(suite, seeds).unwrap_or_else(|report| panic!("{report}"))
 }
 
+/// The seeds of a campaign shard, `<first>..<end>` (decimal, at least one seed), as `SP_SIM_CAMPAIGN` names them.
+fn parse_shard(text: &str) -> Result<Range<u64>, String> {
+    let shard = text
+        .split_once("..")
+        .and_then(|(first, end)| Some(first.parse::<u64>().ok()?..end.parse::<u64>().ok()?))
+        .filter(|shard| !shard.is_empty());
+    shard.ok_or_else(|| {
+        format!("SP_SIM_CAMPAIGN={text:?} is not `<first>..<end>` with first < end (decimal seeds)")
+    })
+}
+
 /// The campaign a `sim` test cites as evidence: every seed of `seeds`, whatever `SP_SIM_SEED` and `SP_SIM_SUITE`
-/// say (replay never shrinks evidence), at least one seed, and a record of the suite name and the number of runs
-/// in the file `SP_SIM_EVIDENCE` names, which the phase gate reads to check that the suite the registry lists for the
-/// test really ran. Panics with the report of the first failure. Returns the number of runs.
+/// say (replay never shrinks evidence), at least one seed, and a record of the suite name, the number of runs and
+/// the seeds in the file `SP_SIM_EVIDENCE` names, which the phase gate reads to check that the suite the registry
+/// lists for the test really ran. Panics with the report of the first failure. Returns the number of runs.
+///
+/// `SP_SIM_CAMPAIGN=<first>..<end>` is the one thing that changes the seeds: a seed campaign (Task 1.9) runs the
+/// suite over a shard of its campaign budget, one process per shard, and the record names the shard. A malformed
+/// or empty shard is a failure, never a pass with fewer seeds. The phase gate removes the variable.
 pub fn evidence<R: Debug>(suite: &Suite<R>, seeds: Range<u64>) -> u64 {
     assert!(
         !seeds.is_empty(),
         "the evidence campaign of suite {} has no seeds",
         suite.name
     );
+    let seeds = match std::env::var_os("SP_SIM_CAMPAIGN") {
+        None => seeds,
+        Some(text) => parse_shard(&text.to_string_lossy()).unwrap_or_else(|e| panic!("{e}")),
+    };
     let (first, end) = (seeds.start, seeds.end);
     let runs =
         campaign_over(suite, seeds, &Replay::default()).unwrap_or_else(|report| panic!("{report}"));

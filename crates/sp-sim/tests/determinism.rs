@@ -489,6 +489,9 @@ fn child_probe() {
         Ok("evidence") => {
             sim::evidence(&Suite::new("ok-suite", quiet), 0..7);
         }
+        Ok("fail-evidence") => {
+            sim::evidence(&Suite::new("failing-suite", failing), 0..10);
+        }
         _ => {}
     }
 }
@@ -502,6 +505,7 @@ fn probe(env: &[(&str, &str)]) -> (bool, String) {
         "SP_SIM_SEED",
         "SP_SIM_SUITE",
         "SP_SIM_EVIDENCE",
+        "SP_SIM_CAMPAIGN",
         "SP_BUILD_DIGEST",
     ] {
         command.env_remove(var);
@@ -633,5 +637,52 @@ fn a_trace_mismatch_prints_the_full_repro_line() {
     assert!(
         report.contains("SP_SIM_SEED=4 SP_SIM_SUITE=failing-suite"),
         "{report}"
+    );
+}
+
+// obligation: I-sim-14
+#[test]
+fn a_campaign_shard_replaces_the_budget_of_an_evidence_run_and_the_record_names_it() {
+    let file = std::env::temp_dir().join(format!("sp-sim-shard-{}", std::process::id()));
+    let _ = std::fs::remove_file(&file);
+    let path = file.to_string_lossy().into_owned();
+    // The shard is run whatever the replay variables say, and the record names the seeds that ran.
+    let (ok, text) = probe(&[
+        ("SP_PROBE", "evidence"),
+        ("SP_SIM_EVIDENCE", &path),
+        ("SP_BUILD_DIGEST", "abc123"),
+        ("SP_SIM_CAMPAIGN", "100..103"),
+        ("SP_SIM_SEED", "3"),
+        ("SP_SIM_SUITE", "some-other-suite"),
+    ]);
+    assert!(ok, "{text}");
+    let record = std::fs::read_to_string(&file).expect("the evidence record");
+    let _ = std::fs::remove_file(&file);
+    assert_eq!(
+        record,
+        "suite=ok-suite runs=3 seeds=100..103 digest=abc123\n"
+    );
+
+    // A shard that is not `<first>..<end>` or holds no seed is a failure, never a pass with fewer seeds.
+    for bad in ["5", "a..b", "7..7", "9..2", ""] {
+        let (ok, text) = probe(&[
+            ("SP_PROBE", "evidence"),
+            ("SP_SIM_EVIDENCE", &path),
+            ("SP_SIM_CAMPAIGN", bad),
+        ]);
+        let _ = std::fs::remove_file(&file);
+        assert!(!ok, "SP_SIM_CAMPAIGN={bad:?} must fail: {text}");
+        assert!(text.contains("SP_SIM_CAMPAIGN"), "{text}");
+    }
+}
+
+// obligation: I-sim-14
+#[test]
+fn a_campaign_shard_runs_its_seeds_and_a_failure_in_it_prints_its_repro() {
+    let (ok, text) = probe(&[("SP_PROBE", "fail-evidence"), ("SP_SIM_CAMPAIGN", "2..6")]);
+    assert!(!ok, "{text}");
+    assert!(
+        text.contains("SP_SIM_SEED=2 SP_SIM_SUITE=failing-suite"),
+        "{text}"
     );
 }

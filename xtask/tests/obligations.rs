@@ -1201,7 +1201,7 @@ mod gate {
     // A freshly written script must not be exec'd while another test thread is forking with its write fd open.
     static SERIAL: Mutex<()> = Mutex::new(());
 
-    const FAKE_CARGO: &str = "#!/bin/sh\nif [ \"$1\" = metadata ]; then exec \"$SP_REAL_CARGO\" \"$@\"; fi\necho \"$@\" >> \"$0.log\"\nfor a in \"$@\"; do\n  if [ \"$a\" = \"--list\" ]; then\n    while read -r t || [ -n \"$t\" ]; do echo \"$t: test\"; done < \"$0.tests\"\n    exit 0\n  fi\ndone\necho \"digest=${SP_BUILD_DIGEST-unset} seed=${SP_SIM_SEED-unset} suite=${SP_SIM_SUITE-unset}\" >> \"$0.env\"\nfor a in \"$@\"; do\n  if [ -n \"$SP_SIM_EVIDENCE\" ] && [ -f \"$0.evidence.$a\" ]; then cat \"$0.evidence.$a\" >> \"$SP_SIM_EVIDENCE\"; fi\ndone\nseen=0\nfor a in \"$@\"; do\n  if [ \"$seen\" = 1 ] && [ \"$a\" != \"--exact\" ]; then\n    if grep -qx \"$a\" \"$0.tests\"; then\n      case \"$a\" in\n        *failing_*) echo \"test $a ... FAILED\" ;;\n        *ignored_*) echo \"test $a ... ignored, not run\" ;;\n        *) echo \"test $a ... ok\" ;;\n      esac\n    fi\n  fi\n  if [ \"$a\" = \"--\" ]; then seen=1; fi\ndone\nif [ -f \"$0.exit\" ]; then exit \"$(cat \"$0.exit\")\"; fi\nexit 0\n";
+    const FAKE_CARGO: &str = "#!/bin/sh\nif [ \"$1\" = metadata ]; then exec \"$SP_REAL_CARGO\" \"$@\"; fi\necho \"$@\" >> \"$0.log\"\nfor a in \"$@\"; do\n  if [ \"$a\" = \"--list\" ]; then\n    while read -r t || [ -n \"$t\" ]; do echo \"$t: test\"; done < \"$0.tests\"\n    exit 0\n  fi\ndone\necho \"digest=${SP_BUILD_DIGEST-unset} seed=${SP_SIM_SEED-unset} suite=${SP_SIM_SUITE-unset} campaign=${SP_SIM_CAMPAIGN-unset}\" >> \"$0.env\"\nfor a in \"$@\"; do\n  if [ -n \"$SP_SIM_EVIDENCE\" ] && [ -f \"$0.evidence.$a\" ]; then cat \"$0.evidence.$a\" >> \"$SP_SIM_EVIDENCE\"; fi\ndone\nseen=0\nfor a in \"$@\"; do\n  if [ \"$seen\" = 1 ] && [ \"$a\" != \"--exact\" ]; then\n    if grep -qx \"$a\" \"$0.tests\"; then\n      case \"$a\" in\n        *failing_*) echo \"test $a ... FAILED\" ;;\n        *ignored_*) echo \"test $a ... ignored, not run\" ;;\n        *) echo \"test $a ... ok\" ;;\n      esac\n    fi\n  fi\n  if [ \"$a\" = \"--\" ]; then seen=1; fi\ndone\nif [ -f \"$0.exit\" ]; then exit \"$(cat \"$0.exit\")\"; fi\nexit 0\n";
 
     struct Gate {
         tree: Tree,
@@ -1269,7 +1269,8 @@ mod gate {
                 )
                 // A developer's replay variables must not reach the evidence runs.
                 .env("SP_SIM_SEED", "5")
-                .env("SP_SIM_SUITE", "s1");
+                .env("SP_SIM_SUITE", "s1")
+                .env("SP_SIM_CAMPAIGN", "0..1");
             match env_digest {
                 Some(digest) => command.env("SP_BUILD_DIGEST", digest),
                 None => command.env_remove("SP_BUILD_DIGEST"),
@@ -2540,8 +2541,11 @@ exit "$(cat "$0.d/$cfg.code")"
         assert!(ok, "{text}");
         assert_eq!(
             gate.env_log(),
-            format!("digest={} seed=unset suite=unset\n", gate.digest()),
-            "the child sees the resolved digest and no SP_SIM_SEED or SP_SIM_SUITE"
+            format!(
+                "digest={} seed=unset suite=unset campaign=unset\n",
+                gate.digest()
+            ),
+            "the child sees the resolved digest and no SP_SIM_SEED, SP_SIM_SUITE or SP_SIM_CAMPAIGN"
         );
     }
 
@@ -2663,5 +2667,40 @@ exit "$(cat "$0.d/$cfg.code")"
         gate.tree
             .suites("| s1 | sim | x | 3 |\n| s2 | process-kill | x | — |\n");
         assert_passes(gate.tree.check());
+    }
+
+    // obligation: I-oblig-15
+    #[test]
+    fn a_campaign_budget_is_a_positive_number_not_below_the_seeds_and_only_for_a_sim_suite() {
+        let gate = Gate::new("gate-campaign-column", "0.2, 0.7", 0);
+        gate.tree
+            .ledger(&[row("I-x-1", "sim", "0.2", &format!("{T}::a_sim"))]);
+        gate.tree.tests(&[("I-x-1 kind=sim suite=s1", "a_sim")]);
+        for (bad, needle) in [
+            ("| s1 | sim | x | 3 | 2 |\n", "is below its seeds"),
+            (
+                "| s1 | sim | x | 3 | 0 |\n",
+                "the `campaign` column of a sim suite",
+            ),
+            (
+                "| s1 | sim | x | 3 | many |\n",
+                "the `campaign` column of a sim suite",
+            ),
+            (
+                "| s1 | sim | x | 3 | 5 |\n| s2 | process-kill | x | — | 5 |\n",
+                "the `campaign` column of a sim suite",
+            ),
+        ] {
+            gate.tree.suites(bad);
+            assert_fails(gate.tree.check(), needle);
+        }
+        for good in [
+            "| s1 | sim | x | 3 | 3 |\n| s2 | process-kill | x | — | — |\n",
+            "| s1 | sim | x | 3 | 400000000 |\n| s2 | process-kill | x | — |\n",
+            "| s1 | sim | x | 3 |\n",
+        ] {
+            gate.tree.suites(good);
+            assert_passes(gate.tree.check());
+        }
     }
 }

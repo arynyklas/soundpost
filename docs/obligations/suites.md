@@ -5,45 +5,49 @@ A test cited as `sim` or `process-kill` evidence must belong to a suite register
 
 There are two tables, and membership is by registration (row `I-sim-11`):
 
-1. **The suite table** (`suite | evidence kind | owning crate | seeds`): the suite name (lowercase letters, digits and `-`, the rule `sp_sim::valid_suite_name` enforces when a suite is built), its evidence kind (`sim` or `process-kill`), the owning crate (a workspace package) and, for a `sim` suite, the seed budget: the least number of seeds a campaign of the suite runs (a positive number; `—` for `process-kill`).
+1. **The suite table** (`suite | evidence kind | owning crate | seeds | campaign`): the suite name (lowercase letters, digits and `-`, the rule `sp_sim::valid_suite_name` enforces when a suite is built), its evidence kind (`sim` or `process-kill`), the owning crate (a workspace package), and, for a `sim` suite, the seed budget (`seeds`): the least number of seeds a run of the suite records for the gate (a positive number; `—` for `process-kill`) and the campaign budget (`campaign`): the number of seeds of its seed campaign, not below `seeds` (`—` for `process-kill`; see "Campaign budgets" below).
 2. **The registry** (`suite | test`): every test of every suite, as `path/to/file.rs::module::name` (the form of the `tests` column of the ledger). `cargo xtask obligations check` refuses a citation of `suite=<name>` whose test the registry does not list under that suite, and a registry row that no test cites into its suite or that names a suite absent from the first table. So the phase gate, which runs the cited tests, runs exactly the registered tests of a suite.
 
 Add a suite by adding a row to the first table and one row per test to the second, in the same commit as the tests.
 
-Registration is bound to execution: a `sim` test runs its suite through `sp_sim::sim::evidence(&suite, seeds)`, which ignores `SP_SIM_SEED` and `SP_SIM_SUITE`, refuses an empty budget and records `suite=<name> runs=<n> seeds=<a>..<b> digest=<build digest>` in the file `SP_SIM_EVIDENCE` names. The phase gate runs each `sim` test in its own Cargo invocation with its own evidence file, exports the resolved `SP_BUILD_DIGEST`, removes `SP_SIM_SEED` and `SP_SIM_SUITE`, and credits the test only if that test recorded a campaign of the suite its citation names, with at least the suite's `seeds` runs, under the digest the gate evaluates (a record without a digest is `unbound` and credits nothing). `process-kill` suites are bound by the `CrashPoints` harness of task 1.3. To replay a failure use `SP_SIM_SEED` and `SP_SIM_SUITE` with `sp_sim::sim::campaign` or `sp_sim::sim::seeds`, never in an evidence run; a failure outside the gate prints `SP_BUILD_DIGEST=unbound` and says so.
+Registration is bound to execution: a `sim` test runs its suite through `sp_sim::sim::evidence(&suite, seeds)`, which ignores `SP_SIM_SEED` and `SP_SIM_SUITE`, refuses an empty budget and records `suite=<name> runs=<n> seeds=<a>..<b> digest=<build digest>` in the file `SP_SIM_EVIDENCE` names. The phase gate runs each `sim` test in its own Cargo invocation with its own evidence file, exports the resolved `SP_BUILD_DIGEST`, removes `SP_SIM_SEED`, `SP_SIM_SUITE` and `SP_SIM_CAMPAIGN`, and credits the test only if that test recorded a campaign of the suite its citation names, with at least the suite's `seeds` runs, under the digest the gate evaluates (a record without a digest is `unbound` and credits nothing). `process-kill` suites are bound by the `CrashPoints` harness of task 1.3. To replay a failure use `SP_SIM_SEED` and `SP_SIM_SUITE` with `sp_sim::sim::campaign` or `sp_sim::sim::seeds`, never in an evidence run; a failure outside the gate prints `SP_BUILD_DIGEST=unbound` and says so.
 
-| suite | evidence kind | owning crate | seeds |
-|---|---|---|---|
-| durablefs-replace-sim | sim | sp-durablefs | 64 |
-| durablefs-replace-kill | process-kill | sp-durablefs | — |
-| durablefs-generation-sim | sim | sp-durablefs | 32 |
-| durablefs-ack-sim | sim | sp-durablefs | 16 |
-| durablefs-generation-kill | process-kill | sp-durablefs | — |
-| durablefs-manifest-sim | sim | sp-durablefs | 16 |
-| durablefs-manifest-kill | process-kill | sp-durablefs | — |
-| durablefs-manifest-model-sim | sim | sp-durablefs | 16 |
-| wal-crash-sim | sim | sp-storage | 16 |
-| wal-order-sim | sim | sp-storage | 8 |
-| wal-kill | process-kill | sp-storage | — |
-| wal-barrier-kill | process-kill | sp-storage | — |
-| meta-crash-sim | sim | sp-storage | 16 |
-| meta-sync-sim | sim | sp-storage | 16 |
-| meta-sync-persist-sim | sim | sp-storage | 16 |
-| meta-create-sim | sim | sp-storage | 16 |
-| meta-kill | process-kill | sp-storage | — |
-| group-crash-sim | sim | sp-storage | 16 |
-| group-order-sim | sim | sp-storage | 8 |
-| group-early-ack-sim | sim | sp-storage | 4 |
-| group-replay-sim | sim | sp-storage | 8 |
-| group-selector-sim | sim | sp-storage | 4 |
-| group-latch-sim | sim | sp-storage | 8 |
-| group-fence-sim | sim | sp-storage | 8 |
-| group-fence-latch-sim | sim | sp-storage | 8 |
-| group-kill | process-kill | sp-storage | — |
-| erase-crash-sim | sim | sp-storage | 4 |
-| erase-partial-cut-sim | sim | sp-storage | 4 |
-| stall-sim | sim | sp-storage | 4 |
-| erase-kill | process-kill | sp-storage | — |
+**Campaign budgets (Task 1.9).** The `seeds` column is what one run of a suite records for the gate and a per-commit smoke run. A seed *campaign* is far larger, and its size is the `campaign` column: the number of seeds, `0..campaign`, that every registered test of the suite runs. It is set from the measured throughput, never guessed. With `r_t` the throughput of test `t` in seeds per second on one core of a 16-core lab VM (release build, one process, a shard of at least 10 s of run time), the cost of a seed of the suite is `c = Σ_t 1/r_t` seconds, and `campaign = ceil2(max(100000, ceil(1800 × 16 / c)))`, where `ceil2` rounds up to two significant digits: at least 10^5 seeds and at least 30 minutes of wall time on 16 cores (`campaign × c / 16 ≥ 1800 s`), whichever is larger. The measured rates and the wall time of each campaign are in the Task 1.9 report. A suite that gets slower is re-measured and its budget recomputed by the same formula; a budget is never lowered to make a campaign finish.
+
+`cargo xtask obligations campaign [--suite NAME]... [--jobs N]` runs the campaigns: each registered test of each `sim` suite (or of the named suites) over `0..campaign`, split into shards, each shard one process of the release test binary with `SP_SIM_CAMPAIGN=<first>..<end>`, `N` at a time (default: every core). `sp_sim::sim::evidence` takes its seeds from that variable when it is set, and records the shard it ran; a malformed or empty shard is a failure. A shard counts only if its record names its suite, its seeds, as many runs as seeds and the source digest of the tree under test. A failing seed prints the repro line (`SP_SIM_SEED=<seed> SP_SIM_SUITE=<suite>`) and the command exits non-zero. It refuses a `sim` suite without a `campaign` budget.
+
+| suite | evidence kind | owning crate | seeds | campaign |
+|---|---|---|---|---|
+| durablefs-replace-sim | sim | sp-durablefs | 64 | 34000000 |
+| durablefs-replace-kill | process-kill | sp-durablefs | — | — |
+| durablefs-generation-sim | sim | sp-durablefs | 32 | 1100000 |
+| durablefs-ack-sim | sim | sp-durablefs | 16 | 4100000 |
+| durablefs-generation-kill | process-kill | sp-durablefs | — | — |
+| durablefs-manifest-sim | sim | sp-durablefs | 16 | 380000 |
+| durablefs-manifest-kill | process-kill | sp-durablefs | — | — |
+| durablefs-manifest-model-sim | sim | sp-durablefs | 16 | 7600000 |
+| wal-crash-sim | sim | sp-storage | 16 | 640000 |
+| wal-order-sim | sim | sp-storage | 8 | 400000000 |
+| wal-kill | process-kill | sp-storage | — | — |
+| wal-barrier-kill | process-kill | sp-storage | — | — |
+| meta-crash-sim | sim | sp-storage | 16 | 100000 |
+| meta-sync-sim | sim | sp-storage | 16 | 100000 |
+| meta-sync-persist-sim | sim | sp-storage | 16 | 190000 |
+| meta-create-sim | sim | sp-storage | 16 | 210000 |
+| meta-kill | process-kill | sp-storage | — | — |
+| group-crash-sim | sim | sp-storage | 16 | 100000 |
+| group-order-sim | sim | sp-storage | 8 | 9800000 |
+| group-early-ack-sim | sim | sp-storage | 4 | 1600000000 |
+| group-replay-sim | sim | sp-storage | 8 | 3100000 |
+| group-selector-sim | sim | sp-storage | 4 | 18000000 |
+| group-latch-sim | sim | sp-storage | 8 | 9700000 |
+| group-fence-sim | sim | sp-storage | 8 | 25000000 |
+| group-fence-latch-sim | sim | sp-storage | 8 | 52000000 |
+| group-kill | process-kill | sp-storage | — | — |
+| erase-crash-sim | sim | sp-storage | 4 | 100000 |
+| erase-partial-cut-sim | sim | sp-storage | 4 | 100000 |
+| stall-sim | sim | sp-storage | 4 | 360000 |
+| erase-kill | process-kill | sp-storage | — | — |
 
 | suite | test |
 |---|---|
