@@ -502,6 +502,24 @@ Found in the Task 1.6 review (finding I5): the generation root lists every seale
 - [ ] **Step 4:** Run them. Expected: PASS.
 - [ ] **Step 5:** Commit.
 
+### Task 1.8b: Phase 1 gap closure (added 2026-11-30 from the Go scenario inventory)
+
+The Task 1.9 Step 1 inventory (`.superpowers/sdd/rust/phase1-report.md`, 83 Go scenario families) found Phase 0–1 behaviours without a covering obligation or test. G2, G6 and G9 are closed in Task 1.8. This task closes the rest before the Phase 1 gate. Each item becomes an obligation row derived from the spec text the report cites, a RED test, then the fix.
+
+- G1: a scan or feed returns rows of a signal only to a scope holding the permission that names it (design §4): `profiles.read` for profile chunks, `replay.read` for replay chunks, `raw.read` plus the named-source reader grant for restricted raw, `telemetry.read` for the other signals; every record kind of the closed set appended in a batch reads back identically from the open window, a sealed segment and after restart.
+- G11 (ruling R-27): design §7.1 says a failed fsync or full disk "marks the node unready"; the engine exposes a node readiness state that is unready while any write domain is latched or UNCERTAIN (the latched domain refuses its operations; other groups keep serving); row D7.1-13 is corrected to the node; the HTTP health surface is Phase 3.
+- G3: index or frontier-sequence exhaustion is refused before any I/O with a typed non-retryable fault; no ACK carries a wrapped or repeated cursor.
+- G4: cancel/close/shutdown during page build, verification pass or publication: no row of an unfinished page is handed over, pins and slots are released exactly once, a cancelled verification pass is not a mismatch, and `close` returns within a bounded time without leaving a half-published generation.
+- G5: appends and scans of every group continue within their bounds while a cut, seal, manifest merge, erasure staging or verification pass of any group is slow or blocked (sim suite with a stalled worker).
+- G7: a feed applies its selectors to live and catch-up rows exactly as a scan does.
+- G8: re-committing a deny already in force is idempotent (no epoch or deny-generation advance, original cursor).
+- G10: a commit landing between a feed's opening fence and its registration is delivered exactly once or inside an announced gap.
+- [ ] **Step 1:** Rows and RED tests for every item.
+- [ ] **Step 2:** Run them. Expected: FAIL.
+- [ ] **Step 3:** Implement.
+- [ ] **Step 4:** Run them and the full gate checks. Expected: PASS.
+- [ ] **Step 5:** Commit.
+
 ### Task 1.9: Phase 1 exit
 
 - [ ] **Step 1:** Mechanically inventory the Go storage test scenario families (test names and subtests, deduplicated) into `.superpowers/sdd/rust/phase1-report.md`; map each family to the obligation that covers it, or state why it does not apply; review unique schedules by hand. No expected value is copied.
