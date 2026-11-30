@@ -29,7 +29,7 @@ mod signal;
 
 pub use batch::{
     MAX_BODY, MAX_OWNER_KEY, MAX_RECORDS, NormalizedBatch, Payload, QuotaToken, RECEIPT_VERSION,
-    ROUTE_SLOTS, Receipt, Record, RouteSlot, SOURCE_CLASS_RESTRICTED_RAW, Value,
+    ROUTE_SLOTS, Receipt, Record, RouteSlot, SourceClass, Value,
 };
 pub use ctx::{CancelToken, Ctx};
 pub use cursor::Cursor;

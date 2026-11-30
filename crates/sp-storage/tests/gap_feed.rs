@@ -31,13 +31,22 @@ fn a_feed_applies_its_selectors_to_catch_up_and_live_rows_and_to_lag() {
     let plan = [(0, 1), (1, 2), (1, 3), (1, 4), (1, 5), (0, 6), (1, 7)];
     let mut commits = Vec::new();
     for (no, (series, value)) in plan.iter().enumerate() {
-        commits.push(put(&engine, &t, s, no as u64 + 1, *series, 10 + no as i64, *value));
+        commits.push(put(
+            &engine,
+            &t,
+            s,
+            no as u64 + 1,
+            *series,
+            10 + no as i64,
+            *value,
+        ));
     }
 
     // a scan with the selector: the rows of series 0
     let mut selected = request_of(vec![t.project], Signal::Metric, i64::MIN, i64::MAX);
     selected.selectors = vec![wanted.clone()];
-    let scanned = drain(&mut engine.scan(&ctx(), &t.scope(), selected).expect("a scan")).expect("rows");
+    let scanned =
+        drain(&mut engine.scan(&ctx(), &t.scope(), selected).expect("a scan")).expect("rows");
     assert_eq!(values_of(&scanned), vec![1, 6]);
 
     // a feed with the same selector, resumed at the start: the catch-up rows are exactly those, and the commits it does not
@@ -51,11 +60,17 @@ fn a_feed_applies_its_selectors_to_catch_up_and_live_rows_and_to_lag() {
             index: 0,
         }],
     };
-    let mut feed = engine.subscribe(&ctx(), &t.scope(), request).expect("a feed");
+    let mut feed = engine
+        .subscribe(&ctx(), &t.scope(), request)
+        .expect("a feed");
     let Polled::Rows(caught_up) = poll(&mut feed, &rig) else {
         panic!("the catch-up rows were expected first");
     };
-    assert_eq!(values_of(&caught_up.rows), vec![1, 6], "the selector is applied to the catch-up rows");
+    assert_eq!(
+        values_of(&caught_up.rows),
+        vec![1, 6],
+        "the selector is applied to the catch-up rows"
+    );
     // progress is that of the commits the feed selects: unrelated traffic after them moves neither it nor the lag
     assert_eq!(caught_up.through, commits[5]);
     assert_eq!(caught_up.progress.tail, commits[5].index);
@@ -66,7 +81,10 @@ fn a_feed_applies_its_selectors_to_catch_up_and_live_rows_and_to_lag() {
     for no in 0..6u64 {
         put(&engine, &t, s, 100 + no, 1, 100 + no as i64, 1_000 + no);
     }
-    assert!(matches!(poll(&mut feed, &rig), Polled::Idle), "not delivered, not lag");
+    assert!(
+        matches!(poll(&mut feed, &rig), Polled::Idle),
+        "not delivered, not lag"
+    );
     // a commit it selects is delivered, alone, with no lag
     let wanted_commit = put(&engine, &t, s, 200, 0, 200, 2_000);
     let Polled::Rows(live) = poll(&mut feed, &rig) else {
@@ -118,7 +136,10 @@ fn round(seed: u64, commits: u64) {
     writer.join().expect("the writer");
     got.extend(values_of(&ready_rows(&mut feed, &rig)));
     let expected: Vec<u64> = (2..=commits).collect();
-    assert_eq!(got, expected, "every commit after the fence, once, in order");
+    assert_eq!(
+        got, expected,
+        "every commit after the fence, once, in order"
+    );
     engine.close().ok();
 }
 

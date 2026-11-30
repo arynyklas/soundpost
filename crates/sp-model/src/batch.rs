@@ -26,10 +26,35 @@ pub const MAX_OWNER_KEY: usize = 64 * 1024;
 /// The longest body of a record: 256 KiB (design section 6).
 pub const MAX_BODY: usize = 256 * 1024;
 
-/// The source class code of a named `restricted_raw` source (design section 5): the rows of such a batch are read only by
-/// a scope that holds `raw.read` together with the reader grant of the source (controller ruling R-28). Every other
-/// class code is an ordinary source class.
-pub const SOURCE_CLASS_RESTRICTED_RAW: u8 = 3;
+/// The class of a source (design section 5): `structured` is the default, `restricted_raw` is a named source whose raw
+/// logs and messages are read only by a scope that holds `telemetry.read`, `raw.read` and the reader grant of that source
+/// (design section 4, controller ruling R-28). The batch and the segment header carry the class as a code, an internal
+/// encoding: a code that is none of these (a test's, or a class a later phase adds) is an ordinary class that
+/// needs `telemetry.read` only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SourceClass {
+    Structured,
+    RestrictedRaw,
+}
+
+impl SourceClass {
+    /// The code of the class in a batch and a segment header.
+    pub const fn code(self) -> u8 {
+        match self {
+            SourceClass::Structured => 1,
+            SourceClass::RestrictedRaw => 3,
+        }
+    }
+
+    /// The class a code stands for (`None`: a code of no class this build names).
+    pub const fn from_code(code: u8) -> Option<SourceClass> {
+        match code {
+            1 => Some(SourceClass::Structured),
+            3 => Some(SourceClass::RestrictedRaw),
+            _ => None,
+        }
+    }
+}
 
 fn invalid(reason: InvalidReason) -> Fault {
     Fault::from(Cause::Invalid(reason))

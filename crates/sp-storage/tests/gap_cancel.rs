@@ -99,7 +99,10 @@ fn a_feed_cancelled_while_a_page_is_built_hands_over_nothing_and_gives_back_its_
     assert_eq!(engine.open_pins(), 0, "the staged rows are let go");
     assert_eq!(slots.available(), capacity, "the slot is back, once");
     engine.set_read_hook(None);
-    assert!(matches!(feed.next_item(&ctx()), Ok(None)), "the stream is over");
+    assert!(
+        matches!(feed.next_item(&ctx()), Ok(None)),
+        "the stream is over"
+    );
     drop(feed);
     assert_eq!(slots.available(), capacity, "released exactly once");
     engine.close().ok();
@@ -132,7 +135,11 @@ fn a_scan_whose_engine_closes_while_a_page_is_built_hands_over_nothing() {
                 closing.close().ok();
             }));
             for no in 100.. {
-                match engine.append(&ctx(), &writer.scope(), &one(&writer, slot(S), no, 0, 1_000, no)) {
+                match engine.append(
+                    &ctx(),
+                    &writer.scope(),
+                    &one(&writer, slot(S), no, 0, 1_000, no),
+                ) {
                     Outcome::NotCommitted(fault) if fault.detail() == "closing" => break,
                     _ => thread::sleep(Duration::from_millis(1)),
                 }
@@ -147,7 +154,11 @@ fn a_scan_whose_engine_closes_while_a_page_is_built_hands_over_nothing() {
         Ok(None) => panic!("the end of the rows was reported"),
         Err(fault) => assert!(!fault.retryable(), "{fault:?}"),
     }
-    let handle = closer.lock().expect("the closer").take().expect("the engine was closed");
+    let handle = closer
+        .lock()
+        .expect("the closer")
+        .take()
+        .expect("the engine was closed");
     handle.join().expect("close");
     assert!(!scan.is_pinned());
     assert_eq!(engine.open_pins(), 0);

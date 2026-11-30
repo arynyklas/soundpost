@@ -55,7 +55,11 @@ fn a_scan_needs_the_permission_that_names_its_signal() {
                 "{held:?} reading {signal:?}: rows"
             );
             // no count and no watermark of what the scope may not read: the progress is that of its own commit only
-            let expected = if allowed { vec![commits[n]] } else { Vec::new() };
+            let expected = if allowed {
+                vec![commits[n]]
+            } else {
+                Vec::new()
+            };
             assert_eq!(marks, expected, "{held:?} reading {signal:?}: watermarks");
         }
     }
@@ -77,46 +81,59 @@ fn a_scan_needs_the_permission_that_names_its_signal() {
 
 // obligation: C05-12 kind=production
 #[test]
-fn a_restricted_raw_row_needs_raw_read_and_the_reader_grant_of_its_named_source() {
-    // the restricted-raw source class code of ruling R-28 (`sp_model::SOURCE_CLASS_RESTRICTED_RAW`)
-    const RAW: u8 = 3;
+fn a_restricted_raw_row_needs_telemetry_read_and_raw_read_and_the_reader_grant_of_its_named_source()
+{
+    use sp_model::SourceClass;
+    let (structured, raw) = (
+        SourceClass::Structured.code(),
+        SourceClass::RestrictedRaw.code(),
+    );
     let rig = Rig::new(1102);
     let a = Tenant::new();
-    let b = Tenant {
-        source: id(9),
-        ..a
-    };
+    let b = Tenant { source: id(9), ..a };
     let s = slot(S);
     let engine = rig.open(&[S], limits(), 1);
     let log = |t: &Tenant, no: u64, class: u8| {
         let record = record_of(t, s, Signal::Log, no as usize, 10 + no as i64, b"line");
         applied(engine.append(&ctx(), &t.scope(), &classed(t, s, no, class, vec![record]))).cursor
     };
-    // commit 1: an ordinary log line; 2: a restricted-raw line of source A; 3: a restricted-raw line of source B
-    let (open, raw_a, raw_b) = (log(&a, 1, 2), log(&a, 2, RAW), log(&b, 3, RAW));
+    // commit 1: a structured log line; 2: a restricted-raw line of source A; 3: a restricted-raw line of source B
+    let (open, raw_a, raw_b) = (log(&a, 1, structured), log(&a, 2, raw), log(&b, 3, raw));
     let (name_a, name_b) = (source_name(a.source), source_name(b.source));
     let rows_marks = |scope| read_signal(&engine, &scope, &a, Signal::Log);
+    let (tel, rawp) = (Permission::TelemetryRead, Permission::RawRead);
 
-    // telemetry.read opens the ordinary lines and none of the restricted ones
-    let telemetry = reader(&a, &[Permission::TelemetryRead], &[]);
-    assert_eq!(rows_marks(telemetry), (1, vec![open]));
+    // telemetry.read opens the structured lines and none of the restricted ones
+    assert_eq!(rows_marks(reader(&a, &[tel], &[])), (1, vec![open]));
     // raw.read alone, or a reader grant alone, opens nothing: no row, no count, no watermark
-    let raw_only = reader(&a, &[Permission::RawRead], &[]);
-    assert_eq!(rows_marks(raw_only), (0, Vec::new()));
-    let grant_only = reader(&a, &[], &[&name_a]);
-    assert_eq!(rows_marks(grant_only), (0, Vec::new()));
-    // raw.read with the grant of another source opens nothing of source A's
-    let other = reader(&a, &[Permission::RawRead], &["some-other-source"]);
-    assert_eq!(rows_marks(other), (0, Vec::new()));
-    // raw.read with the reader grant of source A opens source A's restricted lines, and neither source B's nor the
-    // ordinary ones (it holds no telemetry.read)
-    let reads_a = reader(&a, &[Permission::RawRead], &[&name_a]);
-    assert_eq!(rows_marks(reads_a), (1, vec![raw_a]));
-    let reads_both = reader(&a, &[Permission::RawRead], &[&name_a, &name_b]);
-    assert_eq!(rows_marks(reads_both), (2, vec![raw_b]));
-    // the permissions add up row by row
-    let all = reader(&a, &[Permission::TelemetryRead, Permission::RawRead], &[&name_a]);
-    assert_eq!(rows_marks(all), (2, vec![raw_a]));
+    assert_eq!(rows_marks(reader(&a, &[rawp], &[])), (0, Vec::new()));
+    assert_eq!(rows_marks(reader(&a, &[], &[&name_a])), (0, Vec::new()));
+    // each of the three missing hides the restricted rows: without telemetry.read nothing at all is visible (restricted
+    // raw read is additional to telemetry read), without raw.read, or without the grant of the source, the structured
+    // line only
+    assert_eq!(
+        rows_marks(reader(&a, &[rawp], &[&name_a, &name_b])),
+        (0, Vec::new())
+    );
+    assert_eq!(
+        rows_marks(reader(&a, &[tel], &[&name_a, &name_b])),
+        (1, vec![open])
+    );
+    assert_eq!(rows_marks(reader(&a, &[tel, rawp], &[])), (1, vec![open]));
+    // the grant of another source opens nothing of source A's
+    assert_eq!(
+        rows_marks(reader(&a, &[tel, rawp], &["some-other-source"])),
+        (1, vec![open])
+    );
+    // all three open source A's lines, and neither source B's nor anyone else's
+    assert_eq!(
+        rows_marks(reader(&a, &[tel, rawp], &[&name_a])),
+        (2, vec![raw_a])
+    );
+    assert_eq!(
+        rows_marks(reader(&a, &[tel, rawp], &[&name_a, &name_b])),
+        (3, vec![raw_b])
+    );
     engine.close().ok();
 }
 
@@ -187,7 +204,14 @@ fn every_kind(t: &Tenant, no: u64, n: usize) -> sp_model::NormalizedBatch {
         .iter()
         .map(|kind| {
             let body = format!("{kind:?} of batch {no}").into_bytes();
-            record_of(t, s, *kind, n, 1_000 + i64::from(kind.code()) + no as i64, &body)
+            record_of(
+                t,
+                s,
+                *kind,
+                n,
+                1_000 + i64::from(kind.code()) + no as i64,
+                &body,
+            )
         })
         .collect();
     batch(t, s, no, no, records)
@@ -231,7 +255,8 @@ fn assert_reads_back(
 
 // obligation: D7.3-8 kind=production
 #[test]
-fn every_kind_of_a_batch_reads_back_identically_from_the_window_a_sealed_segment_and_after_a_restart() {
+fn every_kind_of_a_batch_reads_back_identically_from_the_window_a_sealed_segment_and_after_a_restart()
+ {
     assert_eq!(Signal::ALL.len(), 10, "the closed set of ten kinds");
     let rig = Rig::new(1104);
     let t = Tenant::new();
@@ -249,7 +274,13 @@ fn every_kind_of_a_batch_reads_back_identically_from_the_window_a_sealed_segment
     // a second batch stays in the window while the first is sealed
     let second = every_kind(&t, 2, 1);
     let c2 = applied(engine.append(&ctx(), &t.scope(), &second)).cursor;
-    assert_reads_back(&engine, &t, &second, c2, "the second batch, from the window");
+    assert_reads_back(
+        &engine,
+        &t,
+        &second,
+        c2,
+        "the second batch, from the window",
+    );
     engine.close().expect("close");
 
     // after a restart: the sealed batch from its segment, the other replayed into the window from the log

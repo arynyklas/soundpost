@@ -68,7 +68,14 @@ pub fn put_kind(
     kind: Signal,
     time_ns: i64,
 ) -> Cursor {
-    let record = record_of(t, slot, kind, 0, time_ns, format!("{kind:?}-{no}").as_bytes());
+    let record = record_of(
+        t,
+        slot,
+        kind,
+        0,
+        time_ns,
+        format!("{kind:?}-{no}").as_bytes(),
+    );
     applied(engine.append(&ctx(), &t.scope(), &batch(t, slot, no, no, vec![record]))).cursor
 }
 
@@ -108,12 +115,7 @@ pub fn scan_of(engine: &E, scope: &Scope, t: &Tenant, signal: Signal) -> Result<
 }
 
 /// The rows a scan of `signal` returns to `scope`, and the watermarks it reports.
-pub fn read_signal(
-    engine: &E,
-    scope: &Scope,
-    t: &Tenant,
-    signal: Signal,
-) -> (usize, Vec<Cursor>) {
+pub fn read_signal(engine: &E, scope: &Scope, t: &Tenant, signal: Signal) -> (usize, Vec<Cursor>) {
     let mut scan = scan_of(engine, scope, t, signal).expect("a scan");
     let rows = count_rows(&mut scan).expect("the rows");
     (rows, scan.watermarks().expect("the watermarks"))

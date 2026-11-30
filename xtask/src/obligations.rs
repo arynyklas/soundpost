@@ -131,13 +131,14 @@ impl Owner {
     }
 }
 
-/// Phase 0 has tasks 0.1 to 0.10, phase 1 has tasks 1.1 to 1.9 and the task 1.6b the plan added after the Task 1.6 review
-/// (the plan's task list); `suffix` is 0 for a task of the numbered list and the letter of a task added between two.
+/// Phase 0 has tasks 0.1 to 0.10, phase 1 has tasks 1.1 to 1.9 and the tasks 1.6b and 1.8b the plan added after the Task 1.6
+/// and Task 1.8 reviews (the plan's task list); `suffix` is 0 for a task of the numbered list and the letter of a task added
+/// between two.
 fn valid_task(phase: u8, task: u8, suffix: u8) -> bool {
     match (phase, suffix) {
         (0, 0) => (1..=10).contains(&task),
         (1, 0) => (1..=9).contains(&task),
-        (1, b'b') => task == 6,
+        (1, b'b') => matches!(task, 6 | 8),
         _ => false,
     }
 }

@@ -270,6 +270,16 @@ fn the_task_1_6b_the_plan_added_is_a_landed_and_owning_task_and_no_other_lettere
     )]);
     tree.tests(&[("I-x-1", "cited")]);
     assert_passes(tree.check());
+    // the task 1.8b the plan added after the Task 1.8 review is one too
+    let tree = Tree::new("lettered-task-8b", "0.2, 1.8, 1.8b", 1);
+    tree.ledger(&[row(
+        "I-x-1",
+        "production test",
+        "1.8b",
+        &format!("{T}::cited"),
+    )]);
+    tree.tests(&[("I-x-1", "cited")]);
+    assert_passes(tree.check());
     for (n, owner) in ["1.7b", "0.1b", "1.6c", "1.6B", "1.b"]
         .into_iter()
         .enumerate()

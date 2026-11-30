@@ -108,7 +108,13 @@ fn run(seed: u64, worker: Worker) -> Result<(), String> {
             applied(engine.append(
                 &ctx(),
                 &dead.scope(),
-                &batch(&dead, a, no, no, vec![marked(&dead, a, DEAD, no as usize, 5)]),
+                &batch(
+                    &dead,
+                    a,
+                    no,
+                    no,
+                    vec![marked(&dead, a, DEAD, no as usize, 5)],
+                ),
             ));
             match engine.deny(
                 &ctx(),
@@ -157,7 +163,10 @@ fn run(seed: u64, worker: Worker) -> Result<(), String> {
             stalled.hold_syncs(true);
             let engine = engine.clone();
             handle = Some(thread::spawn(move || {
-                engine.cut_now(&ctx(), a).map(|_| ()).map_err(|e| e.to_string())
+                engine
+                    .cut_now(&ctx(), a)
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
             }));
             if !stalled.wait_blocked_syncs(1, WAIT) {
                 release();
@@ -234,7 +243,9 @@ fn run(seed: u64, worker: Worker) -> Result<(), String> {
         reopened.append(&ctx(), &t.scope(), &one(&t, a, n, 0, 2_000, n))
     })?;
     if !matches!(outcome, Outcome::Applied(_)) {
-        return Err(format!("{worker:?}: the released group answered {outcome:?}"));
+        return Err(format!(
+            "{worker:?}: the released group answered {outcome:?}"
+        ));
     }
     engine.close().map_err(|e| format!("close: {e}"))?;
     Ok(())
@@ -245,7 +256,7 @@ fn stall_sweep(world: &mut World<SimEvent>) -> Result<(), String> {
     run(seed, WORKERS[(seed % WORKERS.len() as u64) as usize])
 }
 
-// obligation: O110-16 kind=sim suite=stall-sim
+// obligation: O110-16, O110-17 kind=sim suite=stall-sim
 #[test]
 fn appends_and_scans_of_other_groups_continue_while_a_cut_merge_erasure_or_pass_of_one_group_is_stalled()
  {

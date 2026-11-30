@@ -48,13 +48,21 @@ fn committing_a_deny_already_in_force_is_idempotent() {
     assert_eq!(again, first, "the original cursor, not a new fence");
     let after = engine.deny_set(s).expect("an open slot");
     assert_eq!(*after, *in_force, "the set in force is unchanged");
-    assert_eq!(after.org_epoch(t.org), Some(2), "the policy epoch did not advance");
+    assert_eq!(
+        after.org_epoch(t.org),
+        Some(2),
+        "the policy epoch did not advance"
+    );
     put(&engine, &t, s, 3, 0, 30, 3);
     let mut scan = engine
         .scan(&ctx(), &t.scope_at(2), everything(&t))
         .expect("a scan");
     let kept = drain(&mut scan).expect("the rows");
-    assert_eq!(values_of(&kept), vec![1, 2, 3], "nothing the first commit admitted is rejected");
+    assert_eq!(
+        values_of(&kept),
+        vec![1, 2, 3],
+        "nothing the first commit admitted is rejected"
+    );
 
     // and after a restart the original cursor is still the answer
     engine.close().expect("close");

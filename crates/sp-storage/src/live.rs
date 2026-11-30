@@ -554,9 +554,7 @@ impl Feed {
                 read_ix,
                 view: view.clone(),
             }],
-            &mut |sets| {
-                Ok(survey(&view, &self.query, sets, shown, delivered))
-            },
+            &mut |sets| Ok(survey(&view, &self.query, sets, shown, delivered)),
         );
         let seen = match looked {
             Ok(seen) => seen,

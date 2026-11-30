@@ -459,7 +459,8 @@ impl ApplyState {
                     .filter(|at| *at <= entry.index && *at != 0);
                 if (stored.segment, stored.offset, stored.term) != frame
                     || stored.kind != OutcomeKind::Fenced
-                    || answered.is_none_or(|at| stored.receipt != Some(fence_receipt(self.group, at)))
+                    || answered
+                        .is_none_or(|at| stored.receipt != Some(fence_receipt(self.group, at)))
                 {
                     return Err(corrupt());
                 }
