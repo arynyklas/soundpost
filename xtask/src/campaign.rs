@@ -21,8 +21,7 @@ use crate::digest::source_digest;
 use crate::obligations::{SimTest, cargo_program, sim_tests};
 use crate::sha256;
 
-const USAGE: &str =
-    "usage: cargo xtask obligations campaign [--suite NAME]... [--jobs N] [--final-tree] [--root DIR]";
+const USAGE: &str = "usage: cargo xtask obligations campaign [--suite NAME]... [--jobs N] [--final-tree] [--root DIR]";
 
 /// Shards per job and test: enough that a slow shard does not leave the other jobs idle at the end of a test.
 const SHARDS_PER_JOB: u64 = 8;
