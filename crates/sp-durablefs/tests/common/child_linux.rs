@@ -3,8 +3,9 @@
 use std::path::Path;
 
 use sp_durablefs::{
-    Domain, GenerationRoot, HookCrash, LinuxDisk, MutableFile, Publication, child_scenario,
-    read_file, replace_atomically, replace_atomically_with, report_result, sealed_path,
+    CrashPoints, Domain, GenerationRoot, HookCrash, LinuxDisk, MutableFile, Publication,
+    child_scenario, read_file, replace_atomically, replace_atomically_with, report_result,
+    sealed_path,
 };
 use sp_sim::DiskError;
 
@@ -305,6 +306,14 @@ pub fn run_from_env() {
         ["own", root] => report_result(&own(root)),
         ["open", root] => report_result(&open_domain(root)),
         ["open-at", root, dir] => report_result(&open_at(root, dir)),
+        // a hook that nobody kills: it ends the process itself, with status 124, after the limit
+        ["blocked", millis] => {
+            let limit = std::time::Duration::from_millis(millis.parse().expect("milliseconds"));
+            HookCrash::new("blocked", std::io::stdout())
+                .with_limit(limit)
+                .hit("blocked");
+            panic!("the hook returned");
+        }
         _ => panic!("unknown crash-child scenario {scenario:?}"),
     }
 }

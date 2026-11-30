@@ -270,3 +270,44 @@ fn two_sealed_segments_of_one_key_that_lose_rows_are_rewritten_under_two_names()
     assert_eq!(bodies.len(), 4, "each batch keeps the rows at 10 and 40");
     engine.close().ok();
 }
+
+// obligation: I-mut-8
+#[test]
+fn an_unknown_file_in_a_member_directory_of_any_generation_is_live_and_never_reclaimed() {
+    let rig = Rig::new(1305);
+    let t = Tenant::new();
+    let engine = rig.open(&[S], limits(), 1);
+    put_log(&engine, &t, 1, KEEP, 10);
+    put_log(&engine, &t, 2, DEAD, 20);
+    deny_range(&engine, &t);
+    // in the directories of the first file generation, which the erasure supersedes
+    for stray in ["data/g30/wal/stray.dat", "data/g30/meta/stray.dat"] {
+        plant(&rig, stray, b"stray");
+    }
+    let report = engine
+        .erase(&ctx(), &admin(&t, 1), &NoGuard)
+        .expect("erased");
+    assert!(report.complete, "{report:?}");
+    // and in those of the generation it published
+    for stray in ["data/g30/wal-2/stray.dat", "data/g30/meta-2/stray.dat"] {
+        plant(&rig, stray, b"stray");
+    }
+    let residual = engine.residual();
+    for dir in ["wal", "meta", "wal-2", "meta-2"] {
+        let path = format!("{dir}/stray.dat");
+        let file = residual
+            .files
+            .iter()
+            .find(|f| f.path == path)
+            .unwrap_or_else(|| panic!("{path} is not listed"));
+        assert_eq!(file.class, FileClass::Other, "{path}");
+        assert!(file.live, "{path} is not the store's to reclaim");
+        assert!(
+            files(&rig).contains_key(&format!("data/g30/{path}")),
+            "{path} was removed"
+        );
+    }
+    // while the metadata database of the replaced generation was superseded, and is gone
+    assert!(!files(&rig).contains_key("data/g30/meta/meta.redb"));
+    engine.close().ok();
+}

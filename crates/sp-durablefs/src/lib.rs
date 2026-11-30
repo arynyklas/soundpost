@@ -28,8 +28,8 @@ mod generation;
 mod linux;
 
 pub use crashpoints::{
-    CHILD_ENV, CrashPoints, GENERATION_POINTS, HookCrash, KillHarness, NoCrash, REPLACE_POINTS,
-    RESULT_PREFIX, Running, child_scenario, report_result,
+    BLOCK_LIMIT, CHILD_ENV, CrashPoints, GENERATION_POINTS, HookCrash, KillHarness, NoCrash,
+    REPLACE_POINTS, RESULT_PREFIX, Running, child_scenario, report_result,
 };
 pub use domain::{
     ChildNameError, Domain, DomainDisk, FileReader, LatchPolicy, Member, MemberGate,

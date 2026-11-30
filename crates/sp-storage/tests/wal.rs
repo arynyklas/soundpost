@@ -843,6 +843,50 @@ fn a_certified_frame_missing_at_a_segment_boundary_is_corrupt_not_a_shorter_log(
     }
 }
 
+// A segment that ends where a certified frame should be is corruption, never a shorter log: found by a hand-written
+// ordering mutant (Task 1.9 Step 4, `tail_as_torn_without_proof_short`) that no test killed.
+// obligation: I-mut-6
+#[test]
+fn a_last_segment_that_ends_before_a_certified_frame_is_corrupt_not_a_shorter_log() {
+    let unit = 4096usize;
+    let build = || {
+        let mut rig = Rig::new(
+            sim_disk(unit, 78),
+            params(0, 0, HardState::default()),
+            1 << 20,
+            1,
+        );
+        let mut frames = rig.certify(vec![e(1, 1, 7, 10), e(2, 1, 8, 10)]);
+        frames.extend(rig.certify(vec![e(3, 1, 9, 10)]));
+        (rig.into_disk(), frames)
+    };
+    let (mut control, frames) = build();
+    let rec = open_wal(&mut control).expect("the intact log opens");
+    assert_eq!(rec.proven.frames, 3);
+    let last = frames[2].locator;
+    assert_eq!(last.segment, 0, "one segment holds the whole log");
+    assert!(last.offset > 0);
+    for (what, keep) in [
+        ("at the start of the last certified frame", last.offset),
+        ("inside the last certified frame", last.offset + 100),
+        (
+            "at the start of the frame before it",
+            frames[1].locator.offset,
+        ),
+        ("emptied", 0),
+    ] {
+        let (mut disk, _) = build();
+        let file = disk.open(&paths().segment(last.segment)).expect("open");
+        disk.set_len(file, keep).expect("set_len");
+        let before = snapshot(&mut disk);
+        match open_wal(&mut disk) {
+            Err(OpenError::Corrupt(Corruption::SegmentShort { .. })) => {}
+            other => panic!("the segment ends {what}: {other:?}"),
+        }
+        assert_eq!(snapshot(&mut disk), before, "{what}: nothing was truncated");
+    }
+}
+
 // obligation: D7.1-5, O16-1
 #[test]
 fn a_damaged_frame_inside_the_proven_prefix_is_corrupt_wherever_it_is() {

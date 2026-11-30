@@ -20,7 +20,7 @@ use group_support::*;
 use read_support::project_id;
 use sp_auth::PolicyEpoch;
 use sp_auth::testing::issue_erase;
-use sp_durablefs::{Domain, GenerationRoot, Publication};
+use sp_durablefs::{CrashPoints, Domain, GenerationRoot, Publication};
 use sp_model::{Code, Fault, Id, NormalizedBatch, Outcome, Receipt, RouteSlot, Signal};
 use sp_sim::{CrashPolicy, Disk, Seed, SimDisk, Suite, World, WorldConfig, sim};
 use sp_storage::deny::{DeletePredicate, DenyEpoch, fence_payload};
@@ -28,8 +28,9 @@ use sp_storage::erase::ErasePredicate;
 use sp_storage::erase_guard::NoGuard;
 use sp_storage::group::OpMeta;
 use sp_storage::meta::ReceiptKey;
+use sp_storage::segment;
 use sp_storage::sim_suite::{ProbeState, SharedDisk, SimEvent, SimGroup, SimGroupConfig};
-use sp_storage::store::OpenReport;
+use sp_storage::store::{OpenReport, SharedCrash};
 use sp_storage::wal::HardState;
 
 const SLOT: u16 = 30;
@@ -58,7 +59,16 @@ impl Env {
     }
 
     fn open(&self, world: &World<SimEvent>, state: &Arc<ProbeState>) -> Result<SimGroup, Fault> {
-        SimGroup::open(
+        self.open_with_crash(world, state, SharedCrash::none())
+    }
+
+    fn open_with_crash(
+        &self,
+        world: &World<SimEvent>,
+        state: &Arc<ProbeState>,
+        crash: SharedCrash,
+    ) -> Result<SimGroup, Fault> {
+        SimGroup::open_with_crash(
             probe(&self.disk, state),
             DIR,
             &SimGroupConfig {
@@ -70,6 +80,7 @@ impl Env {
             },
             self.deny.clone(),
             Arc::new(world.clock().clone()),
+            crash,
         )
     }
 
@@ -820,4 +831,168 @@ fn a_crash_during_a_cut_that_seals_part_of_the_applied_entries_reopens_with_rece
 {
     let suite = Suite::new("erase-partial-cut-sim", partial_cut_sweep);
     sim::evidence(&suite, 0..4);
+}
+
+// Details of the erasure that no sweep above pins down (found by `cargo-mutants`, Task 1.9 Step 4).
+
+// obligation: I-mut-8
+#[test]
+fn the_inventory_and_the_reclamation_of_a_latched_domain_refuse_as_latched() {
+    let env = Env::new(901);
+    let world: World<SimEvent> = World::new(Seed(901), WorldConfig::default());
+    let mut group = env.open(&world, &ProbeState::new()).expect("open");
+    group.latch_domain("a sibling member failed");
+    let listed = group.residual();
+    assert!(
+        matches!(&listed, Err(fault) if fault.latched()),
+        "the inventory of a latched domain was answered {:?}",
+        listed.map(|files| files.len())
+    );
+    let reclaimed = group.reclaim(&NoGuard);
+    assert!(
+        matches!(&reclaimed, Err(fault) if fault.latched()),
+        "the reclamation in a latched domain was answered {:?}",
+        reclaimed.map(|report| report.files_removed)
+    );
+}
+
+/// The path of the one sealed segment file that holds rows of `org`.
+fn segment_of(env: &Env, org: Id) -> String {
+    let found: Vec<String> = sim_files(&env.disk, DIR)
+        .into_iter()
+        .filter(|(path, bytes)| {
+            path.ends_with(".seg")
+                && segment::decode(bytes).is_ok_and(|(header, _)| header.org == org)
+        })
+        .map(|(path, _)| path)
+        .collect();
+    assert_eq!(found.len(), 1, "one sealed segment of the organization");
+    found[0].clone()
+}
+
+/// How often an erasure opens the sealed segment of another organization, which is sealed beside the rows of the
+/// organization of `t` (the same world every time): with a predicate that may touch the segments of the organization of
+/// `t` (`touching`), or with one that touches no segment at all.
+fn opens_of_the_segment_of_another_organization(touching: bool) -> u64 {
+    let env = Env::new(902);
+    let mut world: World<SimEvent> = World::new(Seed(902), WorldConfig::default());
+    let state = ProbeState::new();
+    let mut group = env.open(&world, &state).expect("open");
+    let other = Tenant {
+        org: id(9),
+        project: id(10),
+        source: id(11),
+        producer: id(12),
+    };
+    let outcome = env.write(&mut world, &mut group, &other, 70, KEEP, 15);
+    assert!(matches!(outcome, Some(Outcome::Applied(_))), "{outcome:?}");
+    // the cut of the seed seals the rows of both organizations
+    env.seed(&mut world, &mut group).expect("the data");
+    let path = segment_of(&env, other.org);
+    let name = path.rsplit('/').next().expect("a file name").to_owned();
+    let before = state.opens_of(&name);
+    // the rows of the organization of `t` expire as well as being denied
+    let predicate = if touching {
+        ErasePredicate {
+            expired_through_ns: Some(ADMITTED + 8 * 24 * 3600 * 1_000_000_000),
+            ..env.predicate()
+        }
+    } else {
+        ErasePredicate {
+            deny: None,
+            ..env.predicate()
+        }
+    };
+    group
+        .erase(&mut world, &predicate, &NoGuard)
+        .expect("erased");
+    state.opens_of(&name) - before
+}
+
+// obligation: I-mut-8
+#[test]
+fn an_erasure_of_one_organization_does_not_open_the_sealed_segments_of_another() {
+    // the verification of the root after the commit opens every live sealed file whoever is erased: the erasure of the
+    // organization of `t` must open the segment of the other one no more often than an erasure that touches nothing
+    let untouched = opens_of_the_segment_of_another_organization(false);
+    let erasing_t = opens_of_the_segment_of_another_organization(true);
+    assert_eq!(erasing_t, untouched);
+}
+
+/// The hook of the test of the verification after the root commit: at `root_committed` the pointer of the domain goes
+/// back to the previous generation (a publication that did not take).
+struct RollBackTheRoot {
+    disk: SharedDisk<SimDisk>,
+    pointer: Arc<std::sync::Mutex<Vec<u8>>>,
+    rolled: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl CrashPoints for RollBackTheRoot {
+    fn hit(&self, point: &'static str) {
+        if point != "root_committed" {
+            return;
+        }
+        let old = self
+            .pointer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        self.disk.with(|d| {
+            let file = d.open(Path::new("w/g30/CURRENT")).expect("the pointer");
+            d.set_len(file, old.len() as u64).expect("a length");
+            d.write_all_at(file, 0, &old).expect("the old pointer");
+            d.sync_data(file).expect("sync");
+        });
+        self.rolled.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+// obligation: I-mut-8
+#[test]
+fn an_erasure_whose_root_is_not_the_one_it_published_latches_the_domain_instead_of_installing() {
+    let env = Env::new(903);
+    let mut world: World<SimEvent> = World::new(Seed(903), WorldConfig::default());
+    let pointer = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let rolled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let hook = RollBackTheRoot {
+        disk: env.disk.clone(),
+        pointer: pointer.clone(),
+        rolled: rolled.clone(),
+    };
+    let mut group = env
+        .open_with_crash(&world, &ProbeState::new(), SharedCrash::new(hook))
+        .expect("open");
+    // rows of the window only: the erasure removes no sealed file (nothing is sealed and no snapshot is there yet)
+    let dead = env.dead;
+    for (who, no, marker, time) in [(dead, 1, DEAD, 10), (env.t, 2, KEEP, 40)] {
+        let outcome = env.write(&mut world, &mut group, &who, no, marker, time);
+        assert!(matches!(outcome, Some(Outcome::Applied(_))), "{outcome:?}");
+    }
+    env.deny(
+        &mut world,
+        &mut group,
+        60,
+        &[DeletePredicate::Project {
+            project: dead.project,
+        }],
+    );
+    *pointer
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = sim_files(&env.disk, DIR)
+        .into_iter()
+        .find(|(path, _)| path == "w/g30/CURRENT")
+        .expect("the pointer of the domain")
+        .1;
+    let erased = group.erase(&mut world, &env.predicate(), &NoGuard);
+    assert!(
+        rolled.load(std::sync::atomic::Ordering::SeqCst),
+        "the hook ran at root_committed"
+    );
+    // the root read back is the previous generation: nothing is installed, and the domain fails closed
+    assert!(
+        matches!(&erased, Err(fault) if fault.latched()),
+        "the erasure was answered {:?}",
+        erased.map(|report| report.rows_erased)
+    );
+    assert!(group.residual().is_err(), "the domain is latched");
 }

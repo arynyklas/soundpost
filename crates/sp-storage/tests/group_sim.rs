@@ -1465,6 +1465,77 @@ fn a_reply_is_never_released_as_applied_after_the_domain_latched() {
     sim::evidence(&suite, 0..8);
 }
 
+// The release check of the owner step refuses an operation whose scope is not the one that proposed it for the
+// organization, the source and the project of the operation: it is applied (the log decided it) and answered
+// `Ambiguous` with `forbidden` (found by `cargo-mutants`, Task 1.9 Step 4).
+// obligation: I-mut-4
+#[test]
+fn a_reply_is_released_only_for_a_scope_that_is_the_operations_own_in_org_source_and_project() {
+    let env = Env::new(731);
+    let mut world: World<SimEvent> = World::new(Seed(731), WorldConfig::default());
+    let mut group = env.open(&world, &ProbeState::new(), false).expect("open");
+    let stranger = id(0x55);
+    let own = env.meta(&group);
+    let cases = [
+        (1, "its own scope", own.clone(), true),
+        (
+            2,
+            "a scope of another organization",
+            OpMeta {
+                org: stranger,
+                ..own.clone()
+            },
+            false,
+        ),
+        (
+            3,
+            "a scope of another source",
+            OpMeta {
+                source: stranger,
+                ..own.clone()
+            },
+            false,
+        ),
+        (
+            4,
+            "a scope with no grant on the project",
+            OpMeta {
+                scope: env.t.scope_without_grant(),
+                ..own.clone()
+            },
+            false,
+        ),
+        (
+            5,
+            "a scope with its grants on another project",
+            OpMeta {
+                project: stranger,
+                ..own.clone()
+            },
+            false,
+        ),
+    ];
+    for (no, _, meta, _) in &cases {
+        let payload = sp_storage::entry::encode_batch(&env.batch(*no, (*no % 3) as u32, *no));
+        group.propose(&mut world, *no, meta.clone(), payload);
+    }
+    group.run(&mut world);
+    let replies = group.take_replies();
+    for (no, what, _, released) in &cases {
+        let reply = replies
+            .iter()
+            .find(|(token, _)| token == no)
+            .unwrap_or_else(|| panic!("{what}: no reply"));
+        match (&reply.1, released) {
+            (Outcome::Applied(_), true) => {}
+            (Outcome::Ambiguous(fault), false) => {
+                assert_eq!(fault.code(), Code::Forbidden, "{what}");
+            }
+            (other, _) => panic!("{what}: answered {other:?}"),
+        }
+    }
+}
+
 /// A batch identity reused after its dedup window is a new batch; a crash after both are certified (and one or both
 /// unapplied) must reopen, applying each entry against the dedup window as of its own admission time.
 fn reuse_suite(world: &mut World<SimEvent>) -> Result<(), String> {

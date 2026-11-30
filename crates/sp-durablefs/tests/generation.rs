@@ -2631,3 +2631,167 @@ fn a_random_history_of_commits_removals_and_merges_seals_the_files_of_its_model(
     let suite = Suite::new("durablefs-manifest-model-sim", manifest_model);
     sim::evidence(&suite, 0..16);
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// Details that no other test pins down (found by `cargo-mutants`, Task 1.9 Step 4)
+
+// obligation: I-mut-5
+#[test]
+fn a_full_pass_is_due_every_twenty_four_hours() {
+    assert_eq!(FULL_PASS_INTERVAL_MS, 86_400_000);
+}
+
+// obligation: I-mut-5
+#[test]
+fn a_sealed_file_is_read_in_chunks_of_two_hundred_and_fifty_six_kibibytes() {
+    let sim = sim_disk();
+    let log = ReadLog::new(sim);
+    let reads = log.reads();
+    let mut root = open_root(log);
+    root.current().expect("open");
+    let big = files(&[("big", 600_000, 3)]);
+    publish(&mut root, 1, None, &big, &plain()).expect("commit");
+    let shape = reads.shape();
+    let (calls, longest) = shape
+        .iter()
+        .find(|(path, _)| path.ends_with("/big"))
+        .map(|(_, shape)| *shape)
+        .expect("the file was read back to be digested");
+    // 600000 = 2 * 262144 + 75712
+    assert_eq!((calls, longest), (3, 256 * 1024));
+}
+
+// obligation: I-mut-5
+#[test]
+fn the_acknowledgement_removes_unpublished_files_the_disk_lists_not_only_the_marker_ones() {
+    let t = files(&[("t", 3000, 4)]);
+    let disk = sim_disk();
+    generation_one(disk.clone());
+    let mut root = open_root(disk.clone());
+    root.current().expect("open");
+    // generation 7 was staged by a run that died: its directory holds a file, and a root of it was written
+    stage_all(&mut root, 7, &files(&[("x", 100, 9)])).expect("stage 7");
+    stage_all(&mut root, 2, &t).expect("stage");
+    disk.with(|d| d.fail_next_sync_data(&dom().join(sealed(2, "t"))))
+        .expect("arm");
+    assert!(root.commit(2, Some(1), &plain()).is_err());
+    drop(root);
+    disk.with(|d| {
+        let file = d
+            .create(Path::new(&root_file(7)))
+            .expect("a root of generation 7");
+        d.write_all_at(file, 0, b"unpublished").expect("write");
+        d.sync_data(file).expect("sync");
+    });
+    // the marker names no number and the burn record of generation 2 is lost: only what the disk lists says what the
+    // failed runs left
+    disk.with(|d| {
+        let file = d.open(&dom().join("UNCERTAIN")).expect("the marker");
+        d.set_len(file, 0).expect("truncate");
+        d.write_all_at(file, 0, b"a sync failed, no number here\n")
+            .expect("write");
+        d.sync_data(file).expect("sync");
+    });
+    remove(&disk, "dom/BURNED-00000000000000000002");
+    assert!(exists(&disk, "root-00000000000000000007"));
+
+    let mut fresh = open_root(disk.clone());
+    fresh.acknowledge_uncertain().expect("acknowledge");
+    for n in [2, 7] {
+        assert_eq!(
+            disk.list(&dom().join(format!("gen-{n:020}"))),
+            Ok(vec![]),
+            "the stage of generation {n} survived the acknowledgement"
+        );
+    }
+    assert!(
+        !exists(&disk, "root-00000000000000000007"),
+        "the root of generation 7 survived the acknowledgement"
+    );
+    // what is published stays
+    fresh.current().expect("open").expect("generation 1");
+}
+
+// obligation: I-mut-5
+#[test]
+fn a_record_that_is_only_its_magic_and_a_format_version_is_foreign_or_empty_not_malformed() {
+    let sealed_body = |version: u32| {
+        let mut body = b"SPVR".to_vec();
+        body.extend_from_slice(&version.to_le_bytes());
+        let digest: [u8; 32] = Sha256::digest(&body).into();
+        body.extend_from_slice(&digest);
+        body
+    };
+    // the smallest document that has a magic and a version: the version is judged before the fields are missed
+    assert_eq!(
+        VerifiedSet::decode(&sealed_body(2)),
+        Err(FullReason::Foreign)
+    );
+    assert_eq!(
+        VerifiedSet::decode(&sealed_body(1)),
+        Err(FullReason::Corrupt),
+        "this version has fields the document lacks"
+    );
+}
+
+// obligation: I-mut-5
+#[test]
+fn every_error_of_the_generation_root_says_what_failed() {
+    use sp_durablefs::Corruption;
+    let corruption = || Corruption {
+        kind: CorruptKind::Manifest,
+        detail: "gen-2/MANIFEST is short".to_owned(),
+    };
+    let cases: [(Error, &str); 14] = [
+        (Error::Disk(DiskError::NotFound), "disk: no such file"),
+        (
+            Error::Stale { current: Some(3) },
+            "the current generation is Some(3)",
+        ),
+        (
+            Error::NotNewer {
+                current: 3,
+                requested: 2,
+            },
+            "generation 2 is not newer than 3",
+        ),
+        (Error::NotOpened, "the current generation was not read yet"),
+        (Error::Invalid("a name"), "invalid: a name"),
+        (
+            Error::PublicationUncertain(DiskError::SyncFailed),
+            "the publication is uncertain: sync failed: the covered data is in an unknown state",
+        ),
+        (
+            Error::Uncertain,
+            "an earlier publication is uncertain; reopen the domain",
+        ),
+        (
+            Error::Corrupt(corruption()),
+            "corrupt (Manifest): gen-2/MANIFEST is short",
+        ),
+        (
+            Error::FailedClosed(corruption()),
+            "failed closed (Manifest): gen-2/MANIFEST is short",
+        ),
+        (
+            Error::Owned,
+            "the domain is owned by another object or process",
+        ),
+        (
+            Error::Nested,
+            "another write domain lies above or below this root (a `DOMAIN` identity file): domains cannot nest or overlap",
+        ),
+        (Error::Latched, "a sync failed: the domain is latched"),
+        (
+            Error::NeedsAcknowledgement,
+            "the domain is marked uncertain; acknowledge it after a reboot or cache drop",
+        ),
+        (
+            Error::StagedSyncFailed { generation: 4 },
+            "a stage of generation 4 failed: the number is burned, use a higher one",
+        ),
+    ];
+    for (error, text) in cases {
+        assert_eq!(error.to_string(), text, "{error:?}");
+    }
+}

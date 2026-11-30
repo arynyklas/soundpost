@@ -719,3 +719,45 @@ fn a_batch_larger_than_the_byte_bound_is_refused_with_a_retryable_refusal_and_no
     );
     engine.close().expect("close");
 }
+
+// An append that passed the closing check while `close` looked at the operations in flight was accepted after `close`
+// saw none, and when it was sent to a loop that had just stopped nobody answered it: the caller waited for good (found
+// as a hang of `gap_cancel` under load, Task 1.9 Step 4). Now it is counted before `close` looks, or refused `closing`.
+// obligation: I-mut-7
+#[test]
+fn an_append_racing_with_close_is_answered_and_never_left_waiting() {
+    use std::sync::mpsc;
+    use std::thread;
+    let t = Tenant::new();
+    for round in 0..60u64 {
+        let rig = Rig::new(7000 + round);
+        let engine = rig.open(&[9], limits(), 1);
+        let (done, answers) = mpsc::channel();
+        let writers: Vec<_> = (0..4u64)
+            .map(|w| {
+                let (engine, done) = (engine.clone(), done.clone());
+                thread::spawn(move || {
+                    for no in 1..=10_000u64 {
+                        let b = one(&t, slot(9), w * 1_000_000 + no, 0, 100, no);
+                        if let Outcome::NotCommitted(fault) = engine.append(&ctx(), &t.scope(), &b)
+                            && fault.detail() == "closing"
+                        {
+                            break;
+                        }
+                    }
+                    let _ = done.send(());
+                })
+            })
+            .collect();
+        thread::sleep(Duration::from_millis(1 + round % 5));
+        engine.close().expect("close");
+        for _ in &writers {
+            answers
+                .recv_timeout(Duration::from_secs(60))
+                .unwrap_or_else(|_| panic!("round {round}: an append was never answered"));
+        }
+        for writer in writers {
+            writer.join().expect("a writer");
+        }
+    }
+}

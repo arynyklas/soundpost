@@ -135,7 +135,12 @@ fn a_scan_whose_engine_closes_while_a_page_is_built_hands_over_nothing() {
             *closer.lock().expect("the closer") = Some(thread::spawn(move || {
                 closing.close().ok();
             }));
+            let give_up = std::time::Instant::now() + Duration::from_secs(60);
             for no in 100.. {
+                assert!(
+                    std::time::Instant::now() < give_up,
+                    "the engine never reported closing"
+                );
                 match engine.append(
                     &ctx(),
                     &writer.scope(),

@@ -6,8 +6,8 @@ use std::path::Path;
 
 use common::{Ctl, Gate, Recorder, SyncLog, bytes, child, scratch};
 use sp_durablefs::{
-    DurableDisk, KillHarness, REPLACE_POINTS, ReplaceError, read_file, replace_atomically,
-    replace_atomically_with,
+    BLOCK_LIMIT, DurableDisk, KillHarness, REPLACE_POINTS, ReplaceError, read_file,
+    replace_atomically, replace_atomically_with,
 };
 use sp_sim::sim;
 use sp_sim::{CrashPolicy, DiskConfig, DiskError, Rng, SimDisk, Suite, World};
@@ -243,6 +243,26 @@ fn replace_atomically_after_a_process_kill_leaves_old_or_new_never_torn() {
 #[ignore = "the crash child of the process-kill tests, run by KillHarness"]
 fn crash_child_entry() {
     child::run_from_env();
+}
+
+// A crash child whose parent died (a test run killed on a timeout) must not stay blocked for good: found by a child
+// of a timed-out `cargo-mutants` run that was still there an hour later (Task 1.9 Step 4).
+// obligation: I-mut-5
+#[test]
+fn a_crash_child_that_nobody_kills_ends_itself_after_its_limit() {
+    // the parent has the limit the child waits for the point to be reached in: the child outlives the wait
+    assert!(BLOCK_LIMIT > std::time::Duration::from_secs(60));
+    if !cfg!(target_os = "linux") {
+        eprintln!("skipped: process-kill tests run on Linux (ext4) only");
+        return;
+    }
+    let harness = KillHarness::reexec("crash_child_entry").expect("the test binary path");
+    let started = std::time::Instant::now();
+    let error = harness
+        .run(&child::scenario(&["blocked", "300"]))
+        .expect_err("a blocked child reports no result");
+    assert!(error.to_string().contains("124"), "{error}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(60));
 }
 
 // obligation: I-fs-9
