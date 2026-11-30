@@ -615,8 +615,8 @@ where
     pass: Option<BackgroundPass>,
     /// An erasure whose generation the root published and whose read-back could not be made (the descriptor table stayed
     /// full): the files of the new generation are staged and the root names them, but the old ones are still what this
-    /// object serves. The next erasure of the group finishes it first (ruling R-34); the group stays stopped until then,
-    /// and an open finds the published generation as after a crash at `root_committed`.
+    /// object serves. The owner's background retry or the next erasure of the group finishes it first (ruling R-34);
+    /// the group stays stopped until then, and an open finds the published generation as after a crash at `root_committed`.
     pub(crate) pending: Option<Box<crate::erase::PendingInstall<X>>>,
 }
 

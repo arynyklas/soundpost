@@ -405,3 +405,81 @@ fn a_merge_refused_at_any_open_latches_nothing_and_can_be_repeated() {
 fn a_merge_refused_at_any_create_latches_nothing_and_can_be_repeated() {
     sweep_merge(Call::Create);
 }
+
+// obligation: O110-18 kind=production
+#[test]
+fn a_create_that_fails_with_a_full_disk_latches_whatever_the_policy() {
+    // `ENOSPC` is `DiskLost` on the disk seam and is not a refusal for resources: unlike `Exhausted` it latches, even
+    // though no entry was made (ruling R-39, design section 7.1)
+    for policy in POLICIES {
+        let (dom, starve) = domain();
+        let mut handle = dom.disk();
+        handle.set_latch_policy(policy);
+        starve.next(Call::Create, DiskError::DiskLost);
+        assert_eq!(
+            handle.create(Path::new("w/f")).err(),
+            Some(DiskError::DiskLost)
+        );
+        assert!(
+            dom.is_latched(),
+            "{policy:?}: a create that failed for a full disk did not latch"
+        );
+    }
+}
+
+// obligation: O110-18 kind=production
+#[test]
+fn a_full_disk_at_any_create_of_a_publication_latches_the_domain() {
+    // the root's own handle has the default policy: nothing but the create's own rule can latch it. Every create of a
+    // staged file, a manifest, a root and a `CURRENT` replacement is failed in turn.
+    for n in 0..200 {
+        let (dom, starve) = domain();
+        let mut root = GenerationRoot::open(dom.disk(), "w").expect("a root");
+        assert!(root.current().expect("an empty domain").is_none());
+        starve.after(Call::Create, n, DiskError::DiskLost);
+        let publication = Publication {
+            cut: 1,
+            ..Publication::default()
+        };
+        let published = root
+            .stage_file(1, "f1", &[1u8; 64])
+            .and_then(|()| root.commit(1, None, &publication).map(|_| ()));
+        let what = format!("create #{n}");
+        if starve.met() == 0 {
+            assert_eq!(published, Ok(()), "{what}");
+            // every earlier `n` met a create: the staging, the manifest, the root and `CURRENT`
+            assert!(n >= 4, "only {n} creates were failed");
+            return;
+        }
+        assert!(published.is_err(), "{what}: the full disk was absorbed");
+        assert!(
+            dom.is_latched(),
+            "{what}: a create that failed for a full disk did not latch the domain"
+        );
+    }
+    panic!("the publication still met a create after 200 calls");
+}
+
+// obligation: O110-18 kind=production
+#[test]
+fn a_full_disk_at_any_create_of_a_merge_latches_the_domain() {
+    let live = MANIFEST_FANOUT as u64;
+    for n in 0..200 {
+        let (dom, starve) = domain();
+        let mut root = root_with_a_merge_due(&dom);
+        starve.after(Call::Create, n, DiskError::DiskLost);
+        let merged = root.merge_manifest(live + 1, Some(live));
+        let what = format!("create #{n}");
+        if starve.met() == 0 {
+            assert!(matches!(merged, Ok(Some(_))), "{what}: {merged:?}");
+            assert!(n >= 2, "only {n} creates of the merge were failed");
+            return;
+        }
+        assert!(merged.is_err(), "{what}: the full disk was absorbed");
+        assert!(
+            dom.is_latched(),
+            "{what}: a create of a merge that failed for a full disk did not latch the domain"
+        );
+    }
+    panic!("the merge still met a create after 200 calls");
+}

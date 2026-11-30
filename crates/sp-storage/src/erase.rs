@@ -30,9 +30,11 @@
 //!    (the next erasure discards them); a crash later leaves the new one, with the old files still on disk.
 //! 6. The sealed files of the new generation are verified against the digests the root recorded (a mismatch latches the
 //!    domain; a read refused for want of a descriptor is repeated after a doubling pause for as long as the caller's
-//!    context allows, and when it ends first the committed erasure is kept for the next call and the answer is the
-//!    retryable refusal, ruling R-39), the new files are installed in the group and the readers of the old generation
-//!    are retired.
+//!    context allows, and when it ends first the committed erasure is kept and the answer is the retryable refusal,
+//!    ruling R-39; the owner of the group then finishes it itself, with no caller: its background retry repeats the
+//!    read-back after a pause that doubles up to a bound and resumes admission when it passes, so a caller that never
+//!    asks again cannot leave the group stopped), the new files are installed in the group and the readers of the old
+//!    generation are retired.
 //!
 //! Admission resumes (the owner publishes the new view), and then the **reclamation** ([`MetaSide::reclaim`]) removes
 //! every superseded file of the domain: after the readers of the old generation closed their handles (cancellable,
@@ -213,7 +215,7 @@ where
 
 /// An erasure whose generation the root published (the commit stands) and that is not installed yet: its read-back of
 /// the live generation was refused for resources until the caller's context ended. Everything the installation needs is
-/// here, so the next erasure of the group finishes it (see [`MetaSide::erase`]).
+/// here, so the owner's own retry, or the next erasure of the group, finishes it (see [`MetaSide::finish_pending`]).
 pub(crate) struct PendingInstall<X: DurableDisk + Send + 'static>
 where
     X::File: Send + Sync + 'static,
@@ -289,6 +291,25 @@ where
         Ok(())
     }
 
+    /// Finishes the erasure a call committed and could not read back (see [`MetaSide::pending`]): the read-back is
+    /// made again, and when it passes the generation is installed. The result says it is not the erasure asked for
+    /// (`resumed`), whoever asked: the next erasure of the group, or the owner of the group itself when no caller is
+    /// left (the engine's background retry). Answers the retryable refusal while the descriptor table is still full
+    /// (the state stays pending), and latches only on a real mismatch.
+    pub(crate) fn finish_pending(
+        &mut self,
+        wal: &mut WalIo<DomainDisk<X>, SharedCrash>,
+        source: &StoreSource<X>,
+        retry: &dyn Fn(u32) -> Result<(), Fault>,
+    ) -> Result<Installed<X>, Fault> {
+        let Some(pending) = self.pending.take() else {
+            return Err(Fault::from(Cause::Untyped));
+        };
+        let mut installed = self.install(pending, wal, source, retry)?;
+        installed.resumed = true;
+        Ok(installed)
+    }
+
     /// Erases, in a quiet group, what `predicate` names: builds the next file generation, publishes it and installs it
     /// (see the module documentation). `live` is the segment set of the published view, `hard_state` the hard state the
     /// old WAL certified and `certified` its last entry, which must be the applied cut. `check` is asked before each
@@ -308,10 +329,8 @@ where
         retry: &dyn Fn(u32) -> Result<(), Fault>,
     ) -> Result<Installed<X>, Fault> {
         // an erasure that committed and could not read its generation back is finished first (see `install`)
-        if let Some(pending) = self.pending.take() {
-            let mut installed = self.install(pending, wal, source, retry)?;
-            installed.resumed = true;
-            return Ok(installed);
+        if self.pending.is_some() {
+            return self.finish_pending(wal, source, retry);
         }
         self.ensure_store()?;
         if self.applied != certified {
@@ -574,9 +593,10 @@ where
     /// resources while it reads (the descriptor table is full) is met again, as long as `retry` allows: it is called
     /// before the `n`-th repeat (`n` from 1), waits as the driver sees fit (a pause that grows with `n`: the core has no
     /// clock) and answers `Err` when the caller's context ended. Then the committed-but-unchecked state is kept in
-    /// [`MetaSide::pending`] and the fault is the retryable refusal: nothing latches (ruling R-34), the next erasure of
-    /// the group (or an open, which finds the published generation as after a crash at `root_committed`) verifies and
-    /// installs it. Only a root that does not say what was published, or any other failure, latches the domain.
+    /// [`MetaSide::pending`] and the fault is the retryable refusal: nothing latches (ruling R-34), and the committed
+    /// erasure is finished by the next erasure of the group, by the owner's own background retry
+    /// ([`MetaSide::finish_pending`]) or by an open (which finds the published generation as after a crash at
+    /// `root_committed`). Only a root that does not say what was published, or any other failure, latches the domain.
     fn install(
         &mut self,
         pending: Box<PendingInstall<X>>,
@@ -934,7 +954,7 @@ where
     /// Opens the metadata database again when an erasure that gave up could not (it closes the old one to make the new
     /// one, and a refusal for resources while it reopens leaves the store without one): every operation that needs the
     /// store calls it first, so the group recovers once the resource is back (ruling R-34). While an erasure is
-    /// published and not installed it refuses, retryably.
+    /// published and not installed it refuses, retryably; the owner's background retry finishes it meanwhile.
     pub(crate) fn ensure_store(&mut self) -> Result<(), Fault> {
         // the old generation is no longer what the root names: nothing may be applied or cut on it until the erasure
         // that published the new one is installed
@@ -954,7 +974,7 @@ where
     }
 
     /// Whether an erasure published its generation and is not installed yet (see [`MetaSide::pending`]): the group
-    /// stays stopped until the next erasure finishes it.
+    /// stays stopped until the owner's background retry or the next erasure finishes it.
     pub(crate) fn install_pending(&self) -> bool {
         self.pending.is_some()
     }

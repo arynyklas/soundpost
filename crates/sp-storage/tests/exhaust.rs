@@ -12,17 +12,18 @@ mod erase_support;
 mod group_support;
 mod read_support;
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use erase_support::*;
 use group_support::*;
 use read_support::*;
 use sp_durablefs::{CrashPoints, DurableDisk};
-use sp_model::{Code, Fault, NormalizedBatch, Outcome};
+use sp_model::{Code, Ctx, Fault, NormalizedBatch, Outcome};
+use sp_sim::Clock;
 use sp_storage::deny::DeletePredicate;
-use sp_storage::engine::{Engine, Readiness};
+use sp_storage::engine::{Engine, Readiness, UnreadyReason};
 use sp_storage::erase::EraseReport;
 use sp_storage::erase_guard::NoGuard;
 use sp_storage::sim_suite::ProbeState;
@@ -383,11 +384,21 @@ fn small_segments() -> sp_storage::engine::Limits {
 
 /// Opens an engine on `rig` that starves the read-back of an erasure's commit, and gives the dead project's rows away.
 fn starved_engine(rig: &Rig, t: &Tenant, dead: &Tenant) -> Arc<E> {
+    engine_with_crash(
+        rig,
+        t,
+        dead,
+        SharedCrash::new(StarveAfterCommit {
+            state: rig.state.clone(),
+            fired: AtomicBool::new(false),
+        }),
+    )
+}
+
+/// Opens an engine on `rig` with the crash points `crash` and gives the dead project's rows away.
+fn engine_with_crash(rig: &Rig, t: &Tenant, dead: &Tenant, crash: SharedCrash) -> Arc<E> {
     let mut config = rig.config(&[S], limits(), 2);
-    config.crash = SharedCrash::new(StarveAfterCommit {
-        state: rig.state.clone(),
-        fired: AtomicBool::new(false),
-    });
+    config.crash = crash;
     let engine = Engine::open(config).expect("open");
     let denied = engine.deny(
         &ctx(),
@@ -556,4 +567,321 @@ fn a_segment_roll_refused_for_resources_fails_the_write_retryably_and_latches_no
         .unwrap_or_else(|fault| panic!("the open after the refused roll: {fault:?}"));
     assert_eq!(rows(&engine, &t) as u64, done);
     engine.close().expect("closed");
+}
+
+/// The clock of the engine moves by `by` (the test is its one writer).
+fn tick(rig: &Rig, by: Duration) {
+    rig.clock.advance_to(rig.clock.now_mono().plus(by));
+}
+
+/// What the engine's own retry may take on its clock once the resource is back: its pause between two attempts is at
+/// most two seconds, and a little more is allowed for the step of this test.
+const RESUME_BOUND: Duration = Duration::from_millis(2100);
+
+/// Runs the erasure of `t`'s organization under a deadline of one second of the engine's clock until the descriptor
+/// table has refused `refusals` calls, then the clock passes the deadline (a caller whose deadline ended).
+fn erase_past_deadline(
+    engine: &E,
+    t: &Tenant,
+    rig: &Rig,
+    refusals: u64,
+) -> Result<EraseReport, Fault> {
+    let context = ctx().child(&*rig.clock, Duration::from_secs(1));
+    let (state, clock) = (rig.state.clone(), rig.clock.clone());
+    let finished = Arc::new(AtomicBool::new(false));
+    let flag = finished.clone();
+    let watcher = std::thread::spawn(move || {
+        let started = Instant::now();
+        while !flag.load(Ordering::SeqCst) && started.elapsed() < Duration::from_secs(30) {
+            if state.exhaustions() >= refusals {
+                clock.advance_to(clock.now_mono().plus(Duration::from_secs(2)));
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    });
+    let erased = engine.erase(&context, &admin(t, 1), &NoGuard);
+    finished.store(true, Ordering::SeqCst);
+    watcher.join().expect("the watcher");
+    erased
+}
+
+/// Whether the answer is the retryable refusal of a write that was not committed.
+fn is_retryable_refusal(outcome: &Outcome<sp_model::Receipt>) -> bool {
+    matches!(outcome, Outcome::NotCommitted(_))
+        && outcome.fault().is_some_and(|fault| fault.retryable())
+}
+
+/// Ruling R-39 on the group after an erasure committed and its caller's deadline ended before the read-back could be
+/// made (the descriptor table was full): the group must not stay stopped until someone asks again. No further erase
+/// call is made. While the table is full the writes get the retryable refusal and the owner keeps trying on the
+/// engine's clock without latching; once it has room, the owner's own retry installs the generation and the writes
+/// resume within a bounded time of that clock.
+// obligation: O110-18 kind=production
+#[test]
+fn a_committed_erasure_left_unread_is_finished_by_the_owner_when_no_one_calls_again() {
+    let (rig, t, dead) = populated(934);
+    let engine = starved_engine(&rig, &t, &dead);
+    let refused = erase_past_deadline(&engine, &t, &rig, 12).expect_err("the read-back is refused");
+    assert_retryable(&refused, "the erasure");
+    assert_eq!(engine.readiness(), Readiness::Ready, "the domain latched");
+
+    // while the erasure is unread the group is stopped, and says so with the retryable refusal
+    let stopped = engine.append(&ctx(), &t.scope(), &log_batch(&t, 100, KEEP, 1100));
+    assert!(is_retryable_refusal(&stopped), "{stopped:?}");
+
+    // the table stays full: the owner keeps trying on the engine's clock, and nothing latches
+    let before = rig.state.exhaustions();
+    let started = Instant::now();
+    while rig.state.exhaustions() == before {
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "the owner never tried the read-back again"
+        );
+        tick(&rig, Duration::from_secs(2));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(engine.readiness(), Readiness::Ready, "the retry latched");
+    let stopped = engine.append(&ctx(), &t.scope(), &log_batch(&t, 100, KEEP, 1100));
+    assert!(is_retryable_refusal(&stopped), "{stopped:?}");
+
+    // the resource is back and nobody calls erase again: the writes resume within a bounded time of the clock
+    rig.state.disarm_exhaustion();
+    let returned = rig.clock.now_mono();
+    let started = Instant::now();
+    loop {
+        let outcome = engine.append(&ctx(), &t.scope(), &log_batch(&t, 100, KEEP, 1100));
+        match &outcome {
+            Outcome::Applied(_) => break,
+            other => assert!(is_retryable_refusal(other), "{other:?}"),
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "the writes did not resume"
+        );
+        // the engine's clock runs for the bound and no further: what is left is the retry's own run
+        let left = RESUME_BOUND.saturating_sub(rig.clock.now_mono().since(returned));
+        if !left.is_zero() {
+            tick(&rig, left.min(Duration::from_millis(100)));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        rig.clock.now_mono().since(returned) <= RESUME_BOUND,
+        "the writes resumed only after {:?} of the engine's clock",
+        rig.clock.now_mono().since(returned)
+    );
+    assert_eq!(engine.readiness(), Readiness::Ready);
+
+    // the erasure the owner finished is reported by the next call, which also takes the superseded files away
+    let report = engine.reclaim(&ctx(), &NoGuard).expect("the reclamation");
+    assert_eq!(report.slots.len(), 1, "{report:?}");
+    assert!(report.complete, "{report:?}");
+    let found = scan(&sim_files(&rig.disk, "data"), DEAD);
+    assert!(found.nowhere(), "erased bytes survive: {found:?}");
+    assert!(rows(&engine, &t) >= 1, "the retained rows are gone");
+    engine.close().expect("closed");
+}
+
+/// Starves the read-back of the first erasure's commit (as [`StarveAfterCommit`]) and cancels the context `victim` when
+/// the second erasure has staged its snapshot: that one is given up before it commits.
+struct StarveThenCancel {
+    state: Arc<ProbeState>,
+    fired: AtomicBool,
+    snapshots: AtomicU64,
+    victim: Mutex<Option<Ctx>>,
+}
+
+impl CrashPoints for StarveThenCancel {
+    fn hit(&self, point: &'static str) {
+        if point == "root_committed" && !self.fired.swap(true, Ordering::SeqCst) {
+            self.state.exhaust_opens_from("CURRENT", 0);
+        }
+        if point == "snapshot_sealed"
+            && self.snapshots.fetch_add(1, Ordering::SeqCst) == 1
+            && let Some(victim) = self
+                .victim
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take()
+        {
+            victim.cancel();
+        }
+    }
+}
+
+/// An erasure a call finished for the one it asked (the committed one whose read-back was refused) is not lost when the
+/// asked erasure then fails: its report is kept and the next call reports it.
+// obligation: O110-18 kind=production
+#[test]
+fn the_report_of_a_resumed_erasure_is_kept_when_the_asked_erasure_then_fails() {
+    let (rig, t, dead) = populated(935);
+    let victim = ctx();
+    let engine = engine_with_crash(
+        &rig,
+        &t,
+        &dead,
+        SharedCrash::new(StarveThenCancel {
+            state: rig.state.clone(),
+            fired: AtomicBool::new(false),
+            snapshots: AtomicU64::new(0),
+            victim: Mutex::new(Some(victim.clone())),
+        }),
+    );
+    let refused =
+        erase_until_refused(&engine, &t, &rig.state, 12).expect_err("the read-back is refused");
+    assert_retryable(&refused, "the first erasure");
+    rig.state.disarm_exhaustion();
+
+    // this call finishes the first erasure, and its own erasure is given up (its context ends)
+    engine
+        .erase(&victim, &admin(&t, 1), &NoGuard)
+        .expect_err("the asked erasure is given up");
+    assert_eq!(engine.readiness(), Readiness::Ready, "the domain latched");
+
+    // the erasure it finished is reported by the next call, and not lost with the error
+    let report = engine.reclaim(&ctx(), &NoGuard).expect("the reclamation");
+    assert_eq!(
+        report.slots.len(),
+        1,
+        "the finished erasure was lost: {report:?}"
+    );
+    assert!(report.complete, "{report:?}");
+    let found = scan(&sim_files(&rig.disk, "data"), DEAD);
+    assert!(found.nowhere(), "erased bytes survive: {found:?}");
+    assert_serving(&engine, &t, "after the failed erasure");
+    engine.close().expect("closed");
+}
+
+/// Ruling R-39 (6): `ENOSPC` on a create is not a refusal for resources. Every create an operation makes is failed in
+/// turn with a full disk, whichever file it names: whatever the operation answers, the node is unready (a latch of the
+/// write domain, design section 7.1, ruling R-27) and the fault is not the retryable one.
+fn sweep_full_disk(op: &Operation) {
+    for n in 0..SWEEP_LIMIT {
+        let (rig, t, dead) = populated(940);
+        let engine = must_open(&rig, 2, op.label);
+        let denied = engine.deny(
+            &ctx(),
+            &admin(&t, 1),
+            &[DeletePredicate::Project {
+                project: dead.project,
+            }],
+        );
+        assert!(matches!(denied, Outcome::Applied(_)), "{denied:?}");
+        (op.setup)(&engine, &t);
+        rig.state.full_next_create("", n);
+        let attempt = (op.run)(&engine, &t);
+        let met = rig.state.full_creates();
+        let at = rig.state.last_exhausted();
+        rig.state.disarm_exhaustion();
+        let what = format!("{} #{n}, full disk at {at}", op.label);
+        if met == 0 {
+            // the operation never got as far as the `n`-th create
+            attempt.unwrap_or_else(|fault| panic!("{what}: {fault:?}"));
+            engine.close().expect("closed");
+            // every earlier `n` failed a create
+            assert!(n >= 3, "{}: the sweep failed only {n} creates", op.label);
+            return;
+        }
+        assert_eq!(met, 1, "{what}");
+        if let Err(fault) = &attempt {
+            assert!(
+                !fault.retryable(),
+                "{what}: a full disk is retryable: {fault:?}"
+            );
+        }
+        assert_eq!(
+            engine.readiness(),
+            Readiness::Unready {
+                domains: vec![slot(S)],
+                reason: UnreadyReason::Latched,
+            },
+            "{what}: a create that failed for a full disk did not make the node unready"
+        );
+        // a latched engine is closed as a restart would; whether it says so is not the point here
+        let _ = engine.close();
+    }
+    panic!("{}: still met a create after {SWEEP_LIMIT} calls", op.label);
+}
+
+// obligation: O110-18 kind=production
+#[test]
+fn a_full_disk_at_any_create_of_an_erasure_latches_the_domain_and_makes_the_node_unready() {
+    sweep_full_disk(&ERASURE);
+}
+
+// obligation: O110-18 kind=production
+#[test]
+fn a_full_disk_at_any_create_of_a_cut_latches_the_domain_and_makes_the_node_unready() {
+    sweep_full_disk(&CUT);
+}
+
+// obligation: O110-18 kind=production
+#[test]
+fn a_full_disk_at_any_create_of_a_new_domain_fails_the_open_and_is_not_retryable() {
+    for n in 0..SWEEP_LIMIT {
+        let rig = Rig::new(941);
+        rig.state.full_next_create("", n);
+        let opened = Engine::open(rig.config(&[S], limits(), 1));
+        let met = rig.state.full_creates();
+        let at = rig.state.last_exhausted();
+        rig.state.disarm_exhaustion();
+        let what = format!("creation #{n}, full disk at {at}");
+        match opened {
+            Ok(engine) => {
+                engine.close().expect("closed");
+                assert_eq!(met, 0, "{what}: the full disk was absorbed");
+                assert!(n >= 4, "only {n} creates of a new domain were failed");
+                return;
+            }
+            Err(fault) => {
+                assert_eq!(met, 1, "{what}: the fault is not the injected one");
+                assert!(
+                    !fault.retryable(),
+                    "{what}: a full disk is retryable: {fault:?}"
+                );
+            }
+        }
+    }
+    panic!("the creation of a domain still met a create after {SWEEP_LIMIT} calls");
+}
+
+/// The roll of a WAL segment: the create of the next segment fails with a full disk, which latches the group and the
+/// domain (the WAL did before this test; the sweeps above cover every other create).
+// obligation: O110-18 kind=production
+#[test]
+fn a_full_disk_at_the_roll_of_a_wal_segment_makes_the_node_unready() {
+    let rig = Rig::new(942);
+    let t = tenants().0;
+    let engine = rig.open(&[S], small_segments(), 1);
+    rig.state.full_next_create("seg-00000000000000000001", 0);
+    let mut refused = None;
+    for no in 1..400u64 {
+        match engine.append(
+            &ctx(),
+            &t.scope(),
+            &log_batch(&t, no, KEEP, 100 + no as i64),
+        ) {
+            Outcome::Applied(_) => {}
+            other => {
+                refused = Some(other);
+                break;
+            }
+        }
+    }
+    let outcome = refused.expect("the writes never rolled the segment");
+    assert_eq!(rig.state.full_creates(), 1, "the full disk was not met");
+    rig.state.disarm_exhaustion();
+    assert!(
+        outcome.fault().is_some_and(|fault| !fault.retryable()),
+        "the write behind the failed roll was answered {outcome:?}"
+    );
+    assert_eq!(
+        engine.readiness(),
+        Readiness::Unready {
+            domains: vec![slot(S)],
+            reason: UnreadyReason::Latched,
+        }
+    );
+    let _ = engine.close();
 }

@@ -85,6 +85,8 @@ struct Exhaust {
     open: Option<ArmedRefusal>,
     list: Option<ArmedRefusal>,
     create: Option<ArmedRefusal>,
+    /// The creations that fail with a full disk while armed (`DiskLost`, what `ENOSPC` is).
+    full: Option<ArmedRefusal>,
     /// The path of the last call that was refused.
     last: String,
 }
@@ -114,6 +116,8 @@ pub struct ProbeState {
     /// The opens and listings that fail with `Exhausted` while armed, and how many calls it refused.
     exhaust: Mutex<Exhaust>,
     exhausted: AtomicU64,
+    /// How many creations were refused with a full disk so far.
+    fulled: AtomicU64,
 }
 
 impl ProbeState {
@@ -184,12 +188,29 @@ impl ProbeState {
         });
     }
 
+    /// As [`ProbeState::exhaust_next_create`], but the refusal is a **full disk**: the `skip + 1`-th next creation of a
+    /// file whose path ends with `suffix` (every file when it is empty) fails, once, with [`DiskError::DiskLost`] (what
+    /// `ENOSPC` maps to on a real disk, and what is not a refusal for resources) and makes no entry.
+    pub fn full_next_create(&self, suffix: &str, skip: u64) {
+        lock(&self.exhaust).full = Some(ArmedRefusal {
+            suffix: suffix.to_owned(),
+            skip,
+            sticky: false,
+        });
+    }
+
+    /// How many creations were refused as a full disk so far.
+    pub fn full_creates(&self) -> u64 {
+        self.fulled.load(Ordering::SeqCst)
+    }
+
     /// Disarms what has not fired (and every sticky refusal).
     pub fn disarm_exhaustion(&self) {
         let mut exhaust = lock(&self.exhaust);
         exhaust.open = None;
         exhaust.list = None;
         exhaust.create = None;
+        exhaust.full = None;
     }
 
     /// How many opens, listings and creations were refused with `Exhausted` so far (a test that injects the fault checks
@@ -229,6 +250,16 @@ impl ProbeState {
             exhaust.last = path.to_string_lossy().into_owned();
             self.exhausted.fetch_add(1, Ordering::SeqCst);
             return Err(DiskError::Exhausted);
+        }
+        Ok(())
+    }
+
+    fn full_create(&self, path: &Path) -> DiskResult<()> {
+        let mut exhaust = lock(&self.exhaust);
+        if ArmedRefusal::fires(&mut exhaust.full, path) {
+            exhaust.last = path.to_string_lossy().into_owned();
+            self.fulled.fetch_add(1, Ordering::SeqCst);
+            return Err(DiskError::DiskLost);
         }
         Ok(())
     }
@@ -493,6 +524,7 @@ impl<X: DurableDisk> Disk for Probe<X> {
 
     fn create(&mut self, path: &Path) -> DiskResult<Self::File> {
         self.state.exhausted_create(path)?;
+        self.state.full_create(path)?;
         self.state.mutate()?;
         let inner = self.inner.create(path)?;
         Ok(ProbeFile {

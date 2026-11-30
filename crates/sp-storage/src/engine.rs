@@ -64,6 +64,15 @@ const POLL: Duration = Duration::from_millis(5);
 const READ_BACK_PAUSE_FIRST: Duration = Duration::from_millis(1);
 const READ_BACK_PAUSE_LAST: Duration = Duration::from_millis(64);
 
+/// The owner's own retry of an erasure that published its generation and could not read it back (the descriptor table
+/// stayed full until its caller's context ended, ruling R-39): the first attempt is this long after the engine saw the
+/// erasure unfinished, and the pause between the attempts doubles up to the last, on the engine's clock. So once the
+/// resource is back, the group's admission resumes at most [`ERASE_RESUME_LAST`] later, whether or not anyone calls
+/// again; until then every write and cut of the group is refused with the retryable `overloaded` (its `Retry-After` is
+/// the boundary's 1 to 3 seconds).
+pub const ERASE_RESUME_FIRST: Duration = Duration::from_millis(100);
+pub const ERASE_RESUME_LAST: Duration = Duration::from_secs(2);
+
 /// How long after the engine opened (on its own monotonic clock) the first background verification pass starts: the
 /// startup pass of rulings R-2 and R-23 does not compete with the first requests, nor with the open itself.
 const VERIFY_START_DELAY: Duration = Duration::from_secs(30);
@@ -244,6 +253,11 @@ enum LoopMsg {
     Erased {
         slot: usize,
     },
+    /// The background retry asks the owner of this slot to finish an erasure that published its generation and was left
+    /// unread (see [`ERASE_RESUME_FIRST`]): it starts when no erasure is running or asked.
+    Resume {
+        slot: usize,
+    },
     Stop,
 }
 
@@ -294,8 +308,12 @@ where
     /// What the erasure job made, for the owner to install.
     erased: Mutex<Option<Result<Installed<X>, Fault>>>,
     /// An erasure published its generation and is not installed (its read-back was refused for resources): admission
-    /// stays stopped, because this owner still serves the old files, until the next erasure finishes it.
+    /// stays stopped, because this owner still serves the old files, until the owner's own retry (see
+    /// [`ERASE_RESUME_FIRST`]) or the next erasure finishes it.
     unfinished: AtomicBool,
+    /// What erasures finished without a caller to report them (the owner's background retry, or a resumed erasure whose
+    /// asking erasure then failed), until a call of the engine reports them.
+    finished: Mutex<Vec<SlotErasure>>,
     /// The readers of the file generations erasures replaced, until their handles are closed.
     retired: Mutex<Vec<Retired<X>>>,
     /// The files a guard vetoed at the last reclamation, with its reason.
@@ -472,9 +490,46 @@ where
     }
 }
 
-/// Starts the erasure a quiet group was asked for: all its disk work is one job on the metadata pool (where the group's
-/// ordered logical worker is), and its completion comes back to the owner as [`LoopMsg::Erased`]. `false`: the caller
-/// gave up before it started, so nothing runs and admission resumes.
+/// Submits one job of an erasure to the metadata pool (where the group's ordered logical worker is): `work` runs with
+/// the metadata side and the WAL of the group locked, what it makes is what the owner installs when it gets
+/// [`LoopMsg::Erased`], and whether an erasure stays published and unfinished is recorded for the owner.
+fn submit_erase_job<X, W>(shared: &Arc<Shared<X>>, slot: &Arc<SlotShared<X>>, ix: usize, work: W)
+where
+    X: DurableDisk + Send + 'static,
+    X::File: Send + Sync + 'static,
+    W: FnOnce(
+            &SlotShared<X>,
+            &mut MetaSide<X>,
+            &mut WalIo<DomainDisk<X>, SharedCrash>,
+        ) -> Result<Installed<X>, Fault>
+        + Send
+        + 'static,
+{
+    let (job_slot, tx) = (slot.clone(), shared.loops[slot.loop_ix].clone());
+    shared.meta_pool.submit_internal(
+        u16::try_from(ix).unwrap_or(u16::MAX),
+        Box::new(move || {
+            let result = (|| {
+                let mut meta = lock(&job_slot.meta);
+                let mut wal = lock(&job_slot.wal);
+                let (Some(meta), Some(wal)) = (meta.as_mut(), wal.as_mut()) else {
+                    return Err(Fault::from(Cause::Closing));
+                };
+                let done = work(&job_slot, meta, wal);
+                job_slot
+                    .unfinished
+                    .store(meta.install_pending(), Ordering::SeqCst);
+                done
+            })();
+            *lock(&job_slot.erased) = Some(result);
+            let _ = tx.send(LoopMsg::Erased { slot: ix });
+        }),
+    );
+}
+
+/// Starts the erasure a quiet group was asked for: all its disk work is one job on the metadata pool, and its completion
+/// comes back to the owner as [`LoopMsg::Erased`]. `false`: the caller gave up before it started, so nothing runs and
+/// admission resumes.
 fn start_erase<X: DurableDisk + Send + 'static>(
     shared: &Arc<Shared<X>>,
     slot: &Arc<SlotShared<X>>,
@@ -498,65 +553,61 @@ where
         return false;
     };
     let (hard_state, certified) = (rt.core().hard_state(), rt.core().persisted());
-    let (job_slot, tx, clock, closing) = (
-        slot.clone(),
-        shared.loops[slot.loop_ix].clone(),
-        shared.clock.clone(),
-        shared.closing.clone(),
-    );
-    shared.meta_pool.submit_internal(
-        u16::try_from(ix).unwrap_or(u16::MAX),
-        Box::new(move || {
-            let result = (|| {
-                let mut meta = lock(&job_slot.meta);
-                let mut wal = lock(&job_slot.wal);
-                let (Some(meta), Some(wal)) = (meta.as_mut(), wal.as_mut()) else {
+    let (clock, closing) = (shared.clock.clone(), shared.closing.clone());
+    submit_erase_job(shared, slot, ix, move |job_slot, meta, wal| {
+        let view = job_slot.cell.current();
+        meta.erase(
+            wal,
+            &job_slot.source,
+            &view.segments,
+            hard_state,
+            certified,
+            &predicate,
+            &|| {
+                if closing.load(Ordering::SeqCst) {
+                    Err(Fault::from(Cause::Closing))
+                } else {
+                    ctx.check(&*clock)
+                }
+            },
+            // The read-back of a committed erasure that is refused for resources is repeated while the caller's
+            // context lasts, after a pause that doubles (the core has no clock to wait on).
+            &|attempt| {
+                if closing.load(Ordering::SeqCst) {
                     return Err(Fault::from(Cause::Closing));
-                };
-                let view = job_slot.cell.current();
-                let erased = meta.erase(
-                    wal,
-                    &job_slot.source,
-                    &view.segments,
-                    hard_state,
-                    certified,
-                    &predicate,
-                    &|| {
-                        if closing.load(Ordering::SeqCst) {
-                            Err(Fault::from(Cause::Closing))
-                        } else {
-                            ctx.check(&*clock)
-                        }
-                    },
-                    // The read-back of a committed erasure that is refused for resources is repeated while the
-                    // caller's context lasts, after a pause that doubles (the core has no clock to wait on).
-                    &|attempt| {
-                        if closing.load(Ordering::SeqCst) {
-                            return Err(Fault::from(Cause::Closing));
-                        }
-                        ctx.check(&*clock)?;
-                        std::thread::sleep(
-                            READ_BACK_PAUSE_FIRST
-                                .saturating_mul(1u32 << attempt.saturating_sub(1).min(6))
-                                .min(READ_BACK_PAUSE_LAST),
-                        );
-                        Ok(())
-                    },
+                }
+                ctx.check(&*clock)?;
+                std::thread::sleep(
+                    READ_BACK_PAUSE_FIRST
+                        .saturating_mul(1u32 << attempt.saturating_sub(1).min(6))
+                        .min(READ_BACK_PAUSE_LAST),
                 );
-                job_slot
-                    .unfinished
-                    .store(meta.install_pending(), Ordering::SeqCst);
-                erased
-            })();
-            *lock(&job_slot.erased) = Some(result);
-            let _ = tx.send(LoopMsg::Erased { slot: ix });
-        }),
-    );
+                Ok(())
+            },
+        )
+    });
     true
 }
 
+/// Starts the owner's own finish of an erasure that published its generation and was left unread: one read-back, with
+/// no caller to wait for and no pause (the background retry spaces the attempts). Its completion comes back as
+/// [`LoopMsg::Erased`] like an erasure's.
+fn start_resume<X: DurableDisk + Send + 'static>(
+    shared: &Arc<Shared<X>>,
+    slot: &Arc<SlotShared<X>>,
+    ix: usize,
+) where
+    X::File: Send + Sync + 'static,
+{
+    submit_erase_job(shared, slot, ix, |job_slot, meta, wal| {
+        meta.finish_pending(wal, &job_slot.source, &|_| Err(Fault::from(Cause::Closing)))
+    });
+}
+
 /// Takes over what an erasure job made: the owner is given the new WAL's proven state and the new segments and
-/// publishes the new view, then admission resumes and the caller is answered.
+/// publishes the new view, then admission resumes and the caller is answered. An erasure finished with no caller (the
+/// owner's own retry) is kept for the next call of the engine to report, and its readers are tracked for the
+/// reclamation.
 fn finish_erase<X: DurableDisk + Send + 'static>(slot: &Arc<SlotShared<X>>, rt: &mut GroupRt)
 where
     X::File: Send + Sync + 'static,
@@ -582,12 +633,20 @@ where
         Some(Err(fault)) => Err(fault),
         None => Err(Fault::from(Cause::Untyped)),
     };
-    // admission stays stopped while an erasure published its generation and is not installed (the next erasure of the
-    // group finishes it): the owner's runtime still serves the old files
+    // admission stays stopped while an erasure published its generation and is not installed (the owner's retry, or the
+    // next erasure of the group, finishes it): the owner's runtime still serves the old files
     slot.paused
         .store(slot.unfinished.load(Ordering::SeqCst), Ordering::SeqCst);
-    if let Some(job) = job {
-        let _ = job.reply.send(answer);
+    match job {
+        Some(job) => {
+            let _ = job.reply.send(answer);
+        }
+        None => {
+            if let Ok(done) = answer {
+                lock(&slot.retired).push(done.retired);
+                lock(&slot.finished).push(done.erased);
+            }
+        }
     }
 }
 
@@ -611,7 +670,8 @@ fn run_loop<X: DurableDisk + Send + 'static>(
             | LoopMsg::Cut { slot, .. }
             | LoopMsg::CutNow { slot, .. }
             | LoopMsg::Erase { slot }
-            | LoopMsg::Erased { slot } => *slot,
+            | LoopMsg::Erased { slot }
+            | LoopMsg::Resume { slot } => *slot,
             LoopMsg::Stop => break,
         };
         let (Some(rt), Some(slot)) = (
@@ -721,11 +781,23 @@ fn run_loop<X: DurableDisk + Send + 'static>(
                 }
             }
             LoopMsg::Erase { .. } => {
-                erase_state.insert(ix, false);
+                // a retry of the owner's own that is running finishes first: its answer is the caller's (`resumed`)
+                erase_state.entry(ix).or_insert(false);
             }
             LoopMsg::Erased { .. } => {
                 erase_state.remove(&ix);
                 finish_erase(&slot, rt);
+            }
+            LoopMsg::Resume { .. } => {
+                if slot.unfinished.load(Ordering::SeqCst)
+                    && !shared.closing.load(Ordering::SeqCst)
+                    && !erase_state.contains_key(&ix)
+                    && lock(&slot.erasing).is_none()
+                    && rt.is_quiet()
+                {
+                    start_resume(&shared, &slot, ix);
+                    erase_state.insert(ix, true);
+                }
             }
             LoopMsg::Stop => break,
         }
@@ -943,6 +1015,7 @@ where
                 erasing: Mutex::new(None),
                 erased: Mutex::new(None),
                 unfinished: AtomicBool::new(false),
+                finished: Mutex::new(Vec::new()),
                 retired: Mutex::new(Vec::new()),
                 vetoed: Mutex::new(vetoes(&reclaimed.held)),
                 passes: AtomicU64::new(0),
@@ -1072,6 +1145,41 @@ where
                                     Err(fault) if fault.retryable() => {}
                                     Err(fault) => *lock(&slot.verify_fault) = Some(fault),
                                 }
+                            }
+                        }
+                        std::thread::sleep(POLL);
+                    }
+                })
+                .map_err(|_| Fault::from(Cause::Untyped))?,
+        );
+        // the resumer: an erasure that published its generation and could not read it back is finished by the owner
+        // itself, so a caller that gave up cannot leave the group stopped (ruling R-39): while a slot is unfinished
+        // the loop is asked to retry, after a pause that doubles from the first to the last, on the engine's clock
+        let resume = shared.clone();
+        threads.push(
+            std::thread::Builder::new()
+                .name("sp-resume".to_owned())
+                .spawn(move || {
+                    let mut plans: HashMap<usize, (Mono, u32)> = HashMap::new();
+                    while !resume.closing.load(Ordering::SeqCst) {
+                        let now = resume.clock.now_mono();
+                        for (ix, slot) in resume.slots.iter().enumerate() {
+                            let Some(slot) = slot else { continue };
+                            if !slot.unfinished.load(Ordering::SeqCst) {
+                                plans.remove(&ix);
+                                continue;
+                            }
+                            let (due, attempts) =
+                                plans.entry(ix).or_insert((now.plus(ERASE_RESUME_FIRST), 0));
+                            if now >= *due {
+                                *attempts += 1;
+                                *due = now.plus(
+                                    ERASE_RESUME_FIRST
+                                        .saturating_mul(1u32 << (*attempts).min(8))
+                                        .min(ERASE_RESUME_LAST),
+                                );
+                                let _ =
+                                    resume.loops[slot.loop_ix].send(LoopMsg::Resume { slot: ix });
                             }
                         }
                         std::thread::sleep(POLL);
@@ -1573,14 +1681,16 @@ where
             };
             let mut done = self.run_erasure(ctx, slot, predicate.clone())?;
             // the call finished an erasure an earlier one committed and could not read back (see
-            // `MetaSide::erase`): that one is in the report, and this call's own predicate is erased now
+            // `MetaSide::erase`): its report is kept for whoever reports next, so it is not lost when this call's own
+            // erasure then fails, and this call's own predicate is erased now
             while done.resumed {
-                erasures.push(done.erased);
+                lock(&slot.finished).push(done.erased);
                 lock(&slot.retired).push(done.retired);
                 done = self.run_erasure(ctx, slot, predicate.clone())?;
             }
-            erasures.push(done.erased);
             lock(&slot.retired).push(done.retired);
+            erasures.extend(lock(&slot.finished).drain(..));
+            erasures.push(done.erased);
             let started = shared.clock.now_mono();
             let reclaimed = self.reclaim_slot(ctx, slot, guard)?;
             let took = shared.clock.now_mono().since(started).as_nanos();
@@ -1677,7 +1787,9 @@ where
     }
 
     /// Removes the superseded files of every open group that nothing holds any more (the reclamation of
-    /// [`Engine::erase`] without a new erasure): what a rerun after a crash, or after a hold ended, calls.
+    /// [`Engine::erase`] without a new erasure): what a rerun after a crash, or after a hold ended, calls. The report
+    /// names the erasures finished since the last report (the owner's own retry of an unread one, or one whose asking
+    /// erasure failed).
     pub fn reclaim(&self, ctx: &Ctx, guard: &dyn EraseGuard) -> Result<EraseReport, Fault> {
         let shared = &self.shared;
         if shared.closing.load(Ordering::SeqCst) {
@@ -1685,16 +1797,17 @@ where
         }
         ctx.check(&*shared.clock)?;
         let _serial = lock(&self.erase_serial);
-        let (mut removed, mut held) = (0usize, Vec::new());
+        let (mut finished, mut removed, mut held) = (Vec::new(), 0usize, Vec::new());
         let started = shared.clock.now_mono();
         for slot in shared.slots.iter().flatten() {
             let reclaimed = self.reclaim_slot(ctx, slot, guard)?;
+            finished.extend(lock(&slot.finished).drain(..));
             removed += reclaimed.removed.len();
             held.extend(reclaimed.held);
         }
         let took = shared.clock.now_mono().since(started).as_nanos();
         Ok(EraseReport::new(
-            Vec::new(),
+            finished,
             removed,
             held,
             u64::try_from(took).unwrap_or(u64::MAX),

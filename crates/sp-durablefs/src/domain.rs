@@ -227,7 +227,9 @@ impl<D: DurableDisk> Inner<D> {
 /// path check that met it know their outcome, and ruling R-34 treats it as transient; so does a create, when the entry
 /// it would have made is not there (asked without opening a file, [`DurableDisk::entry_exists`]); an entry that is
 /// there, or a check that cannot be made, is an unknown outcome and latches (ruling R-39). R-14 latches on the
-/// uncertainty of a sync or a write, not on a refusal before any byte reached a file.
+/// uncertainty of a sync or a write, not on a refusal before any byte reached a file. A create that fails because the
+/// disk is full or lost ([`DiskError::DiskLost`], what `ENOSPC` is) is not such a refusal: it latches whatever the
+/// policy, so every create site of every owner answers a full disk alike (ruling R-39; design section 7.1).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub enum LatchPolicy {
     /// A failed `sync_data` or `sync_dir` latches (and a refusal of a file that an earlier failed sync latched); every
@@ -266,7 +268,9 @@ enum Call {
     /// resources are answers; every other failure latches, whatever the handle's policy.
     Probe,
     /// The creation of a file: a refusal for resources before any entry was made is an answer (the call changed
-    /// nothing); with the entry there, or when that cannot be told, it is an unknown outcome and latches. Every other
+    /// nothing); with the entry there, or when that cannot be told, it is an unknown outcome and latches. A create that
+    /// failed for any other disk reason ([`DiskError::DiskLost`]: `ENOSPC`, an I/O error) latches whatever the handle's
+    /// policy: a full disk is not a refusal for resources (ruling R-39, design section 7.1, ruling R-27). Every other
     /// failure is the handle's policy's.
     Create,
 }
@@ -651,7 +655,8 @@ impl<D: DurableDisk> DomainDisk<D> {
     /// [`DomainDisk::gated`] for a call of kind `call`: for a probe a missing file (`NotFound`) is an answer and every
     /// other failure latches, whatever the handle's policy; for a probe and for an open a refusal for resources
     /// ([`DiskError::Exhausted`]) is an answer too, whatever the policy: nothing was written, so no outcome is unknown;
-    /// for a create it is one when the entry it would have made is not there (ruling R-39).
+    /// for a create it is one when the entry it would have made is not there, while a create that failed with a lost or
+    /// full disk ([`DiskError::DiskLost`]) latches (ruling R-39).
     fn gated_with<R>(
         &self,
         path: Option<&Path>,
@@ -689,14 +694,20 @@ impl<D: DurableDisk> DomainDisk<D> {
             let entry_unknown = call == Call::Create
                 && *e == DiskError::Exhausted
                 && !path.is_some_and(|path| matches!(core.disk.entry_exists(path), Ok(false)));
+            let disk_full = call == Call::Create && *e == DiskError::DiskLost;
             let latches = match call {
                 Call::Probe => !matches!(e, DiskError::NotFound | DiskError::Exhausted),
                 Call::Open if *e == DiskError::Exhausted => false,
                 Call::Create if *e == DiskError::Exhausted => entry_unknown,
+                Call::Create if disk_full => true,
                 Call::Open | Call::Create | Call::Plain => self.policy.latches(e, sync),
             };
             if latches {
-                let note = if entry_unknown {
+                let note = if disk_full {
+                    format!(
+                        "a create of a member failed ({e}): the disk is full or lost; acknowledge after a reboot"
+                    )
+                } else if entry_unknown {
                     format!(
                         "a create of a member was refused ({e}) and may have made its entry; acknowledge after a reboot"
                     )
