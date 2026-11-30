@@ -75,6 +75,9 @@ pub struct ResidualReport {
     pub files: Vec<ResidualFile>,
     /// The slots whose domain could not be listed (latched, closing): their files are not in the report.
     pub unavailable: Vec<RouteSlot>,
+    /// The paths readers of replaced file generations still hold a handle on, as the handles were leased: the engine
+    /// tracks them until they are released, also when the domain cannot be listed.
+    pub leased: Vec<String>,
 }
 
 impl ResidualReport {

@@ -9,7 +9,7 @@
 
 use core::time::Duration;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
 use sp_auth::Scope;
@@ -62,6 +62,8 @@ pub struct ProbeState {
     /// The positional readers (file handles) the probe handed out that are alive now, and the most there ever were.
     open_readers: AtomicUsize,
     peak_readers: AtomicUsize,
+    /// The next `remove` fails once.
+    fail_remove: AtomicBool,
 }
 
 impl ProbeState {
@@ -80,6 +82,11 @@ impl ProbeState {
     /// when it is dropped, whatever table or cache holds it.
     pub fn open_readers(&self) -> usize {
         self.open_readers.load(Ordering::SeqCst)
+    }
+
+    /// The next `remove` the probe is asked for fails once (`DiskLost`) and leaves the file where it is.
+    pub fn fail_next_remove(&self) {
+        self.fail_remove.store(true, Ordering::SeqCst);
     }
 
     /// The most file handles that were ever open at once.
@@ -301,6 +308,9 @@ impl<X: DurableDisk> Disk for Probe<X> {
     }
     fn remove(&mut self, path: &Path) -> DiskResult<()> {
         self.state.mutate()?;
+        if self.state.fail_remove.swap(false, Ordering::SeqCst) {
+            return Err(DiskError::DiskLost);
+        }
         self.inner.remove(path)
     }
     fn list(&self, dir: &Path) -> DiskResult<Vec<String>> {

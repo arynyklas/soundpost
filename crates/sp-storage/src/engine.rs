@@ -1548,6 +1548,11 @@ where
     pub fn residual(&self) -> ResidualReport {
         let mut report = ResidualReport::default();
         for slot in self.shared.slots.iter().flatten() {
+            // what the readers of replaced generations still hold, whether or not the domain can be listed (a latched
+            // domain cannot): the reclamation keeps waiting for these
+            report
+                .leased
+                .extend(lock(&slot.retired).iter().flat_map(Retired::held));
             let listed = {
                 let mut meta = lock(&slot.meta);
                 meta.as_mut().map(|meta| meta.inventory(slot.slot))

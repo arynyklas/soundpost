@@ -9,9 +9,10 @@ mod group_support;
 mod read_support;
 
 use std::collections::BTreeSet;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use erase_support::*;
 use group_support::*;
@@ -24,7 +25,7 @@ use sp_storage::engine::Engine;
 use sp_storage::erase::{CLEANUP_TARGET_NS, NOT_GUARANTEED};
 use sp_storage::erase_guard::{EraseGuard, NoGuard};
 use sp_storage::residual::{FileClass, HeldReason};
-use sp_storage::scan::ReadLimits;
+use sp_storage::scan::{ReadLimits, ReadSite};
 
 const S: u16 = 30;
 
@@ -747,6 +748,237 @@ fn the_guard_is_asked_about_every_superseded_file_and_only_those_and_a_veto_of_a
     assert!(after.complete && after.files_removed > 0, "{after:?}");
     assert!(scan(&data(&rig), DEAD).nowhere());
     engine.close().ok();
+}
+
+// obligation: O110-4, D7.1-11 kind=production
+#[test]
+fn a_reclamation_that_fails_keeps_tracking_the_readers_it_waits_for() {
+    let rig = Rig::new(914);
+    let t = Tenant::new();
+    let engine = rig.open(&[S], limits(), 1);
+    put_log(&engine, &t, 1, KEEP, 10);
+    put_log(&engine, &t, 2, DEAD, 20);
+    put_log(&engine, &t, 3, KEEP, 30);
+    engine
+        .cut_now(&ctx(), slot(S))
+        .expect("a cut")
+        .expect("something to seal");
+    deny(
+        &engine,
+        &t,
+        &[DeletePredicate::Range {
+            project: t.project,
+            signal: Signal::Log,
+            start_ns: 15,
+            end_ns: 25,
+        }],
+    );
+    // a reader holds the handle of the sealed segment inside its positional read
+    rig.state.hold_reads(true);
+    let reader = {
+        let (engine, scope, project) = (engine.clone(), t.scope(), t.project);
+        thread::spawn(move || {
+            let mut scan = engine.scan(
+                &ctx(),
+                &scope,
+                request_of(vec![project], Signal::Log, i64::MIN, i64::MAX),
+            )?;
+            scan.next_page(&ctx())
+                .map(|page| page.map_or(0, |p| p.len()))
+        })
+    };
+    assert!(
+        rig.state.wait_blocked_reads(1, WAIT),
+        "the reader never got to its read"
+    );
+    let eraser = {
+        let engine = engine.clone();
+        let cap = admin(&t, 1);
+        let ctx = Ctx::background().child(&*rig.clock, Duration::from_secs(60));
+        thread::spawn(move || engine.erase(&ctx, &cap, &NoGuard))
+    };
+    wait_until("the new generation to be live", || {
+        engine
+            .residual()
+            .files
+            .iter()
+            .any(|f| f.live && f.class == FileClass::Wal && f.path.starts_with("wal-2/"))
+    });
+    // the reclamation waits for the reader (its context is the test's); its first removal then fails: the domain
+    // latches (ruling R-14) and the erasure answers the fault
+    rig.state.fail_next_remove();
+    rig.clock
+        .advance_to(rig.clock.now_mono().plus(Duration::from_secs(120)));
+    let result = eraser.join().expect("the eraser");
+    assert!(result.is_err(), "the unlink failed: {result:?}");
+    // the reader still holds its file: the engine still tracks it, although the reclamation failed
+    let leased = engine.residual().leased;
+    assert!(
+        leased.iter().any(|path| path.ends_with(".seg")),
+        "the readers a failed reclamation waited for are forgotten: {leased:?}"
+    );
+    // a retry sees the same set
+    let retry = {
+        let engine = engine.clone();
+        let ctx = Ctx::background().child(&*rig.clock, Duration::from_secs(60));
+        thread::spawn(move || engine.reclaim(&ctx, &NoGuard))
+    };
+    rig.clock
+        .advance_to(rig.clock.now_mono().plus(Duration::from_secs(120)));
+    let _ = retry.join().expect("the retry");
+    assert_eq!(engine.residual().leased, leased, "the retry saw another set");
+    rig.state.hold_reads(false);
+    let _ = reader.join().expect("the reader");
+    engine.close().ok();
+}
+
+// obligation: D7.1-11, O110-4 kind=production
+#[test]
+fn a_page_built_before_an_erasure_is_not_handed_over_after_it() {
+    let rig = Rig::new(915);
+    let t = Tenant::new();
+    let dead = project_tenant(&t, project_id(7));
+    let engine = rig.open(&[S], limits(), 1);
+    put_log(&engine, &t, 1, KEEP, 10);
+    put_log(&engine, &dead, 2, DEAD, 20);
+    put_log(&engine, &t, 3, KEEP, 30);
+    engine
+        .cut_now(&ctx(), slot(S))
+        .expect("a cut")
+        .expect("something to seal");
+    deny(&engine, &t, &[retire(&dead)]);
+    let (at_handoff, go) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    engine.set_read_hook(Some(Arc::new({
+        let (at_handoff, go) = (at_handoff.clone(), go.clone());
+        move |site| {
+            if matches!(site, ReadSite::BeforeHandoff { .. }) {
+                at_handoff.store(true, Ordering::SeqCst);
+                wait_until("the erasure to be over", || go.load(Ordering::SeqCst));
+            }
+        }
+    })));
+    let reader = {
+        let (engine, scope, project) = (engine.clone(), t.scope(), t.project);
+        thread::spawn(move || {
+            let mut scan = engine.scan(
+                &ctx(),
+                &scope,
+                request_of(vec![project], Signal::Log, i64::MIN, i64::MAX),
+            )?;
+            scan.next_page(&ctx())
+                .map(|page| page.map_or(0, |p| p.len()))
+        })
+    };
+    wait_until("the page to be built", || at_handoff.load(Ordering::SeqCst));
+    // the page is built from the files of file generation 1; the erasure replaces them before it is handed over
+    let report = engine
+        .erase(&ctx(), &admin(&t, 1), &NoGuard)
+        .expect("erased");
+    assert!(report.complete, "{report:?}");
+    go.store(true, Ordering::SeqCst);
+    let handed = reader.join().expect("the reader");
+    engine.set_read_hook(None);
+    match handed {
+        Err(fault) => {
+            assert_eq!(fault.code(), Code::Stale, "{fault:?}");
+            assert!(fault.retryable(), "{fault:?}");
+        }
+        Ok(rows) => panic!("a page built from a replaced generation was handed over ({rows} rows)"),
+    }
+    engine.close().ok();
+}
+
+// obligation: D7.1-11 kind=production
+#[test]
+fn a_manual_cut_is_refused_while_an_erasure_runs() {
+    let rig = Rig::new(916);
+    let t = Tenant::new();
+    let dead = project_tenant(&t, project_id(7));
+    let engine = rig.open(&[S], limits(), 1);
+    put_log(&engine, &t, 1, KEEP, 10);
+    put_log(&engine, &dead, 2, DEAD, 20);
+    deny(&engine, &t, &[retire(&dead)]);
+    // the erasure is held inside its staging
+    rig.state.hold_syncs(true);
+    let eraser = {
+        let engine = engine.clone();
+        let cap = admin(&t, 1);
+        thread::spawn(move || engine.erase(&ctx(), &cap, &NoGuard))
+    };
+    assert!(
+        rig.state.wait_blocked_syncs(1, WAIT),
+        "the erasure never reached a sync"
+    );
+    let cutter = {
+        let engine = engine.clone();
+        thread::spawn(move || engine.cut_now(&ctx(), slot(S)))
+    };
+    let started = Instant::now();
+    while !cutter.is_finished() && started.elapsed() < Duration::from_secs(2) {
+        thread::sleep(Duration::from_millis(10));
+    }
+    let answered = cutter.is_finished();
+    rig.state.hold_syncs(false);
+    eraser.join().expect("the eraser").expect("erased");
+    let cut = cutter.join().expect("the cutter");
+    assert!(
+        answered,
+        "the cut waited for the erasure instead of being refused at the owner: {cut:?}"
+    );
+    match cut {
+        Err(fault) => assert!(fault.retryable(), "{fault:?}"),
+        Ok(done) => panic!("a cut ran during an erasure: {done:?}"),
+    }
+    engine.close().ok();
+}
+
+// A gate that skips what it cannot read or decode proves nothing: the canary scan fails on every file it cannot walk,
+// read or decode, for each payload-bearing format (row `O110-1`).
+// obligation: O110-1 kind=production
+#[test]
+#[should_panic(expected = "canary gate")]
+fn the_canary_gate_fails_closed_on_an_undecodable_segment() {
+    let files = vec![("data/g30/gen-1/x.seg".to_owned(), b"not a segment".to_vec())];
+    let _ = scan(&files, DEAD);
+}
+
+// obligation: O110-1 kind=production
+#[test]
+#[should_panic(expected = "canary gate")]
+fn the_canary_gate_fails_closed_on_an_undecodable_wal_block() {
+    let mut bytes = vec![0u8; 1024];
+    bytes[600..620].copy_from_slice(b"neither header nor 0");
+    let files = vec![("data/g30/wal/seg-00000000000000000000".to_owned(), bytes)];
+    let _ = scan(&files, DEAD);
+}
+
+// obligation: O110-1 kind=production
+#[test]
+#[should_panic(expected = "canary gate")]
+fn the_canary_gate_fails_closed_on_an_undecodable_snapshot() {
+    let files = vec![(
+        "data/g30/gen-3/snapshot.spsn".to_owned(),
+        b"not a snapshot".to_vec(),
+    )];
+    let _ = scan(&files, DEAD);
+}
+
+// obligation: O110-1 kind=production
+#[test]
+#[should_panic(expected = "canary gate")]
+fn the_canary_gate_fails_closed_on_a_directory_it_cannot_list() {
+    let rig = Rig::new(917);
+    let _ = sim_files(&rig.disk, "data/no-such-directory");
+}
+
+// obligation: O110-1 kind=production
+#[test]
+#[should_panic(expected = "canary gate")]
+fn the_canary_gate_fails_closed_on_a_real_directory_it_cannot_read() {
+    let _ = fs_files(std::path::Path::new("/definitely/not/a/directory"));
 }
 
 // obligation: O15-2 kind=production

@@ -351,6 +351,11 @@ impl<D: ReadableMember + Clone> WalReader<D> {
         self.leases.open_paths()
     }
 
+    /// Retires this reader for good (it belongs to a replaced file generation): it opens no segment any more.
+    pub fn retire(&self) {
+        self.leases.retire();
+    }
+
     /// Closes the idle handles of this reader and waits, as long as `ctx` allows, for the reads that hold one: what
     /// reclamation of WAL segments does before it removes one. New opens are refused meanwhile (retryable).
     pub fn drain_handles(
@@ -371,6 +376,7 @@ impl<D: ReadableMember + Clone> WalReader<D> {
             .lease(&key, || self.disk.open_reader(&path))
             .map_err(|e| match e {
                 LeaseError::Refused => GroupError::HandlesBusy,
+                LeaseError::Retired => GroupError::Retired,
                 LeaseError::Open(DiskError::NotFound) => {
                     GroupError::Read(ReadError::Corrupt(Corruption::SegmentMissing {
                         segment: at.segment,

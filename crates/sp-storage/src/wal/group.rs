@@ -68,6 +68,8 @@ pub enum GroupError {
     Revoked,
     /// Every segment read handle is leased by a read in flight: come back (retryable).
     HandlesBusy,
+    /// The reader belongs to a file generation an erasure replaced: it opens nothing any more (`stale`).
+    Retired,
     /// The group is latched: a persistence outcome is unknown. Recovery after an acknowledgement is the only way on.
     Latched(Latch),
     Disk(DiskError),
@@ -89,6 +91,7 @@ impl core::fmt::Display for GroupError {
             GroupError::DomainLatched => write!(f, "another owner latched the domain"),
             GroupError::Revoked => write!(f, "the domain was acknowledged: open the WAL again"),
             GroupError::HandlesBusy => write!(f, "every segment read handle is in use"),
+            GroupError::Retired => write!(f, "the reader belongs to a replaced file generation"),
             GroupError::Latched(l) => write!(f, "the group is latched: {l}"),
             GroupError::Disk(e) => write!(f, "{e}"),
             GroupError::Create(e) => write!(f, "{e}"),

@@ -184,6 +184,7 @@ pub(crate) fn wal_fault(e: GroupError) -> Fault {
         | GroupError::NeedsAcknowledgement
         | GroupError::Revoked => Cause::Latched,
         GroupError::HandlesBusy => Cause::RetryableRefusal(Refusal::Overloaded),
+        GroupError::Retired => Cause::ReadBehind,
         GroupError::Read(ReadError::Io(DiskError::Latched)) => Cause::Latched,
         GroupError::Open(_) | GroupError::Read(_) => Cause::Corrupt,
         _ => Cause::Untyped,

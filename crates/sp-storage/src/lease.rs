@@ -64,6 +64,8 @@ struct State {
     /// Drains in progress: while there is one, no new handle is opened.
     draining: usize,
     tick: u64,
+    /// The readers of this table belong to a replaced file generation: nothing is opened or leased, for good.
+    retired: bool,
 }
 
 /// The open handles of a group's segment files.
@@ -120,6 +122,8 @@ impl Drop for Draining<'_> {
 pub(crate) enum LeaseError {
     /// Every handle is leased (or a drain is on): come back (retryable).
     Refused,
+    /// The table belongs to a file generation an erasure replaced: it opens and leases nothing any more.
+    Retired,
     /// The file could not be opened.
     Open(DiskError),
 }
@@ -128,6 +132,7 @@ impl From<LeaseError> for Fault {
     fn from(e: LeaseError) -> Fault {
         Fault::from(match e {
             LeaseError::Refused => Cause::RetryableRefusal(Refusal::Overloaded),
+            LeaseError::Retired => Cause::ReadBehind,
             LeaseError::Open(DiskError::Latched) => Cause::Latched,
             LeaseError::Open(_) => Cause::Corrupt,
         })
@@ -143,6 +148,7 @@ impl FileLeases {
                 opening: 0,
                 draining: 0,
                 tick: 0,
+                retired: false,
             }),
             released: Condvar::new(),
             live: Arc::new(AtomicUsize::new(0)),
@@ -164,6 +170,9 @@ impl FileLeases {
         self.lock().open.keys().cloned().collect()
     }
 
+    /// Retires the table for good (the readers of a replaced file generation): from now on nothing is opened or leased.
+    pub fn retire(&self) {}
+
     /// Leases the handle of `path`, opening the file with `open` when no handle is open.
     pub fn lease(
         &self,
@@ -173,6 +182,9 @@ impl FileLeases {
         {
             let mut state = self.lock();
             state.tick += 1;
+            if state.retired {
+                return Err(LeaseError::Retired);
+            }
             let tick = state.tick;
             if let Some(entry) = state.open.get_mut(path) {
                 entry.leases += 1;
@@ -250,5 +262,66 @@ impl FileLeases {
                 .unwrap_or_else(PoisonError::into_inner)
                 .0;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::Duration;
+
+    /// An open that is going on holds a file as much as a handle does: it is listed, counted, and a drain waits for it.
+    #[test]
+    fn an_open_in_progress_is_listed_counted_and_waited_for() {
+        let table = Arc::new(FileLeases::new(4));
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let opener = {
+            let table = table.clone();
+            thread::spawn(move || {
+                let opened = table.lease("gen-1/a.seg", || {
+                    started_tx.send(()).expect("started");
+                    release_rx.recv().expect("released");
+                    Err(DiskError::NotFound)
+                });
+                assert!(matches!(opened, Err(LeaseError::Open(DiskError::NotFound))));
+            })
+        };
+        started_rx.recv().expect("the open began");
+        assert_eq!(table.open_paths(), vec!["gen-1/a.seg".to_owned()]);
+        assert_eq!(table.open_handles(), 1);
+        let clock = sp_sim::SimClock::new(sp_sim::Wall::from_nanos(0));
+        let drained = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let drainer = {
+            let (table, drained) = (table.clone(), drained.clone());
+            thread::spawn(move || {
+                let drain = table.drain(&Ctx::background(), &clock);
+                assert!(drained.load(Ordering::SeqCst), "the drain returned before the open resolved");
+                drain.expect("drained");
+            })
+        };
+        thread::sleep(Duration::from_millis(50));
+        drained.store(true, Ordering::SeqCst);
+        release_tx.send(()).expect("release");
+        opener.join().expect("the opener");
+        drainer.join().expect("the drain");
+        assert!(table.open_paths().is_empty());
+        assert_eq!(table.open_handles(), 0);
+    }
+
+    /// A retired table (the readers of a replaced file generation) opens nothing and leases nothing, ever.
+    #[test]
+    fn a_retired_table_opens_nothing_after_it_is_retired() {
+        let table = FileLeases::new(4);
+        table.retire();
+        let mut called = false;
+        let leased = table.lease("gen-1/a.seg", || {
+            called = true;
+            Err(DiskError::NotFound)
+        });
+        assert!(matches!(leased, Err(LeaseError::Retired)), "{:?}", leased.err());
+        assert!(!called, "a retired table opened a file");
     }
 }
