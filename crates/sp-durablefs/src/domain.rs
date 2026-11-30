@@ -29,7 +29,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use sp_sim::{Disk, DiskError, DiskResult};
 
 use crate::generation::{LOCK_FILE, check_quarantine, quarantine, recover_domain, unquarantine};
-use crate::{DurableDisk, Error, Owner, UNCERTAIN_FILE, replace_atomically, sync_dir_chain};
+use crate::{
+    DurableDisk, Error, Owner, ReplaceError, UNCERTAIN_FILE, replace_atomically, sync_dir_chain,
+};
 
 mod sealed {
     pub trait Sealed {}
@@ -82,8 +84,9 @@ pub trait Member: DurableDisk + sealed::Sealed {
 
     /// Replaces the file `name` of the domain root with `content`, on the restricted internal path: it works while
     /// the domain is latched (the owners record what a failure left, e.g. a burned generation number) and only for a
-    /// plain file name. `false` when it could not be written.
-    fn replace_in_root(&mut self, name: &str, content: &[u8]) -> bool;
+    /// plain file name. `Ok` when it was written; otherwise the [`ReplaceError`] says whether the old content is
+    /// certain (a refusal for resources before the rename is `Unchanged`: nothing was replaced).
+    fn replace_in_root(&mut self, name: &str, content: &[u8]) -> Result<(), ReplaceError>;
 }
 
 mod reader;
@@ -221,8 +224,10 @@ impl<D: DurableDisk> Inner<D> {
 ///
 /// Whatever the policy, a call that **changes nothing on the medium** and was refused for want of a resource
 /// ([`DiskError::Exhausted`]: no descriptor or no memory left) latches nothing: an open, an existence probe and a
-/// path check that met it know their outcome, and ruling R-34 treats it as transient. R-14 latches on the uncertainty
-/// of a sync or a write, not on a refused open.
+/// path check that met it know their outcome, and ruling R-34 treats it as transient; so does a create, when the entry
+/// it would have made is not there (asked without opening a file, [`DurableDisk::entry_exists`]); an entry that is
+/// there, or a check that cannot be made, is an unknown outcome and latches (ruling R-39). R-14 latches on the
+/// uncertainty of a sync or a write, not on a refusal before any byte reached a file.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub enum LatchPolicy {
     /// A failed `sync_data` or `sync_dir` latches (and a refusal of a file that an earlier failed sync latched); every
@@ -260,6 +265,10 @@ enum Call {
     /// An existence probe ([`Member::open_if_exists`], [`Member::remove_if_exists`]): a missing file and a refusal for
     /// resources are answers; every other failure latches, whatever the handle's policy.
     Probe,
+    /// The creation of a file: a refusal for resources before any entry was made is an answer (the call changed
+    /// nothing); with the entry there, or when that cannot be told, it is an unknown outcome and latches. Every other
+    /// failure is the handle's policy's.
+    Create,
 }
 
 /// A handle on the disk of a [`Domain`]. Cloning shares the domain: every clone refuses once any owner latched, and
@@ -332,15 +341,15 @@ impl<D: DurableDisk> Member for DomainDisk<D> {
         latch_locked(&mut core, &self.inner.root, note);
     }
 
-    fn replace_in_root(&mut self, name: &str, content: &[u8]) -> bool {
+    fn replace_in_root(&mut self, name: &str, content: &[u8]) -> Result<(), ReplaceError> {
         if validate_plain(name).is_err() {
-            return false;
+            return Err(ReplaceError::Unchanged(DiskError::InvalidPath));
         }
         let mut core = self.inner.core();
         if core.state.epoch() != self.epoch {
-            return false;
+            return Err(ReplaceError::Unchanged(DiskError::StaleHandle));
         }
-        replace_atomically(&mut core.disk, &self.inner.root, name, content).is_ok()
+        replace_atomically(&mut core.disk, &self.inner.root, name, content)
     }
 }
 
@@ -641,7 +650,8 @@ impl<D: DurableDisk> DomainDisk<D> {
 
     /// [`DomainDisk::gated`] for a call of kind `call`: for a probe a missing file (`NotFound`) is an answer and every
     /// other failure latches, whatever the handle's policy; for a probe and for an open a refusal for resources
-    /// ([`DiskError::Exhausted`]) is an answer too, whatever the policy: nothing was written, so no outcome is unknown.
+    /// ([`DiskError::Exhausted`]) is an answer too, whatever the policy: nothing was written, so no outcome is unknown;
+    /// for a create it is one when the entry it would have made is not there (ruling R-39).
     fn gated_with<R>(
         &self,
         path: Option<&Path>,
@@ -673,13 +683,24 @@ impl<D: DurableDisk> DomainDisk<D> {
         }
         let result = f(&mut core.disk);
         if let Err(e) = &result {
+            // a create that was refused for resources made no entry when the disk says so (checked without opening a
+            // file, so it works when the refusal was for want of a descriptor); an entry that is there, or a check that
+            // cannot be made, is an unknown outcome (ruling R-39)
+            let entry_unknown = call == Call::Create
+                && *e == DiskError::Exhausted
+                && !path.is_some_and(|path| matches!(core.disk.entry_exists(path), Ok(false)));
             let latches = match call {
                 Call::Probe => !matches!(e, DiskError::NotFound | DiskError::Exhausted),
                 Call::Open if *e == DiskError::Exhausted => false,
-                Call::Open | Call::Plain => self.policy.latches(e, sync),
+                Call::Create if *e == DiskError::Exhausted => entry_unknown,
+                Call::Open | Call::Create | Call::Plain => self.policy.latches(e, sync),
             };
             if latches {
-                let note = if call == Call::Probe || self.policy == LatchPolicy::AnyError {
+                let note = if entry_unknown {
+                    format!(
+                        "a create of a member was refused ({e}) and may have made its entry; acknowledge after a reboot"
+                    )
+                } else if call == Call::Probe || self.policy == LatchPolicy::AnyError {
                     format!("a call of a member failed ({e}); acknowledge after a reboot")
                 } else {
                     format!("a sync failed ({e}); acknowledge after a reboot")
@@ -712,7 +733,7 @@ impl<D: DurableDisk> Disk for DomainDisk<D> {
     type File = D::File;
 
     fn create(&mut self, path: &Path) -> DiskResult<D::File> {
-        self.gated(Some(path), false, |disk| disk.create(path))
+        self.gated_with(Some(path), false, Call::Create, |disk| disk.create(path))
     }
     fn open(&mut self, path: &Path) -> DiskResult<D::File> {
         self.gated_with(Some(path), false, Call::Open, |disk| disk.open(path))

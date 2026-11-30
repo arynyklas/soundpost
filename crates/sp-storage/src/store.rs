@@ -613,6 +613,11 @@ where
     pub(crate) receipt_cursor: Option<[u8; meta::RECEIPT_KEY_LEN]>,
     /// The background verification pass that is running (see [`MetaSide::verify_step`]).
     pass: Option<BackgroundPass>,
+    /// An erasure whose generation the root published and whose read-back could not be made (the descriptor table stayed
+    /// full): the files of the new generation are staged and the root names them, but the old ones are still what this
+    /// object serves. The next erasure of the group finishes it first (ruling R-34); the group stays stopped until then,
+    /// and an open finds the published generation as after a crash at `root_committed`.
+    pub(crate) pending: Option<Box<crate::erase::PendingInstall<X>>>,
 }
 
 /// Everything an open hands to the driver.
@@ -782,13 +787,15 @@ where
     X: DurableDisk + Send + 'static,
 {
     let identity = read_root_file(disk, DOMAIN_FILE)?.ok_or_else(|| Fault::from(Cause::Corrupt))?;
-    if disk
+    // a refused create of the temporary file replaced nothing (ruling R-39): the retryable refusal on a healthy domain;
+    // every other failure leaves the mark in an unknown state
+    match disk
         .clone()
         .replace_in_root(CREATED_FILE, &creation_mark_of(&identity))
     {
-        Ok(())
-    } else {
-        Err(Fault::from(Cause::Latched))
+        Ok(()) => Ok(()),
+        Err(sp_durablefs::ReplaceError::Unchanged(e @ DiskError::Exhausted)) => Err(read_fault(e)),
+        Err(_) => Err(Fault::from(Cause::Latched)),
     }
 }
 
@@ -1034,6 +1041,7 @@ impl GroupStore {
             admitted_high: 0,
             receipt_cursor: None,
             pass: None,
+            pending: None,
         };
         let mut window = Window::empty();
         let mut replayed: Vec<(u64, EntryOutcome)> = Vec::new();

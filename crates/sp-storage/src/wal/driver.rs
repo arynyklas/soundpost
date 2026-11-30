@@ -34,6 +34,16 @@ pub const WAL_POINTS: [&str; 6] = [
     "rotation_dir_synced",
 ];
 
+/// The error of a step that comes after the file of a rotation exists: a refusal for resources there is not the clean
+/// refusal of the create (the entry is made), so it is reported as the failed sync it is (an unknown outcome).
+fn after_the_entry(e: DiskError) -> DiskError {
+    if e == DiskError::Exhausted {
+        DiskError::SyncFailed
+    } else {
+        e
+    }
+}
+
 /// Executes the actions of one WAL.
 pub struct WalDriver<D: DurableDisk, C: CrashPoints> {
     paths: WalPaths,
@@ -64,6 +74,8 @@ impl<D: DurableDisk, C: CrashPoints> WalDriver<D, C> {
     fn run(&mut self, disk: &mut D, action: &Action) -> IoResult {
         match action {
             Action::Rotate { segment, .. } => {
+                // A refusal of the create for want of a resource (`Exhausted`) is returned as it is: the domain checked
+                // that no entry was made, so no byte was written and the rotation can be asked again (ruling R-39).
                 let file = disk.create(&self.paths.segment(*segment))?;
                 self.segments.insert(*segment, file);
                 // The frames of the previous segment were synced before the rotation: its handle is not needed.
@@ -73,9 +85,10 @@ impl<D: DurableDisk, C: CrashPoints> WalDriver<D, C> {
                 {
                     disk.close(previous);
                 }
-                disk.sync_data(file)?;
+                // From here the file exists: whatever the errno, a failure is an unknown outcome and never a refusal
+                disk.sync_data(file).map_err(after_the_entry)?;
                 self.crash.hit("rotated");
-                disk.sync_dir(self.paths.dir())?;
+                disk.sync_dir(self.paths.dir()).map_err(after_the_entry)?;
                 self.crash.hit("rotation_dir_synced");
             }
             Action::Write {

@@ -59,6 +59,11 @@ use crate::wal::core::{Action as WalAction, IoResult};
 /// How often a thread that waits on a reply, a lookup or a view looks at its context.
 const POLL: Duration = Duration::from_millis(5);
 
+/// The pauses between the repeats of the read-back of an erasure that committed, when it is refused for resources (no
+/// descriptor left): the first, doubling up to the last.
+const READ_BACK_PAUSE_FIRST: Duration = Duration::from_millis(1);
+const READ_BACK_PAUSE_LAST: Duration = Duration::from_millis(64);
+
 /// How long after the engine opened (on its own monotonic clock) the first background verification pass starts: the
 /// startup pass of rulings R-2 and R-23 does not compete with the first requests, nor with the open itself.
 const VERIFY_START_DELAY: Duration = Duration::from_secs(30);
@@ -261,6 +266,8 @@ where
     X::File: Send + Sync + 'static,
 {
     erased: SlotErasure,
+    /// The erasure finished is one an earlier call committed (see `MetaSide::erase`), not the one asked for.
+    resumed: bool,
     retired: Retired<X>,
 }
 
@@ -286,6 +293,9 @@ where
     erasing: Mutex<Option<EraseJob<X>>>,
     /// What the erasure job made, for the owner to install.
     erased: Mutex<Option<Result<Installed<X>, Fault>>>,
+    /// An erasure published its generation and is not installed (its read-back was refused for resources): admission
+    /// stays stopped, because this owner still serves the old files, until the next erasure finishes it.
+    unfinished: AtomicBool,
     /// The readers of the file generations erasures replaced, until their handles are closed.
     retired: Mutex<Vec<Retired<X>>>,
     /// The files a guard vetoed at the last reclamation, with its reason.
@@ -483,7 +493,8 @@ where
     });
     let Some((false, predicate, ctx)) = asked else {
         drop(lock(&slot.erasing).take());
-        slot.paused.store(false, Ordering::SeqCst);
+        slot.paused
+            .store(slot.unfinished.load(Ordering::SeqCst), Ordering::SeqCst);
         return false;
     };
     let (hard_state, certified) = (rt.core().hard_state(), rt.core().persisted());
@@ -503,7 +514,7 @@ where
                     return Err(Fault::from(Cause::Closing));
                 };
                 let view = job_slot.cell.current();
-                meta.erase(
+                let erased = meta.erase(
                     wal,
                     &job_slot.source,
                     &view.segments,
@@ -517,7 +528,25 @@ where
                             ctx.check(&*clock)
                         }
                     },
-                )
+                    // The read-back of a committed erasure that is refused for resources is repeated while the
+                    // caller's context lasts, after a pause that doubles (the core has no clock to wait on).
+                    &|attempt| {
+                        if closing.load(Ordering::SeqCst) {
+                            return Err(Fault::from(Cause::Closing));
+                        }
+                        ctx.check(&*clock)?;
+                        std::thread::sleep(
+                            READ_BACK_PAUSE_FIRST
+                                .saturating_mul(1u32 << attempt.saturating_sub(1).min(6))
+                                .min(READ_BACK_PAUSE_LAST),
+                        );
+                        Ok(())
+                    },
+                );
+                job_slot
+                    .unfinished
+                    .store(meta.install_pending(), Ordering::SeqCst);
+                erased
             })();
             *lock(&job_slot.erased) = Some(result);
             let _ = tx.send(LoopMsg::Erased { slot: ix });
@@ -540,15 +569,23 @@ where
             segments,
             era,
             retired,
+            resumed,
             erased,
         })) => {
             rt.reinstall(&proven, segments, era);
-            Ok(Done { erased, retired })
+            Ok(Done {
+                erased,
+                retired,
+                resumed,
+            })
         }
         Some(Err(fault)) => Err(fault),
         None => Err(Fault::from(Cause::Untyped)),
     };
-    slot.paused.store(false, Ordering::SeqCst);
+    // admission stays stopped while an erasure published its generation and is not installed (the next erasure of the
+    // group finishes it): the owner's runtime still serves the old files
+    slot.paused
+        .store(slot.unfinished.load(Ordering::SeqCst), Ordering::SeqCst);
     if let Some(job) = job {
         let _ = job.reply.send(answer);
     }
@@ -905,6 +942,7 @@ where
                 paused: AtomicBool::new(false),
                 erasing: Mutex::new(None),
                 erased: Mutex::new(None),
+                unfinished: AtomicBool::new(false),
                 retired: Mutex::new(Vec::new()),
                 vetoed: Mutex::new(vetoes(&reclaimed.held)),
                 passes: AtomicU64::new(0),
@@ -1533,7 +1571,14 @@ where
                 deny: expired_through_ns.is_none().then(|| slot.deny.snapshot()),
                 expired_through_ns,
             };
-            let done = self.run_erasure(ctx, slot, predicate)?;
+            let mut done = self.run_erasure(ctx, slot, predicate.clone())?;
+            // the call finished an erasure an earlier one committed and could not read back (see
+            // `MetaSide::erase`): that one is in the report, and this call's own predicate is erased now
+            while done.resumed {
+                erasures.push(done.erased);
+                lock(&slot.retired).push(done.retired);
+                done = self.run_erasure(ctx, slot, predicate.clone())?;
+            }
             erasures.push(done.erased);
             lock(&slot.retired).push(done.retired);
             let started = shared.clock.now_mono();

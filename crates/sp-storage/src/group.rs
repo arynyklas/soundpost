@@ -29,7 +29,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
 use sp_auth::{Permission, Scope};
-use sp_model::{Cause, Fault, Id, Outcome, Receipt};
+use sp_model::{Cause, Fault, Id, Outcome, Receipt, Refusal};
 use sp_sim::{Completion, CompletionId};
 
 use crate::apply::{EntryOutcome, EntryRef, Staged};
@@ -278,9 +278,26 @@ impl GroupCore {
                         }
                     }
                 }
+                WalEvent::Refused => self.refuse_uncertified(out),
             }
         }
         self.start_apply(out);
+    }
+
+    /// The WAL gave back every batch it had not certified (a segment could not be created for want of a resource,
+    /// ruling R-39): those entries are not in the log. Each client is told it was not committed and may repeat the
+    /// operation, and the next entry goes where the log ends.
+    fn refuse_uncertified(&mut self, out: &mut Vec<Action>) {
+        let refused = self.entries.split_off(&(self.persisted + 1));
+        self.next_index = self.persisted + 1;
+        for (_, entry) in refused {
+            if let Some(token) = entry.token {
+                out.push(Action::Reply {
+                    token,
+                    outcome: Outcome::not_committed(Cause::RetryableRefusal(Refusal::Overloaded)),
+                });
+            }
+        }
     }
 
     /// Hands the committed, unapplied entries to apply, one cohort at a time: the cohort is whatever is committed when

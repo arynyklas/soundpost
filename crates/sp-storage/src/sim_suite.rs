@@ -50,15 +50,17 @@ struct Hold {
     blocked_disk_reads: usize,
 }
 
-/// One refusal with [`DiskError::Exhausted`] (no descriptors or memory left) that a [`Probe`] has armed: the call that
-/// fails is the `skip + 1`-th next one on a path that ends with `suffix`.
+/// Refusals with [`DiskError::Exhausted`] (no descriptors or memory left) that a [`Probe`] has armed: the call that
+/// fails is the `skip + 1`-th next one on a path that ends with `suffix`. A refusal is spent by its call, unless it is
+/// `sticky`: then every matching call from that one on is refused, until it is disarmed (a resource that stays short).
 struct ArmedRefusal {
     suffix: String,
     skip: u64,
+    sticky: bool,
 }
 
 impl ArmedRefusal {
-    /// Whether this call is the one that fails (the refusal is spent then).
+    /// Whether this call is the one that fails (the refusal is spent then, unless it is sticky).
     fn fires(armed: &mut Option<ArmedRefusal>, path: &Path) -> bool {
         let Some(refusal) = armed else {
             return false;
@@ -70,16 +72,19 @@ impl ArmedRefusal {
             refusal.skip -= 1;
             return false;
         }
-        *armed = None;
+        if !refusal.sticky {
+            *armed = None;
+        }
         true
     }
 }
 
-/// The refusals a [`Probe`] has armed: of one open and of one listing.
+/// The refusals a [`Probe`] has armed: of an open, of a listing and of a create.
 #[derive(Default)]
 struct Exhaust {
     open: Option<ArmedRefusal>,
     list: Option<ArmedRefusal>,
+    create: Option<ArmedRefusal>,
     /// The path of the last call that was refused.
     last: String,
 }
@@ -147,6 +152,17 @@ impl ProbeState {
         lock(&self.exhaust).open = Some(ArmedRefusal {
             suffix: suffix.to_owned(),
             skip,
+            sticky: false,
+        });
+    }
+
+    /// As [`ProbeState::exhaust_next_open`], but the refusal stays: the `skip + 1`-th next open of a matching file and
+    /// every matching open after it fail, until [`ProbeState::disarm_exhaustion`] (a descriptor table that stays full).
+    pub fn exhaust_opens_from(&self, suffix: &str, skip: u64) {
+        lock(&self.exhaust).open = Some(ArmedRefusal {
+            suffix: suffix.to_owned(),
+            skip,
+            sticky: true,
         });
     }
 
@@ -155,23 +171,34 @@ impl ProbeState {
         lock(&self.exhaust).list = Some(ArmedRefusal {
             suffix: suffix.to_owned(),
             skip,
+            sticky: false,
         });
     }
 
-    /// Disarms what has not fired.
+    /// As [`ProbeState::exhaust_next_open`], for the creation of files: the refused call makes no entry.
+    pub fn exhaust_next_create(&self, suffix: &str, skip: u64) {
+        lock(&self.exhaust).create = Some(ArmedRefusal {
+            suffix: suffix.to_owned(),
+            skip,
+            sticky: false,
+        });
+    }
+
+    /// Disarms what has not fired (and every sticky refusal).
     pub fn disarm_exhaustion(&self) {
         let mut exhaust = lock(&self.exhaust);
         exhaust.open = None;
         exhaust.list = None;
+        exhaust.create = None;
     }
 
-    /// How many opens and listings were refused with `Exhausted` so far (a test that injects the fault checks that the
-    /// code under test met it).
+    /// How many opens, listings and creations were refused with `Exhausted` so far (a test that injects the fault checks
+    /// that the code under test met it).
     pub fn exhaustions(&self) -> u64 {
         self.exhausted.load(Ordering::SeqCst)
     }
 
-    /// The path of the last open or listing that was refused with `Exhausted` (empty when none was).
+    /// The path of the last call that was refused with `Exhausted` (empty when none was).
     pub fn last_exhausted(&self) -> String {
         lock(&self.exhaust).last.clone()
     }
@@ -190,6 +217,16 @@ impl ProbeState {
         let mut exhaust = lock(&self.exhaust);
         if ArmedRefusal::fires(&mut exhaust.list, dir) {
             exhaust.last = dir.to_string_lossy().into_owned();
+            self.exhausted.fetch_add(1, Ordering::SeqCst);
+            return Err(DiskError::Exhausted);
+        }
+        Ok(())
+    }
+
+    fn exhausted_create(&self, path: &Path) -> DiskResult<()> {
+        let mut exhaust = lock(&self.exhaust);
+        if ArmedRefusal::fires(&mut exhaust.create, path) {
+            exhaust.last = path.to_string_lossy().into_owned();
             self.exhausted.fetch_add(1, Ordering::SeqCst);
             return Err(DiskError::Exhausted);
         }
@@ -455,6 +492,7 @@ impl<X: DurableDisk> Disk for Probe<X> {
     type File = ProbeFile<X::File>;
 
     fn create(&mut self, path: &Path) -> DiskResult<Self::File> {
+        self.state.exhausted_create(path)?;
         self.state.mutate()?;
         let inner = self.inner.create(path)?;
         Ok(ProbeFile {
@@ -586,6 +624,9 @@ impl<X: DurableDisk> DurableDisk for Probe<X> {
     }
     fn exists_above_root(&self, name: &str) -> DiskResult<bool> {
         self.inner.exists_above_root(name)
+    }
+    fn entry_exists(&self, path: &Path) -> DiskResult<bool> {
+        self.inner.entry_exists(path)
     }
 }
 
@@ -744,6 +785,9 @@ where
     }
     fn exists_above_root(&self, name: &str) -> DiskResult<bool> {
         self.with_ref(|d| d.exists_above_root(name))
+    }
+    fn entry_exists(&self, path: &Path) -> DiskResult<bool> {
+        self.with_ref(|d| d.entry_exists(path))
     }
 }
 
@@ -1170,6 +1214,14 @@ impl SimGroup {
             self.rt.core().persisted(),
             predicate,
             &|| Ok(()),
+            // the simulation has no real time to wait on: it repeats a refused read-back a bounded number of times
+            &|attempt| {
+                if attempt <= 64 {
+                    Ok(())
+                } else {
+                    Err(Fault::from(Cause::DeadlineExceeded))
+                }
+            },
         )?;
         self.rt
             .reinstall(&installed.proven, installed.segments.clone(), installed.era);

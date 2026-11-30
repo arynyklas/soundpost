@@ -1449,8 +1449,11 @@ impl<D: Member, C: CrashPoints> GenerationRoot<D, C> {
     /// inputs were verified. At most one merge per call, never mixing verified and unverified segments. The cost bound
     /// is amortized (ruling R-24): a tiered merge rewrites each file's entry once per level, O(log N) times over its life;
     /// an ordinary merge stays within the budget, a forced one may exceed it. A failed merge is a fault of the domain: a
-    /// failed sync latches it (R-14), another failed disk call latches it too, and damage found in the inputs fails the
-    /// object closed. `Ok(None)`: nothing is due, and nothing was written.
+    /// failed sync latches it (R-14), another failed disk call latches it too (a failed write is an unknown outcome),
+    /// and damage found in the inputs fails the object closed. A call refused for resources before any byte of a
+    /// published file was written ([`DiskError::Exhausted`] of an open, a create or a probe: R-34, R-39) latches nothing:
+    /// the staging is abandoned, the previous generation stays current and the merge can be repeated. `Ok(None)`:
+    /// nothing is due, and nothing was written.
     pub fn merge_manifest(
         &mut self,
         n: u64,
@@ -1480,8 +1483,13 @@ impl<D: Member, C: CrashPoints> GenerationRoot<D, C> {
         };
         let result = self.publish(n, expected_current, &publication, Plan::Merge(run));
         // a merge is optional work, but a fault in it is a fault of the domain (R-14): a failed disk call that is not a
-        // sync latches it, and damage found in the inputs fails the object closed
+        // sync latches it, and damage found in the inputs fails the object closed. A refusal for resources (R-34, R-39:
+        // an open, a create or a probe that no descriptor or memory was left for) wrote no byte of any published file:
+        // the staging is abandoned, the previous generation stays current, and the merge can be repeated.
         match &result {
+            Err(Error::Disk(DiskError::Exhausted)) if matches!(self.state, State::Open) => {
+                let _ = self.discard(n);
+            }
             Err(Error::Disk(_)) if matches!(self.state, State::Open) => self.latch(Some(n)),
             Err(Error::Corrupt(damage)) => self.state = State::Failed(damage.clone()),
             _ => {}
@@ -1661,6 +1669,7 @@ impl<D: Member, C: CrashPoints> GenerationRoot<D, C> {
                 len: bytes.len() as u64,
                 digest: sha(bytes),
             });
+        let merging = matches!(plan, Plan::Merge(_));
         if let Some((_, _, bytes)) = &manifest {
             let file = self
                 .disk
@@ -1672,7 +1681,9 @@ impl<D: Member, C: CrashPoints> GenerationRoot<D, C> {
                 .and_then(|()| self.disk.sync_data(file));
             self.disk.close(file);
             if let Err(e) = written {
-                if is_sync_failure(&e) {
+                // a refused write or sync reached the file: for a merge, whose refusals of an open or a create latch
+                // nothing, it is the unknown outcome (R-39), and the merge's caller must not take it for a refusal
+                if is_sync_failure(&e) || (merging && e == DiskError::Exhausted) {
                     self.latch(Some(n));
                 }
                 return Err(Error::Disk(e));
@@ -1737,7 +1748,7 @@ impl<D: Member, C: CrashPoints> GenerationRoot<D, C> {
             .and_then(|()| self.disk.sync_data(file));
         self.disk.close(file);
         if let Err(e) = written {
-            if is_sync_failure(&e) {
+            if is_sync_failure(&e) || (merging && e == DiskError::Exhausted) {
                 self.latch(Some(n));
             }
             return Err(Error::Disk(e));

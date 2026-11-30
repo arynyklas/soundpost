@@ -181,7 +181,10 @@ impl<D: Member, C: CrashPoints> GroupWal<D, C> {
 
     /// Appends a batch and drives it to its certification (and that of everything queued behind it). Returns the batch
     /// number and the events of the core: [`WalEvent::Certified`] for the frontier that was synced. If a write or sync
-    /// failed the group is latched and this returns [`GroupError::Latched`]: the batch is not certified.
+    /// failed the group is latched and this returns [`GroupError::Latched`]: the batch is not certified. If the create
+    /// of a new segment was refused for want of a resource the group is not latched and this returns
+    /// [`GroupError::Disk`] with [`DiskError::Exhausted`]: nothing was certified or written to the new segment, and the
+    /// batch can be appended again (ruling R-39).
     pub fn append(&mut self, inputs: Vec<Input>) -> Result<(u64, Vec<WalEvent>), GroupError> {
         self.io.entry()?;
         let Some(core) = self.core.as_mut() else {
@@ -191,13 +194,20 @@ impl<D: Member, C: CrashPoints> GroupWal<D, C> {
         let events = self.io.drain(core, actions);
         let latch = events.iter().find_map(|event| match event {
             WalEvent::Latched(latch) => Some(latch.clone()),
-            WalEvent::Certified { .. } => None,
+            WalEvent::Certified { .. } | WalEvent::Refused => None,
         });
         if let Some(latch) = latch {
             // A failed flush is an error at this boundary, not an event next to a successful return: the batch is not
             // certified and the caller must not treat it as persisted.
             self.io.latch(latch.clone());
             return Err(GroupError::Latched(latch));
+        }
+        if events
+            .iter()
+            .any(|event| matches!(event, WalEvent::Refused))
+        {
+            self.io.final_gate()?;
+            return Err(GroupError::Disk(DiskError::Exhausted));
         }
         // The last word is the domain's: a latch or an acknowledgement that came in while this batch was being made
         // durable means the batch is not reported certified (the gate is read under the domain's disk mutex).

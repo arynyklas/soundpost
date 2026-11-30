@@ -29,7 +29,10 @@
 //!    step changed what an open serves: a crash earlier leaves the old generation live and the staged files unpublished
 //!    (the next erasure discards them); a crash later leaves the new one, with the old files still on disk.
 //! 6. The sealed files of the new generation are verified against the digests the root recorded (a mismatch latches the
-//!    domain), the new files are installed in the group and the readers of the old generation are retired.
+//!    domain; a read refused for want of a descriptor is repeated after a doubling pause for as long as the caller's
+//!    context allows, and when it ends first the committed erasure is kept for the next call and the answer is the
+//!    retryable refusal, ruling R-39), the new files are installed in the group and the readers of the old generation
+//!    are retired.
 //!
 //! Admission resumes (the owner publishes the new view), and then the **reclamation** ([`MetaSide::reclaim`]) removes
 //! every superseded file of the domain: after the readers of the old generation closed their handles (cancellable,
@@ -67,10 +70,6 @@ use crate::store::{
     write_fault,
 };
 use crate::wal::{GroupConfig, HardState, Proven, WalIo, WalReader};
-
-/// How many times the read-back of the live generation after the commit of an erasure is repeated when it is refused for
-/// resources (no descriptor left): the commit cannot be given up, and a read-back that cannot be made at all latches.
-const READ_BACK_ATTEMPTS: u32 = 8;
 
 /// What the report says an erasure cannot guarantee (row `O42-1`).
 pub const NOT_GUARANTEED: &[&str] = &[
@@ -194,6 +193,9 @@ where
     pub era: u64,
     /// The readers of the generation that was replaced.
     pub retired: Retired<X>,
+    /// This is the erasure an earlier call committed and could not read back (see [`MetaSide::erase`]), finished now
+    /// instead of the one this call asked for: the caller asks again.
+    pub resumed: bool,
     pub erased: SlotErasure,
 }
 
@@ -207,6 +209,29 @@ where
     store: MetaStore<DomainDisk<X>, SharedCrash>,
     meta_reader: WalReader<DomainDisk<X>>,
     source_reader: WalReader<DomainDisk<X>>,
+}
+
+/// An erasure whose generation the root published (the commit stands) and that is not installed yet: its read-back of
+/// the live generation was refused for resources until the caller's context ended. Everything the installation needs is
+/// here, so the next erasure of the group finishes it (see [`MetaSide::erase`]).
+pub(crate) struct PendingInstall<X: DurableDisk + Send + 'static>
+where
+    X::File: Send + Sync + 'static,
+{
+    /// The root generation the commit published, and the sealed files it must name and must no longer name.
+    generation: u64,
+    expected: BTreeSet<String>,
+    removed_paths: Vec<String>,
+    /// The file generation of the new WAL and metadata database, and the cut the new WAL starts after.
+    file_generation: u64,
+    cut: u64,
+    snapshot_path: String,
+    /// The keys of the metric samples the erasure dropped from the apply state.
+    dropped_samples: Vec<Vec<u8>>,
+    /// The sealed segments of the new generation.
+    segments: Vec<Arc<Segment>>,
+    staged: Staged<X>,
+    erased: SlotErasure,
 }
 
 /// The number in a name of the form `<prefix><n>`.
@@ -267,7 +292,9 @@ where
     /// Erases, in a quiet group, what `predicate` names: builds the next file generation, publishes it and installs it
     /// (see the module documentation). `live` is the segment set of the published view, `hard_state` the hard state the
     /// old WAL certified and `certified` its last entry, which must be the applied cut. `check` is asked before each
-    /// stage that can still be given up (the context of the caller); after the commit nothing can be.
+    /// stage that can still be given up (the context of the caller); after the commit nothing can be, and `retry` is
+    /// how long the read-back of the committed generation is repeated when it is refused for resources (see
+    /// `install`).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn erase(
         &mut self,
@@ -278,7 +305,14 @@ where
         certified: u64,
         predicate: &ErasePredicate,
         check: &dyn Fn() -> Result<(), Fault>,
+        retry: &dyn Fn(u32) -> Result<(), Fault>,
     ) -> Result<Installed<X>, Fault> {
+        // an erasure that committed and could not read its generation back is finished first (see `install`)
+        if let Some(pending) = self.pending.take() {
+            let mut installed = self.install(pending, wal, source, retry)?;
+            installed.resumed = true;
+            return Ok(installed);
+        }
         self.ensure_store()?;
         if self.applied != certified {
             return Err(Fault::from(Cause::Untyped));
@@ -509,36 +543,72 @@ where
         let mut expected: BTreeSet<String> = segments.iter().map(|s| s.path.clone()).collect();
         let snapshot_path = sealed_path(generation, SNAPSHOT_FILE);
         expected.insert(snapshot_path.clone());
-        // The read-back is idempotent and the commit cannot be given up: a refusal for resources while it reads is met
-        // again, a bounded number of times (the root object is unusable until a read of the live generation succeeds).
-        let mut refused = 0;
-        let verified = loop {
-            match self.root.current() {
-                Ok(Some(opened)) => {
-                    let live: BTreeSet<&str> = opened
-                        .generation
-                        .sealed
-                        .iter()
-                        .map(|file| file.path.as_str())
-                        .collect();
-                    break opened.generation.generation == generation
-                        && expected.iter().all(|path| live.contains(path.as_str()))
-                        && removed_paths
-                            .iter()
-                            .all(|path| !live.contains(path.as_str()));
-                }
-                Err(RootError::Disk(DiskError::Exhausted)) if refused < READ_BACK_ATTEMPTS => {
-                    refused += 1;
-                }
-                _ => break false,
+        let pending = Box::new(PendingInstall {
+            generation,
+            file_generation: next,
+            cut,
+            expected,
+            removed_paths,
+            snapshot_path,
+            dropped_samples,
+            segments,
+            staged,
+            erased: SlotErasure {
+                slot: self.config.slot,
+                from_file_generation,
+                to_file_generation: next,
+                generation,
+                cut,
+                rows_erased: erased,
+                segments_kept,
+                segments_rewritten: rewritten,
+                segments_dropped: dropped,
+                segments_written,
+            },
+        });
+        self.install(pending, wal, source, retry)
+    }
+
+    /// Step 6 of an erasure: reads the live generation back and installs what the commit published. The root object
+    /// is unusable until a read of the live generation succeeds, and the commit cannot be given up, so a refusal for
+    /// resources while it reads (the descriptor table is full) is met again, as long as `retry` allows: it is called
+    /// before the `n`-th repeat (`n` from 1), waits as the driver sees fit (a pause that grows with `n`: the core has no
+    /// clock) and answers `Err` when the caller's context ended. Then the committed-but-unchecked state is kept in
+    /// [`MetaSide::pending`] and the fault is the retryable refusal: nothing latches (ruling R-34), the next erasure of
+    /// the group (or an open, which finds the published generation as after a crash at `root_committed`) verifies and
+    /// installs it. Only a root that does not say what was published, or any other failure, latches the domain.
+    fn install(
+        &mut self,
+        pending: Box<PendingInstall<X>>,
+        wal: &mut WalIo<DomainDisk<X>, SharedCrash>,
+        source: &StoreSource<X>,
+        retry: &dyn Fn(u32) -> Result<(), Fault>,
+    ) -> Result<Installed<X>, Fault> {
+        match self.read_back(&pending, retry) {
+            Ok(true) => {}
+            Ok(false) => {
+                self.disk.latch_domain(
+                    "the sealed files of an erasure do not match the root that published them",
+                );
+                return Err(Fault::from(Cause::Latched));
             }
-        };
-        if !verified {
-            self.disk.latch_domain(
-                "the sealed files of an erasure do not match the root that published them",
-            );
-            return Err(Fault::from(Cause::Latched));
+            Err(fault) => {
+                self.pending = Some(pending);
+                return Err(fault);
+            }
         }
+        let PendingInstall {
+            generation,
+            file_generation: next,
+            cut,
+            removed_paths,
+            snapshot_path,
+            dropped_samples,
+            segments,
+            staged,
+            erased,
+            ..
+        } = *pending;
         let Staged {
             wal: new_wal,
             proven,
@@ -564,19 +634,49 @@ where
             segments: Arc::new(SegmentSet { segments }),
             era: next,
             retired,
-            erased: SlotErasure {
-                slot: self.config.slot,
-                from_file_generation,
-                to_file_generation: next,
-                generation,
-                cut,
-                rows_erased: erased,
-                segments_kept,
-                segments_rewritten: rewritten,
-                segments_dropped: dropped,
-                segments_written,
-            },
+            resumed: false,
+            erased,
         })
+    }
+
+    /// Whether the live generation the root names is the one the commit published, with the sealed files it recorded:
+    /// `Ok(false)` for any other answer, `Err` (the retryable refusal) when the context ended while the descriptor table
+    /// stayed full.
+    fn read_back(
+        &mut self,
+        pending: &PendingInstall<X>,
+        retry: &dyn Fn(u32) -> Result<(), Fault>,
+    ) -> Result<bool, Fault> {
+        let mut attempt = 0u32;
+        loop {
+            match self.root.current() {
+                Ok(Some(opened)) => {
+                    let live: BTreeSet<&str> = opened
+                        .generation
+                        .sealed
+                        .iter()
+                        .map(|file| file.path.as_str())
+                        .collect();
+                    return Ok(opened.generation.generation == pending.generation
+                        && pending
+                            .expected
+                            .iter()
+                            .all(|path| live.contains(path.as_str()))
+                        && pending
+                            .removed_paths
+                            .iter()
+                            .all(|path| !live.contains(path.as_str())));
+                }
+                Err(RootError::Disk(DiskError::Exhausted)) => {
+                    // the driver waits (it owns the clock) and says whether the caller still wants the answer
+                    attempt = attempt.saturating_add(1);
+                    if retry(attempt).is_err() {
+                        return Err(read_fault(DiskError::Exhausted));
+                    }
+                }
+                _ => return Ok(false),
+            }
+        }
     }
 
     /// Stages the new generation: its sealed files (read back), the empty WAL and the new metadata database.
@@ -833,8 +933,14 @@ where
 {
     /// Opens the metadata database again when an erasure that gave up could not (it closes the old one to make the new
     /// one, and a refusal for resources while it reopens leaves the store without one): every operation that needs the
-    /// store calls it first, so the group recovers once the resource is back (ruling R-34).
+    /// store calls it first, so the group recovers once the resource is back (ruling R-34). While an erasure is
+    /// published and not installed it refuses, retryably.
     pub(crate) fn ensure_store(&mut self) -> Result<(), Fault> {
+        // the old generation is no longer what the root names: nothing may be applied or cut on it until the erasure
+        // that published the new one is installed
+        if self.pending.is_some() {
+            return Err(read_fault(DiskError::Exhausted));
+        }
         if self.store.is_none() {
             let store = MetaStore::open_with_crash(
                 self.disk.clone(),
@@ -845,5 +951,11 @@ where
             self.store = Some(store);
         }
         Ok(())
+    }
+
+    /// Whether an erasure published its generation and is not installed yet (see [`MetaSide::pending`]): the group
+    /// stays stopped until the next erasure finishes it.
+    pub(crate) fn install_pending(&self) -> bool {
+        self.pending.is_some()
     }
 }

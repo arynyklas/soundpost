@@ -13,16 +13,20 @@ mod group_support;
 mod read_support;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use erase_support::*;
 use group_support::*;
 use read_support::*;
-use sp_durablefs::DurableDisk;
+use sp_durablefs::{CrashPoints, DurableDisk};
 use sp_model::{Code, Fault, NormalizedBatch, Outcome};
 use sp_storage::deny::DeletePredicate;
 use sp_storage::engine::{Engine, Readiness};
+use sp_storage::erase::EraseReport;
 use sp_storage::erase_guard::NoGuard;
 use sp_storage::sim_suite::ProbeState;
+use sp_storage::store::SharedCrash;
 
 const S: u16 = 30;
 
@@ -353,4 +357,203 @@ fn the_first_writes_after_an_open_need_no_open_so_exhaustion_cannot_latch_them()
         assert_eq!(engine.readiness(), Readiness::Ready);
         engine.close().expect("closed");
     }
+}
+
+/// The descriptor table fills up right after the first erasure committed its generation: from its crash point
+/// `root_committed` on, every open of the root pointer is refused until the test disarms it.
+struct StarveAfterCommit {
+    state: Arc<ProbeState>,
+    fired: AtomicBool,
+}
+
+impl CrashPoints for StarveAfterCommit {
+    fn hit(&self, point: &'static str) {
+        if point == "root_committed" && !self.fired.swap(true, Ordering::SeqCst) {
+            self.state.exhaust_opens_from("CURRENT", 0);
+        }
+    }
+}
+
+/// The limits of an engine whose WAL segments are small: a few writes roll to the next segment.
+fn small_segments() -> sp_storage::engine::Limits {
+    let mut small = limits();
+    small.segment_bytes = 16 * 512;
+    small
+}
+
+/// Opens an engine on `rig` that starves the read-back of an erasure's commit, and gives the dead project's rows away.
+fn starved_engine(rig: &Rig, t: &Tenant, dead: &Tenant) -> Arc<E> {
+    let mut config = rig.config(&[S], limits(), 2);
+    config.crash = SharedCrash::new(StarveAfterCommit {
+        state: rig.state.clone(),
+        fired: AtomicBool::new(false),
+    });
+    let engine = Engine::open(config).expect("open");
+    let denied = engine.deny(
+        &ctx(),
+        &admin(t, 1),
+        &[DeletePredicate::Project {
+            project: dead.project,
+        }],
+    );
+    assert!(matches!(denied, Outcome::Applied(_)), "{denied:?}");
+    engine
+}
+
+/// Runs the erasure of `t`'s organization until the descriptor table has refused `refusals` calls, then ends its
+/// context (a caller that gives up waiting).
+fn erase_until_refused(
+    engine: &E,
+    t: &Tenant,
+    state: &Arc<ProbeState>,
+    refusals: u64,
+) -> Result<EraseReport, Fault> {
+    let context = ctx();
+    let stop = context.clone();
+    let watched = state.clone();
+    let finished = Arc::new(AtomicBool::new(false));
+    let flag = finished.clone();
+    let watcher = std::thread::spawn(move || {
+        let started = Instant::now();
+        while !flag.load(Ordering::SeqCst) && started.elapsed() < Duration::from_secs(30) {
+            if watched.exhaustions() >= refusals {
+                stop.cancel();
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    });
+    let erased = engine.erase(&context, &admin(t, 1), &NoGuard);
+    finished.store(true, Ordering::SeqCst);
+    watcher.join().expect("the watcher");
+    erased
+}
+
+/// Ruling R-34 on the read-back of an erasure that committed: a descriptor table that stays full is not a mismatch. The
+/// erasure answers a retryable fault when its context ends, the domain is not latched, the committed generation stays
+/// published and the next call verifies and installs it again.
+// obligation: O110-18 kind=production
+#[test]
+fn the_read_back_of_a_committed_erasure_that_is_refused_for_resources_is_retryable_and_converges() {
+    let (rig, t, dead) = populated(930);
+    let engine = starved_engine(&rig, &t, &dead);
+    let refused =
+        erase_until_refused(&engine, &t, &rig.state, 12).expect_err("the read-back is refused");
+    assert!(
+        rig.state.exhaustions() >= 12,
+        "the read-back was not retried over time"
+    );
+    assert_retryable(&refused, "the erasure");
+    assert_eq!(engine.readiness(), Readiness::Ready, "the domain latched");
+
+    // the resource is back: the next call finishes what the commit started, and the erasure it asked for
+    rig.state.disarm_exhaustion();
+    let report = engine
+        .erase(&ctx(), &admin(&t, 1), &NoGuard)
+        .expect("the repeated erasure");
+    assert!(report.complete, "{report:?}");
+    let found = scan(&sim_files(&rig.disk, "data"), DEAD);
+    assert!(found.nowhere(), "erased bytes survive: {found:?}");
+    assert!(rows(&engine, &t) >= 1, "the retained rows are gone");
+    assert_serving(&engine, &t, "after the converged erasure");
+    engine.close().expect("closed");
+}
+
+/// The same refusal, and the process restarts instead of calling again: the open serves the generation the root
+/// published (the path of the crash point `root_committed`) and takes the superseded files away.
+// obligation: O110-18 kind=production
+#[test]
+fn a_committed_erasure_whose_read_back_was_refused_is_finished_by_the_next_open() {
+    let (rig, t, dead) = populated(931);
+    let engine = starved_engine(&rig, &t, &dead);
+    let refused =
+        erase_until_refused(&engine, &t, &rig.state, 12).expect_err("the read-back is refused");
+    assert_retryable(&refused, "the erasure");
+    rig.state.disarm_exhaustion();
+    engine.close().expect("closed");
+
+    let engine = must_open(&rig, 3, "the open after the refused read-back");
+    let found = scan(&sim_files(&rig.disk, "data"), DEAD);
+    assert!(found.nowhere(), "erased bytes survive the open: {found:?}");
+    assert!(rows(&engine, &t) >= 1, "the retained rows are gone");
+    assert_serving(&engine, &t, "after the open");
+    engine.close().expect("closed");
+}
+
+/// Ruling R-39 on the creation mark: a refused create of its temporary file made no entry and changed nothing, so it
+/// is the retryable refusal on a healthy domain, never `latched`.
+// obligation: O110-18 kind=production
+#[test]
+fn a_creation_mark_whose_temporary_file_is_refused_is_retryable_and_latches_nothing() {
+    let rig = Rig::new(932);
+    rig.state.exhaust_next_create("CREATED.tmp", 0);
+    let opened = Engine::open(rig.config(&[S], limits(), 1));
+    assert_eq!(
+        rig.state.exhaustions(),
+        1,
+        "the creation never reached the mark"
+    );
+    rig.state.disarm_exhaustion();
+    let fault = opened.err().expect("the creation is refused");
+    assert_retryable(&fault, "the creation mark");
+    let engine = must_open(&rig, 2, "the creation after the refused mark");
+    assert_eq!(engine.readiness(), Readiness::Ready);
+    engine.close().expect("closed");
+}
+
+/// Ruling R-39 on the WAL: a segment roll that is refused for want of a descriptor wrote no byte (the file was never
+/// made), so the write that needed it is refused retryably, certainly not committed, and nothing latches. A failed
+/// write or sync of a segment still latches (R-14; the tests of the WAL).
+// obligation: O110-18 kind=production
+#[test]
+fn a_segment_roll_refused_for_resources_fails_the_write_retryably_and_latches_nothing() {
+    let rig = Rig::new(933);
+    let t = tenants().0;
+    let engine = rig.open(&[S], small_segments(), 1);
+    rig.state.exhaust_next_create("seg-00000000000000000001", 0);
+    let mut done = 0u64;
+    let mut refused = None;
+    for no in 1..400u64 {
+        match engine.append(
+            &ctx(),
+            &t.scope(),
+            &log_batch(&t, no, KEEP, 100 + no as i64),
+        ) {
+            Outcome::Applied(_) => done += 1,
+            other => {
+                refused = Some((no, other));
+                break;
+            }
+        }
+    }
+    let (no, outcome) = refused.expect("the writes never rolled the segment");
+    assert_eq!(
+        rig.state.exhaustions(),
+        1,
+        "the refusal was not the one injected"
+    );
+    assert!(
+        matches!(&outcome, Outcome::NotCommitted(_))
+            && outcome.fault().is_some_and(|fault| fault.retryable()),
+        "the write behind the refused roll was answered {outcome:?}"
+    );
+    rig.state.disarm_exhaustion();
+    assert_eq!(engine.readiness(), Readiness::Ready, "the domain latched");
+
+    // the same write, and many after it, are acknowledged; and the log is whole after a restart
+    for no in no..no + 60 {
+        match engine.append(
+            &ctx(),
+            &t.scope(),
+            &log_batch(&t, no, KEEP, 100 + no as i64),
+        ) {
+            Outcome::Applied(_) => done += 1,
+            other => panic!("write {no} after the refusal was answered {other:?}"),
+        }
+    }
+    engine.close().expect("closed");
+    let engine = Engine::open(rig.config(&[S], small_segments(), 2))
+        .unwrap_or_else(|fault| panic!("the open after the refused roll: {fault:?}"));
+    assert_eq!(rows(&engine, &t) as u64, done);
+    engine.close().expect("closed");
 }

@@ -482,6 +482,7 @@ pub fn run_batches<D: DurableDisk>(
                             out.certified_batches += 1;
                         }
                         WalEvent::Latched(_) => out.latched = true,
+                        WalEvent::Refused => panic!("a batch was refused"),
                     }
                 }
             }

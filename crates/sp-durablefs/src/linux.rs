@@ -318,6 +318,15 @@ impl DurableDisk for LinuxDisk {
             .any(|dir| fs::symlink_metadata(dir.join(name)).is_ok()))
     }
 
+    fn entry_exists(&self, path: &Path) -> DiskResult<bool> {
+        // `lstat` takes no descriptor: it answers when `open` and `opendir` are refused for want of one
+        match fs::symlink_metadata(self.resolve_file(path)?) {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(map_io(&e)),
+        }
+    }
+
     fn logical_block_size(&self, dir: &Path) -> DiskResult<Option<u32>> {
         // The device of the nearest directory of the path that exists.
         let mut path = self.resolve(dir)?;

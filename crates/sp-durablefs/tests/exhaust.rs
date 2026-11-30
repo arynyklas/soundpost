@@ -4,34 +4,72 @@
 //! write of a strict handle still latches, and so does every other failure of a probe.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use sp_durablefs::{Domain, DurableDisk, GenerationRoot, LatchPolicy, Member, Owner};
+use sp_durablefs::{
+    Domain, DomainDisk, DurableDisk, GenerationRoot, LatchPolicy, MANIFEST_FANOUT, Member, Owner,
+    Publication,
+};
 use sp_sim::{Disk, DiskConfig, DiskError, DiskResult, Seed, SimDisk, SimFile};
 
 /// The call that the next failure is for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Call {
     Open,
+    /// A `create` that is refused before it made an entry.
+    Create,
+    /// A `create` that made its entry and then reported the refusal (an `ENOMEM` after the entry was made).
+    CreateAfter,
     Remove,
     Write,
     Confined,
     Read,
 }
 
-/// The control of a [`Starved`] disk: the next call of one kind fails with the given error.
+/// The failure a [`Starve`] has armed: the `skip + 1`-th next call of one kind fails with `error`.
+struct Armed {
+    call: Call,
+    error: DiskError,
+    skip: u64,
+}
+
+/// The control of a [`Starved`] disk: the next call of one kind fails with the given error, once.
 #[derive(Clone, Default)]
-struct Starve(Arc<Mutex<Option<(Call, DiskError)>>>);
+struct Starve {
+    armed: Arc<Mutex<Option<Armed>>>,
+    met: Arc<AtomicU64>,
+}
 
 impl Starve {
     fn next(&self, call: Call, error: DiskError) {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some((call, error));
+        self.after(call, 0, error);
     }
 
+    /// Skips `skip` calls of the kind, then fails the next one.
+    fn after(&self, call: Call, skip: u64, error: DiskError) {
+        *self.armed.lock().unwrap_or_else(PoisonError::into_inner) =
+            Some(Armed { call, error, skip });
+    }
+
+    /// How many calls were failed.
+    fn met(&self) -> u64 {
+        self.met.load(Ordering::SeqCst)
+    }
+
+    /// Whether this call fails.
     fn take(&self, call: Call) -> DiskResult<()> {
-        let mut armed = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut armed = self.armed.lock().unwrap_or_else(PoisonError::into_inner);
         match armed.take() {
-            Some((armed_call, error)) if armed_call == call => Err(error),
+            Some(mut hit) if hit.call == call => {
+                if hit.skip > 0 {
+                    hit.skip -= 1;
+                    *armed = Some(hit);
+                    return Ok(());
+                }
+                self.met.fetch_add(1, Ordering::SeqCst);
+                Err(hit.error)
+            }
             other => {
                 *armed = other;
                 Ok(())
@@ -50,7 +88,10 @@ impl Disk for Starved {
     type File = SimFile;
 
     fn create(&mut self, path: &Path) -> DiskResult<SimFile> {
-        self.inner.create(path)
+        self.starve.take(Call::Create)?;
+        let file = self.inner.create(path)?;
+        self.starve.take(Call::CreateAfter)?;
+        Ok(file)
     }
     fn open(&mut self, path: &Path) -> DiskResult<SimFile> {
         self.starve.take(Call::Open)?;
@@ -260,4 +301,107 @@ fn the_burned_number_probe_of_a_merge_latches_nothing_when_it_is_refused_for_res
     // the root is still open: nothing is due, and nothing was written
     assert!(matches!(root.merge_next(None, false), Ok(None)));
     assert!(!dom.is_latched());
+}
+
+// obligation: O110-18 kind=production
+#[test]
+fn a_create_refused_before_it_made_an_entry_latches_nothing_whatever_the_policy() {
+    for policy in POLICIES {
+        let (dom, starve) = domain();
+        let mut handle = dom.disk();
+        handle.set_latch_policy(policy);
+        starve.next(Call::Create, DiskError::Exhausted);
+        assert_eq!(
+            handle.create(Path::new("w/f")).err(),
+            Some(DiskError::Exhausted)
+        );
+        assert!(!dom.is_latched(), "{policy:?}: a refused create latched");
+        let file = handle
+            .create(Path::new("w/f"))
+            .expect("the create works again");
+        handle.close(file);
+    }
+}
+
+// obligation: O110-18 kind=production
+#[test]
+fn a_create_that_reports_a_refusal_after_it_made_the_entry_is_an_unknown_outcome_and_latches() {
+    for policy in POLICIES {
+        let (dom, starve) = domain();
+        let mut handle = dom.disk();
+        handle.set_latch_policy(policy);
+        starve.next(Call::CreateAfter, DiskError::Exhausted);
+        assert!(handle.create(Path::new("w/f")).is_err());
+        assert!(
+            dom.is_latched(),
+            "{policy:?}: a create that left an entry did not latch"
+        );
+    }
+}
+
+/// A root whose manifest holds [`MANIFEST_FANOUT`] segments of one level: the next merge is due.
+fn root_with_a_merge_due(dom: &Domain<Starved>) -> GenerationRoot<DomainDisk<Starved>> {
+    let mut root = GenerationRoot::open(dom.disk(), "w").expect("a root");
+    assert!(root.current().expect("an empty domain").is_none());
+    for n in 1..=MANIFEST_FANOUT as u64 {
+        root.stage_file(n, &format!("f{n}"), &[n as u8; 64])
+            .expect("stage");
+        let publication = Publication {
+            cut: n,
+            ..Publication::default()
+        };
+        root.commit(n, n.checked_sub(1).filter(|p| *p > 0), &publication)
+            .expect("commit");
+    }
+    root
+}
+
+/// Refuses, in turn, the `n`-th call of kind `call` that a merge of the manifest makes, for `n = 0, 1, 2, ...`: no byte
+/// reached a published file, and the merge is optional work, so the refusal is the retryable one, the domain is not
+/// latched, the previous generation stays current, and the merge can be repeated (rulings R-34 and R-39).
+fn sweep_merge(call: Call) {
+    let live = MANIFEST_FANOUT as u64;
+    for n in 0..200 {
+        let (dom, starve) = domain();
+        let mut root = root_with_a_merge_due(&dom);
+        starve.after(call, n, DiskError::Exhausted);
+        let merged = root.merge_manifest(live + 1, Some(live));
+        let what = format!("{call:?} #{n}");
+        if starve.met() == 0 {
+            assert!(matches!(merged, Ok(Some(_))), "{what}: {merged:?}");
+            // every earlier `n` met a refusal
+            assert!(n >= 2, "only {n} calls of the merge were refused");
+            return;
+        }
+        match merged {
+            Err(sp_durablefs::Error::Disk(DiskError::Exhausted)) => {}
+            other => panic!("{what}: the merge answered {other:?}"),
+        }
+        assert!(
+            !dom.is_latched(),
+            "{what}: a refused merge latched the domain"
+        );
+        assert_eq!(
+            root.live_paths().map(|paths| paths.generation),
+            Some(live),
+            "{what}: the previous generation is not current"
+        );
+        let again = root
+            .merge_manifest(live + 1, Some(live))
+            .unwrap_or_else(|e| panic!("{what}: the repeated merge failed: {e:?}"));
+        assert!(again.is_some(), "{what}: the repeated merge did nothing");
+    }
+    panic!("{call:?}: the merge still met a refusal after 200 calls");
+}
+
+// obligation: O110-18 kind=production
+#[test]
+fn a_merge_refused_at_any_open_latches_nothing_and_can_be_repeated() {
+    sweep_merge(Call::Open);
+}
+
+// obligation: O110-18 kind=production
+#[test]
+fn a_merge_refused_at_any_create_latches_nothing_and_can_be_repeated() {
+    sweep_merge(Call::Create);
 }

@@ -149,6 +149,21 @@ pub trait DurableDisk: Disk {
         let _ = name;
         Ok(false)
     }
+
+    /// Whether `path` names an entry now, asked **without opening it** (a disk that has no descriptor left can still
+    /// answer): what a refused `create` is checked against before the domain calls its outcome known (ruling R-39: a
+    /// create that was refused made no entry). The default looks for the name in the listing of its directory; a
+    /// missing directory has no entry. `LinuxDisk` asks the file system with `lstat`.
+    fn entry_exists(&self, path: &Path) -> DiskResult<bool> {
+        let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+            return Ok(false);
+        };
+        match self.list(dir) {
+            Ok(names) => Ok(names.iter().any(|n| name == std::ffi::OsStr::new(n))),
+            Err(DiskError::NotFound) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
 }
 
 impl DurableDisk for SimDisk {

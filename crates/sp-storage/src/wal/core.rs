@@ -19,10 +19,14 @@
 //!
 //! # Failure
 //!
-//! A failed operation of any kind (a short write, a full disk, a failed sync, a failed create) is an unknown
-//! persistence outcome: the core **latches** ([`Status::Latched`], with the operation and the disk error), drops what
-//! is queued, accepts nothing more and issues nothing more: a sync is never retried to certify the old write.
-//! Recovery (a new core after [`super::open`]) is the only way forward.
+//! A failed operation of any kind (a short write, a full disk, a failed sync) is an unknown persistence outcome: the
+//! core **latches** ([`Status::Latched`], with the operation and the disk error), drops what is queued, accepts
+//! nothing more and issues nothing more: a sync is never retried to certify the old write. Recovery (a new core after
+//! [`super::open`]) is the only way forward. The one exception is a refusal before any byte reached a file (ruling
+//! R-39): the create of a new segment refused for want of a resource ([`DiskError::Exhausted`]), when no earlier
+//! segment of the group commit was made. It has a known outcome: [`WalEvent::Refused`] gives back every batch that was
+//! not certified, and the core goes on from the last certified frame (what the group commit wrote before the refusal
+//! lies beyond the frontier, as after a crash, and is overwritten or never read).
 //!
 //! # Completions
 //!
@@ -193,6 +197,10 @@ pub enum WalEvent {
     },
     /// The WAL latched.
     Latched(Latch),
+    /// The create of a new segment was refused for want of a resource, before any byte of it was written: every batch
+    /// that was not certified (the one in flight and the ones queued behind it) is given back and none of its frames
+    /// is certified. The WAL is not latched and accepts the batches again, from the last certified entry on.
+    Refused,
 }
 
 /// The result of a call: actions for the driver to execute, and events for the owner.
@@ -242,6 +250,16 @@ struct Queued {
     inputs: Vec<Input>,
 }
 
+/// Where the plan of the log stood before a group commit was planned: what a refused group commit goes back to.
+#[derive(Clone, Copy)]
+struct Rollback {
+    tail_segment: u64,
+    tail_offset: u64,
+    planned_index: u64,
+    planned_term: u64,
+    planned_hard_state: HardState,
+}
+
 struct Inflight {
     seq: u64,
     through_batch: u64,
@@ -249,6 +267,9 @@ struct Inflight {
     next_op: u64,
     /// The action issued and not yet answered.
     pending: Option<(CompletionId, &'static str)>,
+    /// A segment of this group commit was created: the commit can no longer be given back whole.
+    rotated: bool,
+    rollback: Rollback,
     frames: Vec<CertifiedFrame>,
     after: Certified,
 }
@@ -388,6 +409,21 @@ impl WalCore {
             inflight.pending = None;
         }
         if let Err(error) = completion.result {
+            // The create of a new segment was refused for want of a resource, and no earlier rotation of this group
+            // commit made a file: the driver reports `Exhausted` for a create only (its later steps report an unknown
+            // outcome as a failed sync), so no byte of the new segment was written. The group commit is given back
+            // whole (ruling R-39); anything else latches (R-14).
+            let clean = op == "rotate"
+                && error == DiskError::Exhausted
+                && self
+                    .inflight
+                    .as_ref()
+                    .is_some_and(|inflight| !inflight.rotated);
+            if clean {
+                self.give_back();
+                out.events.push(WalEvent::Refused);
+                return out;
+            }
             let latch = Latch { op, error };
             self.status = Status::Latched(latch.clone());
             self.inflight = None;
@@ -395,8 +431,28 @@ impl WalCore {
             out.events.push(WalEvent::Latched(latch));
             return out;
         }
+        if op == "rotate"
+            && let Some(inflight) = self.inflight.as_mut()
+        {
+            inflight.rotated = true;
+        }
         self.advance(&mut out);
         out
+    }
+
+    /// Gives back every batch that was not certified (ruling R-39): the group commit in flight and the queue behind it
+    /// are dropped, and the plan of the log returns to where it stood before them.
+    fn give_back(&mut self) {
+        if let Some(inflight) = self.inflight.take() {
+            let back = inflight.rollback;
+            self.tail_segment = back.tail_segment;
+            self.tail_offset = back.tail_offset;
+            self.planned_index = back.planned_index;
+            self.planned_term = back.planned_term;
+            self.planned_hard_state = back.planned_hard_state;
+        }
+        self.queue.clear();
+        self.queued_index = self.certified.last_index;
     }
 
     /// The last frame certified: the locator of the last frame (entry or hard state) a frontier sync covered. For a
@@ -565,6 +621,13 @@ impl WalCore {
             .map(|frame| frame.locator)
             .unwrap_or(self.certified.locator);
         let count = self.certified.frames + frames.len() as u64;
+        let rollback = Rollback {
+            tail_segment: self.tail_segment,
+            tail_offset: self.tail_offset,
+            planned_index: self.planned_index,
+            planned_term: self.planned_term,
+            planned_hard_state: self.planned_hard_state,
+        };
         self.tail_segment = segment;
         self.tail_offset = offset;
         self.planned_index = index;
@@ -578,6 +641,8 @@ impl WalCore {
             steps,
             next_op: 0,
             pending: None,
+            rotated: false,
+            rollback,
             frames,
             after: Certified {
                 seq,

@@ -264,11 +264,19 @@ impl<D: Member, C: CrashPoints> WalIo<D, C> {
     /// Executes one action of the core on the files and returns its completion, for an owner that keeps the core on
     /// an event loop. A failed action latches the domain **here**, before the completion is returned, so no member
     /// can run between the failure and the latch; and an action that succeeded while the domain was latched (or
-    /// acknowledged) by someone else in the meantime is reported as failed, so the core certifies nothing.
+    /// acknowledged) by someone else in the meantime is reported as failed, so the core certifies nothing. The one
+    /// failure that does not latch is the create of a new segment refused for want of a resource (the driver reports
+    /// `Exhausted` for that step only): the domain checked that no entry was made, so no byte was written and the
+    /// outcome is known (ruling R-39); the core gives the group commit back.
     pub fn execute(&mut self, action: &Action) -> Result<Completion<IoResult>, GroupError> {
         self.entry()?;
         let completion = self.driver.execute(&mut self.disk, action);
         match &completion.result {
+            Err(DiskError::Exhausted)
+                if matches!(action, Action::Rotate { .. }) && self.final_gate().is_ok() =>
+            {
+                Ok(completion)
+            }
             Err(error) => {
                 self.latch(Latch {
                     op: action.name(),

@@ -115,6 +115,7 @@ impl<D: DurableDisk> Rig<D> {
             match event {
                 WalEvent::Certified { frames: f, .. } => frames.extend(f),
                 WalEvent::Latched(l) => panic!("the WAL latched: {l:?}"),
+                WalEvent::Refused => panic!("a batch was refused"),
             }
         }
         frames
@@ -1271,6 +1272,9 @@ fn a_failed_sync_of_frames_or_frontier_latches_the_wal_and_nothing_is_certified(
                         frames.extend(f);
                     }
                     WalEvent::Latched(l) => latch = Some(l),
+                    WalEvent::Refused => {
+                        panic!("a batch was refused: no failure of the sweep is a refusal")
+                    }
                 }
             }
             if latch.is_some() {
@@ -1583,7 +1587,7 @@ fn queued_batches(unit: usize) {
         .iter()
         .filter_map(|ev| match ev {
             WalEvent::Certified { through_batch, .. } => Some(*through_batch),
-            WalEvent::Latched(_) => None,
+            WalEvent::Latched(_) | WalEvent::Refused => None,
         })
         .collect();
     assert_eq!(
@@ -1767,6 +1771,7 @@ mod kill {
                         }
                     }
                     WalEvent::Latched(l) => return Err(format!("latched: {l:?}")),
+                    WalEvent::Refused => return Err("a batch was refused".to_owned()),
                 }
             }
             // What the core reported certified before this point, atomically replaced (the page cache survives a
@@ -2493,4 +2498,80 @@ fn a_frontier_that_names_the_inside_of_a_frame_is_a_mismatch_not_a_short_segment
         got => panic!("{got:?}"),
     }
     assert_eq!(snapshot(&mut disk), before, "nothing was changed");
+}
+
+/// Ruling R-39 in the core: the create of a new segment refused for want of a resource wrote no byte, so the batches
+/// that were not certified are given back and the WAL goes on. Every other failed step latches (R-14), and so does the
+/// refusal of a later rotation of the same group commit: an earlier segment of it exists.
+// obligation: O110-18 kind=production
+#[test]
+fn a_refused_create_of_a_segment_gives_the_batches_back_and_every_other_failure_latches() {
+    let unit = 4096usize;
+    // two frames per segment: five frames roll twice
+    let batch = || -> Vec<Input> { (1..=5).map(|i| e(i, 1, i as u8, 3000)).collect() };
+    let fresh = |seed| {
+        Rig::new(
+            sim_disk(unit, seed),
+            params(0, 0, HardState::default()),
+            2 * unit as u64,
+            1,
+        )
+    };
+    let fail = |rig: &mut Rig<SimDisk>, action: &Action, error: DiskError| {
+        rig.core.on_completion(Completion {
+            id: action.id(),
+            result: Err(error),
+        })
+    };
+
+    // the first rotation refused: given back, not latched, and the same batch is certified afterwards
+    let mut rig = fresh(31);
+    let action = rig
+        .stage(batch(), &|a| matches!(a, Action::Rotate { segment: 1, .. }))
+        .expect("the first rotation");
+    let out = fail(&mut rig, &action, DiskError::Exhausted);
+    assert_eq!(out.events, vec![WalEvent::Refused]);
+    assert!(out.actions.is_empty());
+    assert!(matches!(rig.core.status(), Status::Ready));
+    assert!(rig.core.is_idle());
+    assert_eq!(rig.core.certified_upto().index, 0);
+    let frames = rig.certify(batch());
+    assert_eq!(frames.len(), 5);
+    assert_eq!(rig.core.certified_upto().index, 5);
+
+    // the second rotation of the same group commit: the first new segment exists
+    let mut rig = fresh(32);
+    let action = rig
+        .stage(batch(), &|a| matches!(a, Action::Rotate { segment: 2, .. }))
+        .expect("the second rotation");
+    let out = fail(&mut rig, &action, DiskError::Exhausted);
+    assert!(
+        matches!(out.events.as_slice(), [WalEvent::Latched(l)] if l.op == "rotate"),
+        "{:?}",
+        out.events
+    );
+
+    // a write refused for resources is a failed write: its outcome is unknown
+    let mut rig = fresh(33);
+    let action = rig
+        .stage(batch(), &|a| matches!(a, Action::Write { .. }))
+        .expect("a write");
+    let out = fail(&mut rig, &action, DiskError::Exhausted);
+    assert!(
+        matches!(out.events.as_slice(), [WalEvent::Latched(l)] if l.op == "write"),
+        "{:?}",
+        out.events
+    );
+
+    // and so is any other failure of the rotation
+    let mut rig = fresh(34);
+    let action = rig
+        .stage(batch(), &|a| matches!(a, Action::Rotate { segment: 1, .. }))
+        .expect("the first rotation");
+    let out = fail(&mut rig, &action, DiskError::DiskLost);
+    assert!(
+        matches!(out.events.as_slice(), [WalEvent::Latched(l)] if l.op == "rotate"),
+        "{:?}",
+        out.events
+    );
 }
