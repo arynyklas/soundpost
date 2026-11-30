@@ -195,16 +195,21 @@ def main():
                 f.write(original)
         built = "could not compile" not in output and "error[E" not in output
         failed = sorted(set(re.findall(r"^test (\S+) \.\.\. FAILED$", output, re.M)))
+        # libtest names a test that runs over 60 s ("test X has been running for over 60 seconds"); one of them that
+        # never printed a result line is a test that hung under the mutant.
+        finished = set(re.findall(r"^test (\S+) \.\.\. (?:ok|FAILED|ignored)", output, re.M))
+        waiting = sorted(set(re.findall(r"^test (\S+) has been running for over \d+ seconds$", output, re.M)) - finished)
+        hung_tests = ", ".join(waiting) or "none named by libtest"
         if timed_out and failed:
             # Some tests failed by an assertion before the run was killed: the mutant is caught. The tests that wait
-            # for a state the mutant never reaches do not finish; say so, it is not a survivor.
+            # for a state the mutant never reaches do not finish; list them, it is not a survivor.
             verdict = (
                 "CAUGHT by "
                 + ", ".join(failed[:4])
-                + f" (other tests did not finish and were killed after {args.timeout}s)"
+                + f" (hung and killed after {args.timeout}s: {hung_tests})"
             )
         elif timed_out:
-            verdict = f"HUNG (killed after {args.timeout}s: the tests did not fail, they did not finish)"
+            verdict = f"HUNG (killed after {args.timeout}s: the tests did not fail, they did not finish: {hung_tests})"
             hung += 1
         elif not built:
             verdict = "UNVIABLE (does not compile)"

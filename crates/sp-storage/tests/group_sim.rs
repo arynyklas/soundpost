@@ -748,7 +748,7 @@ fn merge_crash_sweep(world: &mut World<SimEvent>) -> Result<(), String> {
 #[test]
 fn a_group_that_cuts_ten_times_and_merges_its_manifest_survives_a_crash_at_any_operation() {
     let suite = Suite::new("group-crash-sim", merge_crash_sweep);
-    sim::evidence(&suite, 0..8);
+    sim::evidence(&suite, 0..16);
 }
 
 /// One write (batch `no`, a row of its own) and a cut of it.
@@ -1875,7 +1875,7 @@ fn prune_suite(world: &mut World<SimEvent>) -> Result<(), String> {
 #[test]
 fn the_outcomes_held_are_the_windows_and_the_cut_that_seals_the_entries_removes_them() {
     let suite = Suite::new("group-replay-sim", prune_suite);
-    sim::evidence(&suite, 0..4);
+    sim::evidence(&suite, 0..8);
 }
 
 /// Review finding O81-1 of Task 1.6, fixed by Task 1.6b: a run of entries that make no row (replays, conflicts, invalid
@@ -1963,7 +1963,7 @@ fn rowless_suite(world: &mut World<SimEvent>) -> Result<(), String> {
 #[test]
 fn a_rowless_workload_still_cuts_and_keeps_outcome_table_bounded() {
     let suite = Suite::new("group-replay-sim", rowless_suite);
-    sim::evidence(&suite, 0..4);
+    sim::evidence(&suite, 0..8);
 }
 
 // ---------------------------------------------------------------------------------------------------------------

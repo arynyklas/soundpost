@@ -2286,7 +2286,11 @@ pub fn run(root: &Path, args: &[String]) -> Result<String, String> {
     }
 }
 
-/// The `(path, status)` of every `test <path> ... <status>` line of libtest output.
+/// The annotations libtest appends to the name of a test in its result line (`test a::b - should panic ... ok`).
+const LIBTEST_SUFFIXES: [&str; 2] = [" - should panic", " - compile fail"];
+
+/// The `(path, status)` of every `test <path> ... <status>` line of libtest output; the path is the exact test path,
+/// without the annotation libtest appends.
 fn libtest_results(stdout: &str) -> Vec<(&str, &str)> {
     let mut results: Vec<(&str, &str)> = Vec::new();
     for line in stdout.lines() {
@@ -2294,7 +2298,14 @@ fn libtest_results(stdout: &str) -> Vec<(&str, &str)> {
             && let Some((path, status)) = rest.split_once(" ... ")
         {
             let status = status.split_whitespace().next().unwrap_or("");
-            results.push((path.trim(), status.trim_end_matches(',')));
+            let mut path = path.trim();
+            while let Some(bare) = LIBTEST_SUFFIXES
+                .iter()
+                .find_map(|suffix| path.strip_suffix(suffix))
+            {
+                path = bare.trim_end();
+            }
+            results.push((path, status.trim_end_matches(',')));
         }
     }
     results
