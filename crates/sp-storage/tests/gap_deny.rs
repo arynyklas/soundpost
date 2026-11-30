@@ -94,3 +94,79 @@ fn committing_a_deny_already_in_force_is_idempotent() {
     assert!(other.fences[0].index > newer.fences[0].index);
     engine.close().ok();
 }
+
+fn range(project: sp_model::Id, start_ns: i64, end_ns: i64) -> DeletePredicate {
+    DeletePredicate::Range {
+        project,
+        signal: Signal::Metric,
+        start_ns,
+        end_ns,
+    }
+}
+
+// A retried deny gets the cursor of its own original commit, found by what the deny is (its predicates and epoch) and
+// never the current cut of the group: after an intervening append, after a wider deny that came later, for a deny that
+// ranges jointly cover, for a newer capability, after an unrelated advance of the organization's epoch, and after a
+// restart (review of Task 1.8b, finding 4).
+// obligation: D12-14 kind=production
+#[test]
+fn a_retried_deny_gets_the_cursor_of_its_own_original_commit() {
+    let rig = Rig::new(1302);
+    let t = Tenant::new();
+    let s = slot(30);
+    let p = t.project;
+    let engine = rig.open(&[30], limits(), 1);
+    put(&engine, &t, s, 1, 0, 5_000_000, 1);
+    let deny = |epoch: u64, predicates: &[DeletePredicate]| {
+        committed(engine.deny(&ctx(), &admin(&t, epoch), predicates))
+    };
+    let (a, b) = (range(p, 100, 200), range(p, 0, 1_000));
+    let first_a = deny(2, &[a]);
+    put(&engine, &t, s, 2, 0, 5_000_001, 2);
+    let first_b = deny(2, &[b]);
+    assert!(first_b.fences[0].index > first_a.fences[0].index);
+    // retry of the narrow range after the wider one: its own original cursor, not the wider fence's and not the cut
+    put(&engine, &t, s, 3, 0, 5_000_002, 3);
+    assert_eq!(deny(2, &[a]), first_a);
+    assert_eq!(deny(2, &[b]), first_b);
+    // a range a denied range already contains is in force: answered with the earliest fence that contains it
+    let inside = deny(2, &[range(p, 120, 150)]);
+    assert_eq!(inside.fences, first_a.fences);
+    // two adjacent ranges together cover a third: in force, answered with the earliest of them
+    let (d1, d2) = (
+        deny(2, &[range(p, 2_000, 3_000)]),
+        deny(2, &[range(p, 3_000, 4_000)]),
+    );
+    assert!(d2.fences[0].index > d1.fences[0].index);
+    assert_eq!(deny(2, &[range(p, 2_500, 3_500)]).fences, d1.fences);
+    // a newer capability is a new fence, of its own cursor, whatever covers the range at the older epoch
+    let newer = deny(3, &[a]);
+    assert!(newer.fences[0].index > d2.fences[0].index);
+    put(&engine, &t, s, 4, 0, 5_000_003, 4);
+    assert_eq!(deny(3, &[a]), newer);
+    // an unrelated advance of the organization's epoch does not make a newer-capability deny look in force
+    deny(
+        4,
+        &[DeletePredicate::Project {
+            project: project_id(9),
+        }],
+    );
+    let fresh = deny(3, &[range(p, 5_000, 6_000)]);
+    assert!(fresh.fences[0].index > newer.fences[0].index);
+    assert_eq!(deny(3, &[a]), newer);
+    assert_eq!(deny(3, &[range(p, 5_000, 6_000)]), fresh);
+
+    // after a restart every answer is the same
+    engine.close().expect("close");
+    let engine = rig.open(&[30], limits(), 2);
+    let deny = |epoch: u64, predicates: &[DeletePredicate]| {
+        committed(engine.deny(&ctx(), &admin(&t, epoch), predicates))
+    };
+    assert_eq!(deny(2, &[a]), first_a);
+    assert_eq!(deny(2, &[b]), first_b);
+    assert_eq!(deny(2, &[range(p, 120, 150)]).fences, first_a.fences);
+    assert_eq!(deny(2, &[range(p, 2_500, 3_500)]).fences, d1.fences);
+    assert_eq!(deny(3, &[a]), newer);
+    assert_eq!(deny(3, &[range(p, 5_000, 6_000)]), fresh);
+    engine.close().ok();
+}

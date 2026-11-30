@@ -79,24 +79,34 @@ fn run(seed: u64, worker: Worker) -> Result<(), String> {
     let engine: Arc<E> = Engine::open(config).map_err(|e| format!("open: {e}"))?;
     let stalled = states[usize::from(a.get())].clone();
 
-    // the data: three rows in every group, and what the worker has to work on
+    // the data: rows in the group that is stalled, and what the worker has to work on; the other groups have none yet, so
+    // that their files are opened for the first time, cold, while the stall lasts
     let mut no = 0u64;
     let mut acked = 0usize;
-    for s in [a, b, c] {
-        for _ in 0..3 {
-            no += 1;
-            put(&engine, &t, s, no, 0, 10 * no as i64, no);
-            acked += 1;
-        }
+    for _ in 0..3 {
+        no += 1;
+        put(&engine, &t, a, no, 0, 10 * no as i64, no);
+        acked += 1;
     }
     match worker {
         Worker::Cut => {}
         Worker::Merge => {
-            // many cuts: the manifest is merged by the cuts that follow
-            for _ in 0..12 {
+            // many cuts: a merge of four manifest segments follows every fourth, so the cut after 43 is the one that merges;
+            // the rows are of another project, so that no scan of the test has to open the many files they make
+            let filler = project_tenant(&t, project_id(8));
+            for _ in 0..43 {
                 no += 1;
-                put(&engine, &t, a, no, 0, 10 * no as i64, no);
-                acked += 1;
+                applied(engine.append(
+                    &ctx(),
+                    &filler.scope(),
+                    &batch(
+                        &filler,
+                        a,
+                        no,
+                        no,
+                        vec![marked(&filler, a, KEEP, no as usize, 10 * no as i64)],
+                    ),
+                ));
                 engine
                     .cut_now(&ctx(), a)
                     .map_err(|e| format!("a cut: {e}"))?
@@ -159,7 +169,7 @@ fn run(seed: u64, worker: Worker) -> Result<(), String> {
     };
     let mut handle = None;
     match worker {
-        Worker::Cut | Worker::Merge => {
+        Worker::Cut => {
             stalled.hold_syncs(true);
             let engine = engine.clone();
             handle = Some(thread::spawn(move || {
@@ -171,6 +181,26 @@ fn run(seed: u64, worker: Worker) -> Result<(), String> {
             if !stalled.wait_blocked_syncs(1, WAIT) {
                 release();
                 return Err(format!("{worker:?}: the cut never reached a sync"));
+            }
+        }
+        Worker::Merge => {
+            // the first write of a manifest segment is the cut's, the second is the merge's: blocked there, the stalled
+            // worker is the merge (a cut that does not merge never blocks, and the test says so)
+            stalled.hold_syncs_where(Some("MANIFEST"), 1);
+            let engine = engine.clone();
+            handle = Some(thread::spawn(move || {
+                match engine.cut_now(&ctx(), a).map_err(|e| e.to_string())? {
+                    Some(report)
+                        if report.merge_generation.is_some() || report.forced_merges > 0 =>
+                    {
+                        Ok(())
+                    }
+                    other => Err(format!("the cut did not merge: {other:?}")),
+                }
+            }));
+            if !stalled.wait_blocked_syncs(1, WAIT) {
+                release();
+                return Err(format!("{worker:?}: no manifest merge reached its write"));
             }
         }
         Worker::Erase => {
@@ -211,6 +241,15 @@ fn run(seed: u64, worker: Worker) -> Result<(), String> {
                 }
                 acked += 1;
             }
+        }
+        // a healthy group cuts, and its new sealed file is read for the first time, cold, while the other is stalled
+        let healthy = engine.clone();
+        let cut = within("a cut of a healthy group", move || {
+            healthy.cut_now(&ctx(), b).map(|report| report.is_some())
+        })?
+        .map_err(|e| format!("{worker:?}: the cut of a healthy group answered {e}"))?;
+        if !cut {
+            return Err(format!("{worker:?}: a healthy group had nothing to seal"));
         }
         // and scans are served, the stalled group's rows included
         let reader = engine.clone();

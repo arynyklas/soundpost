@@ -165,9 +165,13 @@ fn a_scan_whose_engine_closes_while_a_page_is_built_hands_over_nothing() {
     assert_eq!(slots.available(), capacity);
 }
 
+// A pass interrupted in the middle of a file (the test waits until it is inside a read of one) is not a mismatch: the
+// engine records no fault, `close` returns, and the next open's pass runs to its end and records its result (review of
+// Task 1.8b, finding 2).
 // obligation: O15-4 kind=production
 #[test]
-fn a_verification_pass_cut_short_by_shutdown_is_not_a_mismatch() {
+fn a_verification_pass_interrupted_mid_file_is_not_a_mismatch_and_the_next_pass_records_its_result()
+{
     let rig = Rig::new(1604);
     let t = Tenant::new();
     let s = slot(S);
@@ -180,24 +184,51 @@ fn a_verification_pass_cut_short_by_shutdown_is_not_a_mismatch() {
             .expect("a cut")
             .expect("something to seal");
     }
+    rig.state.hold_disk_reads(true);
     rig.clock
         .advance_to(rig.clock.now_mono().plus(Duration::from_secs(31)));
-    // shutdown while the startup pass may be running
-    engine.close().expect("close");
-    let (_, fault) = engine.background_passes(s).expect("a slot");
+    assert!(
+        rig.state.wait_blocked_disk_reads(1, WAIT),
+        "the pass never entered a read of a file"
+    );
+    let (closed_tx, closed_rx) = mpsc::channel();
+    {
+        let engine = engine.clone();
+        thread::spawn(move || {
+            closed_tx.send(engine.close().is_ok()).ok();
+        });
+    }
+    thread::sleep(Duration::from_millis(50));
+    rig.state.hold_disk_reads(false);
+    assert!(
+        closed_rx.recv_timeout(CLOSE_BOUND).expect("close returned"),
+        "close failed"
+    );
+    let (passes, fault) = engine.background_passes(s).expect("a slot");
     assert!(
         fault.is_none(),
-        "a pass that shutdown cut short is not a mismatch: {fault:?}"
+        "a pass that shutdown interrupted is not a mismatch: {fault:?}"
     );
+    assert_eq!(passes, 0, "the interrupted pass did not complete");
 
-    // the next open serves, with no failed-closed state to carry over
+    // the next open runs its own pass to its end and records its result
     let engine = rig.open(&[S], limits(), 2);
-    let (_, fault) = engine.background_passes(s).expect("a slot");
-    assert!(fault.is_none(), "{fault:?}");
-    assert!(matches!(
-        engine.readiness(),
-        sp_storage::engine::Readiness::Ready
-    ));
+    // the verification thread takes its start time when it begins: let it begin before the clock moves
+    thread::sleep(Duration::from_millis(200));
+    rig.clock
+        .advance_to(rig.clock.now_mono().plus(Duration::from_secs(31)));
+    let started = std::time::Instant::now();
+    loop {
+        let state = engine.background_passes(s).expect("a slot");
+        if state.0 >= 1 && state.1.is_none() {
+            break;
+        }
+        assert!(
+            started.elapsed() < WAIT,
+            "the next pass did not record its result: {state:?}"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
     engine.close().ok();
 }
 
@@ -287,4 +318,161 @@ fn close_during_an_erasure_returns_promptly_and_leaves_a_whole_generation() {
     assert_eq!(kept.len(), 2, "the rows that stay are served");
     assert!(engine.residual().is_clean());
     engine.close().ok();
+}
+
+/// How long `close` may take after the I/O it waits for is allowed to complete: it joins its workers, so it returns as
+/// soon as the step each is in returns (the disk-progress assumption: a sync that never returns holds the engine, and
+/// the node is then unready, rulings R-27 and R-31).
+const CLOSE_BOUND: Duration = Duration::from_secs(10);
+
+#[derive(Clone, Copy, Debug)]
+enum Work {
+    Cut,
+    Merge,
+    Erase,
+}
+
+/// One case of the sweep: the work is blocked at its `skip`-th sync, the engine is closed there, and what is on the disk
+/// is checked. `false`: the work finished before it reached that many syncs.
+fn close_at_sync(seed: u64, work: Work, skip: u64) -> bool {
+    let rig = Rig::new(seed);
+    let t = Tenant::new();
+    let dead = project_tenant(&t, project_id(7));
+    let s = slot(S);
+    let engine = rig.open(&[S], limits(), 1);
+    let mut no = 0u64;
+    let mut kept = 0usize;
+    let cuts = if matches!(work, Work::Merge) { 40 } else { 0 };
+    for _ in 0..cuts {
+        no += 1;
+        put_marked(&engine, &t, no, KEEP, 10 * no as i64);
+        kept += 1;
+        engine.cut_now(&ctx(), s).expect("a cut").expect("a seal");
+    }
+    no += 1;
+    put_marked(&engine, &t, no, KEEP, 10 * no as i64);
+    kept += 1;
+    if matches!(work, Work::Erase) {
+        no += 1;
+        put_marked(&engine, &dead, no, DEAD, 10 * no as i64);
+        engine.cut_now(&ctx(), s).expect("a cut").expect("a seal");
+        no += 1;
+        put_marked(&engine, &dead, no, DEAD, 10 * no as i64);
+        match engine.deny(
+            &ctx(),
+            &admin(&t, 1),
+            &[DeletePredicate::Project {
+                project: dead.project,
+            }],
+        ) {
+            Outcome::Applied(_) => {}
+            other => panic!("the deny was answered {other:?}"),
+        }
+    }
+    rig.state.hold_syncs_where(None, skip);
+    let (done_tx, done_rx) = mpsc::channel();
+    {
+        let (engine, cap) = (engine.clone(), admin(&t, 1));
+        thread::spawn(move || {
+            let answer = match work {
+                Work::Cut | Work::Merge => engine.cut_now(&ctx(), s).map(|_| ()),
+                Work::Erase => engine.erase(&ctx(), &cap, &NoGuard).map(|_| ()),
+            };
+            done_tx.send(answer).ok();
+        });
+    }
+    // blocked at the skip-th sync, or finished before it
+    loop {
+        if rig.state.wait_blocked_syncs(1, Duration::from_millis(20)) {
+            break;
+        }
+        if let Ok(answer) = done_rx.try_recv() {
+            rig.state.hold_syncs(false);
+            answer.expect("the work finished");
+            engine.close().ok();
+            return false;
+        }
+    }
+    let (closed_tx, closed_rx) = mpsc::channel();
+    {
+        let engine = engine.clone();
+        thread::spawn(move || {
+            engine.close().ok();
+            closed_tx.send(()).ok();
+        });
+    }
+    thread::sleep(Duration::from_millis(30));
+    let released = std::time::Instant::now();
+    rig.state.hold_syncs(false);
+    closed_rx.recv_timeout(CLOSE_BOUND).unwrap_or_else(|_| {
+        panic!("{work:?} at sync {skip}: close did not return within {CLOSE_BOUND:?}")
+    });
+    assert!(released.elapsed() < CLOSE_BOUND);
+    match done_rx
+        .recv_timeout(CLOSE_BOUND)
+        .unwrap_or_else(|_| panic!("{work:?} at sync {skip}: the caller was not answered"))
+    {
+        Ok(()) => {}
+        Err(fault) => assert_eq!(
+            fault.detail(),
+            "closing",
+            "{work:?} at sync {skip}: {fault:?}"
+        ),
+    }
+
+    // what is on the disk is one whole generation: the next open serves every row that was acknowledged
+    let engine = rig.open(&[S], limits(), 2);
+    let roots = engine
+        .residual()
+        .files
+        .iter()
+        .filter(|f| f.live && f.class == FileClass::Root)
+        .count();
+    assert_eq!(
+        roots, 1,
+        "{work:?} at sync {skip}: one live generation root"
+    );
+    let rows = read_bodies(&engine, &t, i64::MIN, i64::MAX).expect("the rows");
+    assert_eq!(
+        rows.len(),
+        kept,
+        "{work:?} at sync {skip}: the acknowledged rows are served"
+    );
+    if matches!(work, Work::Erase) {
+        let report = engine
+            .erase(&ctx(), &admin(&t, 1), &NoGuard)
+            .expect("erased");
+        assert!(report.complete, "{work:?} at sync {skip}: {report:?}");
+        assert!(
+            scan(&sim_files(&rig.disk, "data"), DEAD).nowhere(),
+            "{work:?} at sync {skip}: the erased bytes are gone after the rerun"
+        );
+    }
+    engine.close().ok();
+    true
+}
+
+// Close at every sync boundary of a cut, a cut that merges the manifest and an erasure, including the ones that publish a
+// generation: it returns within the stated bound once the blocked I/O completes, answers the caller of the work, and leaves
+// one whole generation (review of Task 1.8b, finding 2).
+// obligation: O109-13 kind=production
+#[test]
+fn close_at_every_sync_boundary_of_a_cut_a_merge_and_an_erasure_returns_within_a_bound_and_leaves_a_whole_generation()
+ {
+    for (n, work) in [Work::Cut, Work::Merge, Work::Erase]
+        .into_iter()
+        .enumerate()
+    {
+        let mut reached = 0u64;
+        for skip in 0..64 {
+            if !close_at_sync(2100 + 100 * n as u64 + skip, work, skip) {
+                break;
+            }
+            reached += 1;
+        }
+        assert!(
+            reached >= 3,
+            "{work:?}: only {reached} sync boundaries were reached"
+        );
+    }
 }

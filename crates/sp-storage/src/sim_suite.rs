@@ -41,6 +41,8 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 #[derive(Default)]
 struct Hold {
     syncs: bool,
+    sync_suffix: Option<String>,
+    sync_skip: u64,
     reads: bool,
     blocked_syncs: usize,
     blocked_reads: usize,
@@ -163,7 +165,23 @@ impl ProbeState {
     /// While `on`, every `sync_data` of the probe blocks before it reaches the disk (the domain's mutex is held by the
     /// caller meanwhile): the hook of the test that a read completes while a sync is blocked (ruling R-21).
     pub fn hold_syncs(&self, on: bool) {
-        lock(&self.hold).syncs = on;
+        let mut hold = lock(&self.hold);
+        hold.syncs = on;
+        hold.sync_suffix = None;
+        hold.sync_skip = 0;
+        drop(hold);
+        self.wake.notify_all();
+    }
+
+    /// Holds the syncs of files whose path ends with `suffix` (every file when `None`), after letting `skip` of them
+    /// through: the hook of the tests that stall one named step (the second manifest write of a cut, which is a merge)
+    /// or close an engine at every sync boundary of a cut or an erasure. [`ProbeState::hold_syncs`]`(false)` releases it.
+    pub fn hold_syncs_where(&self, suffix: Option<&str>, skip: u64) {
+        let mut hold = lock(&self.hold);
+        hold.syncs = true;
+        hold.sync_suffix = suffix.map(str::to_owned);
+        hold.sync_skip = skip;
+        drop(hold);
         self.wake.notify_all();
     }
 
@@ -226,9 +244,21 @@ impl ProbeState {
         hold.blocked_disk_reads -= 1;
     }
 
-    fn pass_sync(&self) {
+    fn pass_sync(&self, name: u32) {
         let mut hold = lock(&self.hold);
         if !hold.syncs {
+            return;
+        }
+        if let Some(suffix) = hold.sync_suffix.clone() {
+            let hit = lock(&self.names)
+                .get(name as usize)
+                .is_some_and(|path| path.ends_with(suffix.as_str()));
+            if !hit {
+                return;
+            }
+        }
+        if hold.sync_skip > 0 {
+            hold.sync_skip -= 1;
             return;
         }
         hold.blocked_syncs += 1;
@@ -353,7 +383,7 @@ impl<X: DurableDisk> Disk for Probe<X> {
         self.inner.write_all_at(file.inner, offset, data)
     }
     fn sync_data(&mut self, file: Self::File) -> DiskResult<()> {
-        self.state.pass_sync();
+        self.state.pass_sync(file.name);
         self.state.mutate()?;
         self.state.syncs.fetch_add(1, Ordering::SeqCst);
         if let Some(n) = lock(&self.state.synced).get_mut(file.name as usize) {

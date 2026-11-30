@@ -82,3 +82,48 @@ fn a_latched_domain_makes_the_node_unready_and_the_other_groups_keep_serving() {
         "a closed engine is not ready"
     );
 }
+
+// Readiness never lags a latch: the moment a caller is told its operation failed because the group latched, the node
+// says it is unready, whichever member of the domain failed (the WAL's sync, the metadata commit), because the flag the
+// readiness reads is set in the very step that latches the group, before any reply is released (review of Task 1.8b,
+// finding 1).
+// obligation: D7.1-13 kind=production
+#[test]
+fn readiness_is_unready_the_moment_a_caller_is_told_the_group_latched() {
+    for (seed, member) in [
+        (1202, "data/g31/wal/seg-00000000000000000000"),
+        (1203, "data/g31/meta/meta.redb"),
+    ] {
+        let rig = Rig::new(seed);
+        let t = Tenant::new();
+        let (s1, s2) = (slot(30), slot(31));
+        let engine = rig.open(&[30, 31], limits(), 1);
+        put(&engine, &t, s1, 1, 0, 10, 1);
+        put(&engine, &t, s2, 2, 0, 20, 2);
+        assert_eq!(engine.readiness(), Readiness::Ready);
+        rig.disk
+            .with(|d| d.fail_next_sync_data(Path::new(member)))
+            .expect("arming the failure");
+        for no in 3..40 {
+            match engine.append(&ctx(), &t.scope(), &one(&t, s2, no, 0, 10 * no as i64, no)) {
+                Outcome::Applied(_) => continue,
+                Outcome::Ambiguous(fault) => {
+                    assert!(fault.latched(), "{member}: {fault:?}");
+                    // the caller has the refusal in hand: the node is already unready, naming the domain
+                    assert_eq!(
+                        engine.readiness(),
+                        Readiness::Unready {
+                            domains: vec![s2],
+                            reason: UnreadyReason::Latched,
+                        },
+                        "{member}: readiness lagged the latch"
+                    );
+                    break;
+                }
+                other => panic!("{member}: {other:?}"),
+            }
+        }
+        assert_ne!(engine.readiness(), Readiness::Ready, "{member}");
+        engine.close().ok();
+    }
+}
