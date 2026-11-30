@@ -195,7 +195,15 @@ def main():
                 f.write(original)
         built = "could not compile" not in output and "error[E" not in output
         failed = sorted(set(re.findall(r"^test (\S+) \.\.\. FAILED$", output, re.M)))
-        if timed_out:
+        if timed_out and failed:
+            # Some tests failed by an assertion before the run was killed: the mutant is caught. The tests that wait
+            # for a state the mutant never reaches do not finish; say so, it is not a survivor.
+            verdict = (
+                "CAUGHT by "
+                + ", ".join(failed[:4])
+                + f" (other tests did not finish and were killed after {args.timeout}s)"
+            )
+        elif timed_out:
             verdict = f"HUNG (killed after {args.timeout}s: the tests did not fail, they did not finish)"
             hung += 1
         elif not built:
