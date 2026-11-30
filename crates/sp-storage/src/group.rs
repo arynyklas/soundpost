@@ -485,6 +485,9 @@ pub trait Dispatch {
     fn reply(&mut self, token: u64, outcome: Outcome<Receipt>);
     /// Reports a crash point (`wal_synced`, `view_published`).
     fn point(&mut self, name: &'static str);
+    /// The group failed closed: latches its write domain (ruling R-14), so that the node is unready from this instant.
+    /// The simulator, which has no node, ignores it.
+    fn latch_domain(&mut self) {}
 }
 
 /// How often a group seals its window.
@@ -572,6 +575,8 @@ pub struct GroupRt {
     schedule: CutSchedule,
     cut_inflight: bool,
     cut_limit: u64,
+    /// The domain was told the group failed closed.
+    domain_latched: bool,
     /// The file generation the published views are of.
     era: u64,
 }
@@ -603,6 +608,7 @@ impl GroupRt {
             schedule,
             cut_inflight: false,
             cut_limit: 0,
+            domain_latched: false,
             era,
         }
     }
@@ -751,6 +757,12 @@ impl GroupRt {
 
     /// Executes the actions of the core, and the ones its answers cause, in order.
     fn run(&mut self, d: &mut dyn Dispatch, actions: Vec<Action>) {
+        // a group that failed closed latches its write domain in this same step, before any reply that says so is
+        // released: the node's readiness is the domain's own latch, read under its mutex (ruling R-27)
+        if self.core.is_latched() && !self.domain_latched {
+            self.domain_latched = true;
+            d.latch_domain();
+        }
         let mut queue: VecDeque<Action> = actions.into();
         while let Some(action) = queue.pop_front() {
             match action {

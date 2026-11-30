@@ -27,7 +27,7 @@ use std::thread::JoinHandle;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use sp_auth::{EraseCapability, Permission, Scope};
-use sp_durablefs::{CrashPoints, Domain, DomainDisk, DurableDisk, PassProgress};
+use sp_durablefs::{CrashPoints, Domain, DomainDisk, DurableDisk, Member, PassProgress};
 use sp_model::{
     Cause, Ctx, Cursor, Fault, Id, InvalidReason, NormalizedBatch, Outcome, ROUTE_SLOTS, Receipt,
     Refusal, RouteSlot,
@@ -275,8 +275,6 @@ where
     /// The background verification passes that completed, and the fault of the one that found damage.
     passes: AtomicU64,
     verify_fault: Mutex<Option<Fault>>,
-    /// The owner of the group failed closed (its core latched): the node is unready while it is.
-    latched: AtomicBool,
 }
 
 struct Counts {
@@ -429,6 +427,14 @@ where
 
     fn point(&mut self, name: &'static str) {
         self.shared.crash.hit(name);
+    }
+
+    fn latch_domain(&mut self) {
+        if let Some(domain) = lock(&self.slot.domain).as_ref() {
+            domain
+                .disk()
+                .latch_domain("the owner of the group failed closed");
+        }
     }
 }
 
@@ -658,13 +664,6 @@ fn run_loop<X: DurableDisk + Send + 'static>(
             }
             LoopMsg::Stop => break,
         }
-        // whether the owner of this group has failed closed is part of the node's readiness
-        if let (Some(rt), Some(slot)) = (
-            owners.get(&ix),
-            shared.slots.get(ix).and_then(Option::as_ref),
-        ) {
-            slot.latched.store(rt.core().is_latched(), Ordering::SeqCst);
-        }
         // an erasure that waits starts as soon as the group is quiet
         if erase_state.get(&ix) == Some(&false)
             && let (Some(rt), Some(slot)) = (
@@ -853,7 +852,6 @@ where
                 vetoed: Mutex::new(BTreeMap::new()),
                 passes: AtomicU64::new(0),
                 verify_fault: Mutex::new(None),
-                latched: AtomicBool::new(false),
             }));
         }
 
@@ -1669,9 +1667,7 @@ where
             .slots
             .iter()
             .flatten()
-            .filter(|slot| {
-                slot.latched.load(Ordering::SeqCst) || RecordSource::gate(&*slot.source).is_err()
-            })
+            .filter(|slot| RecordSource::gate(&*slot.source).is_err())
             .map(|slot| slot.slot)
             .collect();
         if domains.is_empty() {
