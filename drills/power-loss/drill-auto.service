@@ -1,0 +1,13 @@
+[Unit]
+Description=Soundpost power-loss drill loop (Task 1.9 Step 5, hypervisor hard-stop cycles)
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=!/srv/drill/hs/DISABLED
+
+[Service]
+Type=simple
+LimitNOFILE=1048576
+ExecStart=/srv/drill/autoloop.sh
+
+[Install]
+WantedBy=multi-user.target

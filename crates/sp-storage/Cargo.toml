@@ -13,6 +13,9 @@ workspace = true
 # which bypasses the owner object and its lock and latch, and the simulation driver of a group. A dev-dependency edge
 # may enable it; `cargo xtask deps check` fails when any non-dev edge does. It is never a default feature.
 testing = []
+# Task 1.9 Step 5b measurement only: the WAL driver leaves out the `sync_data` of the frontier file. It implies `testing`,
+# so `cargo xtask deps check` refuses it on any non-dev edge, and no build that certifies data may enable it.
+measure-no-frontier-sync = ["testing"]
 
 [dependencies]
 sp-sim = { version = "0.0.0", path = "../sp-sim" }
