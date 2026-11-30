@@ -8,14 +8,15 @@ mod common;
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use common::{Ctl, Gate, ReadLog, Recorder, Rooted, Shared, bytes, child, scratch};
+use common::{Ctl, Gate, ReadLog, Recorder, Rooted, Shared, bytes, child, put, scratch};
 use sha2::{Digest, Sha256};
+use sp_durablefs::raw::seal;
 use sp_durablefs::{
-    CorruptKind, CrashPoints, Domain, DurableDisk, Error, FULL_PASS_INTERVAL_MS, FullReason,
-    GENERATION_POINTS, GenerationRoot, KillHarness, MANIFEST_FANOUT, MANIFEST_FILE,
-    MAX_MANIFEST_SEGMENTS, MERGE_BUDGET_ENTRIES, ManifestSegment, Member, MutableFile, NoCrash,
-    Opened, PassProgress, Publication, VERIFIED_FILE, Verification, VerifiedSet, pick_merge,
-    pick_merge_forced, read_file, replace_atomically, sealed_path,
+    CURRENT_FILE, CorruptKind, CrashPoints, Domain, DurableDisk, Error, FULL_PASS_INTERVAL_MS,
+    FullReason, GENERATION_POINTS, GenerationRoot, KillHarness, LivePaths, MANIFEST_FANOUT,
+    MANIFEST_FILE, MAX_MANIFEST_SEGMENTS, MERGE_BUDGET_ENTRIES, ManifestSegment, Member,
+    MutableFile, NoCrash, Opened, PassProgress, Publication, VERIFIED_FILE, Verification,
+    VerifiedSet, pick_merge, pick_merge_forced, read_file, replace_atomically, sealed_path,
 };
 use sp_sim::sim;
 use sp_sim::{CrashPolicy, Disk, DiskConfig, DiskError, Rng, SimDisk, Suite, World};
@@ -2794,4 +2795,385 @@ fn every_error_of_the_generation_root_says_what_failed() {
     for (error, text) in cases {
         assert_eq!(error.to_string(), text, "{error:?}");
     }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The survivors of the second `cargo-mutants` pass over `generation.rs` (Task 1.9 Step 4, ruling R-35)
+
+/// A generation root written by hand, as `docs/storage/format-v1.md` describes it, for the roots the object itself never
+/// writes: its domain, its generation and its manifest segments as (generation, level, entries, length, digest).
+fn forged_root(
+    domain: &str,
+    generation: u64,
+    segments: &[(u64, u32, u32, u64, [u8; 32])],
+) -> Vec<u8> {
+    let mut body = b"SPGR".to_vec();
+    body.extend_from_slice(&1u32.to_le_bytes());
+    body.extend_from_slice(&(domain.len() as u32).to_le_bytes());
+    body.extend_from_slice(domain.as_bytes());
+    body.extend_from_slice(&generation.to_le_bytes());
+    body.push(0);
+    body.extend_from_slice(&[0u8; 32]);
+    body.extend_from_slice(&10u64.to_le_bytes());
+    body.extend_from_slice(&0u64.to_le_bytes());
+    body.extend_from_slice(&(segments.len() as u32).to_le_bytes());
+    for (generation, level, entries, len, digest) in segments {
+        body.extend_from_slice(&generation.to_le_bytes());
+        body.extend_from_slice(&level.to_le_bytes());
+        body.extend_from_slice(&entries.to_le_bytes());
+        body.extend_from_slice(&len.to_le_bytes());
+        body.extend_from_slice(digest);
+    }
+    body.extend_from_slice(&0u32.to_le_bytes());
+    seal(&body)
+}
+
+/// Makes `CURRENT` name generation `generation` and the root file of that generation hold `root` (whatever it says).
+fn install_root(disk: &Sim, generation: u64, root: &[u8]) {
+    let path = root_file(generation);
+    let _ = disk.with(|d| d.remove(Path::new(&path)));
+    put(&mut disk.clone(), Path::new(&path), root);
+    let digest: [u8; 32] = Sha256::digest(root).into();
+    let mut body = b"SPGC".to_vec();
+    body.extend_from_slice(&1u32.to_le_bytes());
+    body.extend_from_slice(&generation.to_le_bytes());
+    body.extend_from_slice(&digest);
+    body.extend_from_slice(&(DOM.len() as u32).to_le_bytes());
+    body.extend_from_slice(DOM.as_bytes());
+    replace_atomically(&mut disk.clone(), dom(), CURRENT_FILE, &seal(&body))
+        .expect("write CURRENT");
+}
+
+// obligation: I-mut-9
+#[test]
+fn a_root_of_another_generation_or_domain_or_with_a_misplaced_segment_is_corrupt_as_a_root() {
+    let cases: [(&str, u64, Vec<u8>); 5] = [
+        ("a root of another generation", 1, forged_root(DOM, 2, &[])),
+        ("a root of another domain", 1, forged_root("other", 1, &[])),
+        (
+            "a segment of generation 0",
+            1,
+            forged_root(DOM, 1, &[(0, 0, 1, 100, [7; 32])]),
+        ),
+        (
+            "a segment of a later generation",
+            1,
+            forged_root(DOM, 1, &[(2, 0, 1, 100, [7; 32])]),
+        ),
+        (
+            "two segments of one generation",
+            2,
+            forged_root(DOM, 2, &[(1, 0, 1, 100, [7; 32]), (1, 0, 1, 100, [8; 32])]),
+        ),
+    ];
+    for (what, generation, root) in cases {
+        let disk = sim_disk();
+        generation_one(disk.clone());
+        install_root(&disk, generation, &root);
+        match open(disk) {
+            Err(Error::Corrupt(corruption)) => {
+                assert_eq!(corruption.kind, CorruptKind::Root, "{what}: {corruption:?}")
+            }
+            other => panic!("{what}: {other:?}"),
+        }
+    }
+}
+
+// obligation: I-mut-9
+#[test]
+fn a_verified_record_with_bytes_after_its_last_field_is_corrupt() {
+    let record = VerifiedSet {
+        domain: DOM.to_owned(),
+        root_digest: [1; 32],
+        cut: 5,
+        full_pass_at_ms: 7,
+        segments: vec![[2; 32]],
+    };
+    let bytes = record.encode();
+    assert_eq!(VerifiedSet::decode(&bytes), Ok(record));
+    // the checksum is right, the structure is not: a byte follows the last field
+    let mut body = bytes[..bytes.len() - 32].to_vec();
+    body.push(0);
+    assert_eq!(VerifiedSet::decode(&seal(&body)), Err(FullReason::Corrupt));
+}
+
+// obligation: I-mut-9
+#[test]
+fn a_forced_merge_of_a_pair_never_takes_neighbours_of_different_status_whatever_their_size() {
+    // no four neighbours of one level, so only pairs are left; the cheapest pair of all is the first, and it mixes a
+    // verified segment with an unverified one
+    let five: Vec<ManifestSegment> = [(0u32, 1u32), (1, 1), (0, 100), (1, 100), (0, 100)]
+        .iter()
+        .enumerate()
+        .map(|(i, (level, entries))| segment(i as u64 + 1, *level, *entries, i as u8 + 1))
+        .collect();
+    let only_the_first = |digest: &[u8; 32]| digest[0] == 1;
+    assert_eq!(pick_merge_forced(&five, &only_the_first), Some(1..3));
+    assert_eq!(pick_merge(&five, &only_the_first), None);
+}
+
+// obligation: I-mut-9
+#[test]
+fn the_next_generation_number_steps_over_the_burned_ones_upwards() {
+    let disk = sim_disk();
+    generation_one(disk.clone());
+    let mut root = open_root(disk.clone());
+    root.current().expect("open").expect("generation 1");
+    assert_eq!(root.next_generation(), Ok(2));
+    put(
+        &mut disk.clone(),
+        Path::new("dom/BURNED-00000000000000000002"),
+        b"burned\n",
+    );
+    assert_eq!(root.next_generation(), Ok(3));
+}
+
+// obligation: I-mut-9
+#[test]
+fn a_merge_of_segments_that_cancel_each_other_leaves_no_segment_behind() {
+    let disk = sim_disk();
+    let mut root = open_root(disk.clone());
+    assert_eq!(root.current(), Ok(None));
+    commit_files(&mut root, 1, &files(&[("f1", 10, 1)]), 1);
+    commit_files(&mut root, 2, &files(&[("f2", 10, 2)]), 2);
+    for (g, victim) in [(3u64, sealed(1, "f1")), (4, sealed(2, "f2"))] {
+        root.commit(
+            g,
+            Some(g - 1),
+            &Publication {
+                cut: g,
+                remove: vec![victim],
+                ..plain()
+            },
+        )
+        .expect("a removal");
+    }
+    assert_eq!(root.manifest_segments(), 4);
+    let merged = root
+        .merge_manifest(5, Some(4))
+        .expect("merge")
+        .expect("a merge is due");
+    assert_eq!((merged.generation, merged.segments), (5, 0));
+    assert_eq!(root.manifest_segments(), 0);
+    assert!(
+        !exists(&disk, &sealed(5, MANIFEST_FILE)),
+        "a segment without a row was written"
+    );
+    drop(root);
+    let opened = open_ok(disk);
+    assert_eq!(opened.generation.manifest, vec![]);
+    assert_eq!(opened.generation.sealed, vec![]);
+}
+
+// obligation: I-mut-9
+#[test]
+fn the_live_paths_are_the_root_the_segments_and_the_sealed_files_of_the_live_generation() {
+    let disk = sim_disk();
+    let mut root = open_root(disk.clone());
+    assert_eq!(root.live_paths(), None);
+    assert_eq!(root.current(), Ok(None));
+    assert_eq!(root.live_paths(), None);
+    let first = files(&[("a", 5000, 1), ("b", 3000, 2)]);
+    publish(&mut root, 1, None, &first, &plain()).expect("commit");
+    let expected = LivePaths {
+        generation: 1,
+        root: "root-00000000000000000001".to_owned(),
+        manifest: vec![sealed(1, MANIFEST_FILE)],
+        sealed: vec![sealed(1, "a"), sealed(1, "b")],
+    };
+    assert_eq!(root.live_paths(), Some(expected.clone()));
+    drop(root);
+    let mut again = open_root(disk);
+    assert_eq!(again.live_paths(), None, "nothing is live before current");
+    again.current().expect("open").expect("generation 1");
+    assert_eq!(again.live_paths(), Some(expected));
+}
+
+// obligation: I-mut-9
+#[test]
+fn a_mutable_file_is_named_by_one_to_four_thousand_and_ninety_six_bytes() {
+    let named = |name: &str| Publication {
+        cut: 1,
+        mutable: vec![MutableFile {
+            name: name.to_owned(),
+            incarnation: 1,
+            format_version: 1,
+            initial_state: vec![],
+        }],
+        ..plain()
+    };
+    let disk = sim_disk();
+    let mut root = open_root(disk.clone());
+    assert_eq!(root.current(), Ok(None));
+    for bad in [String::new(), "m".repeat(4097)] {
+        let refused = root.commit(1, None, &named(&bad));
+        assert!(
+            matches!(refused, Err(Error::Invalid(_))),
+            "a name of {} bytes: {refused:?}",
+            bad.len()
+        );
+    }
+    root.commit(1, None, &named(&"m".repeat(4096)))
+        .expect("4096 bytes is the longest name");
+    drop(root);
+    let opened = open_ok(disk);
+    assert_eq!(opened.generation.mutable[0].name.len(), 4096);
+}
+
+// obligation: I-mut-9
+#[test]
+fn a_flipped_bit_in_a_manifest_segment_is_refused_by_the_roots_length_and_digest() {
+    let disk = sim_disk();
+    generation_one(disk.clone());
+    flip(&disk, &format!("{DOM}/{}", sealed(1, MANIFEST_FILE)), 10, 3);
+    match open(disk) {
+        Err(Error::Corrupt(corruption)) => {
+            assert_eq!(corruption.kind, CorruptKind::Manifest);
+            assert!(
+                corruption
+                    .detail
+                    .contains("does not match the length and digest the root records"),
+                "{corruption:?}"
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+// obligation: I-mut-9
+#[test]
+fn damage_found_in_the_inputs_of_a_merge_fails_the_object_closed() {
+    let disk = sim_disk();
+    let mut root = open_root(disk.clone());
+    assert_eq!(root.current(), Ok(None));
+    for g in 1..=4u64 {
+        commit_files(&mut root, g, &ops_files(g), g);
+    }
+    flip(&disk, &format!("{DOM}/{}", sealed(2, MANIFEST_FILE)), 10, 3);
+    match root.merge_manifest(5, Some(4)) {
+        Err(Error::Corrupt(corruption)) => assert_eq!(corruption.kind, CorruptKind::Manifest),
+        other => panic!("{other:?}"),
+    }
+    assert!(
+        matches!(root.next_generation(), Err(Error::FailedClosed(_))),
+        "the object served on after it found damage"
+    );
+    assert!(matches!(
+        root.stage_file(5, "x", b"x"),
+        Err(Error::FailedClosed(_))
+    ));
+}
+
+/// The domain of four commits on `sim` behind a gate that fails the operation it is told to.
+fn merge_world(sim: &Sim, ctl: &Ctl) -> Rooted<Gate<Sim>> {
+    let mut root = open_root(Gate::new(sim.clone(), ctl));
+    assert_eq!(root.current(), Ok(None));
+    for g in 1..=4u64 {
+        commit_files(&mut root, g, &ops_files(g), g);
+    }
+    root
+}
+
+// obligation: I-mut-9
+#[test]
+fn a_merge_whose_disk_call_fails_latches_the_domain_once_whatever_the_call() {
+    let ctl = Ctl::new();
+    let mut root = merge_world(&sim_disk(), &ctl);
+    ctl.begin(usize::MAX);
+    root.merge_next(Some(4), false)
+        .expect("merge")
+        .expect("a merge is due after four commits");
+    let calls = ctl.count();
+    assert!(calls > 10, "{calls} calls");
+    drop(root);
+    let mut plain_failures = 0;
+    for call in 0..calls {
+        let ctl = Ctl::new();
+        let sim = sim_disk();
+        let mut root = merge_world(&sim, &ctl);
+        ctl.begin_failing(call);
+        if let Err(error) = root.merge_next(Some(4), false) {
+            assert!(
+                root.next_generation().is_err(),
+                "call {call}: a merge that failed with {error:?} left the domain open"
+            );
+            if matches!(error, Error::Disk(_)) {
+                // the latch of the domain notes the marker once, whichever call failed and however it latched
+                let marker = String::from_utf8_lossy(&read_rel(&sim, "UNCERTAIN")).into_owned();
+                assert_eq!(
+                    marker.matches("a sync failed or a publication").count(),
+                    1,
+                    "call {call}: {marker}"
+                );
+            }
+            if matches!(
+                error,
+                Error::Disk(DiskError::ReadFailed | DiskError::ShortWrite { .. })
+            ) {
+                plain_failures += 1;
+            }
+        }
+    }
+    assert!(plain_failures > 0, "no call failed without being a sync");
+}
+
+// obligation: I-mut-9
+#[test]
+fn an_open_that_finds_the_record_valid_for_this_root_and_these_segments_writes_nothing() {
+    let disk = sim_disk();
+    generation_one(disk.clone());
+    let first = open_ok(disk.clone());
+    assert_eq!(first.verification, Verification::Full(FullReason::Absent));
+    let before = disk.with(|d| Disk::bytes_submitted(d));
+    let second = open_ok(disk.clone());
+    assert_eq!(second.verification, Verification::Incremental);
+    assert!(second.verified.is_empty());
+    assert_eq!(
+        disk.with(|d| Disk::bytes_submitted(d)),
+        before,
+        "the record was written again"
+    );
+}
+
+// obligation: I-mut-9
+#[test]
+fn an_open_binds_a_record_of_the_parent_root_to_the_live_root() {
+    let disk = sim_disk();
+    generation_one(disk.clone());
+    let first = open_ok(disk.clone());
+    // generation 2 adds and removes nothing: its root lists the segments of generation 1
+    let mut root = open_root(disk.clone());
+    root.current().expect("open").expect("generation 1");
+    root.commit(2, Some(1), &Publication { cut: 11, ..plain() })
+        .expect("commit");
+    drop(root);
+    // the commit was interrupted before the record followed it: the record is still the one of generation 1
+    write_record(&disk, &record_of(DOM, &first).encode());
+    let second = open_ok(disk.clone());
+    assert_eq!(second.verification, Verification::Incremental);
+    assert_eq!(second.generation.manifest, first.generation.manifest);
+    let on_disk = VerifiedSet::decode(&read_rel(&disk, VERIFIED_FILE)).expect("a record");
+    assert_eq!(on_disk.root_digest, second.generation.root_digest);
+    assert_eq!(on_disk.cut, 11);
+}
+
+// obligation: I-mut-9
+#[test]
+fn a_root_refuses_what_another_member_latched_and_what_an_acknowledgement_left_stale() {
+    let disk = sim_disk();
+    generation_one(disk.clone());
+    let mut root = open_root(disk.clone());
+    root.current().expect("open").expect("generation 1");
+    // a sync failed on a file of another member of the domain: the root learns it from the shared latch
+    let mut other = root.domain().disk();
+    other.latch_domain("a sync failed in another member");
+    assert_eq!(root.stage_file(2, "t", b"x"), Err(Error::Latched));
+    assert_eq!(root.next_generation(), Err(Error::Latched));
+    // after the acknowledgement the handle of the root is from before it
+    root.domain().acknowledge_uncertain().expect("acknowledge");
+    assert!(matches!(
+        root.stage_file(2, "t", b"x"),
+        Err(Error::Invalid(_))
+    ));
+    assert!(matches!(root.next_generation(), Err(Error::Invalid(_))));
 }

@@ -115,3 +115,15 @@ cargo mutants ... -p sp-durablefs --file crates/sp-durablefs/src/generation.rs -
 ```
 
   A mutant is MISSED when the tests of the package pass with it, TIMEOUT when they do not finish in `--timeout` seconds, UNVIABLE when it does not compile. `--iterate` skips what an earlier run in the same output directory caught. To check one fix, restrict the tests and the mutants: `-F '<regex on the mutant name>' --cargo-test-arg=--test --cargo-test-arg=<test file>`. The hand-written ordering mutants (`qualification/mutants/ordering.py`) run the same way in a scratch lane: `python3 qualification/mutants/ordering.py` (stable toolchain on `PATH`; it replaces a text in the source, runs `cargo test -p sp-storage --release --locked --offline`, restores the file).
+
+  Ruling R-35 splits the `wal/*.rs` run. The reduced pass (a gate: `recover.rs`, `frontier.rs` and the certification path of `core.rs`, with the test targets that exercise them, and every viable survivor killed or proven equivalent) and the full pass (a lab nightly, run id `wfull1` of 2026-11-30, outcomes in `.superpowers/sdd/rust/phase1-step4.md`):
+
+```
+cargo mutants ... -p sp-storage --file crates/sp-storage/src/wal/recover.rs --file crates/sp-storage/src/wal/frontier.rs \
+  --file crates/sp-storage/src/wal/core.rs -E 'fmt|WalCore::(status|dropped_completions|incarnation|is_idle|is_empty)' \
+  -j 6 --minimum-test-timeout 120 --timeout 450 -- --lib --test wal --test group_sim --test group_core --test group \
+  --test append --test domain_loss --test erase_sim --test snapshot_codec --test format --test gap_limits --test bounds
+cargo mutants ... -p sp-storage --file 'crates/sp-storage/src/wal/*.rs' -j 4 -v -V --minimum-test-timeout 120 --timeout 450
+```
+
+  A survivor of a subset of the test targets is not a surviving mutant until it is re-run with the whole package. A TIMEOUT of `generation.rs` under the whole suite can be nothing but the 10 000-commit test (133 s in debug): `-- -- --skip over_ten_thousand_commits_none_is_refused_and_the_bytes_per_commit_are_amortized` finds the real outcome of such a mutant; one that still times out is a loop that does not end (ruling R-35 classifies it).

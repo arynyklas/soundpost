@@ -334,6 +334,55 @@ fn after_an_uncertain_publication_the_domain_needs_an_acknowledgement() {
     assert!(!root.join("dom").join("UNCERTAIN").exists());
 }
 
+// obligation: I-mut-9
+#[test]
+fn a_quarantine_outlives_a_marker_that_could_not_be_written_until_the_acknowledgement() {
+    let _serial = common::serial();
+    // Where the directory sync that follows the rename of CURRENT falls.
+    let at = {
+        let ctl = Ctl::new();
+        let disk = Gate::new(
+            LinuxDisk::new(scratch("quarantine-nomarker-dry")).expect("a disk"),
+            &ctl,
+        );
+        let disk = domain_with_generation_one(disk);
+        let recorder = Recorder::new(&ctl);
+        let mut domain = Rooted::open(disk, "dom", "dom", &recorder).expect("open");
+        domain.current().expect("open");
+        ctl.begin(usize::MAX);
+        domain.stage_file(2, "t", &[2u8; 1000]).expect("stage");
+        domain
+            .commit(2, Some(1), &Publication::default())
+            .expect("commit");
+        recorder.ops_at("current_replaced")
+    };
+
+    let root = scratch("quarantine-nomarker");
+    let ctl = Ctl::new();
+    let disk = Gate::new(LinuxDisk::new(&root).expect("a disk"), &ctl);
+    let disk = domain_with_generation_one(disk);
+    let mut publisher = gr(disk).expect("open");
+    publisher.current().expect("open");
+    // The process loses its disk at the directory sync after the rename: the publication is uncertain, and the
+    // marker cannot be written either, so the in-process quarantine is all that refuses the domain.
+    ctl.begin(at);
+    publisher.stage_file(2, "t", &[2u8; 1000]).expect("stage");
+    assert!(matches!(
+        publisher.commit(2, Some(1), &Publication::default()),
+        Err(Error::PublicationUncertain(_))
+    ));
+    drop(publisher);
+    assert!(!root.join("dom").join("UNCERTAIN").exists(), "no marker");
+    let mut successor = gr(LinuxDisk::new(&root).expect("a disk")).expect("open");
+    assert_eq!(successor.current(), Err(Error::NeedsAcknowledgement));
+    successor.acknowledge_uncertain().expect("acknowledge");
+    drop(successor);
+    // the acknowledgement lifted the quarantine for the next opener too
+    let mut reopened = gr(LinuxDisk::new(&root).expect("a disk")).expect("open");
+    let opened = reopened.current().expect("open").expect("a generation");
+    assert_eq!(opened.verification, Verification::Full(FullReason::Absent));
+}
+
 // obligation: I-fs-8
 #[test]
 fn nested_entries_in_a_staged_generation_are_refused_not_dropped() {

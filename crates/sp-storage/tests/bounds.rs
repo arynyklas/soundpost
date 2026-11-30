@@ -176,3 +176,31 @@ fn each_write_domain_has_its_own_ordered_metadata_worker_on_a_bounded_pool_besid
     }
     engine.close().expect("close");
 }
+
+// obligation: I-mut-10
+#[test]
+fn an_append_behind_a_sync_that_never_returns_ends_ambiguous_when_its_own_context_ends() {
+    // the wait of an append is bounded by its caller's context, so a WAL that never answers (a hung disk, ruling R-31)
+    // does not hold the caller beyond its deadline or its cancellation: the mutants of the WAL core that make it drop
+    // every completion, or never start a group commit, make the tests of the engine wait for good, and this is the
+    // production bound of that wait
+    let rig = Rig::new(34);
+    let engine = rig.open(&[43], limits(), 1);
+    rig.state.hold_syncs(true);
+    let ctx = Ctx::background();
+    let writer = {
+        let (engine, ctx) = (engine.clone(), ctx.clone());
+        thread::spawn(move || {
+            let t = Tenant::new();
+            engine.append(&ctx, &t.scope(), &one(&t, slot(43), 1, 0, 10, 1))
+        })
+    };
+    wait_in_flight(&engine, 1);
+    thread::sleep(Duration::from_millis(100));
+    ctx.cancel();
+    let outcome = writer.join().expect("a writer");
+    assert!(matches!(outcome, Outcome::Ambiguous(_)), "{outcome:?}");
+    assert_eq!(outcome.fault().expect("a fault").code(), Code::Cancelled);
+    rig.state.hold_syncs(false);
+    engine.close().expect("close");
+}
