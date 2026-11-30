@@ -94,13 +94,39 @@ Locked at Task 0.4 for `xtask`, which parses `Cargo.lock` and the vendored manif
 | `windows-sys` | 0.61.2 | MIT OR Apache-2.0 | locked | Windows bindings under `errno` and `rustix` (not compiled on Linux) | controller under owner delegation, 2026-11-30, Task 1.9 R-34 |
 | `windows-link` | 0.2.1 | MIT OR Apache-2.0 | locked | linking macro under `windows-sys` (not compiled on Linux) | controller under owner delegation, 2026-11-30, Task 1.9 R-34 |
 
+### Locked at Task 2.1 (owner decision D112)
+
+`raft` and `raft-proto` 0.7.0 are **path crates** (`third_party/raft-rs/raft`, `.../proto`: upstream raft-rs at commit `9f7274caaed6a9c6e85fe3637eaadca43a81b8b0`, two recorded patches, `third_party/raft-rs/{UPSTREAM,PATCHES.md}`, `docs/support/raft-audit.md`). They have no `source` in `Cargo.lock`, so like the workspace members they need no row here; their license is Apache-2.0 (`third_party/raft-rs/LICENSE`, byte for byte upstream's, and `license = "Apache-2.0"` in both manifests). `raft` is built with `default-features = false` and `prost-codec` (a no-op marker): no `bytes`, no `rand`, no `protobuf`, no `protoc`, no `slog-*` terminal crates. The 0.7.0 candidate row and its `protoc`/`protobuf` audit note (below, Task 0.4) are superseded by this decision.
+
+Everything else `cargo tree -p sp-replica` compiles for them is in the table: `prost` 0.11.9 with `prost-derive` (the one prost; `bytes`, `anyhow`, `itertools`, `either`, `syn` 1 and 2 under them), `lazy_static`, `fxhash` (with `byteorder`: the map hasher whose iteration order the same-seed trace test depends on), `getset`, `thiserror` 1 with `thiserror-impl`, `slog` (a discarding drain only; its default features bring `erased-serde`, `serde` and `rustversion`). Licenses are the `license` of each vendored manifest, read in `vendor-rust/` (the vendored copies are `cargo vendor` output of the egress VM, 2026-11-30): `byteorder` is `Unlicense OR MIT`, `slog` is `MPL-2.0 OR MIT OR Apache-2.0`, `fxhash` and `itertools` write `/` for `OR`; every crate has an allowed alternative. `cargo deny check` and the feature rule: `docs/support/raft-audit.md`.
+
+| Crate | Version | License | Status | Purpose | Approver |
+|---|---|---|---|---|---|
+| `anyhow` | 1.0.105 | MIT OR Apache-2.0 | locked | build-time dependency of `prost-derive` (proc macro); no product use | owner decision D112, Task 2.1 |
+| `byteorder` | 1.5.0 | Unlicense OR MIT | locked | `fxhash` | owner decision D112, Task 2.1 |
+| `bytes` | 1.12.2 | MIT | locked | `prost` message buffers | owner decision D112, Task 2.1 |
+| `either` | 1.19.0 | MIT OR Apache-2.0 | locked | `itertools` (`prost-derive`) | owner decision D112, Task 2.1 |
+| `erased-serde` | 0.3.31 | MIT OR Apache-2.0 | locked | `slog` (default features) | owner decision D112, Task 2.1 |
+| `fxhash` | 0.2.1 | Apache-2.0/MIT | locked | the hasher of every map of the vendored raft (deterministic iteration order) | owner decision D112, Task 2.1 |
+| `getset` | 0.1.7 | MIT | locked | field getters of `raft` (proc macro) | owner decision D112, Task 2.1 |
+| `itertools` | 0.10.5 | MIT/Apache-2.0 | locked | `prost-derive` (proc macro) | owner decision D112, Task 2.1 |
+| `lazy_static` | 1.5.1 | MIT OR Apache-2.0 | locked | default instances of the generated `eraftpb` wrappers (`raft-proto`) | owner decision D112, Task 2.1 |
+| `prost` | 0.11.9 | Apache-2.0 | locked | the `eraftpb` messages of the Raft wire format (generated code checked in, P1); the only prost | owner decision D112, Task 2.1 |
+| `prost-derive` | 0.11.9 | Apache-2.0 | locked | `#[derive(prost::Message)]` of the checked-in generated code (proc macro) | owner decision D112, Task 2.1 |
+| `rustversion` | 1.0.23 | MIT OR Apache-2.0 | locked | `slog` (default features) | owner decision D112, Task 2.1 |
+| `serde` | 1.0.229 | MIT OR Apache-2.0 | locked | `erased-serde` under `slog`; no derive | owner decision D112, Task 2.1 |
+| `slog` | 2.8.2 | MPL-2.0 OR MIT OR Apache-2.0 | locked | the logger `raft` takes (a discarding drain; `slog::Discard`) | owner decision D112, Task 2.1 |
+| `syn` | 1.0.109 | MIT OR Apache-2.0 | locked | `prost-derive` (proc macro) | owner decision D112, Task 2.1 |
+| `syn` | 2.0.119 | MIT OR Apache-2.0 | locked | `thiserror-impl`, `getset` (proc macros) | owner decision D112, Task 2.1 |
+| `thiserror` | 1.0.69 | MIT OR Apache-2.0 | locked | `raft::Error` | owner decision D112, Task 2.1 |
+| `thiserror-impl` | 1.0.69 | MIT OR Apache-2.0 | locked | `#[derive(Error)]` of `thiserror` (proc macro) | owner decision D112, Task 2.1 |
+
 ### Candidates (proposed, not in `Cargo.lock`)
 
 The plan's candidate table, resolved on a lab VM with internet access at the versions below (latest stable; `rustls` 0.24-dev and `libc` 1.0-alpha excluded), license read from each crate's own manifest and license files. A candidate becomes `locked` only in the task that first uses it, with `cargo deny`, the license texts and the feature rule rerun then. Transitive packages get their own rows then; the notes record what the probe found.
 
 | Crate | Version | License | Status | Purpose | Approver |
 |---|---|---|---|---|---|
-| `raft` | 0.7.0 | Apache-2.0 | candidate, not locked | consensus core (Phase 2). Audit below: needs `protoc` with `prost-codec`; depends on `protobuf` 2.28.0 (RUSTSEC-2024-0437) either way | candidate, not approved |
 | `tokio` | 1.54.1 | MIT | candidate, not locked | async runtime, network shell only | candidate, not approved |
 | `hyper` | 1.13.0 | MIT | candidate, not locked | HTTP | candidate, not approved |
 | `hyper-util` | 0.1.21 | MIT | candidate, not locked | HTTP client for providers | candidate, not approved |
@@ -111,8 +137,6 @@ The plan's candidate table, resolved on a lab VM with internet access at the ver
 | `rustls-pemfile` | 2.2.0 | Apache-2.0 OR ISC OR MIT | candidate, not locked | do not adopt: RUSTSEC-2025-0134, unmaintained; `rustls-pki-types` parses PEM | candidate, not approved |
 | `ring` | 0.17.14 | Apache-2.0 AND ISC | candidate, not locked | rustls crypto provider option A (D111) | candidate, not approved |
 | `aws-lc-rs` | 1.19.0 | ISC AND (Apache-2.0 OR ISC) | candidate, not locked | rustls crypto provider option B (D111); `aws-lc-sys` 0.47.0 carries the C library | candidate, not approved |
-| `prost` | 0.14.6 | Apache-2.0 | candidate, not locked | protobuf messages for the Raft wire format (`raft` itself pulls `prost` 0.11.9) | candidate, not approved |
-| `serde` | 1.0.229 | MIT OR Apache-2.0 | candidate, not locked | serialisation traits | candidate, not approved |
 | `serde_json` | 1.0.154 | MIT OR Apache-2.0 | candidate, not locked | JSON; canonical JSON is owned code in `sp-model` | candidate, not approved |
 | `crc32c` | 0.6.9 | MIT OR Apache-2.0 | candidate, not locked | WAL and segment frame checksums | candidate, not approved |
 | `argon2` | 0.6.0 | MIT OR Apache-2.0 | candidate, not locked | password hashing | candidate, not approved |

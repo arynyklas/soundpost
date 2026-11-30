@@ -76,6 +76,9 @@ Not part of any shipped build. Archives are fetched on a VM with egress, kept in
 | `cargo-fuzz` | 0.13.2 | `https://static.crates.io/crates/cargo-fuzz/cargo-fuzz-0.13.2.crate` | `5acfd01930e49823e58c30dd8012d3338a620377d7c7d4cc140ca4b2169400e2` (crates.io checksum, verified) |
 | `cargo-mutants` | 27.1.0 | `https://static.crates.io/crates/cargo-mutants/cargo-mutants-27.1.0.crate` | `07072e7bcdeb425d5e5fdbfd9f15a2c749e23cb2edf5ef40aee5876760ae1cf9` (crates.io checksum, verified) |
 | `cargo-deny` | 0.22.2 | `https://static.crates.io/crates/cargo-deny/cargo-deny-0.22.2.crate` | `6ef2a6eee946dfa9dc44116568fd24130418e314c8b42b0a4cccd36425ee6121` (crates.io checksum, verified) |
+| `protoc` (regeneration only, PR-1 patch P1) | 36.2 (`libprotoc 36.2`) | `https://github.com/protocolbuffers/protobuf/releases/download/v36.2/protoc-36.2-linux-x86_64.zip` | `121f6c7afe1d4d0e3ea6aab9432038599250134cbf4474cb1167d2c7decd4278` (computed on the downloaded `protoc-36.2-linux-x86_64.zip`, 3 681 545 bytes; the release publishes no checksum file) |
+
+`protoc` is used for one thing: regenerating the checked-in `eraftpb` code of the vendored raft-rs (`third_party/raft-rs/PATCHES.md`, P1) and checking that the checked-in code equals the regeneration. It is never in a build step of any profile and never on a build VM's `PATH`: on the one VM with egress, `unzip` the archive into `~/dist/tools/protoc-36.2/` (after `sha256sum -c` against the row above) and run `PROTOC=~/dist/tools/protoc-36.2/bin/protoc sh third_party/raft-rs/regen/check.sh`; the script refuses any `protoc` that does not print `libprotoc 36.2` and fetches the pinned generator (`protobuf-build` 0.15.1, `third_party/raft-rs/regen/Cargo.lock`) from the registry, which is why it runs only there. `SP_PROTOC=<that binary> cargo test -p sp-replica --test audit_lock` runs the same check from the test suite.
 
 Install steps (no root, no network on the build VM):
 

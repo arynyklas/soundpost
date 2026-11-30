@@ -11,3 +11,6 @@
 # Vendored crates (cargo vendor) are kept byte for byte: .cargo-checksum.json holds a sha256 of every file, so no
 # end-of-line conversion and no whitespace policing.
 /vendor-rust/** -text -whitespace
+# The vendored raft-rs (third_party/raft-rs, PR-1) keeps upstream's text, whitespace included; its test data are
+# upstream files too. Line endings stay LF through the `*` rule above.
+/third_party/raft-rs/** -whitespace

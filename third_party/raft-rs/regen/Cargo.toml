@@ -1,0 +1,21 @@
+# Regeneration tool of patch P1 (third_party/raft-rs/PATCHES.md). Lab only, run on the one lab VM with a registry
+# (it fetches its own dependencies); it is not a member of any workspace of this repository, no product, harness or dev
+# profile depends on it, and it has no build script: `protoc` is run by this binary, by hand, to regenerate
+# `proto/src/generated/` and to check that the checked-in copy equals the regeneration (`check.sh`).
+[package]
+name = "raft-proto-regen"
+version = "0.0.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+
+[workspace]
+
+[dependencies]
+# The generator revision: the code generator upstream's `raft-proto/build.rs` used at the pin (its `Cargo.toml`
+# asks `^0.15.1`), exactly. `Cargo.lock` here pins its transitive dependencies (`prost-build` 0.11.9).
+protobuf-build = { version = "=0.15.1", default-features = false, features = ["prost-codec"] }
+# `protobuf-build` 0.15.1 compares `syn` 1 types and needs `syn`'s `extra-traits`, which it never asks for: under
+# resolver 2 only a host (proc-macro or build-script) dependency unifies with `prost-derive`'s request, so a normal
+# dependency such as this tool must ask for it itself.
+syn = { version = "1", features = ["full", "extra-traits"] }
