@@ -294,7 +294,7 @@ impl FileLeases {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
+    use core::time::Duration;
 
     /// An open that is going on holds a file as much as a handle does: it is listed, counted, and a drain whose context
     /// ends meanwhile does not say the table is drained. (Observed from inside the open: nothing is spawned here.)

@@ -896,7 +896,7 @@ fn a_page_built_before_an_erasure_is_not_handed_over_after_it() {
     engine.close().ok();
 }
 
-// obligation: D7.1-11 kind=production
+// obligation: D7.1-11, O110-13 kind=production
 #[test]
 fn a_manual_cut_is_refused_while_an_erasure_runs() {
     let rig = Rig::new(916);
@@ -1182,7 +1182,7 @@ fn a_feed_spanning_an_erasure_delivers_each_kept_row_once_and_no_erased_row() {
         )
         .expect("a feed");
     let mut values: Vec<u64> = Vec::new();
-    let mut through = None;
+    let mut through;
     match poll(&mut feed, &rig) {
         Polled::Rows(d) => {
             values.extend(d.rows.iter().map(|r| r.value));

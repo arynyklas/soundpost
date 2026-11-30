@@ -177,7 +177,9 @@ fn assert_nothing_deleted(m: &dyn Medium, lost: &[(String, Vec<u8>)], what: &str
 }
 
 /// Seeds a domain, loses something of it, and asks for the open: it refuses `corrupt` and changes no file.
-fn refused_after(m: &dyn Medium, what: &str, lose: &dyn Fn(&dyn Medium, &[(String, Vec<u8>)])) {
+type Loss<'a> = &'a dyn Fn(&dyn Medium, &[(String, Vec<u8>)]);
+
+fn refused_after(m: &dyn Medium, what: &str, lose: Loss<'_>) {
     m.populate(1, 1..=3);
     let before = m.files();
     lose(m, &before);
