@@ -168,6 +168,101 @@ fn erased_bytes_are_absent_after_cleanup() {
     engine.close().ok();
 }
 
+/// A file with the canary in it, below a subdirectory of a member directory of the domain: domain, member directory,
+/// subdirectory, file.
+const DEEP: &str = "data/g30/wal/nested/deep.bin";
+
+fn plant_deep_file(rig: &Rig) {
+    use sp_sim::Disk;
+    rig.disk.with(|d| {
+        let file = d.create(std::path::Path::new(DEEP)).expect("create");
+        d.write_all_at(file, 0, b"xx CANARY-DEAD-5d1c9a7e xx")
+            .expect("write");
+        d.sync_data(file).expect("sync");
+    });
+}
+
+// The mutation proof of the gate's recursion (review of Task 1.8): a canary placed two levels below a member directory,
+// after cleanup, is found by the raw scan of both walks. A gate that stopped at the member directories would pass
+// here and fail this test.
+// obligation: O110-1 kind=production
+#[test]
+fn the_canary_gate_fails_on_a_file_two_levels_deep() {
+    let rig = Rig::new(903);
+    let t = Tenant::new();
+    let dead = project_tenant(&t, project_id(7));
+    let engine = rig.open(&[S], limits(), 1);
+    put_log(&engine, &dead, 1, DEAD, 10);
+    put_log(&engine, &t, 2, KEEP, 20);
+    committed(engine.deny(&ctx(), &admin(&t, 1), &[retire(&dead)]));
+    let report = engine
+        .erase(&ctx(), &admin(&t, 1), &NoGuard)
+        .expect("erased");
+    assert!(report.complete && report.held.is_empty(), "{report:?}");
+    assert!(scan(&data(&rig), DEAD).nowhere(), "clean after cleanup");
+
+    // the simulated disk's walk
+    plant_deep_file(&rig);
+    let files = data(&rig);
+    let found = scan(&files, DEAD);
+    assert!(!found.nowhere(), "the gate missed a canary two levels deep");
+    assert!(
+        found.raw.iter().any(|p| p.ends_with("/nested/deep.bin")),
+        "{found:?}"
+    );
+    // it reached below the member directories: only a recursive walk lists a path this deep
+    assert!(
+        files
+            .iter()
+            .any(|(path, _)| path.matches('/').count() >= DEEP.matches('/').count()),
+        "the walk did not go two levels below a member directory"
+    );
+
+    // the real file system's walk
+    let dir = std::env::temp_dir().join(format!("sp-canary-gate-{}", std::process::id()));
+    let nested = dir.join("g30").join("wal").join("nested");
+    std::fs::create_dir_all(&nested).expect("directories");
+    std::fs::write(dir.join("g30").join("CURRENT"), b"pointer").expect("a top file");
+    std::fs::write(nested.join("deep.bin"), b"xx CANARY-DEAD-5d1c9a7e xx").expect("the canary");
+    let files = fs_files(&dir);
+    let found = scan(&files, DEAD);
+    std::fs::remove_dir_all(&dir).expect("cleanup");
+    assert!(!found.nowhere(), "the walk of a real directory missed it");
+    assert!(
+        found.raw.iter().any(|p| p.ends_with("/nested/deep.bin")),
+        "{found:?}"
+    );
+    engine.close().ok();
+}
+
+// A file the store did not write, below a subdirectory of a member directory, is listed by the residual inventory (as
+// an unknown file, never as superseded: nothing the store does not own is removed).
+// obligation: O110-4 kind=production
+#[test]
+fn the_residual_inventory_lists_a_file_below_a_subdirectory() {
+    let rig = Rig::new(904);
+    let t = Tenant::new();
+    let engine = rig.open(&[S], limits(), 1);
+    put_log(&engine, &t, 1, KEEP, 10);
+    plant_deep_file(&rig);
+    let report = engine.residual();
+    let listed: Vec<_> = report
+        .files
+        .iter()
+        .filter(|f| f.path.ends_with("nested/deep.bin"))
+        .collect();
+    assert_eq!(listed.len(), 1, "{:?}", report.files);
+    assert_eq!(listed[0].class, FileClass::Other);
+    assert!(listed[0].live, "an unknown file is not reclaimed");
+    // a reclamation leaves it where it is
+    engine.reclaim(&ctx(), &NoGuard).expect("a reclamation");
+    assert!(
+        scan(&data(&rig), DEAD).raw.iter().any(|p| p.ends_with("deep.bin")),
+        "the unknown file was removed"
+    );
+    engine.close().ok();
+}
+
 // obligation: D6-8, D12-6, O110-3 kind=production
 #[test]
 fn a_historical_receipt_survives_erasure_without_its_rows() {

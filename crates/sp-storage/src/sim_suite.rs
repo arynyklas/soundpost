@@ -44,6 +44,8 @@ struct Hold {
     reads: bool,
     blocked_syncs: usize,
     blocked_reads: usize,
+    disk_reads: bool,
+    blocked_disk_reads: usize,
 }
 
 /// The shared counters of a [`Probe`].
@@ -192,6 +194,38 @@ impl ProbeState {
         guard.blocked_reads >= n
     }
 
+    /// While `on`, every `read_exact_at` of the probe's own disk (the reads the domain's owner makes under its mutex: the
+    /// verification pass, recovery) blocks before it reaches the disk. The hook of the test that a stalled verification
+    /// pass of one group holds up nothing of the others.
+    pub fn hold_disk_reads(&self, on: bool) {
+        lock(&self.hold).disk_reads = on;
+        self.wake.notify_all();
+    }
+
+    /// Waits up to `timeout` until `n` reads are blocked by [`ProbeState::hold_disk_reads`]; `false` if they are not.
+    pub fn wait_blocked_disk_reads(&self, n: usize, timeout: Duration) -> bool {
+        let guard = lock(&self.hold);
+        let (guard, _) = self
+            .wake
+            .wait_timeout_while(guard, timeout, |hold| hold.blocked_disk_reads < n)
+            .unwrap_or_else(PoisonError::into_inner);
+        guard.blocked_disk_reads >= n
+    }
+
+    fn pass_disk_read(&self) {
+        let mut hold = lock(&self.hold);
+        if !hold.disk_reads {
+            return;
+        }
+        hold.blocked_disk_reads += 1;
+        self.wake.notify_all();
+        let mut hold = self
+            .wake
+            .wait_while(hold, |hold| hold.disk_reads)
+            .unwrap_or_else(PoisonError::into_inner);
+        hold.blocked_disk_reads -= 1;
+    }
+
     fn pass_sync(&self) {
         let mut hold = lock(&self.hold);
         if !hold.syncs {
@@ -307,6 +341,7 @@ impl<X: DurableDisk> Disk for Probe<X> {
         self.inner.set_len(file.inner, len)
     }
     fn read_exact_at(&mut self, file: Self::File, offset: u64, buf: &mut [u8]) -> DiskResult<()> {
+        self.state.pass_disk_read();
         self.state.alive()?;
         self.inner.read_exact_at(file.inner, offset, buf)
     }

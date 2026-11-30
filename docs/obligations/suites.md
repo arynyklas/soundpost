@@ -42,6 +42,7 @@ Registration is bound to execution: a `sim` test runs its suite through `sp_sim:
 | group-kill | process-kill | sp-storage | — |
 | erase-crash-sim | sim | sp-storage | 4 |
 | erase-partial-cut-sim | sim | sp-storage | 4 |
+| stall-sim | sim | sp-storage | 4 |
 | erase-kill | process-kill | sp-storage | — |
 
 | suite | test |
@@ -87,3 +88,4 @@ Registration is bound to execution: a `sim` test runs its suite through `sp_sim:
 | erase-crash-sim | crates/sp-storage/tests/erase_sim.rs::a_crash_at_every_erase_step_converges_on_rerun_and_never_serves_an_old_generation |
 | erase-kill | crates/sp-storage/tests/erase.rs::a_process_kill_at_each_erase_step_converges_on_rerun_and_never_serves_an_old_generation |
 | erase-partial-cut-sim | crates/sp-storage/tests/erase_sim.rs::a_crash_during_a_cut_that_seals_part_of_the_applied_entries_reopens_with_receipts_on_both_sides |
+| stall-sim | crates/sp-storage/tests/gap_stall.rs::appends_and_scans_of_other_groups_continue_while_a_cut_merge_erasure_or_pass_of_one_group_is_stalled |
