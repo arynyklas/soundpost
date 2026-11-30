@@ -611,20 +611,23 @@ fn run_loop<X: DurableDisk + Send + 'static>(
                     Ok(None) => Ok(None),
                     Err(e) => Err(*e),
                 };
-                if let Ok(Some(report)) = &report {
-                    lock(&shared.cuts).push((slot.slot, report.clone()));
-                }
-                for waiter in cut_waiters.remove(&ix).unwrap_or_default() {
-                    let _ = waiter.send(report.clone());
-                }
+                let route = slot.slot;
                 let mut fx = Effects {
                     shared: &shared,
                     slot,
                     waiters: &mut waiters,
                     ix,
                 };
+                // the view that holds the sealed segments is published before anyone is told of the cut: a reader that
+                // starts at the answer pins it, never the view the cut replaced (an erasure answers in the same order)
                 rt.on_cut(&mut fx, result);
                 shared.crash.hit("cut_view_published");
+                if let Ok(Some(report)) = &report {
+                    lock(&shared.cuts).push((route, report.clone()));
+                }
+                for waiter in cut_waiters.remove(&ix).unwrap_or_default() {
+                    let _ = waiter.send(report.clone());
+                }
             }
             LoopMsg::CutNow { reply, .. } => {
                 // an erasure stops admission and owns the group until it has installed the new files: a cut asked for
@@ -1418,7 +1421,8 @@ where
         }
     }
 
-    /// Seals the window of `slot` now (a cut), returning what it did.
+    /// Seals the window of `slot` now (a cut), returning what it did. The answer comes after the view that holds the
+    /// sealed segments is published: a read that starts at the answer is served from them.
     pub fn cut_now(&self, ctx: &Ctx, slot: RouteSlot) -> Result<Option<CutReport>, Fault> {
         let shared = &self.shared;
         let Some(group) = shared.slot(slot) else {
