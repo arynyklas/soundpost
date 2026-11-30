@@ -7,7 +7,7 @@
 
 use libfuzzer_sys::fuzz_target;
 use sp_storage::wal::{
-    REGION, RECORD_LEN, crc32c, decode_frontier_header, decode_slot, encode_frontier_header,
+    RECORD_LEN, REGION, crc32c, decode_frontier_header, decode_slot, encode_frontier_header,
     encode_slot_region,
 };
 

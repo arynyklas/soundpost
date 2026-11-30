@@ -35,6 +35,8 @@ pub use domain::{
     ChildNameError, Domain, DomainDisk, FileReader, LatchPolicy, Member, MemberGate,
     ReadableMember, child_dir, validate_child,
 };
+#[cfg(feature = "testing")]
+pub use generation::raw;
 pub use generation::{
     BackgroundPass, CURRENT_FILE, Committed, CorruptKind, Corruption, Error, FULL_PASS_INTERVAL_MS,
     FullReason, Generation, GenerationRoot, LivePaths, MANIFEST_FANOUT, MANIFEST_FILE,
@@ -42,8 +44,6 @@ pub use generation::{
     PassProgress, Publication, SealedFile, UNCERTAIN_FILE, VERIFIED_FILE, Verification,
     VerifiedSet, pick_merge, pick_merge_forced, sealed_path,
 };
-#[cfg(feature = "testing")]
-pub use generation::raw;
 #[cfg(target_os = "linux")]
 pub use linux::{LinuxDisk, LinuxFile};
 

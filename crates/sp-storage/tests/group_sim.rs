@@ -842,6 +842,46 @@ fn the_receipts_of_batches_past_their_dedup_window_leave_the_table_with_the_cuts
     );
 }
 
+// obligation: I-mut-2
+#[test]
+fn an_entry_that_breaks_the_routing_or_its_shape_is_an_ordered_rejection_with_its_own_cause() {
+    use sp_storage::meta::OutcomeKind;
+    // the engine refuses these before they reach a log; a forged proposal does reach it, and apply decides it the same
+    // way at its place in the order: the routing is `InvalidRoute`, the shape `InvalidBatch`, and neither is a row
+    let env = Env::new(331);
+    let mut world: World<SimEvent> = World::new(Seed(331), WorldConfig::default());
+    let state = ProbeState::new();
+    let mut group = env.open(&world, &state, false).expect("open");
+    // a batch that names another slot than the one its records route to
+    let mut misrouted = env.batch(1, 0, 1);
+    misrouted.slot = slot(SLOT + 1);
+    // a metric record that carries a body
+    let mut misshapen = env.batch(2, 1, 2);
+    misshapen.records[0].payload = sp_model::Payload::Body(vec![1, 2, 3]);
+    for (token, forged) in [(1, &misrouted), (2, &misshapen)] {
+        group.propose(
+            &mut world,
+            token,
+            env.meta(&group),
+            sp_storage::entry::encode_batch(forged),
+        );
+    }
+    group.run(&mut world);
+    let kinds: Vec<OutcomeKind> = (1..=2)
+        .map(|index| {
+            group
+                .outcome(index)
+                .expect("a read")
+                .expect("the entry has an outcome")
+                .kind
+        })
+        .collect();
+    assert_eq!(
+        kinds,
+        [OutcomeKind::InvalidRoute, OutcomeKind::InvalidBatch]
+    );
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // Milestone order on every trace
 

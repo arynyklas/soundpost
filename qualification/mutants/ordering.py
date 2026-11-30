@@ -12,13 +12,17 @@ the mutant, keep it). The source file is restored afterwards.
 
 Run on a lab VM, in a checkout that is a scratch copy (`vm.py start --lane <lane> ...`), from the repository root:
 
-    python3 qualification/mutants/ordering.py [--only NAME]... [--list]
+    python3 qualification/mutants/ordering.py [--only NAME]... [--list] [--timeout SECONDS]
 
-It needs the pinned toolchain on PATH and runs `cargo test --release --locked --offline`.
+It needs the pinned toolchain on PATH and runs `cargo test --release --locked --offline`. A run that outlives
+`--timeout SECONDS` (default 2400) is killed with its process group and reported HUNG; HUNG, SURVIVED and UNVIABLE all
+make the exit code nonzero (a hung test suite did not kill the mutant by an assertion).
 """
 
 import argparse
+import os
 import re
+import signal
 import subprocess
 import sys
 import time
@@ -145,14 +149,25 @@ MUTANTS = [
 ]
 
 
-def run(cmd, env=None):
-    return subprocess.run(cmd, capture_output=True, text=True, env=env)
+def run(cmd, timeout):
+    """(exit code, output, timed out): a run that exceeds `timeout` seconds is killed with its whole process group."""
+    child = subprocess.Popen(
+        cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True
+    )
+    try:
+        output, _ = child.communicate(timeout=timeout)
+        return child.returncode, output, False
+    except subprocess.TimeoutExpired:
+        os.killpg(child.pid, signal.SIGKILL)
+        output, _ = child.communicate()
+        return child.returncode, output, True
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--only", action="append", default=[])
     ap.add_argument("--list", action="store_true")
+    ap.add_argument("--timeout", type=int, default=2400, help="seconds one mutant's test run may take")
     args = ap.parse_args()
     if args.list:
         for name, rule, path, _, _, package in MUTANTS:
@@ -160,6 +175,8 @@ def main():
         return 0
     chosen = [m for m in MUTANTS if not args.only or m[0] in args.only]
     survived = 0
+    hung = 0
+    unviable = 0
     for name, rule, path, find, replace, package in chosen:
         with open(path, encoding="utf-8", newline="") as f:
             original = f.read()
@@ -170,23 +187,28 @@ def main():
         try:
             with open(path, "w", encoding="utf-8", newline="") as f:
                 f.write(original.replace(find, replace))
-            result = run(["cargo", "test", "-p", package, "--release", "--locked", "--offline"])
+            code, output, timed_out = run(
+                ["cargo", "test", "-p", package, "--release", "--locked", "--offline"], args.timeout
+            )
         finally:
             with open(path, "w", encoding="utf-8", newline="") as f:
                 f.write(original)
-        output = result.stdout + result.stderr
         built = "could not compile" not in output and "error[E" not in output
         failed = sorted(set(re.findall(r"^test (\S+) \.\.\. FAILED$", output, re.M)))
-        if not built:
+        if timed_out:
+            verdict = f"HUNG (killed after {args.timeout}s: the tests did not fail, they did not finish)"
+            hung += 1
+        elif not built:
             verdict = "UNVIABLE (does not compile)"
-        elif result.returncode != 0:
+            unviable += 1
+        elif code != 0:
             verdict = "CAUGHT by " + (", ".join(failed[:4]) or "a failing test binary")
         else:
             verdict = "SURVIVED"
             survived += 1
         print(f"{name}: {verdict} [{time.time() - start:.0f}s] ({rule})", flush=True)
-    print(f"{len(chosen)} mutants, {survived} survived")
-    return 1 if survived else 0
+    print(f"{len(chosen)} mutants, {survived} survived, {hung} hung, {unviable} unviable")
+    return 1 if survived or hung or unviable else 0
 
 
 if __name__ == "__main__":

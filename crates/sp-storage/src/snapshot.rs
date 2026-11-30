@@ -25,7 +25,9 @@
 //! ```
 //!
 //! A decode checks every length against the bytes left, every count against the bound a file of this size allows, every
-//! key and value with the metadata store's own decoders and the checksum, and refuses a trailing byte.
+//! key and value with the metadata store's own decoders, that each table is strictly ascending by key (the segments by
+//! path), as the store writes it, and the checksum, and refuses a trailing byte: what decodes encodes back to the same
+//! bytes.
 
 use sp_model::{Cause, Fault, Id};
 
@@ -51,6 +53,16 @@ const MAX_PATH: usize = 4096;
 
 fn corrupt() -> Fault {
     Fault::from(Cause::Corrupt)
+}
+
+/// The entries of a table come in strictly ascending key order, as the store writes them (the format says the tables
+/// are sorted): a file that repeats a key or lists one out of order is not one this store wrote.
+fn ascending<K: Ord + Copy>(last: &mut Option<K>, key: K) -> Result<(), Fault> {
+    if last.is_some_and(|before| before >= key) {
+        return Err(corrupt());
+    }
+    *last = Some(key);
+    Ok(())
 }
 
 /// A retained segment the snapshot names: where it is and what it holds.
@@ -199,25 +211,35 @@ impl GenerationSnapshot {
             return Err(corrupt());
         }
         let mut receipts = Vec::with_capacity(counts[0] as usize);
+        let mut last = None;
         for _ in 0..counts[0] {
-            let key = ReceiptKey::decode(&r.array::<RECEIPT_KEY_LEN>()?).map_err(|_| corrupt())?;
+            let raw = r.array::<RECEIPT_KEY_LEN>()?;
+            ascending(&mut last, raw)?;
+            let key = ReceiptKey::decode(&raw).map_err(|_| corrupt())?;
             let value = Receipt::decode(&r.array::<RECEIPT_LEN>()?).map_err(|_| corrupt())?;
             receipts.push((key, value));
         }
         let mut denies = Vec::with_capacity(counts[1] as usize);
+        let mut last = None;
         for _ in 0..counts[1] {
-            let key = DenyKey::decode(&r.array::<DENY_KEY_LEN>()?).map_err(|_| corrupt())?;
+            let raw = r.array::<DENY_KEY_LEN>()?;
+            ascending(&mut last, raw)?;
+            let key = DenyKey::decode(&raw).map_err(|_| corrupt())?;
             denies.push((key, Deny::decode(&r.array::<DENY_LEN>()?)));
         }
         let mut tombstones = Vec::with_capacity(counts[2] as usize);
+        let mut last = None;
         for _ in 0..counts[2] {
-            let key =
-                TombstoneKey::decode(&r.array::<TOMBSTONE_KEY_LEN>()?).map_err(|_| corrupt())?;
+            let raw = r.array::<TOMBSTONE_KEY_LEN>()?;
+            ascending(&mut last, raw)?;
+            let key = TombstoneKey::decode(&raw).map_err(|_| corrupt())?;
             tombstones.push((key, Tombstone::decode(&r.array::<TOMBSTONE_LEN>()?)));
         }
         let mut org_epochs = Vec::with_capacity(counts[3] as usize);
+        let mut last = None;
         for _ in 0..counts[3] {
             let org = r.id()?;
+            ascending(&mut last, *org.as_bytes())?;
             org_epochs.push((org, OrgEpoch::decode(&r.array::<ORG_EPOCH_LEN>()?)));
         }
         let mut segments = Vec::with_capacity(counts[4] as usize);
@@ -227,6 +249,12 @@ impl GenerationSnapshot {
                 return Err(corrupt());
             }
             let path = String::from_utf8(r.raw(len)?.to_vec()).map_err(|_| corrupt())?;
+            if segments
+                .last()
+                .is_some_and(|before: &SnapshotSegment| before.path >= path)
+            {
+                return Err(corrupt());
+            }
             segments.push(SnapshotSegment {
                 path,
                 rows: r.u64()?,

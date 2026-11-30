@@ -22,7 +22,7 @@ use sp_fuzz::edit;
 use sp_sim::{Disk, DiskConfig, DiskError, Seed, SimDisk};
 use sp_storage::wal::{
     CoreConfig, CreateParams, FRAME_MAGIC, HEADER_LEN, HardState, Input, Locator, MAX_PAYLOAD,
-    Proven, REGION, Recovered, WalCore, WalDriver, WalPaths, create, crc32c, frame_len, open,
+    Proven, REGION, Recovered, WalCore, WalDriver, WalPaths, crc32c, create, frame_len, open,
     parse_segment_name, read_frame, recover, slot_offset,
 };
 
@@ -127,7 +127,10 @@ fn assert_proven_files<D: DurableDisk>(disk: &mut D, rec: &Recovered) {
     );
     for name in disk.list(p.dir()).expect("list") {
         if let Some(n) = parse_segment_name(&name) {
-            assert!(n <= rec.proven.tail_segment, "segment {n} beyond the prefix");
+            assert!(
+                n <= rec.proven.tail_segment,
+                "segment {n} beyond the prefix"
+            );
         }
     }
     if let Some(last) = &rec.proven.last {
@@ -245,16 +248,27 @@ fuzz_target!(|data: &[u8]| {
             put(&mut disk, &p.segment(clean.proven.tail_segment + n), &junk);
         }
         let before = snapshot(&mut disk);
-        let viewed = recover(&mut disk, &p, GROUP, GENERATION).expect("beyond the prefix is no corruption");
+        let viewed =
+            recover(&mut disk, &p, GROUP, GENERATION).expect("beyond the prefix is no corruption");
         assert_eq!(snapshot(&mut disk), before, "recover reads only");
-        assert_eq!(viewed.proven, clean.proven, "the proven prefix is the clean one");
-        let rec = open(&mut disk, &p, GROUP, GENERATION).expect("beyond the prefix is no corruption");
-        assert_eq!(rec.proven, clean.proven, "the proven prefix is the clean one");
+        assert_eq!(
+            viewed.proven, clean.proven,
+            "the proven prefix is the clean one"
+        );
+        let rec =
+            open(&mut disk, &p, GROUP, GENERATION).expect("beyond the prefix is no corruption");
+        assert_eq!(
+            rec.proven, clean.proven,
+            "the proven prefix is the clean one"
+        );
         assert_eq!(rec.truncated, viewed.truncated);
         assert_proven_files(&mut disk, &rec);
         let again = open(&mut disk, &p, GROUP, GENERATION).expect("a recovered WAL opens");
         assert_eq!(again.proven, rec.proven);
-        assert!(again.truncated.is_empty(), "the second open has nothing to cut");
+        assert!(
+            again.truncated.is_empty(),
+            "the second open has nothing to cut"
+        );
         return;
     }
 
@@ -295,14 +309,24 @@ fuzz_target!(|data: &[u8]| {
     match open(&mut disk, &p, GROUP, GENERATION) {
         Err(_) => {
             assert!(viewed.is_err(), "open fails when recover does");
-            assert_eq!(snapshot(&mut disk), before, "a refused open changes nothing");
+            assert_eq!(
+                snapshot(&mut disk),
+                before,
+                "a refused open changes nothing"
+            );
         }
         Ok(rec) => {
-            assert_eq!(Ok(&rec.proven), viewed.as_ref().map(|v| &v.proven).map_err(|_| ()));
+            assert_eq!(
+                Ok(&rec.proven),
+                viewed.as_ref().map(|v| &v.proven).map_err(|_| ())
+            );
             assert_proven_files(&mut disk, &rec);
             let again = open(&mut disk, &p, GROUP, GENERATION).expect("a recovered WAL opens");
             assert_eq!(again.proven, rec.proven);
-            assert!(again.truncated.is_empty(), "the second open has nothing to cut");
+            assert!(
+                again.truncated.is_empty(),
+                "the second open has nothing to cut"
+            );
         }
     }
 });

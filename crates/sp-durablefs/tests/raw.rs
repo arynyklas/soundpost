@@ -3,7 +3,7 @@
 //! below are written by hand from the layout in `generation.rs` (magic, format version 1, little-endian fields, strings
 //! and blobs prefixed by a `u32` length, then the SHA-256 of everything before the trailer).
 
-use sp_durablefs::raw::{Document, decode_then_encode, seal};
+use sp_durablefs::raw::{Document, decode_then_encode, manifest, seal};
 
 fn le32(out: &mut Vec<u8>, v: u32) {
     out.extend_from_slice(&v.to_le_bytes());
@@ -197,7 +197,10 @@ fn damaged_documents_never_panic_the_decoders() {
     let valid = [
         (Document::Current, current_body(7, [8; 32], "dom")),
         (Document::Root, root_body(Some([1; 32]))),
-        (Document::Manifest, manifest_body(&["gen-1/a"], &["gen-0/x"])),
+        (
+            Document::Manifest,
+            manifest_body(&["gen-1/a"], &["gen-0/x"]),
+        ),
         (Document::Verified, verified_body()),
     ];
     for (document, body) in valid {
@@ -216,5 +219,39 @@ fn damaged_documents_never_panic_the_decoders() {
                 let _ = decode_then_encode(document, &broken);
             }
         }
+    }
+}
+
+// obligation: I-fuzz-2
+#[test]
+fn the_manifest_the_fuzz_target_builds_is_the_hand_written_layout_and_decodes_exactly_when_ascending()
+ {
+    let add = |path: &str| (path.to_owned(), 100u64, [3u8; 32]);
+    let tomb = |path: &str| path.to_owned();
+    let built = |adds: &[&str], tombs: &[&str]| {
+        let adds: Vec<_> = adds.iter().map(|p| add(p)).collect();
+        let tombs: Vec<_> = tombs.iter().map(|p| tomb(p)).collect();
+        manifest(&adds, &tombs)
+    };
+    // the builder writes the layout of `manifest_body`, sealed
+    assert_eq!(
+        built(&["a", "b"], &["c"]),
+        seal(&manifest_body(&["a", "b"], &["c"]))
+    );
+    for (adds, tombs, ascending) in [
+        (vec![], vec![], true),
+        (vec!["a", "b", "c"], vec!["a", "b"], true),
+        (vec!["b", "a"], vec![], false),
+        (vec!["a", "a"], vec![], false),
+        (vec![], vec!["b", "a"], false),
+        (vec![], vec!["a", "a"], false),
+        (vec!["a", "b"], vec!["c", "b"], false),
+    ] {
+        let bytes = built(&adds, &tombs);
+        assert_eq!(
+            decode_then_encode(Document::Manifest, &bytes).is_some(),
+            ascending,
+            "adds {adds:?}, removals {tombs:?}"
+        );
     }
 }

@@ -7,7 +7,7 @@
 //! decodes is the canonical encoding of what it decoded to (no second byte string decodes to the same fields).
 
 use super::{
-    ManifestBody, RootBody, VerifiedSet, decode_current, decode_manifest, decode_root,
+    ManifestBody, RootBody, SealedFile, VerifiedSet, decode_current, decode_manifest, decode_root,
     encode_current, encode_manifest, encode_root, sha,
 };
 
@@ -49,4 +49,19 @@ pub fn decode_then_encode(document: Document, bytes: &[u8]) -> Option<Vec<u8>> {
         }
         Document::Verified => Some(VerifiedSet::decode(bytes).ok()?.encode()),
     }
+}
+
+/// The bytes of a manifest segment that adds `adds` (path, length, digest) and removes `tombs`, in the order given: not
+/// sorted, not made unique, so a target can build the documents a decoder must refuse (the lists of a manifest are
+/// strictly ascending by path).
+pub fn manifest(adds: &[(String, u64, [u8; 32])], tombs: &[String]) -> Vec<u8> {
+    let adds: Vec<SealedFile> = adds
+        .iter()
+        .map(|(path, len, digest)| SealedFile {
+            path: path.clone(),
+            len: *len,
+            digest: *digest,
+        })
+        .collect();
+    encode_manifest(&adds, tombs)
 }

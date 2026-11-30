@@ -2,8 +2,8 @@
 //!
 //! Input: one flag byte, then bytes. Bit 0 repairs the trailing CRC-32C so the field decoders run; bit 1 builds a valid
 //! snapshot (header fields and retained segments from the input bytes) and edits it. Properties: no panic, a snapshot
-//! that decodes encodes to bytes that are a fixed point of decode and encode, and one that was built and not edited
-//! decodes to exactly what it was built from.
+//! that decodes encodes back to exactly the bytes it was decoded from (decode then encode is the identity), and one
+//! that was built and not edited decodes to exactly what it was built from.
 #![no_main]
 
 use libfuzzer_sys::arbitrary::Unstructured;
@@ -87,10 +87,12 @@ fuzz_target!(|data: &[u8]| {
         assert_eq!(back, &sorted, "what was built comes back");
     }
     if let Ok(snapshot) = decoded {
-        // a file need not list its tables in key order (the checksum guards damage, not hand-made files), but what the
-        // store writes is sorted, so the bytes of an encoded snapshot are a fixed point of decode and encode
-        let again = snapshot.encode();
-        let back = GenerationSnapshot::decode(&again).expect("an encoded snapshot decodes");
-        assert_eq!(back.encode(), again, "encode of decode of encode is stable");
+        // the format says the tables are sorted and the decoder refuses a file that is not (docs/storage/format-v1.md),
+        // so a snapshot that decodes is the canonical encoding of what it decodes to
+        assert_eq!(
+            snapshot.encode(),
+            bytes,
+            "decode then encode is the identity"
+        );
     }
 });
