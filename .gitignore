@@ -37,3 +37,8 @@ playwright-report/
 
 # Rust
 /target
+# The fuzz crate is its own workspace (fuzz/Cargo.toml): its build, corpus and crash artifacts are never committed
+# (minimized crashes become regression tests under crates/*/tests).
+/fuzz/target
+/fuzz/corpus
+/fuzz/artifacts

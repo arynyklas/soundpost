@@ -461,6 +461,68 @@ fn equal_time_samples_collapse_conflicting_ones_reject_the_whole_batch_and_out_o
     engine.close().expect("close");
 }
 
+// obligation: D6-3
+#[test]
+fn the_equal_time_rule_holds_against_the_samples_a_cut_sealed_and_a_restart_loaded() {
+    let rig = Rig::new(48);
+    let t = Tenant::new();
+    let s = slot(17);
+    let sample = |series: usize, time: i64, v: Value| metric(&t, s, series, time, v, RETAIN);
+    let engine = rig.open(&[17], limits(), 1);
+    // two series at the same time, a counter and a float, sealed by a cut; the window is empty after it
+    applied(engine.append(
+        &ctx(),
+        &t.scope(),
+        &batch(
+            &t,
+            s,
+            1,
+            1,
+            vec![
+                sample(0, 100, Value::Count(5)),
+                sample(1, 100, Value::Float { bits: 7 }),
+            ],
+        ),
+    ));
+    engine.cut_now(&ctx(), s).expect("a cut");
+    engine.close().expect("close");
+    // after a restart the series state is what the sealed segment holds: the same bits of another type, and another value
+    // of the same type, conflict with it, whichever series they are in
+    let engine = rig.open(&[17], limits(), 2);
+    let put = |no: u64, records: Vec<sp_model::Record>| {
+        engine.append(&ctx(), &t.scope(), &batch(&t, s, no, no, records))
+    };
+    for (no, record) in [
+        (2, sample(0, 100, Value::Count(6))),
+        (3, sample(0, 100, Value::Float { bits: 5 })),
+        (4, sample(1, 100, Value::Count(7))),
+        (5, sample(1, 100, Value::Float { bits: 8 })),
+    ] {
+        match put(no, vec![record]) {
+            Outcome::AppliedRejected(fault) => assert_eq!(fault.code(), Code::Conflict, "{no}"),
+            other => panic!("batch {no} conflicts with a sealed sample and was answered {other:?}"),
+        }
+    }
+    // the same type and value collapse into the sealed row (no second row), and a time of its own is kept
+    let same = applied(put(
+        6,
+        vec![
+            sample(0, 100, Value::Count(5)),
+            sample(1, 100, Value::Float { bits: 7 }),
+            sample(0, 101, Value::Count(9)),
+        ],
+    ));
+    let times = |series: usize| -> Vec<i64> {
+        read_series(&engine, &t, s, series, same.cursor)
+            .iter()
+            .map(|r| r.record.time_ns)
+            .collect()
+    };
+    assert_eq!(times(0), vec![100, 101], "one row at 100, one at 101");
+    assert_eq!(times(1), vec![100]);
+    engine.close().expect("close");
+}
+
 // obligation: D7.2-1
 #[test]
 fn a_read_that_asks_for_a_cursor_not_yet_applied_waits_and_then_answers_stale() {

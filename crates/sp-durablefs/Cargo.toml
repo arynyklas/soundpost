@@ -15,6 +15,16 @@ unsafe_code = "deny"
 [lints.clippy]
 all = { level = "deny", priority = -1 }
 
+[features]
+# The raw document codecs of the generation layer (`generation::raw`), for the fuzz targets and their regression tests.
+# A dev-dependency edge may enable it; `cargo xtask deps check` fails when any non-dev edge does. It is never a default
+# feature (the pattern of `sp-storage` and `sp-auth`).
+testing = []
+
 [dependencies]
 sp-sim = { version = "0.0.0", path = "../sp-sim" }
 sha2 = { version = "0.11.2", default-features = false }
+
+[dev-dependencies]
+# The integration tests reach the raw codecs through this dev-only edge.
+sp-durablefs = { version = "0.0.0", path = ".", features = ["testing"] }

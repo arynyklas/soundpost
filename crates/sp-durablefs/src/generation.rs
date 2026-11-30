@@ -2176,3 +2176,7 @@ fn abandon_unpublished<D: DurableDisk>(disk: &mut D, dir: &Path) -> Result<(), E
     }
     Ok(())
 }
+
+// The raw document codecs, for the fuzz targets and their regression tests only.
+#[cfg(feature = "testing")]
+pub mod raw;
