@@ -19,15 +19,17 @@ const CHILD: &str = "SP_NOFILE_CHILD";
 
 fn in_child(limit: &str, name: &str) -> std::process::Output {
     let exe = std::env::current_exe().expect("this test binary");
-    Command::new("sh")
+    Command::new("/bin/sh")
         .args([
             "-c",
             &format!("ulimit {limit}; exec \"$0\" --exact {name} --nocapture --test-threads 1"),
         ])
         .arg(&exe)
         .env(CHILD, "1")
+        // No program is found by name: the raise of the soft limit is made by the process itself.
+        .env("PATH", "")
         .output()
-        .expect("sh")
+        .expect("/bin/sh")
 }
 
 fn must_pass(output: std::process::Output) {
