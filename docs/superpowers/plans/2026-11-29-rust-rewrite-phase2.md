@@ -1,0 +1,749 @@
+# Soundpost Rust Rewrite: Phase 2 Detailed Plan (replication and control)
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+
+**Status:** DRAFT of 2026-11-30, written as Task 1.9 Step 7 of the [main plan](2026-11-29-rust-rewrite.md); to be reviewed by `m1` and `m2` before execution. The main plan's rules apply unchanged: its Global Constraints, Review Focus, Format baseline, the rulings R-1 to R-31 of `docs/obligations/README.md` and the decisions D1 to D111 (cited by ID only; the ledger is private). This document adds what Phase 2 needs and proposes rulings (section "Proposed rulings") that the controller adopts or the owner vetoes. Per the main plan's phase table, the audit (Task 2.1), the itemization (Task 2.2), the TLA+ models (Tasks 2.3 to 2.7) and the simulator cluster harness (Task 2.10) may start before the Phase 1 gate, because they test against seams; no task that names real replication or control as evidence exits before that gate.
+
+**Goal:** a three-voter replication layer for every data group and the control group, and the control state machine, such that the durable-ACK guarantees of the main plan hold with three voters: an ACK only after quorum durable persistence, ordered durable apply, view publication and the release checks; a deposed leader never commits or acknowledges; one node lost with independent storage loses no ACKed data; ticks never wait for disk; control commits cost bytes independent of total state; erasure reaches every voter's files.
+
+**Architecture:** `sp-replica` holds one sans-IO `ReplicaCore` per group (raft-rs behind an audited adapter, Task 2.1) and the ready driver; `sp-control` holds the control state machine (per-record ledger tables, closed commands, effects); `sp-storage` gains the replicated group (Task 2.16), snapshots, retained log tail, compaction and erasure across voters. A single-host node is a one-voter group on the same `ReplicaCore` (proposed ruling PR-6): there is one write path. Production drivers run owner threads per group plus a tokio network shell; `sp-sim` runs the same cores in a seeded cluster with faulty disks, network and clocks. Every protocol is modelled in TLA+ before its code; each model's counterexample schedules replay against the real cores.
+
+**Estimate:** 5 to 7 weeks (main plan), longer if the audit (Task 2.1) rejects raft-rs 0.7.0 or the lab extension is not merged (section "Lab reality"). Durations are estimates, not measurements.
+
+## What Phase 1 left (the facts the tasks build on)
+
+Read from the landed tree at `0c297a4` and the ledger; every claim below is checked by the task that depends on it.
+
+- `GroupCore` (single voter) has the five milestones as events; `CommitAdvanced{term, cursor}` is derived from certified persistence and its source "is replaced in Phase 2" (`crates/sp-storage/src/group.rs`). `Event::HardState` exists and orders the hard state in the certified log.
+- `WalCore` is append-only and contiguous: `Input::{Entry{index,term,payload}, HardState}`, an entry must follow the last index (`AppendError::OutOfOrder`), `MAX_PAYLOAD` is 16 MiB, frames bind group, generation, segment, offset, index, term. **There is no suffix replacement**, no read-by-index table and no retained log tail across a cut. `docs/storage/format-v1.md` ends with "Not yet specified: compacted page codecs; multi-voter suffix handling is a Phase 2 model obligation".
+- Erasure (Task 1.8) runs in a **quiet group** (admission stopped, the applied cut is the certified last entry, the new WAL is empty). A voter that follows a leader cannot stop admission; Task 2.7 and Task 2.21 replace that precondition.
+- The entry payload (`entry.rs`, `SPBE` version 1) carries an opaque 16-byte quota-reservation token, the policy epoch and hash, the batch hash and per-record headers; it has no consumption fields, no fence kinds and no erasure probe.
+- `Engine` owns 64 data groups (one `Domain` each) and `readiness()` (R-27); the control group does not exist; the pools are shared by the groups of a node (R-31).
+- `sp-sim` has `SimNet` (per-link drop, duplicate, reorder, delay, partition, asymmetric) but no cluster harness (crash/restart of a node, disk wipe, clock skew, schedule replay); `xtask models` knows one model (`models/wal/WalApplyAck.tla`, matrix pinned in `REQUIRED`); `xtask lint-seams` lists cores in `CORES`.
+- Rulings that bind every voter's domain: R-13 to R-16 (one owner, store-wide latch), R-18 (restart is not power-loss proof), R-21/R-30 (reads off the disk mutex), R-27 (node readiness), R-31 (hung disk; row `D7.1-16`, Task 2.22), R-11 (decided here, PR-3 and PR-4).
+- Go scenario families the Phase 1 report marked "Phase 2": E06, F06 (install half), F10, G01, G02, G04 to G09, and its notes on follower forwarding, layout guards and the rejection of a stripped ledger at install (the report's J01, J02, J04 and J07 references). The Go `internal/replica` (184 tests) and `internal/control` (687 tests) are inventoried in Task 2.2 as scenario checklists only; no expected value is copied.
+- Decision D109 (no data compatibility): the peer format and the control state format start at version 1; there is no mixed Go/Rust cluster and no rolling-upgrade ladder, but each member still declares its format and layout version and a member that cannot read the layout is refused (row `D3-5`).
+
+## Proposed rulings
+
+Proposed by this plan; the controller may adopt them, the owner may veto. Each is tested where it binds. The open ones are repeated in `.superpowers/sdd/rust/phase2-plan-notes.md`.
+
+- **PR-1 (library).** Pin the upstream raft-rs commit `9f7274caaed6a9c6e85fe3637eaadca43a81b8b0` (2026-11-26; 30 commits after the 0.7.0 release of 2023-03, which is the last release) as a path crate under `third_party/raft-rs/`, features `prost-codec` without `default-logger`, with the generated `eraftpb` code checked in and the `protoc` build step removed. Reason: that commit removes the `protobuf` 2.28 dependency (RUSTSEC-2024-0437) when `prost-codec` is on, and carries the fixes the audit cares about (next index above match index, `disable_proposal_forwarding`, the unstable-entries buffer leak, and the apply-before-persist switch, which must stay off). Fallback if Task 2.1's go/no-go criteria fail on it: 0.7.0 with the default codec, a scoped `RUSTSEC-2024-0437` exception, and an owned wire-shape validator in front of the decoder (both `protobuf` and `protoc` needs of Task 0.4 stay, the second only for regeneration). Replace the library only if a criterion of the audit fails on both.
+- **PR-2 (ready ordering).** No message of a `Ready` leaves before that `Ready`'s entries, hard state and snapshot are certified, **for the leader too** (raft-rs allows the leader to send before its own persistence, thesis 10.2.1; the main plan's Global Constraints say "persist comes before send"). The TLA+ model carries the leader-parallel variant as a switch and the gate measures its latency gain; adopting it is an owner decision with the model's verdict in hand.
+- **PR-3 (R-11, retry table).** The control command-ID retry table keeps an entry for 24 hours or 100,000 entries, whichever bounds first, judged on a leader time stamped into the entry (so apply stays deterministic). A command whose own `issued_at` is older than the window at apply is refused `Stale` as an applied-and-rejected outcome, so pruning never re-applies a command (row `O4-1`).
+- **PR-4 (R-11, control cut cadence).** The control domain cuts when the WAL tail since the last cut reaches a command count or a byte size, whichever first; both are set from the measured replay rate so that open-to-ready on a gate-sized control state is at most 1 s. The numbers are recorded by Task 2.17; the Go build's cadence is not a requirement (row `O32-1`).
+- **PR-5 (authority view).** A data group consults the control group's applied view (policy epoch, closing and retired scopes) without waiting on any disk or lock (an immutable view cell). The view carries the time of the node's last contact with the control leader; a release check refuses with the retryable `stale` when that contact is older than 5 s (the design's revalidation interval). Row `D4-8`; closes the "D4-6 authority comes from the control group" carry-over.
+- **PR-6 (one write path).** A single-host node runs every group as a one-voter raft group. The single-voter commit derivation of `GroupCore` is removed in Task 2.16 (clean cutover); the Phase 1 single-voter suites pass unchanged on the new path (row `D3-6`).
+- **PR-7 (WAL truncation and retained tail).** A conflicting suffix is replaced by an appended `Truncate` frame (the physical log stays append-only; recovery replays it; truncating at or below the commit index is a fatal corruption fault). A cut keeps the superseded generation's WAL segments as read-only **retained segments**, named in the new generation's manifest with their digests, until the slowest connected follower's match has passed them or `retain_cap` (entries and bytes) is exceeded; nothing is copied, so the bytes per cut stay proportional to the new commands and the Task 1.6 bound is unchanged. A follower behind the retained range is sent a snapshot. If the retained-segment design fails the cost or recovery tests of Task 2.8, the fallback is to copy the tail into the new generation, which restates the Task 1.6 bound as new commands plus the cap and therefore needs the owner's approval (a bound is never weakened silently).
+- **PR-8 (fence revision).** Contracts C07 name `FenceToken{Group, Term, Revision}` and are silent on `Revision`. Defined here as the group's applied configuration revision (it advances with each applied membership change), so a token dies with the term or with a membership change (row `D7.2-11`).
+- **PR-9 (layout commands).** Placement of replicas is owned by control (design section 3) but the closed command list of C05 has no layout command. Proposed amendment note to C05, like the D110 note: control commands `SetLayout`, `AddNode`, `ReplaceNode`, `RemoveNode` (pending owner veto).
+- **PR-10 (remote reads).** Phase 2 serves reads from a voter of the group (all nodes of the three-node gate host every group). A node hosting no voter of a slot (more than three nodes) must read through a peer and the opaque `sp_auth::Scope` cannot cross the wire; the transport of the scope's authority (an `sp-auth` issued, peer-bound `ForwardedScope`) belongs to Phase 3. Row `D7.2-4` is itemized here for the voter-local part and a new inventory row `D7.2-7` (owner P3) carries the remote part.
+- **PR-11 (pressure classes).** At 90% disk the low-priority admissions are `replay_chunk`, `profile_chunk` and `span` (design section 6: "low-priority timing/replay first"); the levels have a 2-point hysteresis band; a failing disk meter holds the last known class, reports the node unready and treats the very first failed reading as the 90% class. The spec names the thresholds only; these three are proposals (rows `D12-2`, `D12-16`).
+- **PR-12 (saga ownership).** Phase 2 models and builds the C12 barrier saga and the reservation cancellation protocol (rows `C12-1`, `C12-2`, `C12-8` to `C12-14`, Task 2.6 and Task 2.18); Phase 5's saga models extend them (backup, restore, quota reconciliation) and reuse the module. The Phase 5 bullet is read that way.
+- **PR-13 (lab methods).** Network partitions in the qualification are injected by a user-space relay in the harness (no guest firewall or network change); "disk loss" is the removal of a stopped node's data directory and a start with a new incarnation, because the lab rule forbids changing VM disks. A real device loss or detach is not run in Phase 2 and is recorded as not run; the Phase 8 gate lab does it with the platform's permission.
+
+## Phase 2 Global Constraints (additions)
+
+1. **Ready ordering.** For each `Ready` the driver performs, in order: persist (snapshot, entries, hard state; `fdatasync` and the certified frontier), then send the messages, then apply committed entries, then `advance`; PR-2 applies to the leader. A sync error is an unknown outcome: the group latches, nothing that depends on it is sent (Global Constraints, main plan).
+2. **No raft-rs call under blocking I/O.** `Storage` methods answer from memory; entries missing from the cache return `LogTemporarilyUnavailable` and are fetched off the owner loop; `tick`, `step` and `propose` run on the owner loop that never blocks on fsync, decode, apply, snapshot building or a disk read (`xtask lint-seams` forbids `std::fs`, `std::net`, `std::time` and thread-rng in the core modules; a test driver panics on any disk call made inside a raft call).
+3. **Identity.** A voter is `(node ID, incarnation ID)`; the incarnation is created with the first domain of the node and recorded in the control membership. A node that starts with a missing or different state is refused as that member (`corrupt`/`unsupported` typed refusal pointing to replace-node or restore); it can only join as a new member. An amnesiac voter never votes.
+4. **Peer input is bounded before it is decoded:** frame length, message size, entry size (design section 6 limits plus overhead), per-peer queue bytes and count. Peers are authenticated (mTLS, role-bound) before the first byte is decoded; members are non-Byzantine (D43).
+5. **Quorum observation.** Acknowledgement, receipt lookup and every externally visible effect are fenced by a live quorum observation of the leader's term (ReadIndex round); a clock lease is never a freshness proof.
+6. **Control apply is pure.** No clock, randomness or network inside apply; time, IDs and effects come from the command; commands carry `(command ID, precondition)`; every control member written per request or pass is a per-record ledger table.
+7. **Fault classification** maps the stage reached to the four outcomes of the main plan (not committed, ambiguous, applied, applied-and-rejected); the table is a test (Task 2.15).
+
+## Review Focus (Phase 2 additions)
+
+The main plan's items 2, 3, 6, 7 and 8 are pinned to Phase 2 tasks as shown; five more failure classes are mandatory scenarios.
+
+| # | Failure class | Pinned in |
+|---|---|---|
+| 2 | Raft ticks starve behind persist/apply; leaders change spuriously | Tasks 2.11 (structural), 2.23 (200 proposers over 65 groups) |
+| 3 | Per-commit cost grows with state | Tasks 2.17, 2.18 (control), 2.8 (retained tail), 2.23 |
+| 6 | A lost proposal starves a writer under saturating intake | Task 2.17 (deterministic reproduction in `sp-sim`), 2.23 |
+| 7 | Send or ACK before the local fsync, with three voters | Tasks 2.3 (model), 2.11, 2.16 (sim and process kill), 2.23 |
+| 8 | Erased bytes survive in some file, now on some voter | Tasks 2.7, 2.21, 2.23 |
+| 9 | A deposed or partitioned leader acknowledges a write or serves a read | Tasks 2.3, 2.15, 2.16 |
+| 10 | An old voter, an in-flight snapshot or a replaced disk reintroduces erased bytes or old policy | Tasks 2.4, 2.7, 2.21 |
+| 11 | A reservation is refunded while its batch can still commit | Tasks 2.6, 2.18 |
+| 12 | An amnesiac or foreign-format member votes or joins | Tasks 2.5, 2.14 |
+| 13 | A leader call is applied twice, or a retry after a dropped connection is answered wrongly | Task 2.15 |
+
+## Crates, files and dependencies
+
+New crates: `sp-replica` (`crates/sp-replica`: `seam.rs`, `storage.rs`, `node.rs`, `ready.rs`, `fence.rs`, `membership.rs`, `snapshot.rs`, `call.rs`, `net/*` for the tokio shell, `sim_suite.rs`), `sp-control` (`crates/sp-control`: `command.rs`, `table.rs`, `apply.rs`, `state.rs`, `retry.rs`, `effects.rs`, `snapshot.rs`, `authority.rs`, `reserve.rs`, `fence.rs`, `layout.rs`, `store.rs`, `sim_suite.rs`). Changed: `sp-storage` (wal, group, snapshot, compaction, erase), `sp-sim` (cluster, schedule replay), `sp-model` (outcome stage and fault causes if the table needs more), `sp-auth` (no change; PR-10), `xtask` (`models` generalized to a list of models; `lint-seams` cores `sp-replica`, `sp-control`). New documents: `docs/replication/peer-v1.md` (peer wire format), `docs/support/raft-audit.md`, `docs/replication/erasure-across-voters.md`; `docs/storage/format-v1.md` and `models/README.md` are extended.
+
+Dependencies entering `Cargo.lock` need a ledger row before they do (Global Constraints): `raft` and `raft-proto` (path crates, Task 2.1), `prost` 0.11.9 (the only prost; our own envelopes are fixed-layout codecs like `entry.rs`), `bytes`, `lazy_static`, `fxhash`, `getset`, `thiserror` 1.x, `slog` (discard drain), `rand` 0.9 (pulled by raft; its draw is overwritten by the seam, no product use), `tokio` (network shell only), `rustls` with `ring` (D111), `rustls-pki-types`; candidates decided in their tasks: a DER SAN reader (`x509-parser` or an owned fuzzed reader, Task 2.12), `rcgen` (dev only, test PKI), a zstd binding (Task 2.20). Lab-only tools in `docs/support/rust-toolchain.md`: none new under PR-1; a `protoc` archive only for regenerating the checked-in code (BSD-3-Clause, archive and sha256 recorded).
+
+## Task order, lanes and routing
+
+Task numbers are identities. Models are written first; the code task that owns a protocol starts only when its model's `correct` configuration and mutants are green (the main plan: "modelled in TLA+ before code").
+
+| Task | Builds | Needs | Lane | Routing (proposal) |
+|---|---|---|---|---|
+| 2.1 | audit, library decision, election seam | — | A | `m5`; the decision reviewed by `m1` |
+| 2.2 | obligation rows, Go replica/control inventory | — | B | `m3` scouting, `m5` rows |
+| 2.3 | model: three voters | — | C | `m6` (hardest), `m1` review |
+| 2.4 | model: snapshot install and rejoin | 2.3 vocabulary | C | `m5` |
+| 2.5 | model: membership, layout, identity | 2.3 | C | `m5` |
+| 2.6 | model: two slots plus control | 2.3 | D | `m5` |
+| 2.7 | model: erasure across voters | 2.4, 2.6 | D | `m6` |
+| 2.8 | WAL truncation, hard state, retained tail | 2.3 | A | `m5` |
+| 2.9 | entry format, limits, largest command | — | B | `m5` |
+| 2.10 | `sp-sim` cluster harness, schedule replay | 2.3 schedule format | C | `m5` |
+| 2.11 | `sp-replica` core and ready driver | 2.1, 2.3, 2.8, 2.10 | A | `m5`, hard bugs `m6` |
+| 2.12 | peer transport | 2.1, 2.9 | B | `m5` |
+| 2.13 | snapshots | 2.4, 2.8, 2.11, 2.12 | A | `m5` |
+| 2.14 | membership, placement, identity | 2.5, 2.11, 2.13 | A | `m5` |
+| 2.15 | leader calls, ReadIndex, fences, fault map | 2.11, 2.12 | A | `m5` |
+| 2.16 | replicated engine | 2.11, 2.13, 2.15 | A | `m5` |
+| 2.17 | control framework and domain | 2.11 | D | `m5` |
+| 2.18 | control commands: reservations, fences | 2.6, 2.16, 2.17 | D | `m5` |
+| 2.19 | disk pressure, reserved capacity | 2.17 | B | `m5` |
+| 2.20 | page codecs and compaction | Phase 1 gate | B | `m5` |
+| 2.21 | erasure across voters (code) | 2.7, 2.13, 2.18 | D | `m6` for the protocol, `m5` |
+| 2.22 | hung-disk watchdog, node readiness across voters | 2.16 | B | `m3` |
+| 2.23 | Phase 2 exit | all | — | controller |
+
+Lanes A to D are the parallel lanes a controller may run; lane A is the critical path (2.1, 2.8, 2.11, 2.13, 2.14, 2.15, 2.16).
+
+## Lab reality
+
+- **Time.** The current lab VMs carry remove-by 2026-12-06. The owner chose an extension (platform MR, new remove-by 2027-01-31); **the MR is pending a human merge**. Until it merges the lab may vanish on 2026-12-06. Work that needs only one Linux VM (the models, the audit executed against the vendored crate, simulator suites, the harness) is ordered first (Tasks 2.1 to 2.11 and the sim suites of later tasks); every task whose evidence is a real three-node run (2.12 loopback is fine on one VM, 2.16/2.23 real nodes, the qualification) waits for the merged extension. If the MR is not merged by the end of the models, the plan stops at the end of lane C and the controller asks the owner (notes file).
+- **What the Phase 2 qualification needs.** Three VMs with independent storage (each its own virtual disk and file system on the lab's volumes), the same toolchain and archives as the build VMs, a fourth VM for load generators and the user-space relay, and the platform agent's confirmation of the lab's NIC cap (the lab network is shared and rate limited; every qualification record states the cap measured before the run, and workloads are sized to it). VM requests, DNS and egress go to the platform agent by peer or issue; no lab names, addresses or credentials enter a committed file.
+- **What it can and cannot prove.** Per design section 13, three VMs on one hypervisor prove process death, VM stop and data-directory loss, not independent failure domains. Each qualification record names, per node, the file system, mount options, controller and cache mode and the datastore; claims are worded to match. Distinct hypervisors, a real device loss and the power-cut VM are the Phase 8 lab. `sysrq` power-loss cycles on a follower and on the leader are run on disposable VMs as in Task 1.9.
+- **Hard rules kept:** no VM network or disk change; partitions by the harness relay (PR-13); never `pkill`; scratch under the checkout's own lab directory only.
+
+## Phase 2: replication and control
+
+Tests are derived from the Phase 2 obligation rows (section "Obligation rows itemized by this plan"). Each test is shown red first and cites its row (`// obligation:` and, for `sim` and `process-kill`, the suite registered in `docs/obligations/suites.md`). A task's tests cite only rows its task owns, and a model cites the model rows (`I-rmodel-N`) of its own task with `\* obligation:`, because the README refuses a citation of a row whose task has not landed; the code task that owns a spec row cites it from its sim and production tests. A suite registers its seed budget when it lands; budgets are set from measured throughput in Task 2.23. Suites: `wal-truncate-sim` (2.8), `cluster-sim` (2.10), `repl-commit-sim`, `repl-crash-sim`, `repl-partition-sim`, `repl-elect-sim`, `repl-tick-sim`, `repl-model-sim` (2.11), `snapshot-sim`, `snapshot-kill` (2.13), `member-sim` (2.14), `call-sim` (2.15), `repl-fault-sim`, `repl-engine-sim`, `repl-engine-kill` (2.16), `ctl-starvation-sim` (2.17), `ctl-saga-sim`, `ctl-effects-sim` (2.18), `pressure-sim` (2.19), `compact-sim` (2.20), `erase-voters-sim`, `erase-voters-kill` (2.21), `watchdog-sim` (2.22). Every cargo command uses `--locked --offline` on a lab VM.
+
+### Task 2.1: raft-rs audit, library decision and the deterministic election seam
+
+First task. Nothing else in `sp-replica` is written before its go/no-go criteria are recorded.
+
+**Rows:** owns `I-rep-2` (each contract claim of the audit is a test) and `I-rep-3` (library decision, lock hygiene, generated-code drift). The audit also exercises the ordering that `D7.1-12`, `D7.1-17` and `D7.1-18` state for the code of Task 2.11.
+
+**Files:**
+- Create: `docs/support/raft-audit.md`; `crates/sp-replica/{Cargo.toml,src/lib.rs,src/seam.rs,src/audit_storage.rs}` (a memory `Storage` for the audit and the seam only); `third_party/raft-rs/{raft/,proto/,UPSTREAM,PATCHES.md,LICENSE}` (PR-1; `UPSTREAM` names the commit and its date, `PATCHES.md` lists every change with the test that needs it)
+- Modify: `docs/support/rust-dependencies.md` (rows and the decision), `deny.toml`, `docs/support/rust-toolchain.md` (the regeneration-only `protoc` archive), `THIRD_PARTY_NOTICES`, workspace `Cargo.toml`
+- Test: `crates/sp-replica/tests/{audit_ready.rs,audit_storage.rs,audit_readindex.rs,audit_membership.rs,audit_snapshot.rs,audit_limits.rs,seam.rs}`
+
+**Interfaces:**
+- Produces `pub trait TimeoutSource { fn next(&mut self, node: u64, group: u64, term: u64, min: usize, max: usize) -> usize }` (seeded from `sp_sim::Rng` in simulation, from the node's random source in production) and `pub struct SeamedNode<S: Storage>` wrapping `RawNode<S>`: after every public call that can reset the election state (`tick`, `step`, `campaign`, `transfer_leader`, `apply_conf_change`, construction) it calls `raft.set_randomized_election_timeout(source.next(..))`. The library's own `rand` draw is overwritten before any consult.
+- Audit facts to confirm (read in 0.7.0; re-read in the pinned commit): the only consult of the randomized timeout is `pass_election_timeout` in `tick_election`; `reset` calls `reset_randomized_election_timeout` (the only `thread_rng` use, `raft.rs`); `set_randomized_election_timeout` is public and asserts `min <= t < max`; `RawNode.raft` is public; the library's maps use `FxHasher`, so iteration order is a function of insertion history; there is no clock read.
+- Contract claims, each an executable test against the pinned crate with an in-memory `Storage` (the audit is not prose):
+  1. **Ready/advance:** `ready()` yields `entries`, `hs`, `snapshot`, `messages`, `persisted_messages` (`is_persisted_msg`), `read_states`, `must_sync` (set for a changed term or vote, new entries or a snapshot) and a `LightReady`; after `ready()` the driver may call `advance_append_async(rd)` at once and keep ticking and stepping while persistence runs elsewhere; `on_persist_ready(number)` is cumulative; `advance_append`/`advance_apply_to` ordering; calling `step` between `ready()` and `advance*` is forbidden by the contract and the adapter never does it.
+  2. **Committed vs persisted:** committed entries are delivered only up to `min(committed, persisted)`; the apply-before-persist switch (`max_apply_unpersisted_log_limit`, upstream only) stays 0 and the adapter's config validation refuses anything else.
+  3. **Follower and vote durability:** a follower's append response and a vote response are in `persisted_messages` and become sendable only after `on_persist_ready`; a leader's own match index advances only on persist, so commit never counts an unpersisted leader entry.
+  4. **Conflicting suffix:** a `Ready.entries` may start at an index at or below the stable last index; `Storage::append` must truncate; the committed prefix is never truncated.
+  5. **Storage:** `initial_state`, `first_index`, `last_index`, `term(idx)` (valid for `first_index-1..=last_index`), `entries(low, high, max_size, ctx)` with `LogTemporarilyUnavailable` and `on_entries_fetched(ctx)` (async fetch, `GetEntriesContext::can_async`), `snapshot(request_index, to)` with `SnapshotTemporarilyUnavailable`; all of them are called from inside `step`, `tick` and `ready`, so each must answer without I/O (the root cause of the Go tick starvation).
+  6. **ReadIndex:** with `ReadOnlyOption::Safe` (set explicitly) a leader emits a `ReadState` only after a heartbeat round acknowledged by a quorum in its term and after it committed an entry in its term (`commit_to_current_term`); a partitioned or deposed leader emits none; a follower forwards the request to the leader. `LeaseBased` is never used (it depends on clocks).
+  7. **Membership:** `ConfChangeV2` joint consensus, learners, `auto_leave`, one pending change at a time (a second proposal is replaced by an empty entry), `apply_conf_change` takes effect at the applier; the known case of `auto_leave` never firing when the leader steps down after entering the joint state (a `TODO` in `raft.rs`) is reproduced and the adapter's controller proposes the leave itself; the library does not check that a promoted learner caught up (the adapter does, Task 2.14).
+  8. **Snapshot:** `Snapshot.data` is opaque and rides inside one message, so it carries only a transfer token and metadata (index, term, conf state); `report_snapshot`, `request_snapshot`; a `Ready` holding a snapshot blocks later entries until it is persisted.
+  9. **Limits and drops:** no entry size cap (`limit_size` keeps the first entry whatever its size; `max_size_per_msg` 0 means one entry per message); `max_uncommitted_size` always admits a proposal when the uncommitted size is zero; `ProposalDropped` conditions (no leader, leader transfer, uncommitted limit, pending conf change) map to typed outcomes; the adapter refuses a proposal above the design section 6 limits before `propose` and a message above them before decode.
+  10. **Configuration:** `pre_vote` and `check_quorum` on (a minority leader steps down: minority partitions stop admission), `batch_append`, `skip_bcast_commit` off, `max_inflight_msgs` and `max_committed_size_per_ready` bounded, `disable_proposal_forwarding` on (upstream only; with 0.7.0 the adapter refuses `propose` on a follower and uses leader calls, Task 2.15).
+  11. **Determinism:** the same seed gives the same message trace in a three-node memory cluster over 1,000 seeds; no consult of the timeout between a reset and the override on any call path (a test that replaces the override with a poisoned value and drives every public call).
+  12. **Memory:** unstable-entry buffer growth over 10^7 entries on 0.7.0 and on the pinned commit (upstream fix `#589`); recorded.
+- **Go/no-go criteria** (recorded in `docs/support/raft-audit.md`): items 1 to 5 and 11 hold on the pinned commit with no patch beyond PR-1's build change; item 6 holds; items 7 and 8 hold with the adapter work named; the upstream test suites (`harness` integration cases) pass on the pinned commit on a lab VM unchanged; `cargo deny check` reports no advisory for the lock; `Cargo.lock` has no `protobuf` and no build step needs `protoc`. A failed criterion is first answered with a recorded vendored patch (PATCHES.md, with a test); a criterion with no patch answer on the pinned commit moves to the fallback (0.7.0 plus the scoped exception and the wire-shape validator: an owned scanner that rejects wire types 3 and 4, fields outside the `eraftpb` schema and nesting deeper than the schema before the `protobuf` decoder runs, fuzzed in Task 2.23); if it fails there too, the library is replaced (candidate list and a cost estimate in the audit; the TLA+ model of Task 2.3 is then the specification of the replacement) and the controller stops Phase 2 for an owner decision.
+
+- [ ] **Step 1:** Write the executable audit (the tests above) against 0.7.0 first: record which pass, which fail and which need the upstream commit; the `thread_rng` consult and the `protobuf` lock entry are shown by a test and by `cargo deny` output.
+- [ ] **Step 2:** Run them on a lab VM against the vendored pinned commit with `prost-codec`. Expected: the tests that depend on the PR-1 build change FAIL until the generated code is checked in and `build.rs` is removed.
+- [ ] **Step 3:** Vendor the commit (`UPSTREAM`, `LICENSE`, `PATCHES.md`), check in the generated code (generated once on a lab VM with the regeneration-only `protoc`, a drift check re-generates and diffs), add the ledger rows and run `cargo deny check`, `cargo xtask deps check`, `cargo xtask notices`; implement `TimeoutSource` and `SeamedNode`.
+- [ ] **Step 4:** Run the audit, `seam.rs` (1,000 seeds) and the upstream suites. Expected: PASS; write the decision and the criteria results into `docs/support/raft-audit.md`.
+- [ ] **Step 5:** Commit; add Task 2.1 to the landed line of `docs/obligations/README.md` with its rows' citations.
+
+### Task 2.2: Phase 2 obligation rows and the Go replica/control inventory
+
+Second, before the models, because every model invariant cites a row and the ledger refuses a citation of an unknown row.
+
+**Rows:** writes every row of the last section; owns none.
+
+**Files:**
+- Modify: `docs/obligations/{requirements,design,contracts,protocol,decisions,infrastructure}.md` (replace each of the 39 `P2` inventory rows by the evidence rows of this plan, add the new rows, split the rows named in "Row splits"), `docs/obligations/README.md` (alias `plan2` = this file; Landed tasks; ruling entries for the adopted PRs), `docs/obligations/suites.md` (suites register with their tasks)
+- Create: `.superpowers/sdd/rust/phase2-report.md` (the inventory section)
+
+**Interfaces:**
+- Produces the rows of the section "Obligation rows itemized by this plan" in the README format, owned by their `2.N` task, evidence kinds as listed; the source cell cites the original spec text (`design#L..."…"`), `decision:D<n>`, `ruling:R-<n>` or `plan2#task-2.N`.
+- Inventory rule: mechanically list every `Test*` and `t.Run` of `internal/replica` (184 tests) and `internal/control` (687 tests) at the Go reference, group them into behaviour families, map each family to an obligation row of this plan or state why it does not apply (D109/D110/D111 replaced it, or a later phase owns it); review unique schedules by hand; no expected value is copied. A behaviour found without a row becomes a candidate row, reviewed like the Phase 1 gaps.
+
+- [ ] **Step 1:** Add the rows (cited by no test yet) and the alias; run `cargo xtask obligations check`. Expected: PASS only if every source reference resolves; a stale quote or a duplicate ID fails.
+- [ ] **Step 2:** Produce the family inventory into `phase2-report.md` (counts per family, mapping, gaps G-P2-n); every gap gets a row or a ruling request.
+- [ ] **Step 3:** The controller reviews the rows against the spec text (not against Go): each statement is observable and has an evidence kind that can prove it.
+- [ ] **Step 4:** Run `cargo xtask obligations check` again. Expected: PASS.
+- [ ] **Step 5:** Commit (docs only).
+
+**Row splits** (one obligation, one row): `O84-1` keeps the framework statement (Task 2.17) and a new inventory row `O84-2` (owner P5) carries "the issue and job books use it"; `D7.2-4` keeps the voter-local reads and a new inventory row `D7.2-7` (owner P3) carries remote reads (PR-10); `O85-1` and `O46-1` keep their Phase 2 tables and Phase 4/5 re-cite for theirs through new inventory rows `O85-2` (P4/P5 tables) and `O46-2`.
+
+### Task 2.3: TLA+ model of three voters: commit, durable apply, ACK, read
+
+**Rows:** owns `I-rmodel-1` (the generalized runner and its pinned matrices), `I-rmodel-2` (the model's invariants) and `I-rmodel-3` (mutants, witnesses, schedules). Each invariant carries `\* obligation: I-rmodel-2`; the IDs in brackets below name the spec rows it discharges, which the sim tests of the owning code task cite.
+
+**Files:**
+- Create: `models/replica/ThreeVoter.tla`, `models/replica/{correct,<mutant>,reach_<witness>}.cfg`, `models/schedules/replica/*.json` (exported counterexamples)
+- Modify: `models/README.md`, `xtask/src/models.rs` (generalize to a list of models: each has `SPEC`, config directory, its pinned matrix like `REQUIRED`, its invariant list, its event vocabulary and minimum distinct states; the Phase 0 model's matrix and schedules stay byte-identical)
+- Test: `xtask/tests/models.rs` (matrix, schedule validation for the new vocabulary)
+
+**Interfaces:**
+- Produces the model of one group of three voters with the durability milestones, over a network that loses, duplicates, reorders and delays messages, with crash and restart of any voter (volatile state lost, durable log, hard state and apply cut kept; the single-voter model's disk rules are reused at the abstraction "a certified write is durable, an uncertified one may or may not survive") and failure of a persist (the voter latches: unknown outcome, only restart recovers). Actions: `Propose`, `LeaderAppend` (volatile), `PersistStart`/`PersistDone` (certified), `Send` (after persist, PR-2), `FollowerAppend` with conflict truncation, `FollowerPersistAck`, `LeaderOnAck` (durable acks only), `Commit` (two durable copies of three, entry of the current term), `LearnCommit`, `Apply` (durable apply cut then view), `Reply` (the ACK: commit, the leader's own durable apply, view published, and the release check), `Timeout`, `Campaign`, `GrantVote` (term and vote durable first), `BecomeLeader`, `Crash`/`Restart`, `ReadIndex` (a quorum-confirmed heartbeat in the leader's term after a committed entry of that term, then the read waits for apply), `Retry` (a lost ACK retried by batch identity answers the original receipt).
+- Invariants (each with `\* obligation: I-rmodel-2`): `ElectionSafety`, `LogMatching`, `LeaderCompleteness` (`D7.1-17`), `CommittedOnTwoDurable` (`D7.1-17`, `D16-1`), `NoAckBeforeQuorumDurable` and `NoAckBeforeApply` (`D7.1-17`, `D7.1-20`), `AckedSurvivesAnySingleNodeLoss` (`R11-2`, `D7.2-3`), `StateMachineSafety`, `FollowerNeverAcksUnpersisted` and `NoDoubleVote` (`D7.1-12`), `TruncationNeverCommitted` and `ReplacedEntryNeverAcked` (`D7.1-23`), `ReceiptStable` (`D7.1-20`), `ReadSeesEveryEarlierAck` (`D7.2-4`), `NoAckByLeaderWithoutQuorumObservation` (`C05-15`).
+- Mutants, one wrong transition each: `FollowerAcksBeforePersist`, `LeaderCountsOwnBeforePersist`, `CommitPreviousTermByCount` (the thesis figure-8 case), `AckBeforeApply`, `ApplyBeforeCommit`, `VoteBeforePersist`, `AcceptStaleTermAppend`, `TruncateCommitted`, `ReadIndexWithoutQuorum`, `ReadIndexBeforeCommitInTerm`, `CountStaleTermAck`. A **switch** (not a mutant) `LeaderSendsBeforePersist` checks the PR-2 alternative: it must hold every safety invariant; if it does, the gate records the latency measurement that would justify it (owner decision).
+- Witnesses (`reach_*`, each violated exactly when its step is reachable): an ACK after a leader change; a conflicting suffix replaced on a follower; a lost ACK retried and answered from the receipt; a read served by a new leader; a crash of the leader after its ACK followed by an election that keeps the entry; a voter restarting with a persisted suffix longer than its last send.
+- Bounds (recorded like Task 0.10): three voters (symmetry-reduced), at most 3 terms, 3 entries, 2 crashes, 1 failed persist, bounded message duplication and loss; if `correct` exceeds 2 hours on 16 cores the model is split into election and replication models with the shared invariants stated twice (recorded), not weakened.
+- Schedule vocabulary (`"version": 2`, a separate file set): `propose`, `tick` (an election-timeout expiry as an exogenous event), `deliver`, `drop`, `duplicate`, `persist_done` (`ok`), `apply_done`, `crash` (`survive` as in version 1), `restart`, `partition`, `heal`, `read`. `sp-sim` replays them in Task 2.10/2.11 counting skipped events and asserting the boundary the fixture is about.
+
+- [ ] **Step 1:** Write the model and the mutant configurations; run `cargo xtask models check --only <mutants>`. Expected: each mutant fails its named invariant with a trace; export schedules for `FollowerAcksBeforePersist`, `LeaderCountsOwnBeforePersist`, `AckBeforeApply`, `ReadIndexWithoutQuorum`, `TruncateCommitted`.
+- [ ] **Step 2:** Run `correct`, the `LeaderSendsBeforePersist` switch and the witnesses. Expected: no violation within the recorded bounds; every witness reaches.
+- [ ] **Step 3:** Generalize `xtask/src/models.rs` and pin the matrix; add the `xtask` tests. Run `cargo xtask models check` for both models.
+- [ ] **Step 4:** Record bounds, distinct states and time in `models/README.md`.
+- [ ] **Step 5:** Commit.
+
+### Task 2.4: TLA+ model of snapshot install and rejoin
+
+**Rows:** owns `I-rmodel-4` (invariants) and `I-rmodel-5` (mutants and witnesses); citations and brackets as in Task 2.3.
+
+**Files:**
+- Create: `models/replica/SnapshotInstall.tla`, its configurations and schedules
+- Modify: `models/README.md`, `xtask/src/models.rs` (matrix)
+
+**Interfaces:**
+- Produces the model of a leader, a lagging or wiped follower and a transfer: the leader cuts (a new generation: the log before the cut is gone except the retained tail of PR-7), a follower whose next index is below the first index needs a snapshot; the snapshot is the leader's verified sealed set at its cut plus the metadata tables (applied cut, receipts, tombstones, deny sets) and the configuration; transfer in chunks that can be lost, duplicated, reordered or stale (a transfer identity `{group, cut, term, digest, id}`); the receiver installs into a new directory, syncs files and the parent, selects it atomically (the generation root), then acknowledges; crash and process death at every step; the receiver builds its own layout (C05-5); a wiped disk joins as a new incarnation.
+- Invariants: `InstallIsAllOrNothing` (`D7.1-19`), `ReceiverAcksOnlyAfterDurableInstall` (`D7.1-12`), `NeverInstallBehindCommit` (a snapshot at or below the receiver's commit is ignored), `InstalledStateEqualsLeaderStateAtCut`, `InstallPreservesReceiptsAndDedup` (`D7.2-10`), `ConfigTravelsWithSnapshot`, `LocalLayoutNeverAdopted` (`C05-5`), `StaleTransferRejected`, `RejoinReachesLeaderState` (safety: after the suffix is applied the state digests are equal), `NoPhantomAckFromReplacedIncarnation` and `NoAmnesiaVoter` (`D3-5`, Review Focus 12).
+- Mutants: `InstallInPlace`, `SelectBeforeSync`, `AckBeforeInstall`, `InstallOlderSnapshot`, `AdoptSenderLayout`, `AcceptStaleTransfer`, `DropReceipts`, `RejoinWithOldIdentityEmpty`, `SnapshotWithoutConfig`. Witnesses: an install after a cut that removed the follower's next entry; a stale transfer rejected; a crash after select and before ack; a wiped node joining as a new incarnation and catching up.
+
+- [ ] **Step 1:** Model and mutants; run the mutants. Expected: each fails its invariant; export `InstallInPlace` and `AckBeforeInstall` schedules (replayed by Task 2.13).
+- [ ] **Step 2:** Run `correct` and the witnesses. Expected: PASS within recorded bounds.
+- [ ] **Step 3:** Pin the matrix; document in `models/README.md`.
+- [ ] **Step 4:** Run `cargo xtask models check`. Expected: PASS.
+- [ ] **Step 5:** Commit.
+
+### Task 2.5: TLA+ model of membership, layout guard and identity
+
+**Rows:** owns `I-rmodel-6` (invariants) and `I-rmodel-7` (mutants and witnesses); citations and brackets as in Task 2.3.
+
+**Files:**
+- Create: `models/replica/Membership.tla`, configurations, schedules
+- Modify: `models/README.md`, `xtask/src/models.rs`
+
+**Interfaces:**
+- Produces the model of one group's configuration changes through the log (joint consensus, learners, leave, replace-node), the placement of the 64 slots and the control group over a set of nodes (three voters of a slot on distinct nodes), the node-local layout (never replicated) and the member handshake (declared format and layout version, incarnation).
+- Invariants: `JointQuorumOverlap` (a decision in a transition needs the majorities of both configurations), `NoRemoveBeforeCaughtUp` (a voter is removed or a learner promoted only when the replacement's durable match reached the commit index at the proposal; `D7.2-9`), `SingleChangeInFlight`, `DistinctNodePlacement` and `SlotIdentityFixed` (`D3-1`, `D3-4`), `RefusedMemberNeverVotes` (`D3-5`), `LocalLayoutNeverReplicated` (`C05-5`, `O12-1`), `NoAmnesiaVoter` (an empty or foreign state under an old incarnation never counts or votes), `OrphanJointIsLeft` (a witness and a liveness-free safety check that after a leader change a controller can propose the leave), `ChangeSurvivesLeaderChange`.
+- Mutants: `PromoteBeforeCatchUp`, `RemoveBeforePromote`, `TwoChangesInFlight`, `SkipJointForTwoChanges`, `PlaceTwoVotersOnOneNode`, `RehashOnMove`, `AdmitOldFormatMember`, `ReplicateLayout`, `VoteWithEmptyState`. Witnesses: replace-node end to end; orphan joint; refused member.
+
+- [ ] **Step 1:** Model and mutants; run mutants. Expected: each fails its invariant with a trace.
+- [ ] **Step 2:** Run `correct` and witnesses. Expected: PASS within bounds.
+- [ ] **Step 3:** Pin the matrix; document.
+- [ ] **Step 4:** Run `cargo xtask models check`. Expected: PASS.
+- [ ] **Step 5:** Commit.
+
+### Task 2.6: TLA+ model of two slots plus control: reservations, cancellation and the barrier saga
+
+**Rows:** owns `I-rmodel-8` (invariants) and `I-rmodel-9` (mutants and witnesses); citations and brackets as in Task 2.3.
+
+**Files:**
+- Create: `models/composed/TwoSlotControl.tla`, configurations, schedules
+- Modify: `models/README.md`, `xtask/src/models.rs`
+
+**Interfaces:**
+- Produces the composition of the control group and two data slots, each an atomic append-only log (their replication is proved by Task 2.3; the model states that assumption), a router that can crash and a leader call that can be lost. Control holds reservations `{id, slot, bytes, epoch, state}` (reserved, consumed, cancelling, released) and the quota charge. Admission: reserve, propose to the slot, finalize. Slot apply: consume the reservation named by the entry unless a cancellation fence for it precedes the entry in the slot's log (applied-and-rejected), and record consumption as an effect `(group, index, reservation)` that control applies once. Cancellation: after linearizable evidence from the owner group that no batch of the reservation is committed (read from the committed log, not from applied state) a cancellation fence is proposed to the slot; only after the fence is committed may control release and refund. The barrier saga: control commits a closing epoch and an operation, each slot commits its barrier (old-epoch proposals ordered after it are rejected), control records each barrier's cursor, completes; a slot that is unavailable blocks completion; a replica that joins by log or snapshot inherits the barriers before it is ready.
+- Invariants: `ChargeConservation`, `ConsumedExactlyOnce` and `EffectAppliedOnce` (`C12-2`, `C05-17`), `NoRefundOfCommitted` and `NoCommitAfterRelease` (`C12-14`), `AmbiguityKeepsCharge` and `TimeoutNeverRefunds` (`C12-13`), `FenceBeforeEvidence`, `CancelVersusCommittedUnappliedResolvesOnce` (`C12-14`), `NoSuccessAfterCompletion` (`C12-8`), `AllBarriersRecordedBeforeComplete` and `UnavailableSlotBlocksCompletion` (`C12-9`), `JoinerInheritsBarriers` (`C12-10`), `ClosingEpochDeniesNewGrants` (`C12-1`), `SourcePolicyChangeFencedLikeDeletion` (`C12-12`).
+- Mutants: `RefundOnTimeout`, `ReleaseWithoutFence`, `EvidenceFromAppliedState`, `EvidenceFromFollowerRead`, `CompleteWithoutSlotTwo`, `ReadyBeforeBarrier`, `ConsumeTwice`, `ApplyStaleEpochAfterBarrier`, `FinalizeWithoutDedup`, `RecordWrongCursor`. Witnesses: a cancel racing a committed-but-unapplied append (both outcomes reached); an ambiguous proposal keeps its charge; a saga completing after a heal; a late replica inheriting a barrier.
+
+- [ ] **Step 1:** Model and mutants; run mutants. Expected: each fails its invariant; export `EvidenceFromAppliedState`, `ReleaseWithoutFence` and `ReadyBeforeBarrier` schedules (replayed in Task 2.18).
+- [ ] **Step 2:** Run `correct` and witnesses. Expected: PASS within bounds.
+- [ ] **Step 3:** Pin the matrix; document.
+- [ ] **Step 4:** Run `cargo xtask models check`. Expected: PASS.
+- [ ] **Step 5:** Commit.
+
+### Task 2.7: TLA+ model of erasure across voters
+
+**Rows:** owns `I-rmodel-10` (invariants) and `I-rmodel-11` (mutants and witnesses); citations and brackets as in Task 2.3.
+
+**Files:**
+- Create: `models/erasure/ErasureVoters.tla`, configurations, schedules, `docs/replication/erasure-across-voters.md` (the protocol in prose, written after the model)
+- Modify: `models/README.md`, `xtask/src/models.rs`
+
+**Interfaces:**
+- Produces the model of one group of three voters, a deletion predicate and the bytes that match it. A deny fence entry `f` is committed and applied everywhere (logical erasure: rows are hidden at apply; entries matching the predicate after `f` are rejected at ordered apply but their payload bytes sit in the WAL). Every file of a voter is a set of byte holders (WAL generation, snapshot, sealed segments, a received snapshot directory) that may contain matching bytes. A voter erases **its own** files: it picks a local cut `c` at or below its applied index and above every matching entry it has applied, seals a filtered snapshot at `c`, and carries the suffix `(c, last]` into the new WAL generation only if every suffix entry is **proven free** of the predicate by its pinned header (organization, project, signal, time range, admission epoch; no payload decode) and otherwise **waits** (the switch is deferred until the log moves on); it reclaims after the readers close; then acknowledges. The ack is a statement about its own files, tied to `(incarnation, generation, cut)`; a snapshot install withdraws it; a replaced disk (new incarnation) inherits nothing; the receipt waits for every current voter's ack and states its read point (a notice committed after it is covered by the next receipt); a voter that is down blocks the receipt, not the logical deny. Snapshots a leader sends are filtered at their cut; an in-flight snapshot built before the erasure is refused by the receiver (its deny generation is behind) or, if installed, withdraws the ack and triggers a new erasure on that voter.
+- Invariants: `AckedVoterHoldsNoMatchingByte` (`O110-8`, `O44-1`), `SwitchOnlyWithProvenFreeSuffix` (`O110-18`), `NoReintroductionAfterAck` (`O110-19`, `O35-1`), `InstallWithdrawsAck` (`O35-1`), `ReplacedDiskInheritsNothing` and `AckIsAboutOwnFilesOfThatIncarnation` (`O43-1`), `ReceiptWaitsForEveryVoter` and `ReceiptStatesReadPoint` (`O44-1`, `O74-1`), `LogicalDenyNeverWaits` (`D12-3`), `ErasureNeverTruncatesCommitted`, `FilteredSnapshotKeepsReceiptsAndRetainedRows` (`D12-6`), `ControlScrubAfterInstall` (`O41-1`: the control domain's filtered generation is rebuilt after an install in an erasure era).
+- Mutants: `SwitchIgnoresSuffix`, `SwitchWithoutWaiting`, `AckBeforeReclaim`, `InstallStaleSnapshotNoWithdraw`, `AckSurvivesDiskReplacement`, `SnapshotBuiltUnfiltered`, `ReceiptBeforeAllAcks`, `ReceiptWithoutReadPoint`, `LogicalDenyWaitsForPhysical`. Witnesses: a switch deferred by a matching suffix entry and then completed; a stale snapshot refused; a voter down during the erasure completing after it returns; an install withdrawing a standing ack.
+
+- [ ] **Step 1:** Model and mutants; run mutants. Expected: each fails its invariant with a trace; export `SwitchIgnoresSuffix` and `InstallStaleSnapshotNoWithdraw` schedules (replayed in Task 2.21).
+- [ ] **Step 2:** Run `correct` and witnesses. Expected: PASS within bounds.
+- [ ] **Step 3:** Pin the matrix; write the protocol document from the model; `cargo xtask models check` for all five models. Expected: PASS (rows `I-rmodel-10` and `I-rmodel-11`; the five models' result record by model is the input the obligation runner reads).
+- [ ] **Step 4:** Add the five models' record to the obligation runner input (`target/models/result.json` by model).
+- [ ] **Step 5:** Commit.
+
+### Task 2.8: WAL for replication: suffix replacement, hard state, read by index, retained tail
+
+**Rows:** owns `D7.1-23` (suffix replacement) and `D7.1-24` (bounded retained tail, bytes per cut).
+
+**Files:**
+- Modify: `crates/sp-storage/src/wal/{frame.rs,core.rs,recover.rs,group.rs,io.rs}`, `crates/sp-storage/src/{cut.rs,erase.rs,store.rs}`, `docs/storage/format-v1.md`, `models/wal/WalApplyAck.tla` (truncate action; the Phase 0 matrix gains its configurations)
+- Test: `crates/sp-storage/tests/{wal_truncate.rs,wal_index.rs,cut_cost.rs}`
+
+**Interfaces:**
+- Produces:
+  - Frame kind `Truncate{from_index}`: appended, synced and certified like any frame. `WalCore::truncate_and_append(from, inputs)` is one batch (the truncate frame then the new entries); `from` must be above the commit index of the certified hard state, else `AppendError::TruncatesCommitted` (a fatal fault, never an outcome of a valid peer). Recovery replays frames in order, a later frame at an index wins, the proven prefix and the frame-validity rules are unchanged; frames of a replaced suffix are never served, counted or certified again.
+  - `LogIndex` (in memory): `term_at(index)` in O(1) from term runs, `locator_of(index)`, `first_index`, `last_index`; rebuilt at open from the certified prefix.
+  - Hard state frames carry `{term, vote, commit}`; a commit above the certified last index is corrupt on open.
+  - Retained tail (PR-7): at a cut the superseded generation's WAL segments that hold entries from `retain_from = min(apply cut, slowest connected voter's match + 1)` stay on disk read-only, listed in the new generation's manifest with length and digest (verified under the R-2 rules, including by the background pass); `LogIndex` spans the retained segments and the live WAL; `first_index` is `retain_from`; the segments are dropped by the first cut after nothing needs them, when `retain_cap` is exceeded, and by an erasure (they hold payload bytes). No frame is rewritten, so a cut writes the new commands plus one manifest entry per retained segment (bounded by the cap). Defaults are recorded in `format-v1.md`.
+- Model: add `TruncateFrom` and its recovery to `WalApplyAck.tla` with mutants `RecoveryIgnoresTruncate` and `TruncateNotCertifiedBeforeAppend` (each must violate `RecoveryNeverDropsAProvenDurableFrame` or `ReleasedIsDurable`); export a schedule replayed by the first test below.
+
+- [ ] **Step 1:** Tests: `a_conflicting_suffix_is_replaced_by_a_durable_truncate_and_recovery_serves_the_replacement` (sim, every boundary, plus the exported schedule; suite `wal-truncate-sim`), `truncating_at_or_below_the_commit_index_is_refused_as_a_fatal_fault`, `a_crash_between_the_truncate_and_the_new_entries_leaves_the_old_suffix_or_the_whole_replacement`, `replaced_frames_are_never_served_or_counted`, `term_and_locator_lookups_answer_from_memory_in_constant_time_and_survive_reopen`, `a_commit_above_the_certified_last_index_is_corrupt`, `a_cut_keeps_a_bounded_retained_tail_readable_and_the_first_index_after_it_is_the_retention_point` (`D7.1-24`), `bytes_per_cut_stay_proportional_to_new_commands_with_a_retained_tail` (the Task 1.6 bound unchanged, ratio 1.25), `a_crash_at_every_cut_step_with_retained_segments_serves_the_old_or_the_new_generation_and_never_a_half_retained_log`, `a_flipped_byte_in_a_retained_segment_is_found_by_the_background_pass`, and the Task 1.4, 1.6 and 1.8 suites unchanged.
+- [ ] **Step 2:** Run them. Expected: FAIL.
+- [ ] **Step 3:** Implement; update `format-v1.md`.
+- [ ] **Step 4:** Run them, the Task 1.4/1.6/1.8 suites and `models check`. Expected: PASS.
+- [ ] **Step 5:** Commit.
+
+### Task 2.9: Replicated entry format, limits and the largest legal command
+
+**Rows:** owns `D6-18` (the consumption fields and the pinned erasure probe).
+
+**Files:**
+- Modify: `crates/sp-storage/src/entry.rs`, `crates/sp-model/src/batch.rs`, `docs/storage/format-v1.md`
+- Create: `docs/replication/peer-v1.md` (entry size and message limits section; the rest in Task 2.12)
+- Test: `crates/sp-storage/tests/entry_limits.rs`
+
+**Interfaces:**
+- Produces entry kinds in the replicated payload: `Batch` (as `SPBE` version 1 plus the consumption fields `{reservation ID, admitted bytes, new series count}` replacing the opaque token), `Fence` (deny fence and barrier), `CancelFence{reservation}`, and the pinned **erasure probe** in the header: organization, project, source, the set of signals and the min and max observation time of its records, and the admission policy epoch, readable without decoding records (rows `O110-18`). `MAX_ENTRY` is computed, not guessed: design section 6 gives 4 MiB decompressed, 512 records, 256 KiB per record and normalization adds per-record headers, rendered log lines and the owner keys; the constant is the proven maximum plus the reservation overhead, below `MAX_PAYLOAD` (16 MiB) and stated in the peer document with the derivation. Raft limits derive from it: `max_size_per_msg`, `max_uncommitted_size` (at least one maximal entry), the transport frame bound.
+- The adapter refuses a proposal above `MAX_ENTRY` before `propose` (`TooLarge`, non-retryable) and a peer message above its bound before decode.
+
+- [ ] **Step 1:** Tests: `the_largest_legal_normalized_batch_encodes_below_the_entry_bound_and_round_trips`, `a_batch_above_the_bound_is_refused_before_proposal`, `the_erasure_probe_is_derived_from_the_header_without_decoding_records` and `a_probe_never_misses_a_matching_record` (property test against full decode), `the_consumption_fields_round_trip_and_a_mismatch_with_the_batch_is_applied_rejected`; the end-to-end passage through the WAL frame and the transport is the test of Task 2.12.
+- [ ] **Step 2:** Run them. Expected: FAIL.
+- [ ] **Step 3:** Implement.
+- [ ] **Step 4:** Run them and the Task 1.6 suites. Expected: PASS.
+- [ ] **Step 5:** Commit.
+
+### Task 2.10: `sp-sim` cluster harness and schedule replay
+
+**Rows:** owns `I-sim-14` and `I-sim-15`.
+
+**Files:**
+- Create: `crates/sp-sim/src/{cluster.rs,schedule.rs}`
+- Modify: `crates/sp-sim/src/{net.rs,clock.rs,history/*}`, `docs/obligations/infrastructure.md` (rows `I-sim-14`, `I-sim-15`)
+- Test: `crates/sp-sim/tests/{cluster.rs,schedule.rs}`
+
+**Interfaces:**
+- Produces `Cluster` of N nodes, each with its own `SimDisk`, clock (offset and drift, set per node) and incarnation; faults: crash and restart of a node (the incarnation changes, completions of the old one stay deliverable and identifiable), disk wipe with a new identity, per-link and asymmetric partitions, message drop, duplicate, reorder and delay, a stalled disk (operations never complete for a stated virtual time), slow apply. `Schedule::replay(&mut Cluster, schedule)` takes the exogenous events of the models (version 2 vocabulary) and **counts skipped events**; `run_with_history` feeds client histories (appends, receipt lookups, reads, with the outcome class of each) into the Phase 0 checkers: `check_durable` and `check_linearizable` against the spec model, with per-node outcomes. A failure prints `SP_SIM_SEED`, `SP_SIM_SUITE` and the build digest; the same seed replays the same trace byte for byte.
+
+- [ ] **Step 1:** Tests: `the_same_seed_gives_the_same_cluster_trace` (1,000 seeds), `a_crashed_nodes_completions_are_delivered_after_its_restart_and_identified_stale`, `a_wiped_disk_comes_back_with_a_new_incarnation`, `an_asymmetric_partition_cuts_one_direction_only`, `a_stalled_disk_never_completes_for_the_stated_time_and_other_nodes_continue`, `a_schedule_replay_counts_skipped_events`, `per_node_clock_skew_changes_tick_times_not_the_logical_trace_of_other_nodes`.
+- [ ] **Step 2:** Run them. Expected: FAIL.
+- [ ] **Step 3:** Implement.
+- [ ] **Step 4:** Run them with `cargo xtask lint-seams`. Expected: PASS.
+- [ ] **Step 5:** Commit.
+
+### Task 2.11: `sp-replica` core: raft adapter and ready driver (sans-IO)
+
+Starts after Task 2.1 records its decision, Task 2.3 is green and Tasks 2.8 and 2.10 have landed.
+
+**Rows:** owns `D7.1-12`, `D7.1-17`, `D7.1-18`, `O103-1`, `I-rep-1` and `I-rmodel-12` (every exported model schedule replays against the real cores and counts skipped events; later tasks cite it for theirs).
+
+**Files:**
+- Create: `crates/sp-replica/src/{storage.rs,node.rs,ready.rs,fence.rs,errors.rs,sim_suite.rs}`
+- Modify: `xtask/src/lint_seams.rs` (core crate `sp-replica`, host files exempt), `docs/obligations/suites.md`
+- Test: `crates/sp-replica/tests/{core.rs,ready_order.rs,tick.rs,cluster_sim.rs,schedules.rs}`
+
+**Interfaces:**
+- Produces `ReplicaCore` (one group; sans-IO): `on_event(Event) -> Vec<Action>`.
+  - Events: `Tick`, `Message(PeerMessage)`, `Propose{token, payload}`, `ProposeConfChange`, `ReadIndex{token}`, `Persisted{number, result}`, `Applied{upto}`, `EntriesFetched{ctx, entries}`, `SnapshotBuilt`, `Unreachable(peer)`, `SnapshotStatus{peer, ok}`, `TransferLeader`.
+  - Actions: `Persist{number, snapshot, entries, hard_state, must_sync}` (executed by the group's WAL: Task 2.8), `Send{to, message}` (only after the `Persisted` of the `Ready` that produced it, PR-2), `Apply{entries}` (committed and locally persisted), `ReadReady{token, index}`, `Reply{token, Outcome}`, `FetchEntries{ctx, low, high}`, `FetchSnapshot`, `LeaderChanged{leader, term}`.
+  - The driver step per group: take inputs without blocking; if `has_ready`, `ready()`, hand the persist to the WAL worker, hold the messages, call `advance_append_async(rd)` at once, keep ticking; on `Persisted` call `on_persist_ready(number)` and release the held messages; take the `LightReady`, `Apply` its committed entries; on `Applied` call `advance_apply_to`. The `Storage` implementation is the memory view of Task 2.8's `LogIndex` with a bounded entry cache; a miss returns `LogTemporarilyUnavailable`.
+  - Config: `pre_vote`, `check_quorum`, `ReadOnlyOption::Safe`, tick 100 ms, election window 10 to 20 ticks and heartbeat 1 tick (recorded and tested; the main plan's tick-lag bound is 20% of the election timeout), per-node timeouts from `TimeoutSource`.
+  - Proposal tokens tie to `(term, index)`: a committed entry at the proposed index with a different term is a definite `NotCommitted` (retryable: a leader change), the same entry is applied, a deposed leader with an undecided entry reports `Ambiguous` at its deadline.
+- Suites (register in `suites.md`): `repl-commit-sim`, `repl-crash-sim`, `repl-partition-sim`, `repl-elect-sim`, `repl-tick-sim`, `repl-model-sim` (schedule replays), each over `Cluster` with `check_durable`/`check_linearizable`.
+
+- [ ] **Step 1:** Tests:
+  - `a_follower_sends_no_response_before_its_entries_and_hard_state_are_certified` and `no_message_of_a_ready_leaves_before_the_ready_is_certified_for_leader_and_follower` (sim, every operation boundary; replays the exported `FollowerAcksBeforePersist` and `LeaderCountsOwnBeforePersist` schedules and asserts the boundary).
+  - `a_vote_is_never_granted_twice_in_a_term_across_a_crash`.
+  - `commit_needs_two_durable_copies_of_three_and_never_counts_an_unpersisted_leader_entry`.
+  - `a_conflicting_suffix_on_a_follower_is_replaced_and_the_old_entries_are_never_applied_or_acknowledged`.
+  - `advance_apply_is_not_called_before_the_apply_is_durable` and `committed_entries_are_applied_only_after_local_persistence`.
+  - `a_deposed_leader_never_acknowledges_an_entry_that_did_not_commit` (partition the leader, propose, heal).
+  - `ticks_and_heartbeats_are_processed_on_schedule_while_the_disk_is_stalled_and_apply_is_slow` (virtual time: disk stalled 5 s, apply slowed 10×; no tick is late, no leader change; also on the real core with a driver whose disk panics inside any raft call).
+  - `the_same_seed_gives_the_same_trace_for_three_voters_across_1000_seeds`.
+  - `a_proposal_above_the_entry_bound_is_refused_before_propose_and_a_proposal_to_a_follower_is_refused_not_forwarded`.
+  - `restart_recovers_hard_state_conf_state_and_applied_cut_and_replays_committed_unapplied_entries_before_serving`.
+- [ ] **Step 2:** Run them. Expected: FAIL.
+- [ ] **Step 3:** Implement.
+- [ ] **Step 4:** Run them, `cargo xtask lint-seams` and `models check`. Expected: PASS.
+- [ ] **Step 5:** Commit.
+
+### Task 2.12: Peer transport (mTLS) and the peer wire format
+
+**Rows:** owns `I-rep-4`, `D6-17` and `D3-3`.
+
+**Files:**
+- Create: `crates/sp-replica/src/net/{wire.rs,tls.rs,conn.rs,flow.rs,server.rs,mod.rs}` (the tokio shell, not a core), `docs/replication/peer-v1.md`
+- Modify: `docs/support/rust-dependencies.md` (tokio, rustls, ring, pki types, SAN reader, `rcgen` dev)
+- Test: `crates/sp-replica/tests/{wire.rs,net_loopback.rs,net_sim.rs,peer_tls.rs}`
+
+**Interfaces:**
+- Produces `trait PeerNet` (the boundary both drivers implement: the simulator's `SimNet` adapter and the tokio shell). Wire format version 1: handshake `{format, node ID, incarnation, role, layout version}`, then frames `{version, kind, group, length, crc32c}` with kinds `Raft`, `SnapshotChunk`, `LeaderCall`, `LeaderReply`, `Ping`; messages are bounded by `MAX_ENTRY` plus a fixed overhead before any allocation; every decoder returns an error, never panics. Per-peer bounded queues by bytes and count; a full queue reports `Unreachable` to the core; snapshot chunks travel on their own connection or lane and never delay heartbeats (priority, tested); reconnect backoff is seeded.
+- Peers authenticate with installation-issued certificates under the installation CA; the node ID and the role come from the certificate (role-bound endpoints: a `peer` certificate is refused on any other endpoint and the reverse); a peer with a certificate of another installation, an expired one, a wrong role or a node ID not in the membership is refused before the first frame is decoded. Issuance and rotation are Phase 3 (`sp-auth` and config); tests use a test PKI.
+
+- [ ] **Step 1:** Tests: `every_wire_decoder_rejects_truncated_oversized_and_unknown_input_without_panic` (plus a fuzz target registered for Task 2.23), `a_peer_without_a_valid_certificate_of_this_installation_and_role_is_refused_before_any_frame_is_decoded`, `a_wrong_role_endpoint_is_refused`, `the_largest_legal_entry_passes_codec_wal_frame_and_the_transport_as_one_entry_and_a_larger_one_is_refused_before_decode` (loopback, real sockets), `a_full_peer_queue_reports_unreachable_and_never_grows_past_its_bound`, `snapshot_chunks_do_not_delay_heartbeats`, `the_simulated_and_the_real_transport_carry_the_same_messages_in_the_same_order_per_group`, `a_handshake_with_an_unknown_format_or_layout_version_is_refused`.
+- [ ] **Step 2:** Run them. Expected: FAIL.
+- [ ] **Step 3:** Implement; decide the SAN reader (candidate `x509-parser` or an owned fuzzed reader) with its ledger row and `cargo deny`; vendor on a lab VM with egress.
+- [ ] **Step 4:** Run them on a lab VM (loopback). Expected: PASS.
+- [ ] **Step 5:** Commit.
+
+### Task 2.13: Snapshots: build, transfer, install, retained tail
+
+**Rows:** owns `D7.1-19`, `D7.1-25` and `C05-5`.
+
+**Files:**
+- Create: `crates/sp-replica/src/snapshot.rs`, `crates/sp-storage/src/{snapshot_send.rs,snapshot_install.rs}`
+- Modify: `crates/sp-storage/src/{snapshot.rs,cut.rs,store.rs}`, `crates/sp-replica/src/{node.rs,net/*}`, `docs/replication/peer-v1.md`, `docs/storage/format-v1.md`
+- Test: `crates/sp-storage/tests/snapshot_install.rs`, `crates/sp-replica/tests/{snapshot_sim.rs,snapshot_kill.rs,snapshot_net.rs}`
+
+**Interfaces:**
+- Consumes the Task 2.4 model. Produces: the sender pins the verified sealed set of its current generation at its cut and the metadata tables at that cut (applied cut, receipts and their deadlines, tombstones, deny sets, configuration); `Storage::snapshot` returns `SnapshotTemporarilyUnavailable` until the pinned plan exists and then metadata plus a transfer token (small, inside the raft message); chunks stream out of band with a transfer identity `{group, cut, term, digest, id}`, per-chunk checksum, flow control and a bound on concurrent snapshots per node; `report_snapshot` closes the transfer. The receiver stages into a new directory, verifies every sealed file's digest (the Phase 1 verified-set machinery, R-2), builds **its own** manifest and generation root (never copies the sender's root or layout, C05-5), syncs files and every parent, selects the generation by compare-and-swap, only then lets the raft `Ready` that carries the snapshot be certified; stale or foreign chunks are dropped; a snapshot at or below the receiver's commit is ignored.
+- Measurement kept for the gate: snapshot bytes against state, transfer time at the lab's NIC cap, the effect of the retained tail on the number of snapshots after a 30 s restart (the arbitration of the payload-in-WAL question under D110 left snapshot size and transfer pressure as a Phase 2 measurement).
+
+- [ ] **Step 1:** Tests: `an_install_is_all_or_nothing_at_every_operation` (sim, plus the exported `InstallInPlace` and `AckBeforeInstall` schedules), `an_install_after_a_process_kill_at_chunk_received_staged_files_synced_dirs_synced_selected_and_acked_serves_the_old_or_the_whole_new_generation` (process kill), `the_receiver_builds_its_own_layout_and_never_adopts_the_senders_root` (compare the receiver's root bytes with the sender's), `receipts_and_dedup_survive_an_install_and_a_retry_returns_the_original_receipt`, `a_stale_or_foreign_transfer_is_dropped`, `a_snapshot_behind_the_receivers_commit_is_ignored`, `a_follower_inside_the_retained_tail_is_caught_up_by_log_and_one_beyond_it_by_snapshot`, `at_most_the_bounded_number_of_snapshots_are_in_flight_per_node`, `a_snapshot_transfer_does_not_delay_heartbeats_or_ticks`, `a_wiped_node_with_a_new_incarnation_is_rebuilt_by_snapshot_and_read_back_in_full` (loopback transport).
+- [ ] **Step 2:** Run them. Expected: FAIL.
+- [ ] **Step 3:** Implement.
+- [ ] **Step 4:** Run them and the Task 1.8 erasure suites. Expected: PASS.
+- [ ] **Step 5:** Commit.
+
+### Task 2.14: Membership, placement, identity and the layout guard
+
+**Rows:** owns `D3-1`, `D3-4`, `D3-5`, `D7.2-9`, `D7.2-10`, `C05-14` and `O12-1`.
+
+**Files:**
+- Create: `crates/sp-replica/src/{membership.rs,identity.rs}`, `crates/sp-control/src/layout.rs` (commands of PR-9 land in Task 2.17's framework; the table here)
+- Modify: `crates/sp-replica/src/{node.rs,net/*}`, `docs/replication/peer-v1.md`
+- Test: `crates/sp-replica/tests/{membership_sim.rs,identity.rs,layout_guard.rs}`
+
+**Interfaces:**
+- Consumes the Task 2.5 model. Produces the membership controller per group: add learner, wait for catch-up (the learner's durable match reaches the commit index at proposal, by log inside the retained tail, else by snapshot), promote through joint consensus, leave joint, remove; it proposes the leave itself after a leader change (the orphan-joint case of the audit); one change in flight; a removal before the replacement caught up is refused with a typed error; configuration is applied in the same metadata transaction as the applied cut so a restart reports the configuration at the applied index. Placement: 64 slots plus the control group, three voters of a group on distinct nodes (rendezvous selection over nodes and their failure-domain labels, recorded per slot in control's layout table), slot identity never changes (no rehash on moves), moves by joint membership. Identity: a node creates its incarnation with its first domain; it is recorded in the control membership; a handshake or an open that finds a missing, shorter or different state refuses the member (typed refusal pointing to replace-node or restore, D86) and an amnesiac voter never votes; `replace-node` adds the new incarnation as a learner of every group it hosted (bounded concurrent installs), promotes it and removes the old one.
+- The local layout (generation roots, manifests) is never replicated; a node leading no group still cuts, flushes and compacts.
+
+- [ ] **Step 1:** Tests: `removing_a_voter_before_its_replacement_caught_up_is_refused`, `a_joint_change_preserves_quorum_overlap_under_leader_changes_and_partitions` (sim, with the exported schedules), `an_orphan_joint_state_after_a_leader_change_is_left_by_the_new_leader`, `three_voters_of_a_slot_are_always_on_distinct_nodes_and_a_move_never_changes_the_slot_of_any_key`, `a_member_with_an_unknown_format_or_layout_version_is_refused_and_never_votes`, `a_voter_started_over_an_empty_or_foreign_state_is_refused_as_that_member_and_does_not_vote`, `replace_node_rebuilds_every_group_of_a_lost_node_and_no_acked_record_is_missing`, `membership_changes_preserve_receipts_and_dedup`, `a_follower_that_leads_no_group_cuts_flushes_and_compacts_without_a_leader_term_or_quorum_read`.
+- [ ] **Step 2:** Run them. Expected: FAIL.
+- [ ] **Step 3:** Implement.
+- [ ] **Step 4:** Run them with the Task 2.11 and 2.13 suites. Expected: PASS.
+- [ ] **Step 5:** Commit.
+
+### Task 2.15: Leader calls, forwarding, ReadIndex, fences and the fault map
+
+**Rows:** owns `D7.2-4`, `D7.2-11`, `C05-15`, `O104-1`, `O104-2` and `O104-3`.
+
+**Files:**
+- Create: `crates/sp-replica/src/{call.rs,reads.rs,faultmap.rs}`
+- Modify: `crates/sp-replica/src/{fence.rs,node.rs,net/*}`, `crates/sp-model/src/{fault.rs,outcome.rs}` if a cause is missing
+- Test: `crates/sp-replica/tests/{calls.rs,reads.rs,faultmap.rs,fence.rs}`
+
+**Interfaces:**
+- Produces leader calls of four kinds (admission, finalization, settlement, slot append): request `{call ID (caller node, incarnation, sequence), kind, payload}`, answered by the leader; each kind is idempotent by an identity the effect itself carries (command ID, reservation or batch ID, window ID, batch identity), so a retry never double counts, whether the connection dropped before the send, after the leader applied, or after the reply was lost. Follower `Engine::append` forwards to the leader; acknowledgement is sent only after quorum fsync and apply at the leader.
+- Fault map (a test table, stage reached × cause → outcome and retryability): no leader known, leader unreachable before the send → `NotCommitted`, retryable no-leader; send completed and no reply → `Ambiguous` unless the call kind is idempotent (then retried within the deadline, finally `Ambiguous` with the same identity); leader deposed with an undecided entry → `Ambiguous`; proposal dropped (uncommitted limit, transfer) → `NotCommitted`, retryable only where the producer knows it is transient; a minority leader (`check_quorum`) → no-leader; a latch, closing or failed-closed node → non-retryable, no `Retry-After`; apply rejection → `AppliedRejected`; quorum lost on a read fence → retryable.
+- ReadIndex: `read_fence(ctx, group)` returns the quorum-confirmed commit cursor (`ReadOnlyOption::Safe`, follower requests forwarded by the library to the leader), `wait_applied(cursor)` honours the caller's deadline and answers `stale`. Fences: `leadership(group) -> FenceToken{group, term, revision}` (PR-8) issued only to the live leader; `validate_fence(token)` runs a fresh ReadIndex round and fails `stale` on a different term or revision. Rule workers and outbox leases (Phases 4 and 5) consume these.
+
+- [ ] **Step 1:** Tests: `a_connection_dropped_after_the_leader_applied_then_retried_counts_once` (each of the four kinds; sim and loopback), `a_transport_failure_before_the_send_is_no_leader_retryable_and_after_the_send_ambiguous_unless_idempotent`, the fault-map table as one test per row, `a_partitioned_leader_serves_no_read_index_and_acknowledges_no_lookup` (the exported `ReadIndexWithoutQuorum` schedule), `a_read_waits_for_the_applied_cursor_then_answers_stale_never_absent`, `a_fence_token_dies_with_its_term_or_with_a_membership_change`, `a_follower_forwards_an_append_and_the_leader_acknowledges_only_after_quorum_fsync_and_apply`.
+- [ ] **Step 2:** Run them. Expected: FAIL.
+- [ ] **Step 3:** Implement.
+- [ ] **Step 4:** Run them. Expected: PASS.
+- [ ] **Step 5:** Commit.
+
+### Task 2.16: The replicated engine
+
+**Rows:** owns `D7.1-20`, `D7.1-21`, `D16-1`, `D3-6`, `D7.2-6` and `D7.2-8`.
+
+**Files:**
+- Modify: `crates/sp-storage/src/{group.rs,engine.rs,apply.rs,store.rs,view.rs,sim_suite.rs}`, `crates/sp-replica/src/node.rs`
+- Test: `crates/sp-storage/tests/{group_sim.rs,append.rs}` (the Phase 1 suites, unchanged), `crates/sp-replica/tests/{engine_sim.rs,engine_kill.rs}`
+
+**Interfaces:**
+- Produces: `GroupCore` takes `CommitAdvanced{term, index}` from `ReplicaCore` (committed and locally persisted); the single-voter derivation is deleted (PR-6). Every voter runs the same apply pipeline (`CommitMeta` with the applied cut, outcomes and receipts, then `PublishView`); the leader replies with the token's outcome only after its own durable apply and view, and the release check (scope, published deny epoch, PR-5 authority freshness) in the same owner step as the reply. Open: raft state from the WAL and metadata (`applied` from the applied cut), committed-unapplied replay before the group serves. `Engine::scan` fans out over groups with per-group watermarks; a group without quorum or reachable voter is a typed error unless the request allows partial, then the result is marked partial and names the group; rules always set `AllowPartial=false` and never receive a partial result. A latched or unready group refuses its operations; the node is unready as in R-27 for any voter-group latch.
+
+- [ ] **Step 1:** Tests: the Phase 1 suites unchanged on the one-voter replica path (`D3-6`); `three_voters_survive_a_crash_of_any_one_node_at_every_operation_boundary_with_checked_histories` (sim, all 65 groups sampled and 3 groups exhaustively; `check_durable`, `check_linearizable`); `a_crash_between_persist_and_send_or_ack_never_loses_an_acked_entry` (sim and process kill with a parent-side reply witness); `no_message_leaves_before_its_entries_are_durable` (process kill); `a_minority_partition_stops_admission_and_a_deposed_leader_never_acknowledges`; `a_retry_after_a_lost_ack_returns_the_original_receipt_from_any_voter`; `a_scan_with_a_missing_group_is_a_typed_error_or_a_marked_partial_result_and_never_a_silent_miss`; `a_follower_serves_a_read_after_a_read_index_fence_and_never_below_it`; `fault_injection_at_every_write_sync_apply_receipt_and_snapshot_step_never_acknowledges_before_durable_state` (suite `repl-fault-sim`).
+- [ ] **Step 2:** Run them. Expected: FAIL.
+- [ ] **Step 3:** Implement; remove the single-voter commit derivation and any code it made obsolete.
+- [ ] **Step 4:** Run them, the Task 1.4 to 1.8b suites and `models check`. Expected: PASS.
+- [ ] **Step 5:** Commit.
+
+### Task 2.17: `sp-control`: framework, domain and authority view
+
+**Rows:** owns `I-rep-5`, `O107-1`, `C05-6`, `C05-16`, `O4-1`, `O32-1`, `O86-1`, `O84-1`, `O102-1`, `I-ctl-1`, `I-ctl-2` and `D4-8`.
+
+**Files:**
+- Create: `crates/sp-control/{Cargo.toml,src/{lib.rs,command.rs,table.rs,apply.rs,state.rs,retry.rs,effects.rs,snapshot.rs,authority.rs,layout.rs,store.rs,sim_suite.rs}}`, `docs/storage/control-v1.md`
+- Modify: `xtask/src/lint_seams.rs` (core crate `sp-control`), `docs/obligations/suites.md`
+- Test: `crates/sp-control/tests/{command.rs,tables.rs,determinism.rs,snapshot.rs,cadence.rs,starvation_sim.rs,authority.rs}`
+
+**Interfaces:**
+- Produces the control domain: its own `Domain`, WAL, redb database (per-record ledger tables from the start, D84, D85, D108), owner loop and I/O pools, independent of the data groups' pools (`I-ctl-2`), replicated by `ReplicaCore`.
+  - `Command{id, issued_at, precondition, body}` with `Precondition::{None, Version(key, v), Records(keys and versions), Global(revision)}`; a closed `Body` enum whose reducers ship in the task that owns them (Phase 2 ships the commands of Task 2.18 and the layout commands of PR-9; later phases add variants with their rows through the same `Table` trait). The contracts' closed list is complete at the end of Phase 5.
+  - Apply is pure: `apply(&mut Txn, &Entry) -> Outcome` with no clock, randomness or network (`lint-seams`); the entry carries the leader time; a command older than the retry window is `Stale` (PR-3); a duplicate command ID returns its original result; `Result{revision, affected, cursor}`.
+  - `Table<K, V>`: typed records of bounded size (D86), the write set is accounted (`bytes_written()`), an admission touches only its own keys.
+  - Snapshot: compact, chunked so no record exceeds the record limit; install replaces the store in a new generation; a missing or mismatched state store is a typed refusal pointing to replace-node or restore.
+  - Cut cadence (PR-4) and the control cut through the generation machinery; `AuthorityView` published as an immutable cell from control apply (policy epoch, closing and retired scopes, the time of last leader contact) for `sp-storage` release checks (PR-5).
+  - Writer fairness: no turn mechanism unless the starvation test shows it is needed; the test below decides (O107 evidence).
+
+- [ ] **Step 1:** Tests: `a_duplicate_command_id_returns_the_original_result_and_applies_once`, `an_unknown_command_or_a_stale_expected_version_is_refused_typed`, `a_command_older_than_the_retry_window_is_stale_and_pruning_never_reapplies` (`O4-1`), `the_same_log_gives_identical_table_digests_on_every_voter_and_after_replay` (`C05-16`), `a_commit_writes_only_the_keys_it_touches` (write-set test with a generic book fixture, `O84-1`), `bytes_per_control_commit_do_not_depend_on_total_state` (`I-ctl-1`: fixture records 1,000 versus 100,000, ratio 1.25, absolute figure recorded; the admission, settlement, plan and evaluation shapes are `I-ctl-3` in Task 2.18), `a_control_snapshot_is_chunked_below_the_record_limit_and_installs_atomically` (`O86-1`), `a_missing_or_mismatched_state_store_refuses_with_a_typed_error_naming_replace_node_or_restore`, `a_reopen_replays_only_the_tail_since_the_last_control_cut_and_is_ready_within_the_bound` (`O32-1`), `a_control_write_completes_while_every_voters_intake_is_saturated_and_proposals_are_dropped` (sim, deterministic; `O107-1`, Review Focus 6), `control_commits_are_not_delayed_by_a_stalled_data_group_disk` (sim, `I-ctl-2`), `a_release_check_refuses_stale_when_the_control_view_is_older_than_five_seconds_without_leader_contact` (`D4-8`), `instance_scope_and_login_commands_are_not_stale_because_of_unrelated_commits` (`O102-1`), and `xtask lint-seams` over the control core (`I-rep-5`).
+- [ ] **Step 2:** Run them. Expected: FAIL.
+- [ ] **Step 3:** Implement; write `control-v1.md` (tables, keys, record limits, the retry window, the cadence numbers measured).
+- [ ] **Step 4:** Run them. Expected: PASS.
+- [ ] **Step 5:** Commit.
+
+### Task 2.18: Control commands: reservations, quotas, fences, the barrier saga and effects
+
+**Rows:** owns `C03-8`, `C03-9`, `D6-11`, `P-ingest-8`, `P-ingest-11`, `P-ingest-12`, `C12-1`, `C12-2`, `C12-3`, `C12-8` to `C12-16`, `C05-17`, `O85-1`, `O46-1`, `O49-1`, `O82-1`, `D7.3-4`, `D7.3-9`, `D6-14` and `I-ctl-3`.
+
+**Files:**
+- Create: `crates/sp-control/src/{reserve.rs,fence.rs,policy.rs,audit.rs,pump.rs}`; `crates/sp-storage/src/{reservation.rs,fence_entry.rs}` (data-side consumption ledger and fence apply)
+- Modify: `crates/sp-control/src/{command.rs,state.rs,authority.rs}`, `crates/sp-storage/src/{apply.rs,group.rs}`
+- Test: `crates/sp-control/tests/{reserve.rs,fence.rs,policy.rs,effects.rs,saga_sim.rs,cost.rs}`, `crates/sp-replica/tests/cluster_control_sim.rs`
+
+**Interfaces:**
+- Consumes the Task 2.6 model. Produces the commands `ReserveAdmission`, `FinalizeAdmission`, `CancelReservation` (reservation bound to batch hash, slot, policy epoch, admitted bytes and new canonical series IDs, charged against organization, project and source quotas), `SetQuota`, `PolicyChange` (epoch advance), `BeginFence`, `RecordBarrier`, `CompleteFence`, `DeleteScope` (global revision precondition, `O82-1`), `Audit` (per-record deltas, `O49-1`); the data-side apply that consumes a reservation exactly once, rejects a token under a committed cancellation fence, rejects old-epoch entries ordered after a barrier, and records consumption as an effect `(group, index, reservation)`; the effect pump on each data leader proposes `FinalizeAdmission` to control through a leader call in index order and checkpoints its cursor; control applies an effect iff its index is above the group's high-water mark (one record per group, bytes independent of history). Cancellation: evidence from the owner group's committed log under a ReadIndex round (not from applied state, not from a follower), then a committed cancellation fence, then release; TTL, router death and crash never refund. Caps: derived from the first admitted source policy, tightened to the minimum, never raised by a policy increase alone; a lowered cap denies further excess and never refunds or erases acknowledged data. Series cardinality is canonical per project; new series and fields above the cap are rejected explicitly before the ACK. The saga reports its operation phase (`fencing`, `complete`, `held`, `failed`) from control; unavailable groups block completion; replicas joining by log or snapshot inherit barriers before readiness; a restart or a leader change at any step resumes pending fences before intake reopens.
+
+- [ ] **Step 1:** Tests (each cites its row; the saga and cancellation tests replay the exported `EvidenceFromAppliedState`, `ReleaseWithoutFence` and `ReadyBeforeBarrier` schedules):
+  - `a_token_that_is_unknown_stale_mismatched_or_consumed_refuses_admission_before_any_proposal` and `a_reservation_is_consumed_exactly_once_with_its_batch_under_duplicate_proposals`;
+  - `an_ambiguous_proposal_keeps_its_charge_and_ttl_router_death_and_crash_never_refund`;
+  - `a_cancel_racing_a_committed_but_unapplied_append_resolves_as_consumed_or_rejected_by_the_fence_never_both_or_neither` (sim, both outcomes reached);
+  - `release_needs_owner_group_evidence_from_the_committed_log_and_a_committed_fence`;
+  - `finalization_is_idempotent_by_reservation_and_batch_id` and `a_data_to_control_effect_applies_once_under_duplicate_delivery_and_a_crash_at_every_pump_step`;
+  - `caps_derive_from_the_first_admitted_policy_tighten_to_the_minimum_and_are_not_raised_by_a_policy_increase` and `lowering_a_cap_denies_excess_and_never_refunds_or_erases`;
+  - `new_series_above_the_cap_are_rejected_before_the_ack_and_no_index_grows_unbounded`;
+  - `the_saga_commits_closing_epoch_barriers_and_cursors_in_order_and_reports_fencing_until_complete`, `an_old_epoch_write_ordered_after_its_barrier_is_rejected_and_none_commits_after_completion`, `an_unavailable_group_blocks_completion_and_a_heal_lets_it_finish`, `a_replica_joined_after_a_barrier_inherits_it_before_readiness`, `a_restart_or_leader_change_at_each_saga_step_resumes_before_intake_opens`, `a_stale_epoch_recording_intent_is_rejected_at_the_slot` (`C12-12`);
+  - `a_503_after_a_committed_receipt_is_retried_and_returns_the_original_receipt_without_a_second_charge` (`P-ingest-11`);
+  - `settlement_and_window_table_cost_grows_per_window_not_per_command` (`O46-1`), the per-request ledger test for the reservation tables (`O85-1`) and the cost tests for admission, settlement, plan and evaluation commits (`I-ctl-3`);
+  - `scope_deletion_keeps_the_global_revision_precondition_while_admin_and_policy_writes_use_per_object_preconditions`.
+- [ ] **Step 2:** Run them. Expected: FAIL.
+- [ ] **Step 3:** Implement.
+- [ ] **Step 4:** Run them and the Task 2.6 model. Expected: PASS.
+- [ ] **Step 5:** Commit.
+
+### Task 2.19: Disk pressure and reserved capacity
+
+**Rows:** owns `D12-2`, `D12-15` and `D12-16`.
+
+**Files:**
+- Create: `crates/sp-storage/src/pressure.rs`, `docs/operations/disk-pressure.md`
+- Modify: `crates/sp-control/src/{reserve.rs,store.rs}`, `crates/sp-storage/src/engine.rs`
+- Test: `crates/sp-storage/tests/pressure.rs`, `crates/sp-control/tests/reserve_pressure.rs`
+
+**Interfaces:**
+- Produces `PressureMeter` (statvfs through `rustix` in the production driver, a simulated meter in `sp-sim`) and classes Normal, Warn (80%), DenyLow (90%: `replay_chunk`, `profile_chunk`, `span`, PR-11), DenyAll (95%) with hysteresis and the meter-failure policy of PR-11; control and audit commits, receipt lookups and consensus traffic keep a reserve and continue when telemetry is denied, until the reserve is exhausted; the class is part of the admission decision and of a visible status (counters, typed refusal); retention is never silently shortened.
+
+- [ ] **Step 1:** Tests: `the_classes_start_at_80_90_and_95_percent_with_hysteresis`, `at_95_telemetry_is_denied_and_control_audit_and_receipt_lookups_continue_until_the_reserve_is_exhausted`, `a_low_priority_admission_is_denied_at_90_and_a_metric_is_not`, `a_failing_meter_holds_the_last_class_and_marks_the_node_unready`, `a_full_disk_fsync_failure_still_returns_no_ack_and_latches` (the Phase 1 row `D7.1-13`, now with replication), `capacity_warnings_and_loss_of_intake_are_visible_typed_statuses`.
+- [ ] **Step 2:** Run them. Expected: FAIL.
+- [ ] **Step 3:** Implement.
+- [ ] **Step 4:** Run them. Expected: PASS.
+- [ ] **Step 5:** Commit.
+
+### Task 2.20: Sealed page codecs and compaction
+
+**Rows:** owns `D7.3-2`, `D7.3-5` and `D7.3-10`.
+
+**Files:**
+- Create: `crates/sp-storage/src/{codec/{dict.rs,delta.rs,zstd.rs,page.rs},compact.rs}`
+- Modify: `crates/sp-storage/src/{segment.rs,cut.rs,scan_build.rs}`, `docs/storage/format-v1.md`, `docs/support/rust-dependencies.md` (the zstd decision)
+- Test: `crates/sp-storage/tests/{codec.rs,compact.rs,compact_sim.rs}`
+
+**Interfaces:**
+- Produces typed page encodings (dictionary-coded safe strings, delta and bit-packed timestamps and counters, exact float bits, optional zstd after type encoding; the zstd binding or a pure-Rust choice is decided here with its ledger row and a measurement of ratio and cost) and compaction: merging sealed segments into a new file generation of the node, a local operation (no leader term, `C05-5`), deterministic in logical result: legitimate duplicate logs are kept by record identity, only replication and batch identity deduplicate, out-of-order samples, native-histogram resets and replay dependency checkpoints are preserved, native histogram flavor, schema, bounds, spans, counts and stale distinctions are never narrowed.
+
+- [ ] **Step 1:** Tests: `every_page_encoding_round_trips_every_value_exactly_including_nan_payloads_stale_markers_and_every_histogram_flavor` (property test against the model), `compaction_returns_the_same_logical_rows_as_the_uncompacted_segments_for_every_scan` (differential), `compaction_keeps_duplicate_logs_out_of_order_samples_resets_and_checkpoints`, `compaction_deduplicates_only_replication_and_batch_identity`, `two_voters_with_different_compaction_states_answer_every_scan_identically`, `compaction_runs_beside_appends_and_scans_without_blocking_them` (sim, stalled worker), `a_crash_at_every_compaction_step_leaves_the_old_or_the_new_generation` (sim), `compaction_never_leaves_an_erased_byte_behind_an_erasure` (with Task 1.8's canary scan).
+- [ ] **Step 2:** Run them. Expected: FAIL.
+- [ ] **Step 3:** Implement.
+- [ ] **Step 4:** Run them with the Task 1.6 to 1.8b suites. Expected: PASS.
+- [ ] **Step 5:** Commit.
+
+### Task 2.21: Erasure across voters
+
+**Rows:** owns `O110-8`, `O110-18`, `O110-19`, `O44-1`, `O43-1`, `O35-1`, `O41-1` and `O74-1`.
+
+**Files:**
+- Create: `crates/sp-storage/src/{erase_voter.rs,erase_cut.rs}`, `crates/sp-control/src/erase.rs`
+- Modify: `crates/sp-storage/src/{erase.rs,snapshot_install.rs,residual.rs}`, `crates/sp-replica/src/{snapshot.rs,node.rs}`, `docs/replication/erasure-across-voters.md`
+- Test: `crates/sp-storage/tests/erase_voters.rs`, `crates/sp-replica/tests/erase_cluster_sim.rs`
+
+**Interfaces:**
+- Consumes the Task 2.7 model. Produces the per-voter erasure: after the replicated deny fence and the completed control operation each voter erases its own files without stopping admission (the quiet-group precondition of Task 1.8 is replaced): the local cut and the proven-free suffix rule (evaluated from the pinned header of Task 2.9), the new generation carries the suffix re-bound to its generation, a deferred switch when a suffix entry may match, an erasure drops the retained segments of superseded generations (they hold the erased bytes, so a follower behind the new cut is sent a snapshot), reclamation once the readers close, then the voter's acknowledgement bound to `(incarnation, generation, cut)`; a snapshot install withdraws the voter's acknowledgement and starts a new erasure on that voter; a snapshot the leader sends is filtered at its cut and carries the deny generation, and a receiver whose deny generation is ahead refuses it; the control domain erases its own scoped records by a filtered generation (key-prefix filter) and rebuilds after an install in an erasure era; the control receipt waits for every current voter's ack, states its read point, and a notice committed after that point is covered by the next receipt; a voter down blocks the receipt, never the logical deny; the residual report names every voter's held files (its own only: no node reads another's files, D43).
+
+- [ ] **Step 1:** Tests: `a_voter_erases_its_own_files_while_admission_continues_and_holds_no_matching_byte_after_its_ack` (sim; canary in WAL frame, segment, snapshot and a received snapshot directory; raw and format-aware scan), `the_generation_switch_waits_while_a_suffix_entry_may_match_and_completes_when_the_log_moves_on` (replays the exported `SwitchIgnoresSuffix` schedule), `an_in_flight_snapshot_built_before_the_erasure_cannot_reintroduce_erased_bytes` (replays `InstallStaleSnapshotNoWithdraw`), `an_install_withdraws_the_ack_and_the_voter_erases_again`, `a_replaced_disk_inherits_no_acknowledgement`, `the_receipt_waits_for_every_voter_states_its_read_point_and_a_later_notice_is_covered_by_the_next_receipt`, `an_offline_voter_blocks_the_receipt_and_not_the_logical_deny`, `the_control_domain_scrubs_erased_scopes_after_an_install_in_an_erasure_era`, `a_crash_at_every_erase_step_on_every_voter_converges` (sim and process kill).
+- [ ] **Step 2:** Run them. Expected: FAIL.
+- [ ] **Step 3:** Implement.
+- [ ] **Step 4:** Run them and the Task 1.8 suites. Expected: PASS.
+- [ ] **Step 5:** Commit.
+
+### Task 2.22: Hung-disk watchdog and node readiness across voters
+
+**Rows:** owns `D7.1-16`.
+
+**Files:**
+- Create: `crates/sp-storage/src/watchdog.rs`
+- Modify: `crates/sp-storage/src/engine.rs` (`Engine::readiness`), `crates/sp-replica/src/node.rs`
+- Test: `crates/sp-storage/tests/watchdog.rs`, `crates/sp-replica/tests/readiness_sim.rs`
+
+**Interfaces:**
+- Produces (rows `D7.1-16`, `D7.1-13`, ruling R-31) a watchdog over the in-flight disk operations of a node: a write or sync that does not return within its bound marks the node unready, naming the domains, and clears when the disk answers; it latches nothing (a hung disk is not a failed fsync); the domains on that disk stay stalled meanwhile; a replica that is unready as a voter stops campaigning and answering heartbeats it cannot persist for, so the group elects elsewhere; the typed status feeds the Phase 3 health surface.
+
+- [ ] **Step 1:** Tests: `a_sync_that_does_not_return_marks_the_node_unready_naming_the_domain_and_latches_nothing`, `the_node_is_ready_again_when_the_disk_answers`, `a_stalled_leader_disk_moves_leadership_to_a_healthy_voter_and_no_ack_is_released_by_the_stalled_node` (sim), `other_groups_on_a_healthy_disk_keep_serving` (a per-group bound as in R-31).
+- [ ] **Step 2:** Run them. Expected: FAIL.
+- [ ] **Step 3:** Implement.
+- [ ] **Step 4:** Run them. Expected: PASS.
+- [ ] **Step 5:** Commit.
+
+### Task 2.23: Phase 2 exit
+
+**Rows:** owns `D7.1-22`, `D16-4`, `O103-2`, `D7.2-3`, `R11-2`, `R11-5` and `I-g2-1` to `I-g2-6`.
+
+- [ ] **Step 1:** `cargo xtask models check` for all five models and the Phase 0 model (pinned matrices, bounds, distinct states and times recorded in `models/README.md`); every exported schedule replays against the real cores in the sim suites with its skipped-event count asserted.
+- [ ] **Step 2:** Measure simulator throughput per suite (every suite registered by Tasks 2.8 to 2.22 and the sampled 3 voters × 65 groups suite), set and record each suite's campaign budget, run the campaigns on a lab VM. Expected: 0 failures. The simulator suite over three voters and 65 groups uses skewed intake (a few hot slots), partitions, crashes, disk wipes and stalls, and checks `check_durable` and `check_linearizable` on every history.
+- [ ] **Step 3:** `cargo test -p sp-replica -p sp-control -p sp-storage --release` 3× and under ThreadSanitizer (the pinned nightly, this check only). Expected: all green, 0 reports.
+- [ ] **Step 4:** `cargo-mutants` on the replica adapter, ready driver, fence, membership, snapshot install, control apply, reservation and saga modules, plus hand-written ordering mutants: persist after send, follower ack before persist, leader counts own before persist, apply before commit, `advance_apply_to` before the apply is durable, commit by counting a previous term, a stale-term ack counted, ReadIndex without a quorum round, a lost leader-call dedup, a reservation refunded on timeout, a barrier skipped for an unavailable group, a snapshot installed without verification or adopting the sender's layout, an erasure ack before reclamation, a stale snapshot installed without withdrawing the ack. Every surviving viable mutant is killed by a new test or explained; timeouts and unviable mutants reported separately. `cargo-fuzz` for the recorded time budget on: the peer frame and message decoders, the snapshot chunk decoder, the control command and record decoders, the entry codec and probe, the transport handshake and (fallback path only) the wire-shape validator; minimized crashes become regression tests.
+- [ ] **Step 5:** The 3-node qualification on independent storage (lab section above; every record states storage identity, NIC cap and what the run proves): (a) **tick lag**: 200 proposers spread and skewed over all 65 groups for at least 10 minutes after a 2 minute warm-up, the 99th-percentile tick lag per group below 20% of the election timeout, no leader change that is not explained by an injected fault (`O103-2`); (b) **kill -9 rejoin** of a follower and of the leader under load, resume within the bound recorded against the 30 s of design section 13, FULL read-back, 0 missing ACKed records; (c) **disk loss after ACK** (a stopped node's data directory removed, restarted as a new incarnation, replaced through snapshot install under load), FULL read-back; (d) **snapshot install** under load including a transfer cut by a relay partition; (e) **membership**: replace a voter of 65 groups and the control group, then a rolling restart; (f) **idempotent leader calls**: the relay drops the connection after the leader applied, each kind, no double count; (g) **partitions** by the relay: minority admission stops, a deposed leader acknowledges nothing, healing converges; (h) `sysrq` power loss of a follower and of the leader, 10 cycles each on disposable VMs, FULL read-back, 0 failed slots; (i) **per-commit bytes** independent of state for control and data (1,000 versus 100,000 prior records) at the real disks; (j) **sync pressure**: fsyncs per second per node with 65 groups, WAL group commit per group, recorded (the main plan: "measure sync pressure before considering any shared data WAL"); (k) snapshot bytes, transfer time and the retained tail's effect on snapshot counts; (l) the leader-parallel send measurement of PR-2 (model verdict plus p95 gain) for the owner; (m) control open-to-ready time at the gate-sized state (PR-4).
+- [ ] **Step 6:** Close the Go inventory of Task 2.2 (every family mapped, every gap closed by a row, a test or a ruling) in `phase2-report.md`.
+- [ ] **Step 7:** Register the Phase 2 qualification result files with the drill runner of Task 1.9 (a `qualification` kind has no runner until its result file is registered). `cargo xtask obligations run --phase 2` on a lab VM. Expected: PASS; set the current phase to 3 in `docs/obligations/README.md`.
+- [ ] **Step 8:** Phase 3 may already be running beside this phase (main plan); confirm that its detailed plan exists in `docs/superpowers/plans/` and consumes the seams listed here: `Engine` (append, scan, subscribe, read fence), `ReadFence`/`FenceToken`, control `Transact` and `AuthorityView`, the readiness status, the typed fault map, and PR-10's open item.
+
+---
+
+## Obligation rows itemized by this plan
+
+Task 2.2 writes these rows into the ledger (README format: `ID | source | statement | evidence kind | owning task | tests`). An inventory row keeps its ID for its first statement below and the others are new; the owning task is the last task whose test completes the row's kinds. A model cannot cite a row of an unlanded task (README), so the evidence of a TLA+ invariant is a model row of the task that lands the model (`I-rmodel-N`), and the spec rows it discharges are cited by the sim and production tests of their code tasks; no spec row below has the kind `model`. Sources cite the original spec text; the `plan2#task-2.N` form is for rows that exist only because of this plan. Kinds use the README vocabulary.
+
+| ID | Replaces or extends | Testable statement | Kind | Task |
+|---|---|---|---|---|
+| D7.1-12 | kept | A follower persists entries and hard state before sending the response that acknowledges them, and a vote response never leaves before the vote is durable (no double vote after a restart). | sim | 2.11 |
+| D7.1-17 | new | The leader counts only durable replica responses (never its own unpersisted entry); a three-voter group commits on two durable copies. | sim | 2.11 |
+| D7.1-18 | new | No message of a Ready leaves before that Ready's entries, hard state and snapshot are certified (leader included, PR-2); the apply cursor advances only after the apply is durable; committed entries are applied only when locally persisted. | production test + sim | 2.11 |
+| D7.1-19 | new | A snapshot receiver installs into a new directory, syncs files and parent, selects it atomically and acknowledges only afterwards; a crash at each step serves the old generation or the whole new one. | sim + process-kill | 2.13 |
+| D7.1-20 | new | A crash between persist and send or ACK never leaves an ACKed entry absent after restart, and no message leaves before its entries are durable (three voters). | sim + process-kill | 2.16 |
+| D7.1-21 | new | A restarting voter recovers hard state, configuration and applied cut, replays committed-unapplied entries before serving and refuses a log that lost certified entries. | sim | 2.16 |
+| D7.1-22 | new | Each group has its own WAL with group commit within the group; control has its own WAL, apply lane, owner loop and pools with reserved capacity; fsyncs per second per node are measured and recorded before any shared data WAL is considered. | production test + qualification | 2.23 |
+| D7.1-23 | new | A follower's conflicting uncommitted suffix is replaced by a durable truncate record that recovery replays; a truncation at or below the commit index is a fatal fault; replaced frames are never served, counted or acknowledged. | sim | 2.8 |
+| D7.1-24 | new | A cut keeps the superseded generation's WAL segments back to a bounded retention point readable without rewriting them, so the first index after a cut is the retention point; bytes per cut stay proportional to the new commands (the Task 1.6 bound, unchanged). | production test | 2.8 |
+| D7.1-25 | new | A follower inside the retained tail is caught up by log, one beyond it by snapshot. | sim | 2.13 |
+| D7.1-16 | kept | A watchdog marks the node unready, naming the domains, when a sync or write does not return within its bound, and clears it when the disk answers; nothing is latched; the stalled disk's domains stay stalled. | sim + production test | 2.22 |
+| D16-1 | kept | Fault injection at every write, sync, apply, receipt and snapshot step of the replicated engine, with checked histories, shows no ACK before real durable state. | sim | 2.16 |
+| D16-4 | new | Real three-node disk and process failure and receipt reconciliation show no ACK preceded real durable state. | qualification | 2.23 |
+| O103-1 | kept | Ticks and heartbeats are processed on schedule while the disk is stalled and apply is slow; the leader does not change. | sim + production test | 2.11 |
+| O103-2 | new | With 200 proposers spread and skewed over all 65 groups the 99th-percentile tick lag stays below 20% of the election timeout over a recorded run of at least 10 minutes, with no unexplained leader change. | qualification | 2.23 |
+| I-rep-1 | new | Election timeouts come only from the `TimeoutSource` seam: the same seed gives the same three-voter trace over 1,000 seeds. | sim | 2.11 |
+| I-rep-2 | new | Each contract claim of the raft audit (Ready, LightReady, advance, `on_persist_ready`, Storage, ReadIndex, membership, snapshot, limits) holds as a test against the pinned library. | production test | 2.1 |
+| I-rep-3 | new | The library decision and its patches are recorded; the lock has no `protobuf`, no build step needs `protoc`, `cargo deny` is clean and the generated code equals its regeneration. | production test | 2.1 |
+| I-rep-4 | new | Peer queues are bounded by bytes and count, a full queue reports unreachable, and snapshot chunks never delay heartbeats. | production test + sim | 2.12 |
+| I-rep-5 | new | `xtask lint-seams` covers the `sp-replica` and `sp-control` cores. | production test | 2.17 |
+| D6-17 | new | The largest legal normalized command (a full design section 6 batch plus reservation overhead) passes codec, WAL frame and peer transport as one entry; a larger one is refused before proposal and before decode; one-slot atomic admission is never split. | production test | 2.12 |
+| D6-18 | new | The replicated entry carries the consumption fields (reservation ID, admitted bytes, new series count) and a pinned erasure probe (organization, project, source, signals, time range, admission epoch) readable without decoding records; the probe never misses a matching record. | production test | 2.9 |
+| D3-3 | new | Peer RPC runs over mTLS with installation-issued certificates and role-bound endpoints: another installation, an expired certificate, a wrong role or an unknown node ID is refused before any frame is decoded. | production test | 2.12 |
+| D3-1 | kept | Distributed mode runs three or more nodes with independent disks: one three-voter control group and 64 fixed data groups with three voters on distinct nodes. | sim + production test | 2.14 |
+| D3-4 | new | A slot's hash identity never changes; replica moves use joint membership and never rehash accepted records. | sim | 2.14 |
+| D3-5 | new | A member that cannot read the layout or format is refused and never votes; a voter over an empty or foreign state is refused as that member (replace-node or restore). | production test | 2.14 |
+| D3-6 | new | A single-host node runs every group as a one-voter group on the replica core; the Phase 1 single-voter suites pass unchanged. | sim + production test | 2.16 |
+| D7.2-3 | kept | Committed acknowledged entries survive loss of any one node with independent healthy storage; joint membership, reassignment and snapshot transfer preserve quorum and dedup state. | sim + qualification | 2.23 |
+| D7.2-8 | new | A minority partition stops admission and control writes (the leader steps down; typed retryable no-leader). | sim | 2.16 |
+| D7.2-9 | new | Removing a voter before its replacement caught up is refused. | sim | 2.14 |
+| D7.2-10 | new | After a membership change, a reassignment or a snapshot install, a retried batch returns its original receipt and no receipt or dedup state is lost. | sim | 2.14 |
+| R11-2 | kept | Distributed mode loses no ACKed data on the failure of any one ingest or storage node (crash, disk-directory loss); SDK data killed before ACK is out of scope. | sim + qualification | 2.23 |
+| R11-5 | new | A node killed with `kill -9` under load rejoins and resumes within the recorded bound; FULL read-back shows 0 missing ACKed records. | qualification | 2.23 |
+| D7.2-4 | kept (voter-local) | Authorized reads get a leader ReadIndex fence confirmed by a quorum in its term and wait for the replica's applied cursor; a deposed or partitioned leader never serves one. | sim | 2.15 |
+| D7.2-6 | new | Fan-out returns per-shard watermarks; a missing shard is a typed error, or with `AllowPartial` a marked partial result naming it; rules never receive a partial result. | sim | 2.16 |
+| D7.2-7 | new (inventory, P3) | A node hosting no voter of a slot reads it through a peer with a peer-bound forwarded scope. | inventory | P3 |
+| D7.2-11 | new | A leadership fence token `{group, term, revision}` is issued only to the live leader and validates only after a fresh quorum observation in the same term and revision; it dies with the term or a membership change. | sim | 2.15 |
+| C05-5 | kept | A snapshot install never adopts the sender's layout, manifest or generation root; the receiver builds its own from the verified set. | production test | 2.13 |
+| C05-14 | new (also `O12-1`) | A node that leads no group cuts, flushes, compacts and publishes its layout without a leader term or quorum read. | sim | 2.14 |
+| O12-1 | kept | A node's layout publish is a compare-and-swap on its revision and needs no leader term or quorum read; the layout is never replicated or taken from a peer. | sim | 2.14 |
+| C05-15 | new | Acknowledgement, receipt lookup and every externally visible effect require a live quorum observation: a partitioned or deposed leader answers none. | sim | 2.15 |
+| O104-1 | kept | Followers hand admission, finalization, settlement and slot appends to the leader through leader calls; the acknowledgement follows quorum fsync and apply at the leader. | sim | 2.15 |
+| O104-2 | new | Each leader-call kind is idempotent: a connection dropped after the leader applied, then retried, counts once. | sim + production test | 2.15 |
+| O104-3 | new | A transport failure before the send is no-leader (retryable); after the send the outcome is ambiguous unless the call is idempotent; the stage and cause table maps each fault to one outcome and retryability. | production test | 2.15 |
+| O107-1 | kept | A control write completes while every voter's intake is saturated and proposals are dropped; a writer that keeps losing is not starved. | sim | 2.17 |
+| C05-6 | kept | Control commits closed deterministic commands with an expected version and a command ID; an unknown command and a stale version are refused typed; a duplicate command ID returns the original result. | production test | 2.17 |
+| C05-16 | new | Control apply is deterministic: the same log gives identical table digests on every voter and after replay; apply reads no clock, randomness or network. | sim + production test | 2.17 |
+| C05-17 | new | A data-to-control effect `(group, index, record ID)` applies exactly once under duplicate delivery and a crash at each pump step. | sim | 2.18 |
+| O4-1 | kept | The control retry table keeps a command ID for 24 hours or 100,000 entries, whichever bounds first, judged on the entry's leader time; an older command is `Stale` and pruning never re-applies one (PR-3). | production test | 2.17 |
+| O32-1 | kept | A control reopen replays only the tail since the last cut and is ready within the recorded bound on a gate-sized state (PR-4). | production test | 2.17 |
+| O86-1 | kept | A control snapshot is compact and chunked below the record limit; a missing or mismatched state store is a typed refusal naming replace-node or restore. | production test | 2.17 |
+| O84-1 | kept (framework) | Control books are per-record tables written key by key (generic book fixture). | production test | 2.17 |
+| O84-2 | new (inventory, P5) | The issue and job books use the per-record framework. | inventory | P5 |
+| O85-1 | kept (Phase 2 tables) | Each control member written per request or pass lives in a per-record ledger table keyed so an admission touches only its own keys; background writers batch once per pass. | production test | 2.18 |
+| O85-2 | new (inventory, P5) | The rule, issue, job and delivery tables follow O85-1. | inventory | P5 |
+| O102-1 | kept | Instance-scope and login commands carry preconditions only on the records they read. | production test | 2.17 |
+| I-ctl-1 | new | Bytes per control commit of the framework's fixture records do not depend on total state (1,000 versus 100,000 prior records within 1.25×, absolute figure recorded). | production test | 2.17 |
+| I-ctl-2 | new | Control has its own domain, WAL, owner loop and pools; a stalled data-group disk or saturated data intake does not delay control commits beyond the bound. | sim | 2.17 |
+| I-ctl-3 | new | The bytes-per-commit bound of `I-ctl-1` holds for the admission, settlement, plan and evaluation command shapes. | production test | 2.18 |
+| D4-8 | new | The policy epoch and closing state a data group consults come from the control applied view without waiting on a disk or lock; a release is refused `stale` when the view is older than 5 s without leader contact (PR-5). | sim + production test | 2.17 |
+| C03-8 | kept | A batch's reservation token is validated against the durable control reservation under a control ReadIndex round before the data proposal and consumed exactly once with the batch. | production test + sim | 2.18 |
+| C03-9 | new | An unknown, stale, mismatched or already consumed token refuses admission before any proposal. | production test | 2.18 |
+| D6-11 | kept | Durable global reservations precede the data proposal; a failed reservation or a minority leader cannot return success. | sim | 2.18 |
+| P-ingest-8 | kept | Reservations charge organization, project and source bytes and canonical series before the data proposal. | production test | 2.18 |
+| P-ingest-11 | new | A retry after a 503 that followed a committed batch returns the original receipt without a second commit or charge. | sim | 2.18 |
+| P-ingest-12 | new | A source-policy change runs as a saga with an operation ID that reports `fencing` while pending; a restart resumes pending fences before intake opens. | sim | 2.18 |
+| C12-2 | kept | Reserving precedes the data proposal; the data apply consumes the token with the batch exactly once and rejects a token under a committed cancellation fence; finalization is idempotent by reservation and batch ID. | sim | 2.18 |
+| C12-13 | new | An ambiguous proposal leaves the reservation charged; TTL, router death and crash never refund it. | sim | 2.18 |
+| C12-14 | new | Release needs owner-group linearizable evidence from the committed log of no committed batch and a committed cancellation fence; a cancel racing a committed-but-unapplied append resolves as consumed or rejected-by-fence, never both or neither. | sim | 2.18 |
+| C12-15 | new | Cardinality is canonical per project, not multiplied by producer; the reservation carries the new canonical series IDs; the metadata reservation cost is measured in the performance gates. | production test | 2.18 |
+| C12-3 | kept | A cap derives from the first admitted source policy, tightens to the minimum, and is never raised by a policy increase alone; an authorized audited change raises it. | production test | 2.18 |
+| C12-16 | new | Lowering a cap denies further excess and never refunds or erases acknowledged data; the source tier follows its current fenced policy and keeps existing charges. | production test | 2.18 |
+| D7.3-4 | kept | New series and fields above the cap are rejected explicitly before the ACK. | production test | 2.18 |
+| D7.3-9 | new | No index grows without bound or relabels silently (the series cap is enforced deterministically at apply). | production test | 2.18 |
+| O46-1 | kept (Phase 2 tables) | Settlement and window-table cost grows per window, not per command with history. | production test | 2.18 |
+| O46-2 | new (inventory, P5) | The same bound for the Phase 5 settlement paths. | inventory | P5 |
+| O49-1 | kept | Elevated read audits are appended as per-record deltas, never by rewriting whole state. | production test | 2.18 |
+| O82-1 | kept | Scope deletion keeps the global control revision as its precondition; admin commands and policy writes use per-object preconditions. | production test | 2.18 |
+| C12-1 | kept | The saga commits a closing epoch and an operation in control, then a barrier in every affected slot, then records every barrier cursor and completes. | sim | 2.18 |
+| C12-8 | new | An old-epoch proposal ordered after its slot's barrier is rejected; one ordered before may ACK; none commits successfully after completion. | sim | 2.18 |
+| C12-9 | new | An unavailable group blocks completion and no fence is skipped; completion follows a heal. | sim | 2.18 |
+| C12-10 | new | A replica that joins or installs a snapshot inherits the current barriers before it is ready. | sim | 2.18 |
+| C12-11 | new | A restart or leader change at each saga step resumes the pending fences. | sim | 2.18 |
+| C12-12 | new | The same saga fences control-to-data recording intents and source-policy changes: a stale-epoch intent is rejected at the slot. | sim | 2.18 |
+| D6-14 | kept | Revocation, restrictive policy and deletion run as the barrier saga; control reports the operation phase (`fencing` until complete). | production test | 2.18 |
+| O110-8 | kept | Erasure across voters uses a coordinated cut at which every voter's retained suffix is proven free of the predicate or the switch waits; modelled before code. | sim | 2.21 |
+| O110-18 | new | A voter switches generation only when every suffix entry is proven free of the predicate by its pinned header; otherwise the switch waits. | sim | 2.21 |
+| O110-19 | new | An old or offline voter and an in-flight snapshot cannot reintroduce erased bytes. | sim | 2.21 |
+| O44-1 | kept | Each voter erases its own files after the replicated tombstone and the completed control operation; the receipt waits for every voter's acknowledgement. | sim | 2.21 |
+| O43-1 | kept | An acknowledgement is a voter's statement about its own files, tied to its incarnation, generation and cut; no node reads another's files; a replaced disk inherits none. | production test | 2.21 |
+| O35-1 | kept | A snapshot install is local to the installing node, which never trusts its earlier record; an install withdraws its acknowledgement. | sim | 2.21 |
+| O41-1 | kept | After an install in an erasure era the control domain is rebuilt in a filtered generation scrubbed of erased scopes. | production test | 2.21 |
+| O74-1 | kept | An erasure receipt states its read point; a notice committed after it is covered by the next receipt. | production test | 2.21 |
+| D7.3-2 | kept | Sealed page codecs (dictionary-coded safe strings, delta or bit-packed timestamps, optional zstd) and compaction keep native histogram flavor, schema, bounds, spans, counts and stale distinctions and never narrow public precision. | production test | 2.20 |
+| D7.3-5 | kept | Compaction is deterministic in logical result, keeps duplicate logs by record identity, deduplicates only replication and batch identity, and preserves out-of-order samples, resets and replay checkpoints. | production test | 2.20 |
+| D7.3-10 | new | Compaction runs beside appends and scans on any voter without blocking them and a crash at each step leaves the old or the new generation; two voters in different compaction states answer every scan identically. | sim | 2.20 |
+| D12-2 | kept | At 80% disk use the system warns, at 90% it denies new low-priority admissions and at 95% all telemetry admissions, before the consensus and audit reserve is exhausted (PR-11). | production test + sim | 2.19 |
+| D12-15 | new | Control, audit and receipt lookups keep a reserve and continue while telemetry is denied. | sim | 2.19 |
+| D12-16 | new | Capacity warnings and loss of intake are visible typed statuses; retention is never silently shortened. | production test | 2.19 |
+| I-rmodel-1 | new | `cargo xtask models check` runs every Phase 2 model against a pinned matrix (configurations, expectations, minimum distinct states, schedule vocabulary) and refuses a missing, extra or changed configuration; the Phase 0 matrix is unchanged. | production test | 2.3 |
+| I-rmodel-2 | new | In the three-voter model `correct` holds within its recorded bounds: ElectionSafety, LogMatching, LeaderCompleteness, StateMachineSafety, TruncationNeverCommitted, ReplacedEntryNeverAcked, CommittedOnTwoDurable, NoAckBeforeQuorumDurable, NoAckBeforeApply, FollowerNeverAcksUnpersisted, NoDoubleVote, ReceiptStable, AckedSurvivesAnySingleNodeLoss, ReadSeesEveryEarlierAck and NoAckByLeaderWithoutQuorumObservation (discharging D7.1-12, D7.1-17, D7.1-20, D7.1-23, D7.2-3, D7.2-4, C05-15, D16-1, R11-2). | model | 2.3 |
+| I-rmodel-3 | new | In the three-voter model each mutant violates exactly its named invariant, each witness reaches its step, the verdict of the leader-send-before-persist switch is recorded and the exported schedules validate. | model | 2.3 |
+| I-rmodel-4 | new | In the snapshot model `correct` holds InstallIsAllOrNothing, ReceiverAcksOnlyAfterDurableInstall, NeverInstallBehindCommit, InstalledStateEqualsLeaderStateAtCut, InstallPreservesReceiptsAndDedup, ConfigTravelsWithSnapshot, LocalLayoutNeverAdopted, StaleTransferRejected, RejoinReachesLeaderState, NoPhantomAckFromReplacedIncarnation and NoAmnesiaVoter (discharging D7.1-19, D7.2-10, C05-5, D3-5). | model | 2.4 |
+| I-rmodel-5 | new | In the snapshot model each mutant violates exactly its named invariant and each witness reaches its step. | model | 2.4 |
+| I-rmodel-6 | new | In the membership model `correct` holds JointQuorumOverlap, NoRemoveBeforeCaughtUp, SingleChangeInFlight, DistinctNodePlacement, SlotIdentityFixed, RefusedMemberNeverVotes, LocalLayoutNeverReplicated, NoAmnesiaVoter, OrphanJointIsLeft and ChangeSurvivesLeaderChange (discharging D7.2-9, D3-1, D3-4, D3-5, C05-5, O12-1). | model | 2.5 |
+| I-rmodel-7 | new | In the membership model each mutant violates exactly its named invariant and each witness reaches its step. | model | 2.5 |
+| I-rmodel-8 | new | In the composed model `correct` holds ChargeConservation, ConsumedExactlyOnce, EffectAppliedOnce, NoRefundOfCommitted, NoCommitAfterRelease, AmbiguityKeepsCharge, TimeoutNeverRefunds, FenceBeforeEvidence, CancelVersusCommittedUnappliedResolvesOnce, NoSuccessAfterCompletion, AllBarriersRecordedBeforeComplete, UnavailableSlotBlocksCompletion, JoinerInheritsBarriers, ClosingEpochDeniesNewGrants and SourcePolicyChangeFencedLikeDeletion (discharging C12-1, C12-2, C12-8 to C12-14, C05-17). | model | 2.6 |
+| I-rmodel-9 | new | In the composed model each mutant violates exactly its named invariant and each witness reaches its step. | model | 2.6 |
+| I-rmodel-10 | new | In the erasure model `correct` holds AckedVoterHoldsNoMatchingByte, SwitchOnlyWithProvenFreeSuffix, NoReintroductionAfterAck, InstallWithdrawsAck, ReplacedDiskInheritsNothing, AckIsAboutOwnFilesOfThatIncarnation, ReceiptWaitsForEveryVoter, ReceiptStatesReadPoint, LogicalDenyNeverWaits, ErasureNeverTruncatesCommitted, FilteredSnapshotKeepsReceiptsAndRetainedRows and ControlScrubAfterInstall (discharging O110-8, O110-18, O110-19, O44-1, O43-1, O35-1, O41-1, O74-1, D12-6). | model | 2.7 |
+| I-rmodel-11 | new | In the erasure model each mutant violates exactly its named invariant and each witness reaches its step. | model | 2.7 |
+| I-rmodel-12 | new | Exported model schedules replay against the real cores in the simulator and count skipped events; each asserts the boundary its fixture is about. | sim | 2.11 |
+| I-sim-14 | new | The cluster harness crashes and restarts nodes, wipes disks under a new incarnation, skews clocks, partitions (also asymmetrically), stalls disks and replays schedules deterministically. | sim + production test | 2.10 |
+| I-sim-15 | new | Cluster client histories are checked for linearizability and durability with per-node outcomes. | sim | 2.10 |
+| I-g2-1 | new | Every registered Phase 2 simulator suite passes its recorded campaign budget with zero failures. | sim | 2.23 |
+| I-g2-2 | new | The Phase 2 crates pass `cargo test --release` three times and under ThreadSanitizer with zero reports. | qualification | 2.23 |
+| I-g2-3 | new | `cargo-mutants` and the hand-written ordering mutants leave no viable mutant unexplained. | qualification | 2.23 |
+| I-g2-4 | new | `cargo-fuzz` of the peer, snapshot, control and entry decoders runs its recorded budget with no open crash. | qualification | 2.23 |
+| I-g2-5 | new | The 3-node qualification records storage identity and NIC cap per node and passes items (a) to (m) of Task 2.23 Step 5. | qualification | 2.23 |
+| I-g2-6 | new | The Go replica and control scenario families are inventoried, mapped to rows or to a stated reason, and every gap is closed. | qualification | 2.23 |
+
+Rows are cited by the tests named in their tasks; the exact test paths are filled in by each task's commit (`tests` column). The inventory rows `D7.2-7`, `O84-2`, `O85-2` and `O46-2` stay inventory rows of later phases; `D12-6` (Phase 1) is named by the erasure model only as a statement it discharges.
+
+## Risks (Phase 2 additions)
+
+| Risk | Effect | Mitigation |
+|---|---|---|
+| The pinned raft-rs commit is unreleased code | an upstream defect in a path the audit missed | the audit runs the upstream suites and our contract tests; PATCHES.md keeps the delta reviewable; the fallback and the replacement criteria are written down in Task 2.1 |
+| Leader waiting for its own fsync (PR-2) costs a round of latency | p95 ACK above the budget of design section 13 | the model carries the alternative; the gate measures both; the owner decides with the verdict |
+| The three-voter TLA+ model is too large for TLC | a weakened model | split into election and replication models with both invariant sets stated and recorded; bounds are part of the gate; no invariant is dropped |
+| Retained segments or snapshot size dominate cost | disk held or restart time grows; if the retained-segment design fails, copying the tail restates a Phase 1 bound | bounded cap; the cut-cost and crash-recovery tests decide; the copy fallback needs the owner's approval; Task 2.23 measures and reports before any change |
+| 65 groups × 3 voters × fsyncs saturate one disk | tick or ACK latency under load | per-group group commit; pools bounded; sync pressure measured and recorded before any shared WAL is considered; R-31 watchdog |
+| Lab extension not merged | no real three-node evidence | models and sim first; the plan stops at the end of lane C and asks the owner |
+| Control scope creep (the contracts' command list is long) | Phase 2 never ends | Phase 2 ships the framework and the commands its rows name; later phases add commands through the same `Table` trait with their own rows |
+| Spec silence (fence revision, pressure classes, layout commands) | rework after review | proposed rulings PR-8, PR-9, PR-11 are visible and cheap to reverse; owner veto before the code that depends on them |
+
+## Stop rules
+
+Stop and report instead of continuing when: a go/no-go criterion of Task 2.1 fails on the pinned commit and on the fallback; a model's `correct` configuration cannot be checked within its recorded bounds without dropping an invariant; a mutant of a model survives; a simulator seed finds a safety violation that the model did not predict (the model is then wrong and is fixed first); the single-voter suites of Phase 1 fail on the one-voter replica path; tick lag under the Task 2.23 workload exceeds the bound after the structural tests pass; a torn frontier slot is observed (the main plan already stops Phase 2 on it); the lab is gone before the qualification can run.
