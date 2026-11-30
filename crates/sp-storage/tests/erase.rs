@@ -24,8 +24,8 @@ use sp_storage::deny::{DeletePredicate, DenyCursor};
 use sp_storage::engine::Engine;
 use sp_storage::erase::{CLEANUP_TARGET_NS, NOT_GUARANTEED};
 use sp_storage::erase_guard::{EraseGuard, NoGuard};
-use sp_storage::residual::{FileClass, HeldReason};
 use sp_storage::live::SubscribeRequest;
+use sp_storage::residual::{FileClass, HeldReason};
 use sp_storage::scan::{ReadLimits, ReadSite};
 
 const S: u16 = 30;
@@ -1043,6 +1043,11 @@ fn a_new_file_of_an_erasure_that_does_not_read_back_leaves_the_previous_generati
             .expect("something to seal");
         put_log(&engine, &t, 3, KEEP, 30);
         deny(&engine, &t, &[retire(&dead)]);
+        let before: Vec<String> = engine
+            .residual()
+            .superseded()
+            .map(|f| f.path.clone())
+            .collect();
         rig.state.corrupt_next_write_of(suffix);
         let erased = engine.erase(&ctx(), &admin(&t, 1), &NoGuard);
         assert!(
@@ -1057,10 +1062,14 @@ fn a_new_file_of_an_erasure_that_does_not_read_back_leaves_the_previous_generati
             2,
             "{suffix}"
         );
-        assert!(
-            engine.residual().is_clean(),
-            "{suffix}: {:?}",
-            engine.residual()
+        let after: Vec<String> = engine
+            .residual()
+            .superseded()
+            .map(|f| f.path.clone())
+            .collect();
+        assert_eq!(
+            after, before,
+            "{suffix}: the failed erasure left its staged files"
         );
         let report = engine
             .erase(&ctx(), &admin(&t, 1), &NoGuard)

@@ -28,7 +28,7 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock, mpsc};
 use sp_durablefs::{
     BackgroundPass, CrashPoints, DomainDisk, DurableDisk, Error as RootError, Generation,
     GenerationRoot, MAX_MANIFEST_SEGMENTS, Member, MutableFile, PassProgress, Publication,
-    ReadableMember, Verification, read_file,
+    ReadableMember, Verification, read_file, sealed_path,
 };
 use sp_model::{Cause, Code, Fault, Id, Refusal, Signal, Value};
 use sp_sim::{Disk, DiskError};
@@ -702,6 +702,74 @@ fn is_segment(path: &str) -> bool {
     path.ends_with(".seg")
 }
 
+/// The creation-complete mark of a write domain (a file of the domain root, written last by the creation).
+const CREATED_FILE: &str = "CREATED";
+/// The identity file of a write domain (ruling R-19).
+const DOMAIN_FILE: &str = "DOMAIN";
+
+/// What the creation-complete mark of a domain says: its magic and version, then the bytes of its identity file.
+fn creation_mark_of(identity: &[u8]) -> Vec<u8> {
+    let mut mark = b"SPCR".to_vec();
+    mark.extend_from_slice(&1u32.to_le_bytes());
+    mark.extend_from_slice(identity);
+    mark
+}
+
+/// A file of the domain root: `None` when it is not there, `corrupt` when it cannot be read.
+fn read_root_file<X>(disk: &DomainDisk<X>, name: &str) -> Result<Option<Vec<u8>>, Fault>
+where
+    X: DurableDisk + Send + 'static,
+{
+    let mut reader = disk.clone();
+    let path = reader.root().join(name);
+    match read_file(&mut reader, &path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(DiskError::NotFound) => Ok(None),
+        Err(_) => Err(Fault::from(Cause::Corrupt)),
+    }
+}
+
+/// Whether the creation-complete mark is there and says this domain's identity; a mark that does not (another
+/// domain's, damaged) is `corrupt`, never taken for an absent one.
+fn creation_mark<X>(disk: &DomainDisk<X>) -> Result<bool, Fault>
+where
+    X: DurableDisk + Send + 'static,
+{
+    let identity = read_root_file(disk, DOMAIN_FILE)?.ok_or_else(|| Fault::from(Cause::Corrupt))?;
+    match read_root_file(disk, CREATED_FILE)? {
+        None => Ok(false),
+        Some(mark) if mark == creation_mark_of(&identity) => Ok(true),
+        Some(_) => Err(Fault::from(Cause::Corrupt)),
+    }
+}
+
+fn write_creation_mark<X>(disk: &DomainDisk<X>) -> Result<(), Fault>
+where
+    X: DurableDisk + Send + 'static,
+{
+    let identity = read_root_file(disk, DOMAIN_FILE)?.ok_or_else(|| Fault::from(Cause::Corrupt))?;
+    if disk
+        .clone()
+        .replace_in_root(CREATED_FILE, &creation_mark_of(&identity))
+    {
+        Ok(())
+    } else {
+        Err(Fault::from(Cause::Latched))
+    }
+}
+
+/// Whether the member file `name` is in the child directory `dir` of the domain: `corrupt` when it cannot be listed.
+fn member_present<X>(disk: &DomainDisk<X>, dir: &str, name: &str) -> Result<bool, Fault>
+where
+    X: DurableDisk + Send + 'static,
+{
+    let path = disk.root().join(dir);
+    match Disk::list(disk, &path) {
+        Ok(names) => Ok(names.iter().any(|n| n == name)),
+        Err(DiskError::NotFound) => Ok(false),
+        Err(_) => Err(Fault::from(Cause::Corrupt)),
+    }
+}
 impl GroupStore {
     /// Creates or recovers the group in the write domain behind `disk` (a handle of a domain opened by the caller).
     pub fn open<X>(
@@ -718,6 +786,13 @@ impl GroupStore {
         let mut root = GenerationRoot::open_with_crash(disk.clone(), &config.domain, crash.clone())
             .map_err(root_fault)?;
         let current = root.current().map_err(root_fault)?;
+        // A domain whose creation completed carries a durable mark (bound to its identity file, ruling R-19): with it, a
+        // missing root is not "a creation that never finished" but a loss of what was acknowledged, and the open refuses
+        // (`corrupt`) before it deletes or creates anything.
+        let marked = creation_mark(&disk)?;
+        if marked && current.is_none() {
+            return Err(Fault::from(Cause::Corrupt));
+        }
         // The file generation of the WAL and the metadata database: the first, or the one the mutable files of the live
         // root name. A root of another format, of another group or naming files this build does not write is refused.
         let file_generation = match &current {
@@ -731,6 +806,18 @@ impl GroupStore {
                 _ => return Err(Fault::from(Cause::Corrupt)),
             },
         };
+        // with the mark, the files a completed creation made are all there: the log's frontier and the metadata database
+        // (damage is another matter, repaired or refused by the rules below; absence is a loss)
+        if marked {
+            for (dir, name) in [
+                (wal_child(file_generation), "frontier"),
+                (meta_child(file_generation), "meta.redb"),
+            ] {
+                if !member_present(&disk, &dir, name)? {
+                    return Err(Fault::from(Cause::Corrupt));
+                }
+            }
+        }
         let wal_config = GroupConfig {
             group: wal_group,
             generation: file_generation,
@@ -976,6 +1063,11 @@ impl GroupStore {
         // the fences the log holds (those of the metadata store and of the entries the open replayed): the owner publishes
         // them before the group serves, so a restart never opens intake without them (row `D12-13`)
         let deny = side.apply.deny_set();
+        // the creation is complete: its mark is written last (a domain with this mark that loses its root or its log is
+        // refused, never created again over what was acknowledged from it)
+        if !marked {
+            write_creation_mark(&disk)?;
+        }
         Ok(Opened {
             wal,
             meta: side,
@@ -1103,10 +1195,29 @@ where
             bytes_read += frame.payload.len() as u64;
             decode_batch(&frame.payload)
         })?;
-        for file in &built {
-            self.root
-                .stage_file(generation, &file.name, &file.bytes)
-                .map_err(root_fault)?;
+        // before the root names them, every new sealed file is read back and must be what was meant to be written
+        // (length and content, hence digest): a file that does not leaves the previous generation current and the staged
+        // one discarded
+        let staged = (|| {
+            for file in &built {
+                self.root
+                    .stage_file(generation, &file.name, &file.bytes)
+                    .map_err(root_fault)?;
+            }
+            let mut disk = self.disk.clone();
+            let base = disk.root();
+            for file in &built {
+                let found = read_file(&mut disk, &base.join(sealed_path(generation, &file.name)))
+                    .map_err(|_| Fault::from(Cause::Corrupt))?;
+                if found != file.bytes {
+                    return Err(Fault::from(Cause::Corrupt));
+                }
+            }
+            Ok(())
+        })();
+        if let Err(fault) = staged {
+            let _ = self.root.discard(generation);
+            return Err(fault);
         }
         let publication = Publication {
             cut: limit,

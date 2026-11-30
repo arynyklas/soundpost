@@ -39,8 +39,15 @@ where
     let t = Tenant::new();
     for no in batches {
         let record = marked(&t, slot(S), KEEP, no as usize, no as i64);
-        let outcome = engine.append(&ctx(), &t.scope(), &batch(&t, slot(S), no, no, vec![record]));
-        assert!(matches!(outcome, Outcome::Applied(_)), "batch {no}: {outcome:?}");
+        let outcome = engine.append(
+            &ctx(),
+            &t.scope(),
+            &batch(&t, slot(S), no, no, vec![record]),
+        );
+        assert!(
+            matches!(outcome, Outcome::Applied(_)),
+            "batch {no}: {outcome:?}"
+        );
     }
 }
 
@@ -85,7 +92,9 @@ impl Real {
         let root = self.0.clone();
         EngineConfig {
             dir: "data".to_owned(),
-            disks: Box::new(move |_| sp_durablefs::LinuxDisk::new(&root).expect("a disk on the scratch directory")),
+            disks: Box::new(move |_| {
+                sp_durablefs::LinuxDisk::new(&root).expect("a disk on the scratch directory")
+            }),
             clock: clock(),
             slots: vec![slot(S)],
             limits: limits(),
@@ -113,7 +122,12 @@ impl Medium for Real {
         let prefix = format!("{}/", self.0.to_string_lossy().replace('\\', "/"));
         fs_files(&self.0.join("data"))
             .into_iter()
-            .map(|(path, bytes)| (path.strip_prefix(&prefix).unwrap_or(&path).to_owned(), bytes))
+            .map(|(path, bytes)| {
+                (
+                    path.strip_prefix(&prefix).unwrap_or(&path).to_owned(),
+                    bytes,
+                )
+            })
             .collect()
     }
     fn remove(&self, rel: &str) {
@@ -141,7 +155,11 @@ fn root_file(files: &[(String, Vec<u8>)]) -> String {
             path.strip_prefix(&format!("{DIR}/root-"))
                 .is_some_and(|n| n.parse::<u64>().is_ok())
         })
-        .max_by_key(|path| path[format!("{DIR}/root-").len()..].parse::<u64>().unwrap_or(0))
+        .max_by_key(|path| {
+            path[format!("{DIR}/root-").len()..]
+                .parse::<u64>()
+                .unwrap_or(0)
+        })
         .expect("a root file")
         .to_owned()
 }
@@ -151,7 +169,10 @@ fn root_file(files: &[(String, Vec<u8>)]) -> String {
 fn assert_nothing_deleted(m: &dyn Medium, lost: &[(String, Vec<u8>)], what: &str) {
     let after: Vec<String> = m.files().into_iter().map(|(path, _)| path).collect();
     for (path, _) in lost {
-        assert!(after.contains(path), "{what}: the refusing open deleted {path}");
+        assert!(
+            after.contains(path),
+            "{what}: the refusing open deleted {path}"
+        );
     }
 }
 
@@ -174,7 +195,9 @@ fn run_all(make: &dyn Fn(u64) -> Box<dyn Medium>) {
     refused_after(&*make(1), "CURRENT lost", &|m, _| {
         m.remove(&format!("{DIR}/CURRENT"));
     });
-    refused_after(&*make(2), "root lost", &|m, files| m.remove(&root_file(files)));
+    refused_after(&*make(2), "root lost", &|m, files| {
+        m.remove(&root_file(files))
+    });
     refused_after(&*make(3), "log lost", &|m, files| {
         for (path, _) in under(files, &format!("{DIR}/wal/")) {
             m.remove(&path);
@@ -215,7 +238,8 @@ fn created_again_without_the_mark(m: &dyn Medium) {
     m.populate(1, 1..=2);
     m.remove(&format!("{DIR}/CURRENT"));
     m.remove(&format!("{DIR}/CREATED"));
-    m.open(2).expect("a domain that never finished its creation is created again");
+    m.open(2)
+        .expect("a domain that never finished its creation is created again");
 }
 
 // obligation: O110-12 kind=production

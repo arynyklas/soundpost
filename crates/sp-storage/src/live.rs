@@ -466,13 +466,23 @@ impl Feed {
             let mut moved = false;
             for k in 0..n {
                 let g = (self.next_group + k) % n;
-                match self.step(g)? {
-                    Step::Idle => {}
-                    Step::Moved => moved = true,
-                    item => {
+                match self.step(g) {
+                    Ok(Step::Idle) => {}
+                    Ok(Step::Moved) => moved = true,
+                    Ok(item) => {
                         self.next_group = (g + 1) % n;
                         return Ok(item);
                     }
+                    // the files the page was built from were replaced (an erasure): the staging is let go, so the next
+                    // look selects again from the views now published, and the feed says so (nothing was delivered)
+                    Err(fault) if fault.code() == sp_model::Code::Stale => {
+                        let staged = self.groups[g].staged.clone();
+                        *staged.slot.lock().unwrap_or_else(PoisonError::into_inner) =
+                            Staged::default();
+                        self.next_group = (g + 1) % n;
+                        return Ok(Step::Stale(fault));
+                    }
+                    Err(fault) => return Err(fault),
                 }
             }
             if !moved {
