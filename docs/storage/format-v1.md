@@ -142,6 +142,17 @@ proves it. The layout does the following to keep the assumption small:
   `a_corrupt_frontier_slot_refuses_service_and_never_rolls_back` and
   `every_certified_frame_survives_a_crash_at_any_operation` assert the refusal. Until the Phase 8 drill passes for a
   device and file system, the assumption is stated, not proven, for them.
+* **Guest power-loss drill (Task 1.9 Step 5; `drills/power-loss/`).** `echo b > /proc/sysrq-trigger` (an immediate
+  reboot: no sync, no unmount) under the design §13 single-host load (50 batches per second, 2,000 records per second over
+  the 64 groups), two series of 10 cycles on a KVM guest (ext4 on a virtual disk with 512-byte logical and physical
+  blocks), every ACKed receipt recorded on another host. After every cycle both slots of all 64 frontier files decode, and
+  every ACKed record is read back by receipt and by scan: 0 failed slots, 0 missing records. What the reboot drops is the
+  guest's page cache; it does not drop the hypervisor's or the device's cache, so it qualifies the sync order of the
+  write path, not the atomic write unit on the medium. That is what the 10 hypervisor hard stops (`qm stop` of the guest,
+  restart 30 s later, 6 minutes apart, unattended `drills/power-loss/autoloop.sh`) add: after each, both slots of all 64
+  frontier files decoded and all ACKed records (up to 133,342 batches, 5.3 million rows) were read back, 0 failed slots, 0
+  missing. This is one virtual disk of one platform, not the Phase 8 power-cut drill of a physical device. A build that
+  leaves out the frontier sync failed the one cycle it was given (the open refused `corrupt`): the drill detects a missing sync.
 
 ### Certification
 
