@@ -756,7 +756,7 @@ const PROCESS_HEADROOM: u64 = 512;
 
 /// The most file descriptors an engine over `groups` groups may hold (ruling R-34): per group the sealed-segment handles,
 /// the WAL read handles and the files of its write domain, plus the headroom of the process. The limit of the process
-/// must be at least this; `Engine::open` raises the soft limit up to the hard limit or refuses.
+/// must be at least this; `Engine::open` raises the soft limit up to the ceiling (when the hard limit allows) or refuses.
 pub fn descriptor_ceiling(groups: usize) -> u64 {
     groups as u64
         * (crate::store::MAX_OPEN_HANDLES as u64
@@ -784,7 +784,7 @@ where
             #[cfg(feature = "testing")]
             on_reply,
         } = config;
-        // ruling R-34: the descriptors this store may need are known; the soft limit is raised up to the hard limit, or the
+        // ruling R-34: the descriptors this store may need are known; the soft limit is raised up to them, or the
         // open is refused (`unsupported`; the numbers are `sp_durablefs::NofileError`, see `descriptor_ceiling`)
         if let Some(first) = slots.first().copied() {
             (disks)(first)

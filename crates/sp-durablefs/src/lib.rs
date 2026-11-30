@@ -124,8 +124,9 @@ pub trait DurableDisk: Disk {
         Ok(None)
     }
 
-    /// Makes sure this process may hold `needed` file descriptors (ruling R-34): raises the soft limit up to the hard
-    /// limit when it is below, and refuses with the numbers when the hard limit is below too. The simulator has no limit.
+    /// Makes sure this process may hold `needed` file descriptors (ruling R-34): raises the soft limit up to the lower of
+    /// the hard limit and `needed` when it is below, and refuses with the numbers when the hard limit is below `needed`.
+    /// The simulator has no limit.
     fn require_descriptors(&self, needed: u64) -> Result<(), NofileError> {
         let _ = needed;
         Ok(())

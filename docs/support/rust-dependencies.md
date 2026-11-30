@@ -65,6 +65,19 @@ Locked at Task 0.4 for `xtask`, which parses `Cargo.lock` and the vendored manif
 |---|---|---|---|---|---|
 | `redb` | 5.0.0 | MIT OR Apache-2.0 | locked | typed metadata store of `sp-storage` (`applied`, `receipts`, `tombstones`, `deny`); `StorageBackend` is the simulation seam | controller under owner delegation, 2026-11-29, Task 1.5 |
 
+### Locked at Task 1.9 (ruling R-34)
+
+`rustix` 1.1.6 with `default-features = false` and the features `process` and `std`, in `sp-durablefs` (the I/O crate; no core crate depends on it; Linux targets only), for `getrlimit` and `setrlimit` of `RLIMIT_NOFILE` in the descriptor ceiling of `Engine::open`. It replaces the `prlimit(1)` subprocess that raised the soft limit (a PATH dependency and a child process on the open path); the call is safe Rust, so `sp-durablefs` keeps its zero `unsafe` blocks. The earlier candidate row of `rustix` (syscalls for `perf_event_open` and ring mmap) is replaced by the row below; that other use, and any other `rustix` feature, is not approved. On Linux (its `linux_raw` backend, used without `libc` on x86_64 and aarch64) it brings `bitflags`, `linux-raw-sys` and `errno`; `libc` (already locked) and `windows-sys` with `windows-link` are in the lock for other targets and the `libc` backend only. Licenses read from each vendored crate's own `Cargo.toml` and license files: `rustix` and `linux-raw-sys` are `Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT` (`LICENSE-APACHE`, `LICENSE-Apache-2.0_WITH_LLVM-exception`, `LICENSE-MIT`); `bitflags` and `errno` are `MIT OR Apache-2.0` (`LICENSE-APACHE`, `LICENSE-MIT`); `windows-sys` and `windows-link` are `MIT OR Apache-2.0` (`license-apache-2.0`, `license-mit`). Vendored on the egress VM with `cargo vendor vendor-rust` (the source replacement moved aside for the run): only the six directories below are new and `Cargo.lock` gains the six entries and the `rustix` edge of `sp-durablefs`; `cargo deny --offline --locked check`, `cargo xtask deps check` and `cargo xtask notices --check` rerun on a build VM.
+
+| Crate | Version | License | Status | Purpose | Approver |
+|---|---|---|---|---|---|
+| `rustix` | 1.1.6 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | locked | `getrlimit`/`setrlimit` (features `process`, `std`) of the descriptor ceiling, `sp-durablefs` | controller under owner delegation, 2026-11-30, Task 1.9 R-34 |
+| `bitflags` | 2.13.2 | MIT OR Apache-2.0 | locked | flag types under `rustix` | controller under owner delegation, 2026-11-30, Task 1.9 R-34 |
+| `linux-raw-sys` | 0.12.1 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | locked | Linux system call numbers and types under `rustix` | controller under owner delegation, 2026-11-30, Task 1.9 R-34 |
+| `errno` | 0.3.15 | MIT OR Apache-2.0 | locked | `errno` access under `rustix` | controller under owner delegation, 2026-11-30, Task 1.9 R-34 |
+| `windows-sys` | 0.61.2 | MIT OR Apache-2.0 | locked | Windows bindings under `errno` and `rustix` (not compiled on Linux) | controller under owner delegation, 2026-11-30, Task 1.9 R-34 |
+| `windows-link` | 0.2.1 | MIT OR Apache-2.0 | locked | linking macro under `windows-sys` (not compiled on Linux) | controller under owner delegation, 2026-11-30, Task 1.9 R-34 |
+
 ### Candidates (proposed, not in `Cargo.lock`)
 
 The plan's candidate table, resolved on a lab VM with internet access at the versions below (latest stable; `rustls` 0.24-dev and `libc` 1.0-alpha excluded), license read from each crate's own manifest and license files. A candidate becomes `locked` only in the task that first uses it, with `cargo deny`, the license texts and the feature rule rerun then. Transitive packages get their own rows then; the notes record what the probe found.
@@ -92,7 +105,6 @@ The plan's candidate table, resolved on a lab VM with internet access at the ver
 | `openidconnect` | 4.1.0 | MIT | candidate, not locked | OIDC; with default features it pulls `rsa` 0.9.10 (RUSTSEC-2023-0071, no fix), `reqwest` and `webpki-roots` (CDLA-Permissive-2.0, not on the allow list): prefer owned code on `jsonwebtoken` | candidate, not approved |
 | `jsonwebtoken` | 12.0.0 | MIT | candidate, not locked | ID-token signature checks; backend features chosen at adoption | candidate, not approved |
 | `lettre` | 0.11.24 | MIT | candidate, not locked | SMTP provider; pulls `quoted_printable` 0.5.2 (0BSD, not on the allow list) | candidate, not approved |
-| `rustix` | 1.1.6 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | candidate, not locked | syscalls (`perf_event_open`, ring mmap) | candidate, not approved |
 | `seccompiler` | 0.5.0 | Apache-2.0 OR BSD-3-Clause | candidate, not locked | seccomp filters | candidate, not approved |
 | `clap` | 4.6.10 | MIT OR Apache-2.0 | candidate, not locked | command line | candidate, not approved |
 | `proptest` | 1.12.0 | MIT OR Apache-2.0 | candidate, not locked | property tests, dev only | candidate, not approved |
