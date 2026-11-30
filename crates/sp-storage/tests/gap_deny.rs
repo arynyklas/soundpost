@@ -139,6 +139,18 @@ fn a_retried_deny_gets_the_cursor_of_its_own_original_commit() {
     );
     assert!(d2.fences[0].index > d1.fences[0].index);
     assert_eq!(deny(2, &[range(p, 2_500, 3_500)]).fences, d1.fences);
+    // a project retired later, at the same epoch, covers a range denied before: the range's retry still gets its own
+    // original cursor, not the retirement's
+    let q = project_id(11);
+    let range_q = range(q, 100, 200);
+    let first_q = deny(2, &[range_q]);
+    let retired_q = deny(2, &[DeletePredicate::Project { project: q }]);
+    assert!(retired_q.fences[0].index > first_q.fences[0].index);
+    assert_eq!(deny(2, &[range_q]), first_q);
+    assert_eq!(
+        deny(2, &[DeletePredicate::Project { project: q }]),
+        retired_q
+    );
     // a newer capability is a new fence, of its own cursor, whatever covers the range at the older epoch
     let newer = deny(3, &[a]);
     assert!(newer.fences[0].index > d2.fences[0].index);
@@ -166,6 +178,11 @@ fn a_retried_deny_gets_the_cursor_of_its_own_original_commit() {
     assert_eq!(deny(2, &[b]), first_b);
     assert_eq!(deny(2, &[range(p, 120, 150)]).fences, first_a.fences);
     assert_eq!(deny(2, &[range(p, 2_500, 3_500)]).fences, d1.fences);
+    assert_eq!(deny(2, &[range_q]), first_q);
+    assert_eq!(
+        deny(2, &[DeletePredicate::Project { project: q }]),
+        retired_q
+    );
     assert_eq!(deny(3, &[a]), newer);
     assert_eq!(deny(3, &[range(p, 5_000, 6_000)]), fresh);
     engine.close().ok();

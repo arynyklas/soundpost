@@ -18,6 +18,7 @@ use read_support::*;
 use sp_model::{Code, Ctx, Outcome, Signal};
 use sp_sim::Clock;
 use sp_storage::deny::DeletePredicate;
+use sp_storage::engine::{Readiness, UnreadyReason};
 use sp_storage::erase_guard::NoGuard;
 use sp_storage::residual::FileClass;
 use sp_storage::scan::ReadSite;
@@ -191,19 +192,10 @@ fn a_verification_pass_interrupted_mid_file_is_not_a_mismatch_and_the_next_pass_
         rig.state.wait_blocked_disk_reads(1, WAIT),
         "the pass never entered a read of a file"
     );
-    let (closed_tx, closed_rx) = mpsc::channel();
-    {
-        let engine = engine.clone();
-        thread::spawn(move || {
-            closed_tx.send(engine.close().is_ok()).ok();
-        });
-    }
-    thread::sleep(Duration::from_millis(50));
+    let closed = close_in_progress(&engine);
     rig.state.hold_disk_reads(false);
-    assert!(
-        closed_rx.recv_timeout(CLOSE_BOUND).expect("close returned"),
-        "close failed"
-    );
+    let result = closed.recv_timeout(CLOSE_BOUND).expect("close returned");
+    assert!(result.is_ok(), "close answered {result:?}");
     let (passes, fault) = engine.background_passes(s).expect("a slot");
     assert!(
         fault.is_none(),
@@ -276,21 +268,15 @@ fn close_during_an_erasure_returns_promptly_and_leaves_a_whole_generation() {
         rig.state.wait_blocked_syncs(1, WAIT),
         "the erasure reached its first sync"
     );
-    let (closed_tx, closed_rx) = mpsc::channel();
-    {
-        let engine = engine.clone();
-        thread::spawn(move || {
-            engine.close().ok();
-            closed_tx.send(()).ok();
-        });
-    }
-    thread::sleep(Duration::from_millis(100));
+    // close is observed in progress, blocked behind the erasure, before the erasure is released
+    let closed = close_in_progress(&engine);
     rig.state.hold_syncs(false);
 
-    // close returns within a bound, and so does the caller of the erasure, with an answer
-    closed_rx
-        .recv_timeout(Duration::from_secs(20))
+    // close returns within a bound with a success, and so does the caller of the erasure, with an answer
+    let result = closed
+        .recv_timeout(CLOSE_BOUND)
         .expect("close returned within a bound");
+    assert!(result.is_ok(), "close answered {result:?}");
     match erased_rx
         .recv_timeout(Duration::from_secs(20))
         .expect("the caller of the erasure was answered")
@@ -324,6 +310,34 @@ fn close_during_an_erasure_returns_promptly_and_leaves_a_whole_generation() {
 /// soon as the step each is in returns (the disk-progress assumption: a sync that never returns holds the engine, and
 /// the node is then unready, rulings R-27 and R-31).
 const CLOSE_BOUND: Duration = Duration::from_secs(10);
+
+/// Starts `close` on a thread and returns once the engine says it is closing while that close is still blocked behind the
+/// stalled worker (it has not returned): the worker is released only after this, so the test observes a close in
+/// progress, not one that merely returns later.
+fn close_in_progress(engine: &Arc<E>) -> mpsc::Receiver<Result<(), sp_model::Fault>> {
+    let (tx, rx) = mpsc::channel();
+    {
+        let engine = engine.clone();
+        thread::spawn(move || {
+            tx.send(engine.close()).ok();
+        });
+    }
+    let began = std::time::Instant::now();
+    let closing = Readiness::Unready {
+        domains: Vec::new(),
+        reason: UnreadyReason::Closing,
+    };
+    while engine.readiness() != closing {
+        assert!(began.elapsed() < CLOSE_BOUND, "close never began");
+        thread::sleep(Duration::from_millis(1));
+    }
+    thread::sleep(Duration::from_millis(30));
+    assert!(
+        matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)),
+        "close returned while the stalled worker was still blocked"
+    );
+    rx
+}
 
 #[derive(Clone, Copy, Debug)]
 enum Work {
@@ -393,20 +407,16 @@ fn close_at_sync(seed: u64, work: Work, skip: u64) -> bool {
             return false;
         }
     }
-    let (closed_tx, closed_rx) = mpsc::channel();
-    {
-        let engine = engine.clone();
-        thread::spawn(move || {
-            engine.close().ok();
-            closed_tx.send(()).ok();
-        });
-    }
-    thread::sleep(Duration::from_millis(30));
+    let closed = close_in_progress(&engine);
     let released = std::time::Instant::now();
     rig.state.hold_syncs(false);
-    closed_rx.recv_timeout(CLOSE_BOUND).unwrap_or_else(|_| {
+    let result = closed.recv_timeout(CLOSE_BOUND).unwrap_or_else(|_| {
         panic!("{work:?} at sync {skip}: close did not return within {CLOSE_BOUND:?}")
     });
+    assert!(
+        result.is_ok(),
+        "{work:?} at sync {skip}: close answered {result:?}"
+    );
     assert!(released.elapsed() < CLOSE_BOUND);
     match done_rx
         .recv_timeout(CLOSE_BOUND)

@@ -229,37 +229,45 @@ impl DenySet {
                 start_ns,
                 end_ns,
             } => {
-                if let Some(fence) = retired(project) {
-                    return Some(fence);
-                }
+                let project_fence = retired(project);
                 let (start, end) = (bias(start_ns), bias(end_ns));
                 let mut near: Vec<&RangeDeny> = self
                     .ranges
-                    .get(&(org, project, signal.code()))?
-                    .iter()
-                    .filter(|r| r.epoch >= epoch && r.start < end && start < r.end)
-                    .collect();
+                    .get(&(org, project, signal.code()))
+                    .map(|ranges| {
+                        ranges
+                            .iter()
+                            .filter(|r| r.epoch >= epoch && r.start < end && start < r.end)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                // the earliest fence that covers it: a later retirement of the project covers the range too, but the
+                // range's own, earlier fence stays its original cursor
+                let earliest = |own: Option<u64>| match (own, project_fence) {
+                    (Some(own), Some(project)) => Some(own.min(project)),
+                    (own, project) => own.or(project),
+                };
                 if let Some(single) = near
                     .iter()
                     .filter(|r| r.start <= start && end <= r.end)
                     .map(|r| r.fence)
                     .min()
                 {
-                    return Some(single);
+                    return earliest(Some(single));
                 }
                 near.sort_by_key(|r| r.start);
                 let (mut reached, mut first) = (start, u64::MAX);
                 for r in near {
                     if r.start > reached {
-                        return None;
+                        break;
                     }
                     reached = reached.max(r.end);
                     first = first.min(r.fence);
                     if reached >= end {
-                        return Some(first);
+                        return earliest(Some(first));
                     }
                 }
-                None
+                earliest(None)
             }
         }
     }
