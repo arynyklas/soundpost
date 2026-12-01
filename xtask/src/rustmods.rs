@@ -87,22 +87,34 @@ pub fn lex(text: &str) -> Lexed {
                     continue;
                 }
                 '"' => in_string = true,
-                'r' if i == 0 || !(chars[i - 1].is_alphanumeric() || chars[i - 1] == '_') => {
-                    let hashes = chars[i + 1..].iter().take_while(|x| **x == '#').count();
-                    if chars.get(i + 1 + hashes) == Some(&'"') {
-                        raw_hashes = Some(hashes);
-                        i += 2 + hashes;
-                        continue;
+                'r' | 'b' | 'c'
+                    if i == 0 || !(chars[i - 1].is_alphanumeric() || chars[i - 1] == '_') =>
+                {
+                    let r_pos = if c == 'r' {
+                        Some(i)
+                    } else if next == Some('r') {
+                        Some(i + 1)
+                    } else {
+                        None
+                    };
+                    if let Some(r_pos) = r_pos {
+                        let hashes = chars[r_pos + 1..].iter().take_while(|x| **x == '#').count();
+                        if chars.get(r_pos + 1 + hashes) == Some(&'"') {
+                            raw_hashes = Some(hashes);
+                            i = r_pos + 2 + hashes;
+                            continue;
+                        }
                     }
                     code.push(c);
                 }
                 '\'' => {
                     if next == Some('\\') {
-                        let mut j = i + 2;
+                        // Skip the escaped char (`'\''`, `'\\'`, `'\n'`, `'\u{...}'`, ...) before scanning for `'`.
+                        let mut j = i + 3;
                         while j < chars.len() && chars[j] != '\'' {
                             j += 1;
                         }
-                        i = j + 1;
+                        i = (j + 1).min(chars.len());
                         continue;
                     }
                     if chars.get(i + 2) == Some(&'\'') {
@@ -156,14 +168,149 @@ pub fn lex(text: &str) -> Lexed {
     }
 }
 
-fn is_test_attribute(attr: &str) -> bool {
-    let inner = attr.trim_start_matches("#[").trim_end_matches(']');
+pub(crate) fn is_test_attribute_inner(inner: &str) -> bool {
     let name = inner.split('(').next().unwrap_or("").trim();
     name == "test" || name.ends_with("::test")
 }
 
+/// Consumes one Rust attribute starting at the opening `[` at `(start_line, start_col)`, returning
+/// `(end_line, col_after_closing_bracket, inner_text)`. Respects strings, raw strings (`r`, `br`, `cr`), char
+/// literals and comments.
+pub(crate) fn consume_attribute(
+    lines: &[&str],
+    start_line: usize,
+    start_col: usize,
+) -> Option<(usize, usize, String)> {
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut raw_hashes: Option<usize> = None;
+    let mut block_comment = 0usize;
+    let mut inner = String::new();
+
+    for (line_idx, line) in lines.iter().enumerate().skip(start_line) {
+        let bytes = line.as_bytes();
+        let mut i = if line_idx == start_line { start_col } else { 0 };
+        if line_idx > start_line && depth > 0 && block_comment == 0 {
+            inner.push('\n');
+        }
+        while i < bytes.len() {
+            if block_comment > 0 {
+                if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                    block_comment += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    block_comment -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            if let Some(hashes) = raw_hashes {
+                if bytes[i] == b'"'
+                    && bytes
+                        .get(i + 1..i + 1 + hashes)
+                        .is_some_and(|s| s.iter().all(|b| *b == b'#'))
+                {
+                    raw_hashes = None;
+                    i += 1 + hashes;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            if in_string {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(bytes.len());
+                } else if bytes[i] == b'"' {
+                    in_string = false;
+                    i += 1;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/') {
+                break;
+            }
+            if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                block_comment = 1;
+                i += 2;
+                continue;
+            }
+            if bytes[i] == b'"' {
+                in_string = true;
+                i += 1;
+                continue;
+            }
+            let is_ident_byte = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+            let raw_r_pos = if bytes[i] == b'r' && (i == 0 || !is_ident_byte(bytes[i - 1])) {
+                Some(i)
+            } else if matches!(bytes[i], b'b' | b'c')
+                && bytes.get(i + 1) == Some(&b'r')
+                && (i == 0 || !is_ident_byte(bytes[i - 1]))
+            {
+                Some(i + 1)
+            } else {
+                None
+            };
+            if let Some(r_pos) = raw_r_pos {
+                let mut h = 0usize;
+                while bytes.get(r_pos + 1 + h) == Some(&b'#') {
+                    h += 1;
+                }
+                if bytes.get(r_pos + 1 + h) == Some(&b'"') {
+                    raw_hashes = Some(h);
+                    i = r_pos + 2 + h;
+                    continue;
+                }
+            }
+            if bytes[i] == b'\'' {
+                if bytes.get(i + 1) == Some(&b'\\') {
+                    let mut j = i + 3;
+                    while j < bytes.len() && bytes[j] != b'\'' {
+                        j += 1;
+                    }
+                    i = (j + 1).min(bytes.len());
+                    continue;
+                }
+                if let Some(rest) = line.get(i + 1..)
+                    && let Some(ch) = rest.chars().next()
+                    && rest.as_bytes().get(ch.len_utf8()) == Some(&b'\'')
+                {
+                    i += 1 + ch.len_utf8() + 1;
+                    continue;
+                }
+            }
+            let ch = line[i..].chars().next()?;
+            match ch {
+                '[' => {
+                    if depth > 0 {
+                        inner.push(ch);
+                    }
+                    depth += 1;
+                }
+                ']' => {
+                    depth = depth.checked_sub(1)?;
+                    if depth == 0 {
+                        return Some((line_idx, i + 1, inner));
+                    }
+                    inner.push(ch);
+                }
+                _ => {
+                    if depth > 0 {
+                        inner.push(ch);
+                    }
+                }
+            }
+            i += ch.len_utf8();
+        }
+    }
+    None
+}
+
 /// The name a line declares as a function, if it does.
-fn fn_name(line: &str) -> Option<&str> {
+pub(crate) fn fn_name(line: &str) -> Option<&str> {
     let mut s = line.trim_start();
     while let Some(rest) = [
         "pub(crate) ",
@@ -195,28 +342,69 @@ fn find_tests(
 ) -> Vec<(Vec<String>, String)> {
     let mut out = Vec::new();
     let mut pending = false;
-    let mut i = 0;
+    let mut i = 0usize;
+    let mut col = 0usize;
+    let mut block_comment = 0usize;
     while i < lines.len() {
-        let t = lines[i].trim();
-        if literal_start[i] || t.is_empty() || t.starts_with("//") {
+        if col == 0 && block_comment == 0 && literal_start[i] {
             i += 1;
             continue;
         }
-        if t.starts_with("#[") {
-            if is_test_attribute(t) {
-                pending = true;
+        let line = lines[i];
+        let bytes = line.as_bytes();
+        while col < bytes.len() {
+            if block_comment > 0 {
+                if bytes[col] == b'/' && bytes.get(col + 1) == Some(&b'*') {
+                    block_comment += 1;
+                    col += 2;
+                } else if bytes[col] == b'*' && bytes.get(col + 1) == Some(&b'/') {
+                    block_comment -= 1;
+                    col += 2;
+                } else {
+                    col += 1;
+                }
+                continue;
             }
-            while i < lines.len() && !lines[i].trim_end().ends_with(']') {
-                i += 1;
+            if bytes[col].is_ascii_whitespace() {
+                col += 1;
+                continue;
             }
+            if bytes[col] == b'/' && bytes.get(col + 1) == Some(&b'/') {
+                col = bytes.len();
+                break;
+            }
+            if bytes[col] == b'/' && bytes.get(col + 1) == Some(&b'*') {
+                block_comment = 1;
+                col += 2;
+                continue;
+            }
+            break;
+        }
+        if col >= bytes.len() {
             i += 1;
+            col = 0;
             continue;
         }
-        if pending && let Some(name) = fn_name(t) {
+        let tail = &line[col..];
+        if tail.starts_with("#[") {
+            if let Some((end_line, after_bracket, inner)) = consume_attribute(lines, i, col + 1) {
+                if is_test_attribute_inner(&inner) {
+                    pending = true;
+                }
+                i = end_line;
+                col = after_bracket;
+                continue;
+            }
+            i += 1;
+            col = 0;
+            continue;
+        }
+        if pending && let Some(name) = fn_name(tail) {
             out.push((chains[i].clone(), name.to_owned()));
         }
         pending = false;
         i += 1;
+        col = 0;
     }
     out
 }

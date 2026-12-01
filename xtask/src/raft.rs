@@ -73,17 +73,25 @@ fn render_evidence(
     tree_sha256: &str,
     generated: &[(&str, String)],
 ) -> String {
+    let protoc = crate::models::json_string(protoc_version);
     let archive = archive_verified.map_or_else(
-        || "\"not given: only the binary's version was checked\"".to_owned(),
-        |sha| format!("\"{sha} (equals the support document)\""),
+        || crate::models::json_string("not given: only the binary's version was checked"),
+        |sha| crate::models::json_string(&format!("{sha} (equals the support document)")),
     );
+    let tree = crate::models::json_string(tree_sha256);
     let files = generated
         .iter()
-        .map(|(name, hex)| format!("        \"{name}\": \"{hex}\""))
+        .map(|(name, hex)| {
+            format!(
+                "        {}: {}",
+                crate::models::json_string(name),
+                crate::models::json_string(hex)
+            )
+        })
         .collect::<Vec<_>>()
         .join(",\n");
     format!(
-        "{{\n  \"version\": 1,\n  \"tools\": {{\n    \"protoc\": \"{protoc_version}\",\n    \"archive\": {archive},\n    \"generator\": \"protobuf-build, locked by third_party/raft-rs/regen/Cargo.lock\",\n    \"command\": \"cargo xtask raft regen-check\"\n  }},\n  \"records\": [\n    {{\n      \"id\": \"raft-regen-check\",\n      \"kind\": \"regen\",\n      \"verdict\": \"PASS\",\n      \"tree_sha256\": \"{tree_sha256}\",\n      \"generated\": {{\n{files}\n      }}\n    }}\n  ]\n}}\n"
+        "{{\n  \"version\": 1,\n  \"tools\": {{\n    \"protoc\": {protoc},\n    \"archive\": {archive},\n    \"generator\": \"protobuf-build, locked by third_party/raft-rs/regen/Cargo.lock\",\n    \"command\": \"cargo xtask raft regen-check\"\n  }},\n  \"records\": [\n    {{\n      \"id\": \"raft-regen-check\",\n      \"kind\": \"regen\",\n      \"verdict\": \"PASS\",\n      \"tree_sha256\": {tree},\n      \"generated\": {{\n{files}\n      }}\n    }}\n  ]\n}}\n"
     )
 }
 
@@ -132,6 +140,14 @@ fn regen_check(
         .arg("--version")
         .output()
         .map_err(|e| format!("cannot run {}: {e}", protoc.display()))?;
+    if !version.status.success() {
+        return Err(format!(
+            "`{} --version` failed (exit {:?}): {}",
+            protoc.display(),
+            version.status.code(),
+            String::from_utf8_lossy(&version.stderr).trim()
+        ));
+    }
     let version = String::from_utf8_lossy(&version.stdout).trim().to_owned();
 
     let out = Command::new("sh")
@@ -341,5 +357,38 @@ mod tests {
         assert_eq!(recorded_archive_sha256("nothing"), None);
         assert!(parse(&args(&["--bogus"])).is_err());
         assert!(parse(&args(&["--protoc"])).is_err());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn pkg2_failing_protoc_version_fails_regen_check() {
+        let root = scratch("bad-protoc", SAME, 0);
+        fs::write(root.join("protoc"), "#!/bin/sh\necho boom >&2\nexit 1\n").expect("protoc");
+        executable(&root.join("protoc"));
+        let options = Options {
+            protoc: Some(root.join("protoc")),
+            ..Options::default()
+        };
+        let err =
+            regen_check(&root, &options, None).expect_err("failing protoc --version must fail");
+        assert!(err.contains("--version"), "{err}");
+        fs::remove_dir_all(&root).expect("cleanup");
+    }
+
+    #[test]
+    fn pkg2_render_evidence_escapes_json_in_protoc_version() {
+        let rendered = render_evidence(
+            "libprotoc \"36.2\"\\beta\nline2",
+            None,
+            &"a".repeat(64),
+            &[("eraftpb.rs", "b".repeat(64))],
+        );
+        let parsed = crate::models::parse_json(&rendered)
+            .unwrap_or_else(|e| panic!("invalid JSON: {e}\n{rendered}"));
+        let got = parsed
+            .get("tools")
+            .and_then(|t| t.get("protoc"))
+            .and_then(crate::models::Value::as_str);
+        assert_eq!(got, Some("libprotoc \"36.2\"\\beta\nline2"));
     }
 }

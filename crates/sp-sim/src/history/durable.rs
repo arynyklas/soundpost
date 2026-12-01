@@ -64,6 +64,7 @@ pub fn durable_violations(history: &History) -> Vec<Violation> {
     let mut out: Vec<Violation> = Vec::new();
 
     let mut commits: BTreeMap<BatchId, Commit> = BTreeMap::new();
+    let mut by_index: BTreeMap<u64, (Option<BatchId>, OpId)> = BTreeMap::new();
     for view in &views {
         if view.no_proposal.is_some() && (view.proposed.is_some() || view.outcome.is_some()) {
             out.push(Violation::ConflictingEvidence { op: view.id });
@@ -75,34 +76,61 @@ pub fn durable_violations(history: &History) -> Vec<Violation> {
             out.push(Violation::ConflictingEvidence { op: view.id });
             continue;
         };
-        let Outcome::Applied { index, receipt } = outcome else {
-            continue;
-        };
-        let commit = Commit {
-            batch,
-            call: view.call.clone(),
-            index: *index,
-            receipt: *receipt,
-            at: *at,
-        };
-        match commits.get(&batch) {
-            None => {
-                commits.insert(batch, commit);
-            }
-            Some(first) => {
-                if first.receipt != commit.receipt {
-                    out.push(Violation::ReceiptChanged {
-                        batch,
-                        expected: first.receipt,
-                        found: commit.receipt,
-                        at: commit.at,
-                        by: Some(view.id),
-                    });
-                } else if first.index != commit.index {
-                    out.push(Violation::ConflictingEvidence { op: view.id });
+        match outcome {
+            Outcome::AppliedRejected { index } => {
+                match by_index.get(index) {
+                    Some((_, prev_op)) if *prev_op != view.id => {
+                        out.push(Violation::ConflictingEvidence { op: view.id });
+                    }
+                    _ => {
+                        by_index.entry(*index).or_insert((None, view.id));
+                    }
                 }
-                if commit.at < first.at {
-                    commits.insert(batch, commit);
+                continue;
+            }
+            Outcome::Applied { index, receipt } => {
+                match by_index.get(index) {
+                    Some((Some(prev_batch), _)) if *prev_batch != batch => {
+                        out.push(Violation::ConflictingEvidence { op: view.id });
+                    }
+                    Some((None, prev_op)) if *prev_op != view.id => {
+                        out.push(Violation::ConflictingEvidence { op: view.id });
+                    }
+                    _ => {
+                        by_index.entry(*index).or_insert((Some(batch), view.id));
+                    }
+                }
+                let commit = Commit {
+                    batch,
+                    call: view.call.clone(),
+                    index: *index,
+                    receipt: *receipt,
+                    at: *at,
+                };
+                match commits.get(&batch) {
+                    None => {
+                        commits.insert(batch, commit);
+                    }
+                    Some(first) => {
+                        let mut consistent = true;
+                        if first.receipt != commit.receipt {
+                            out.push(Violation::ReceiptChanged {
+                                batch,
+                                expected: first.receipt,
+                                found: commit.receipt,
+                                at: commit.at,
+                                by: Some(view.id),
+                            });
+                            consistent = false;
+                        }
+                        if first.index != commit.index || first.call != commit.call {
+                            out.push(Violation::ConflictingEvidence { op: view.id });
+                            consistent = false;
+                        }
+                        if consistent && commit.at < first.at {
+                            commits.insert(batch, commit);
+                        }
+                    }
                 }
             }
         }
@@ -239,7 +267,10 @@ pub fn durable_violations(history: &History) -> Vec<Violation> {
                 };
                 match found {
                     Some(receipt) => match commits.get(batch) {
-                        Some(commit) if commit.at < at => {
+                        Some(commit)
+                            if commit.at < at
+                                && !between(expiries.get(batch), commit.at, view.invoke) =>
+                        {
                             if commit.receipt != *receipt {
                                 out.push(Violation::ReceiptChanged {
                                     batch: *batch,
@@ -294,7 +325,9 @@ pub fn durable_violations(history: &History) -> Vec<Violation> {
                 }
                 for (batch, receipt) in &snapshot.receipts {
                     match commits.get(batch) {
-                        Some(commit) if commit.at < s => {
+                        Some(commit)
+                            if commit.at < s && !between(expiries.get(batch), commit.at, s) =>
+                        {
                             if commit.receipt != *receipt {
                                 out.push(Violation::ReceiptChanged {
                                     batch: *batch,
@@ -405,6 +438,12 @@ fn ack_at(view: &OpView) -> Option<usize> {
 /// client seeing what was sent, and the original receipt in every ACK.
 fn lifecycle(view: &OpView, commits: &BTreeMap<BatchId, Commit>, out: &mut Vec<Violation>) {
     let op = view.id;
+    if matches!(view.outcome, Some((_, Outcome::Applied { .. })))
+        && (matches!(view.sent, Some((_, Reply::Failed)))
+            || matches!(view.observed, Some((_, Reply::Failed))))
+    {
+        out.push(Violation::ConflictingEvidence { op });
+    }
     if let (Some(batch), Some(ack)) = (view.call.batch(), ack_at(view)) {
         match commits.get(&batch) {
             Some(commit) if commit.at < ack => {
@@ -472,7 +511,6 @@ fn lifecycle(view: &OpView, commits: &BTreeMap<BatchId, Commit>, out: &mut Vec<V
     }
 
     if let (Some((_, sent)), Some((_, seen))) = (&view.sent, &view.observed)
-        && matches!(seen, Reply::Ack { .. } | Reply::Rejected)
         && sent != seen
     {
         match (sent, seen) {

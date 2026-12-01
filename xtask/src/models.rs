@@ -422,7 +422,7 @@ pub fn parse_json(text: &str) -> Result<Value, String> {
     Ok(value)
 }
 
-fn json_string(text: &str) -> String {
+pub(crate) fn json_string(text: &str) -> String {
     let mut out = String::from("\"");
     for c in text.chars() {
         match c {
@@ -1785,6 +1785,37 @@ pub fn judge(
             )));
         }
     }
+    let doc = fs::read_to_string(root.join(TOOLS_DOC))
+        .map_err(|e| stale(format!("cannot read {TOOLS_DOC}: {e}")))?;
+    let pin = pinned(&doc).map_err(fail)?;
+    match result.get("tla2tools_sha256").and_then(Value::as_str) {
+        Some(sha) if sha == pin.jar_sha256 => {}
+        Some(sha) => {
+            return Err(fail(format!(
+                "the model result recorded tla2tools_sha256 {sha}, {TOOLS_DOC} pins {}: {rerun}",
+                pin.jar_sha256
+            )));
+        }
+        None => {
+            return Err(fail(format!(
+                "the model result records no tla2tools_sha256: {rerun}"
+            )));
+        }
+    }
+    match result.get("java_version").and_then(Value::as_str) {
+        Some(ver) if ver == pin.jdk_version => {}
+        Some(ver) => {
+            return Err(fail(format!(
+                "the model result recorded Java {ver}, {TOOLS_DOC} pins {}: {rerun}",
+                pin.jdk_version
+            )));
+        }
+        None => {
+            return Err(fail(format!(
+                "the model result records no Java version: {rerun}"
+            )));
+        }
+    }
     let current = |file: &str| {
         fs::read(root.join(file))
             .map(|b| sha256::hex(&b))
@@ -1838,14 +1869,38 @@ pub fn judge(
             code,
         };
         judge_run(config, &run, &tlc).map_err(|why| fail(format!("{name}: {why}")))?;
-        if REQUIRED_SCHEDULES.contains(&name.as_str()) {
-            let committed =
-                fs::read_to_string(root.join(SCHEDULE_DIR).join(format!("{name}.json")))
-                    .map_err(|e| stale(format!("cannot read {SCHEDULE_DIR}/{name}.json: {e}")))?;
-            if schedule_from_trace(config, &run.output).ok().as_deref() != Some(committed.as_str())
+        let required = REQUIRED_SCHEDULES.contains(&name.as_str());
+        let schedule_path = root.join(SCHEDULE_DIR).join(format!("{name}.json"));
+        match fs::read_to_string(&schedule_path) {
+            Ok(committed) => {
+                if schedule_from_trace(config, &run.output).ok().as_deref()
+                    != Some(committed.as_str())
+                {
+                    return Err(fail(format!(
+                        "{SCHEDULE_DIR}/{name}.json is not the schedule of the recorded counterexample of {name}"
+                    )));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !required => {}
+            Err(e) => {
+                return Err(stale(format!(
+                    "cannot read {SCHEDULE_DIR}/{name}.json: {e}"
+                )));
+            }
+        }
+    }
+    let sched_dir = root.join(SCHEDULE_DIR);
+    if sched_dir.is_dir() {
+        let entries = fs::read_dir(&sched_dir)
+            .map_err(|e| stale(format!("cannot read {SCHEDULE_DIR}: {e}")))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| stale(format!("cannot read {SCHEDULE_DIR}: {e}")))?;
+            let file_name = entry.file_name().to_string_lossy().into_owned();
+            if let Some(stem) = file_name.strip_suffix(".json")
+                && !configs.iter().any(|c| c.name == stem)
             {
                 return Err(fail(format!(
-                    "{SCHEDULE_DIR}/{name}.json is not the schedule of the recorded counterexample of {name}"
+                    "{SCHEDULE_DIR}/{file_name} has no matching configuration in {CONFIG_DIR}"
                 )));
             }
         }

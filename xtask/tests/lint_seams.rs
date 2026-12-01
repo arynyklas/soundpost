@@ -20,6 +20,7 @@ impl Tree {
         tree.write("crates/sp-model/src/lib.rs", "pub fn model() {}\n");
         tree.write("crates/sp-auth/src/lib.rs", "pub fn auth() {}\n");
         tree.write("crates/sp-storage/src/lib.rs", "pub fn storage() {}\n");
+        tree.write("crates/sp-replica/src/lib.rs", "pub fn replica() {}\n");
         tree
     }
 
@@ -561,6 +562,112 @@ fn sp_auth_is_a_core_whose_scope_seam_does_no_io() {
     ] {
         let tree = Tree::new(&format!("auth-{name}"), "");
         tree.write("crates/sp-auth/src/lib.rs", code);
+        assert_fails(tree.lint(), needle);
+    }
+}
+
+#[test]
+fn pkg2_rand_09_and_os_rng_and_getrandom_are_forbidden() {
+    for (name, code, needle) in [
+        (
+            "rand-rng",
+            "pub fn r() { let _ = rand::rng(); }\n",
+            "crates/sp-sim/src/lib.rs:1: rand::rng",
+        ),
+        (
+            "rand-random",
+            "pub fn r() -> u64 { rand::random() }\n",
+            "crates/sp-sim/src/lib.rs:1: rand::random",
+        ),
+        (
+            "rand-grouped",
+            "use rand::{Rng, rng};\n",
+            "crates/sp-sim/src/lib.rs:1: rand::rng",
+        ),
+        (
+            "rand-alias",
+            "use rand as r;\n",
+            "crates/sp-sim/src/lib.rs:1: alias of rand",
+        ),
+        (
+            "rand-glob",
+            "use rand::*;\n",
+            "crates/sp-sim/src/lib.rs:1: glob import of rand",
+        ),
+        (
+            "os-rng",
+            "use rand_core::OsRng;\n",
+            "crates/sp-sim/src/lib.rs:1: OsRng",
+        ),
+        (
+            "getrandom",
+            "pub fn f(b: &mut [u8]) { let _ = getrandom::fill(b); }\n",
+            "crates/sp-sim/src/lib.rs:1: getrandom",
+        ),
+    ] {
+        let tree = Tree::new(&format!("rand09-{name}"), code);
+        assert_fails(tree.lint(), needle);
+    }
+}
+
+#[test]
+fn pkg2_sp_replica_is_scanned_as_a_core_crate() {
+    let tree = Tree::new("replica-core", "");
+    tree.write(
+        "crates/sp-replica/src/lib.rs",
+        "pub fn bad() { let _ = std::time::Instant::now(); }\n",
+    );
+    assert_fails(
+        tree.lint(),
+        "crates/sp-replica/src/lib.rs:1: std::time in core crate sp-replica",
+    );
+}
+
+#[test]
+fn pkg2_review_rand_prelude_rngs_seedable_and_grouped_rand_core_are_forbidden() {
+    for (name, code, needle) in [
+        (
+            "rand-prelude-glob",
+            "use rand::prelude::*;\n",
+            "crates/sp-sim/src/lib.rs:1:",
+        ),
+        (
+            "rand-prelude-alias",
+            "use rand::prelude as p;\n",
+            "crates/sp-sim/src/lib.rs:1:",
+        ),
+        (
+            "rand-rngs-glob",
+            "use rand::rngs::*;\n",
+            "crates/sp-sim/src/lib.rs:1:",
+        ),
+        (
+            "rand-sys-rng",
+            "pub fn f() { let _ = rand::rngs::SysRng; }\n",
+            "crates/sp-sim/src/lib.rs:1:",
+        ),
+        (
+            "rand-core-grouped-glob",
+            "use rand_core::{*};\n",
+            "crates/sp-sim/src/lib.rs:1:",
+        ),
+        (
+            "rand-core-grouped-alias",
+            "use rand_core::{self as rc};\n",
+            "crates/sp-sim/src/lib.rs:1:",
+        ),
+        (
+            "from-os-rng",
+            "pub fn f() { let _ = StdRng::from_os_rng(); }\n",
+            "crates/sp-sim/src/lib.rs:1:",
+        ),
+        (
+            "from-entropy",
+            "pub fn f() { let _ = StdRng::from_entropy(); }\n",
+            "crates/sp-sim/src/lib.rs:1:",
+        ),
+    ] {
+        let tree = Tree::new(&format!("rand09-rev-{name}"), code);
         assert_fails(tree.lint(), needle);
     }
 }

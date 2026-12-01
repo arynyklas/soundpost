@@ -3,7 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::{
-    BatchId, Call, Event, History, Key, OpView, Outcome, Receipt, Reply, Step, Value, Violation,
+    BatchId, Call, Event, History, Key, OpId, OpView, Outcome, Receipt, Reply, Step, Value,
+    Violation,
 };
 
 /// The default bound on the number of distinct (linearized set, model state) pairs one check may explore.
@@ -59,7 +60,8 @@ impl KvModel {
             // changed one is a conflict and may not be acknowledged.
             let same = stored.key == key && stored.put == put;
             match reply {
-                None | Some(Reply::Rejected) => {}
+                None => {}
+                Some(Reply::Rejected) if !same => {}
                 Some(Reply::Ack { receipt }) if same => match stored.receipt {
                     None => {
                         next.batches.insert(
@@ -174,7 +176,58 @@ impl Entry {
     }
 }
 
-fn entries(history: &History, views: &[OpView]) -> Vec<Entry> {
+fn entries(history: &History, views: &[OpView]) -> Result<Vec<Entry>, Violation> {
+    let mut by_index: BTreeMap<u64, (Option<BatchId>, OpId)> = BTreeMap::new();
+    for view in views {
+        if view.no_proposal.is_some() && (view.proposed.is_some() || view.outcome.is_some()) {
+            return Err(Violation::ConflictingEvidence { op: view.id });
+        }
+        if let Some((_, outcome)) = &view.outcome {
+            let Some(batch) = view.call.batch() else {
+                return Err(Violation::ConflictingEvidence { op: view.id });
+            };
+            match outcome {
+                Outcome::Applied { index, receipt } => {
+                    match by_index.get(index) {
+                        Some((Some(prev_batch), _)) if *prev_batch != batch => {
+                            return Err(Violation::ConflictingEvidence { op: view.id });
+                        }
+                        Some((None, prev_op)) if *prev_op != view.id => {
+                            return Err(Violation::ConflictingEvidence { op: view.id });
+                        }
+                        _ => {
+                            by_index.entry(*index).or_insert((Some(batch), view.id));
+                        }
+                    }
+                    if matches!(view.observed, Some((_, Reply::Failed | Reply::Rejected)))
+                        || matches!(view.sent, Some((_, Reply::Failed | Reply::Rejected)))
+                    {
+                        return Err(Violation::ConflictingEvidence { op: view.id });
+                    }
+                    if let Some((at, Reply::Ack { receipt: seen })) = &view.observed
+                        && seen != receipt
+                    {
+                        return Err(Violation::ReceiptChanged {
+                            batch,
+                            expected: *receipt,
+                            found: *seen,
+                            at: *at,
+                            by: Some(view.id),
+                        });
+                    }
+                }
+                Outcome::AppliedRejected { index } => match by_index.get(index) {
+                    Some((_, prev_op)) if *prev_op != view.id => {
+                        return Err(Violation::ConflictingEvidence { op: view.id });
+                    }
+                    _ => {
+                        by_index.entry(*index).or_insert((None, view.id));
+                    }
+                },
+            }
+        }
+    }
+
     let mut out: Vec<Entry> = Vec::new();
     let recoveries: Vec<usize> = history
         .events()
@@ -192,8 +245,8 @@ fn entries(history: &History, views: &[OpView]) -> Vec<Entry> {
             }
             // No response, or a response that says the outcome is unknown. A read or a lookup has no effect and
             // constrains nothing. A write follows its evidence: never proposed or durably rejected means no effect on
-            // rows, durably applied means it must take effect, otherwise it may take effect at any time until the
-            // fenced restart that resolves it, or never.
+            // rows, durably applied means it must take effect with its recorded receipt, otherwise it may take effect
+            // at any time until the fenced restart that resolves it, or never.
             _ => {
                 if !view.call.is_mutation() {
                     continue;
@@ -201,7 +254,9 @@ fn entries(history: &History, views: &[OpView]) -> Vec<Entry> {
                 let end = view.deadline.unwrap_or(usize::MAX);
                 match &view.outcome {
                     Some((_, Outcome::AppliedRejected { .. })) => continue,
-                    Some((_, Outcome::Applied { .. })) => (None, true, end),
+                    Some((_, Outcome::Applied { receipt, .. })) => {
+                        (Some(Reply::Ack { receipt: *receipt }), true, end)
+                    }
                     None if view.no_proposal.is_some() => continue,
                     None => (None, false, end),
                 }
@@ -244,7 +299,7 @@ fn entries(history: &History, views: &[OpView]) -> Vec<Entry> {
         }
     }
     out.sort_by_key(|entry| entry.start);
-    out
+    Ok(out)
 }
 
 struct Search<'a, M: Model> {
@@ -361,7 +416,8 @@ pub fn check_linearizable_bounded<M: Model>(
     let views = history
         .views()
         .map_err(|violation| history.counterexample(violation))?;
-    let entries = entries(history, &views);
+    let entries =
+        entries(history, &views).map_err(|violation| history.counterexample(violation))?;
     let required = entries.iter().filter(|entry| entry.required).count();
     let words = entries.len().div_ceil(64);
     let mut search = Search {

@@ -31,17 +31,30 @@ use std::path::{Path, PathBuf};
 
 /// The crates whose `src` tree must stay free of ambient I/O, with the host-side files (relative to `src`) that are
 /// exempt.
-const CORES: [(&str, &[&str]); 4] = [
+const CORES: [(&str, &[&str]); 5] = [
     ("sp-sim", &["harness.rs"]),
     ("sp-model", &[]),
     ("sp-auth", &[]),
     ("sp-storage", &["engine.rs", "pool.rs"]),
+    ("sp-replica", &[]),
 ];
 
 const USAGE: &str = "usage: cargo xtask lint-seams [--root DIR]";
 
 /// Standard-library modules a core must not use.
 const FORBIDDEN_STD: [&str; 5] = ["time", "fs", "net", "thread", "process"];
+
+/// Ambient randomness items of `rand` (0.8 and 0.9+) a core must not use.
+const FORBIDDEN_RAND: [&str; 8] = [
+    "thread_rng",
+    "rng",
+    "random",
+    "random_bool",
+    "random_iter",
+    "random_range",
+    "random_ratio",
+    "fill",
+];
 
 /// Identifiers that are not path roots when they precede `::std`.
 const KEYWORDS: [&str; 5] = ["use", "pub", "as", "in", "return"];
@@ -239,6 +252,138 @@ fn forbidden_std(name: &str) -> bool {
     FORBIDDEN_STD.contains(&name)
 }
 
+fn check_rand_scope(
+    tokens: &[Token],
+    k: usize,
+    prefix: &str,
+    recurse_submods: bool,
+    found: &mut Vec<(usize, String)>,
+) {
+    if ident(tokens, k + 1) == Some("as") {
+        found.push((
+            tokens[k].line,
+            format!(
+                "alias of {prefix} (it would hide rand::rng, rand::random and rand::thread_rng)"
+            ),
+        ));
+        return;
+    }
+    if !is(tokens, k + 1, &Tok::PathSep) {
+        return;
+    }
+    match tokens.get(k + 2).map(|t| &t.tok) {
+        Some(Tok::Ident(item)) if FORBIDDEN_RAND.contains(&item.as_str()) => {
+            found.push((tokens[k + 2].line, format!("{prefix}::{item}")));
+        }
+        Some(Tok::Ident(item))
+            if recurse_submods && matches!(item.as_str(), "prelude" | "rngs") =>
+        {
+            let sub = format!("{prefix}::{item}");
+            check_rand_scope(tokens, k + 2, &sub, false, found);
+        }
+        Some(Tok::Other('*')) => {
+            found.push((
+                tokens[k + 2].line,
+                format!(
+                    "glob import of {prefix} (it would hide rand::rng, rand::random and rand::thread_rng)"
+                ),
+            ));
+        }
+        Some(Tok::Open) => {
+            let mut depth = 1usize;
+            let mut item_start = true;
+            let mut j = k + 3;
+            while j < tokens.len() && depth > 0 {
+                match &tokens[j].tok {
+                    Tok::Open => depth += 1,
+                    Tok::Close => depth -= 1,
+                    Tok::Comma if depth == 1 => item_start = true,
+                    Tok::Other('*') if depth == 1 && item_start => {
+                        item_start = false;
+                        found.push((
+                            tokens[j].line,
+                            format!(
+                                "glob import of {prefix} (it would hide rand::rng, rand::random and rand::thread_rng)"
+                            ),
+                        ));
+                    }
+                    Tok::Ident(item) if depth == 1 && item_start => {
+                        item_start = false;
+                        if FORBIDDEN_RAND.contains(&item.as_str()) {
+                            found.push((tokens[j].line, format!("{prefix}::{item}")));
+                        } else if item == "self" && ident(tokens, j + 1) == Some("as") {
+                            found.push((
+                                tokens[j].line,
+                                format!(
+                                    "alias of {prefix} (it would hide rand::rng, rand::random and rand::thread_rng)"
+                                ),
+                            ));
+                        } else if recurse_submods && matches!(item.as_str(), "prelude" | "rngs") {
+                            let sub = format!("{prefix}::{item}");
+                            check_rand_scope(tokens, j, &sub, false, found);
+                        }
+                    }
+                    _ => {}
+                }
+                j += 1;
+            }
+        }
+        _ => {}
+    }
+}
+
+fn check_rand_core_scope(tokens: &[Token], k: usize, found: &mut Vec<(usize, String)>) {
+    if ident(tokens, k + 1) == Some("as") {
+        found.push((
+            tokens[k].line,
+            "alias of rand_core (it would hide OsRng)".to_owned(),
+        ));
+        return;
+    }
+    if !is(tokens, k + 1, &Tok::PathSep) {
+        return;
+    }
+    match tokens.get(k + 2).map(|t| &t.tok) {
+        Some(Tok::Other('*')) => {
+            found.push((
+                tokens[k + 2].line,
+                "glob import of rand_core (it would hide OsRng)".to_owned(),
+            ));
+        }
+        Some(Tok::Open) => {
+            let mut depth = 1usize;
+            let mut item_start = true;
+            let mut j = k + 3;
+            while j < tokens.len() && depth > 0 {
+                match &tokens[j].tok {
+                    Tok::Open => depth += 1,
+                    Tok::Close => depth -= 1,
+                    Tok::Comma if depth == 1 => item_start = true,
+                    Tok::Other('*') if depth == 1 && item_start => {
+                        item_start = false;
+                        found.push((
+                            tokens[j].line,
+                            "glob import of rand_core (it would hide OsRng)".to_owned(),
+                        ));
+                    }
+                    Tok::Ident(item) if depth == 1 && item_start => {
+                        item_start = false;
+                        if item == "self" && ident(tokens, j + 1) == Some("as") {
+                            found.push((
+                                tokens[j].line,
+                                "alias of rand_core (it would hide OsRng)".to_owned(),
+                            ));
+                        }
+                    }
+                    _ => {}
+                }
+                j += 1;
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Every violation of one source text: `(line, what)`.
 fn violations(text: &str) -> Vec<(usize, String)> {
     let tokens = tokenize(text);
@@ -292,6 +437,25 @@ fn violations(text: &str) -> Vec<(usize, String)> {
             found.push((token.line, "rand::thread_rng".to_owned()));
             continue;
         }
+        if name == "ThreadRng" {
+            found.push((token.line, "rand::rngs::ThreadRng".to_owned()));
+            continue;
+        }
+        if name == "OsRng" {
+            found.push((token.line, "OsRng (ambient OS randomness)".to_owned()));
+            continue;
+        }
+        if name == "SysRng" {
+            found.push((token.line, "SysRng (ambient OS randomness)".to_owned()));
+            continue;
+        }
+        if name == "from_os_rng" || name == "from_entropy" {
+            found.push((
+                token.line,
+                format!("SeedableRng::{name} (ambient OS randomness)"),
+            ));
+            continue;
+        }
         if INCLUDES.contains(&name.as_str()) && is(&tokens, k + 1, &Tok::Other('!')) {
             found.push((
                 token.line,
@@ -299,13 +463,30 @@ fn violations(text: &str) -> Vec<(usize, String)> {
             ));
             continue;
         }
-        if name != "std" {
-            continue;
-        }
-        // `std` starts a path unless it follows `something::`.
+        // A root crate name starts a path unless it follows `something::`.
         let follows_path = k >= 2
             && tokens[k - 1].tok == Tok::PathSep
             && ident(&tokens, k - 2).is_some_and(|prev| !KEYWORDS.contains(&prev));
+        if name == "getrandom"
+            && !follows_path
+            && (is(&tokens, k + 1, &Tok::PathSep)
+                || ident(&tokens, k + 1) == Some("as")
+                || (k >= 1 && matches!(ident(&tokens, k - 1), Some("use" | "crate"))))
+        {
+            found.push((token.line, "getrandom (ambient OS randomness)".to_owned()));
+            continue;
+        }
+        if name == "rand" && !follows_path {
+            check_rand_scope(&tokens, k, "rand", true, &mut found);
+            continue;
+        }
+        if name == "rand_core" && !follows_path {
+            check_rand_core_scope(&tokens, k, &mut found);
+            continue;
+        }
+        if name != "std" {
+            continue;
+        }
         if follows_path {
             continue;
         }

@@ -26,8 +26,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
-use crate::digest::{git, untracked_paths};
+use crate::digest::{commit_source_digest, git, untracked_paths};
 use crate::models::{Value, parse_json};
+use crate::sha256;
 
 /// The directory of the evidence files, from the repository root.
 pub const EVIDENCE_DIR: &str = "qualification/evidence/phase1";
@@ -41,9 +42,11 @@ const WORKSPACE_INPUTS: [&str; 5] = [
     "vendor-rust/",
 ];
 
-/// What a kind of record must show: counts that are at least a floor, and counts that are zero.
+/// What a kind of record must show: counts that are at least a floor, counts strictly below a ceiling, and counts
+/// that are zero.
 struct Rule {
     floors: &'static [(&'static str, i64)],
+    ceilings: &'static [(&'static str, i64)],
     zeros: &'static [&'static str],
 }
 
@@ -52,38 +55,50 @@ fn rule(kind: &str) -> Option<Rule> {
         // R-37: at least 10^3 seeds per suite on the final tree.
         "campaign" => Rule {
             floors: &[("seeds", 1000)],
+            ceilings: &[],
             zeros: &["failures"],
         },
         "drill" => Rule {
             floors: &[("cycles", 10), ("acked", 1)],
+            ceilings: &[],
             zeros: &["missing_acks", "failed_slots", "failed_cycles"],
         },
         "mutation" => Rule {
             floors: &[("mutants", 1)],
+            ceilings: &[],
             zeros: &["unexplained_survivors", "unclassified_timeouts", "hung"],
         },
         "fuzz" => Rule {
             floors: &[("targets", 6), ("seconds_per_target", 600)],
+            ceilings: &[],
             zeros: &["crashes"],
         },
         "repeat" => Rule {
             floors: &[("runs", 3)],
+            ceilings: &[],
             zeros: &["failures"],
         },
         "sanitizer" => Rule {
             floors: &[("runs", 1), ("tests_passed", 1)],
+            ceilings: &[],
             zeros: &["failures", "sanitizer_reports"],
         },
+        // Design §13 single-host gate: p95 durable ACK < 250 ms (250_000 us).
         "latency" => Rule {
             floors: &[
                 ("samples", 1000),
                 ("p95_us_with_frontier", 1),
                 ("p95_us_without_frontier", 1),
             ],
+            ceilings: &[
+                ("p95_us_with_frontier", 250_000),
+                ("p95_us_without_frontier", 250_000),
+            ],
             zeros: &[],
         },
         "inventory" => Rule {
             floors: &[("families", 83)],
+            ceilings: &[],
             zeros: &["unmapped"],
         },
         _ => return None,
@@ -120,12 +135,13 @@ pub fn judge(root: &Path, name: &str, digest: &str) -> Verdict {
         return fail(format!("{rel} has no records"));
     }
     let mut closures: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut commit_digests: BTreeMap<String, String> = BTreeMap::new();
     for record in records {
         let id = record
             .get("id")
             .and_then(Value::as_str)
             .ok_or(("fail", format!("a record of {rel} has no id")))?;
-        judge_record(root, record, digest, &mut closures)
+        judge_record(root, record, digest, &mut closures, &mut commit_digests)
             .map_err(|(r, detail)| (r, format!("{rel}: record `{id}`: {detail}")))?;
     }
     Ok(())
@@ -136,6 +152,7 @@ fn judge_record(
     record: &Value,
     digest: &str,
     closures: &mut BTreeMap<String, BTreeSet<String>>,
+    commit_digests: &mut BTreeMap<String, String>,
 ) -> Verdict {
     let kind = record
         .get("kind")
@@ -163,6 +180,13 @@ fn judge_record(
             None => return fail(format!("the count `{key}` is missing")),
         }
     }
+    for (key, ceiling) in rule.ceilings {
+        match counts.get(key).and_then(Value::as_int) {
+            Some(n) if n < *ceiling => {}
+            Some(n) => return fail(format!("{key} is {n}, at or above the ceiling {ceiling}")),
+            None => return fail(format!("the count `{key}` is missing")),
+        }
+    }
     for key in rule.zeros {
         match counts.get(key).and_then(Value::as_int) {
             Some(0) => {}
@@ -174,7 +198,8 @@ fn judge_record(
     if !recorded.is_empty() && recorded == digest {
         return Ok(());
     }
-    // Another tree: allowed only when nothing the evidence exercises changed since its commit.
+    // Another tree: allowed only when the recorded digest matches the recorded commit's source digest and nothing the
+    // evidence exercises changed since that commit.
     let Some(commit) = record
         .get("commit")
         .and_then(Value::as_str)
@@ -184,6 +209,26 @@ fn judge_record(
             "the digest {recorded} is not the gated tree's {digest} and no commit is recorded"
         ));
     };
+    if recorded.is_empty() {
+        return fail(format!(
+            "the evidence records no source digest for commit {commit}"
+        ));
+    }
+    if !commit_digests.contains_key(commit) {
+        let computed = commit_source_digest(root, commit).map_err(|e| {
+            (
+                "fail",
+                format!("cannot compute source digest of commit {commit}: {e}"),
+            )
+        })?;
+        commit_digests.insert(commit.to_owned(), sha256::to_hex(&computed));
+    }
+    let expected_digest = &commit_digests[commit];
+    if recorded != expected_digest {
+        return fail(format!(
+            "the recorded digest {recorded} does not match the source digest {expected_digest} of commit {commit}"
+        ));
+    }
     let Some(Value::Seq(packages)) = record.get("packages") else {
         return fail("the evidence is of another tree and names no packages".to_owned());
     };
@@ -207,17 +252,22 @@ fn judge_record(
     // the work tree with the commit, staged and unstaged edits alike) and the untracked files no `.gitignore` of the tree
     // ignores, which the digest includes and no `git diff` lists. A new source file in a closure package is a change of
     // what the evidence exercised.
-    let diff = git(root, &["diff", "--name-only", commit])
+    let diff = git(root, &["diff", "--name-only", "-z", commit, "--"])
         .map_err(|e| ("fail", format!("cannot compare with commit {commit}: {e}")))?;
-    let diff = String::from_utf8_lossy(&diff);
+    let diff_paths: Vec<String> = diff
+        .split(|b| *b == 0)
+        .filter(|p| !p.is_empty())
+        .map(|p| String::from_utf8_lossy(p).into_owned())
+        .collect();
     let untracked = untracked_paths(root).map_err(|e| {
         (
             "fail",
             format!("cannot list the untracked files of the gated tree: {e}"),
         )
     })?;
-    let changed: Vec<&str> = diff
-        .lines()
+    let changed: Vec<&str> = diff_paths
+        .iter()
+        .map(String::as_str)
         .chain(untracked.iter().map(String::as_str))
         .filter(|f| {
             dirs.iter().any(|d| f.starts_with(d.as_str()))
@@ -237,9 +287,64 @@ fn judge_record(
     }
 }
 
-/// The directories (with a trailing `/`) of the packages named and of every workspace package they depend on by
-/// path, transitively, read from the manifests of the workspace members (`xtask` and `crates/*`).
+/// Resolves `rel` against directory `base` (both relative to the repository root) into a clean `/`-separated relative
+/// path without `.` or `..`, rejecting absolute paths and paths that escape the repository root.
+fn resolve_rel(base: &str, rel: &str) -> Result<String, String> {
+    if rel.starts_with(['/', '\\']) || rel.contains(':') {
+        return Err(format!("path dependency `{rel}` escapes the repository"));
+    }
+    let mut parts: Vec<&str> = base.split('/').filter(|p| !p.is_empty()).collect();
+    for seg in rel.split(['/', '\\']) {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if parts.pop().is_none() {
+                    return Err(format!(
+                        "path dependency `{rel}` from `{base}` escapes the repository"
+                    ));
+                }
+            }
+            other => parts.push(other),
+        }
+    }
+    if parts.is_empty() {
+        return Err(format!(
+            "path dependency `{rel}` from `{base}` resolves to the repository root"
+        ));
+    }
+    Ok(parts.join("/"))
+}
+
+/// `[workspace.dependencies]` entries of the root `Cargo.toml` that declare a `path`: dependency key -> normalized
+/// directory relative to the repository root.
+fn workspace_dep_paths(root: &Path) -> Result<BTreeMap<String, String>, String> {
+    let manifest_path = root.join("Cargo.toml");
+    let text = match fs::read_to_string(&manifest_path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(e) => return Err(format!("cannot read Cargo.toml: {e}")),
+    };
+    let table: toml::Table = text.parse().map_err(|e| format!("Cargo.toml: {e}"))?;
+    let mut out = BTreeMap::new();
+    if let Some(deps) = table
+        .get("workspace")
+        .and_then(|w| w.get("dependencies"))
+        .and_then(toml::Value::as_table)
+    {
+        for (dep, spec) in deps {
+            if let Some(path) = spec.get("path").and_then(toml::Value::as_str) {
+                out.insert(dep.clone(), resolve_rel("", path)?);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The directories (with a trailing `/`) of the packages named and of every package they depend on by path
+/// (including external path crates such as `third_party/*` and `[workspace.dependencies]` path entries),
+/// transitively, read from the manifests of the gated tree.
 fn closure(root: &Path, names: &[String]) -> Result<BTreeSet<String>, String> {
+    let ws_deps = workspace_dep_paths(root)?;
     let mut dirs = vec!["xtask".to_owned()];
     let entries =
         fs::read_dir(root.join("crates")).map_err(|e| format!("cannot list crates/: {e}"))?;
@@ -248,55 +353,69 @@ fn closure(root: &Path, names: &[String]) -> Result<BTreeSet<String>, String> {
             dirs.push(format!("crates/{}", entry.file_name().to_string_lossy()));
         }
     }
-    // package name -> (directory, names of its path dependencies)
-    let mut packages: BTreeMap<String, (String, Vec<String>)> = BTreeMap::new();
+    // workspace package name -> directory relative to root
+    let mut packages: BTreeMap<String, String> = BTreeMap::new();
     for dir in dirs {
         let manifest = fs::read_to_string(root.join(&dir).join("Cargo.toml"))
             .map_err(|e| format!("cannot read {dir}/Cargo.toml: {e}"))?;
         let table: toml::Table = manifest
             .parse()
             .map_err(|e| format!("{dir}/Cargo.toml: {e}"))?;
-        let Some(name) = table
+        if let Some(name) = table
             .get("package")
             .and_then(|p| p.get("name"))
             .and_then(toml::Value::as_str)
-        else {
-            continue;
+        {
+            packages.insert(name.to_owned(), dir);
+        }
+    }
+    let mut roots: BTreeSet<String> = BTreeSet::new();
+    let mut queue: Vec<String> = Vec::with_capacity(names.len());
+    for name in names {
+        let Some(dir) = packages.get(name) else {
+            return Err(format!("package `{name}` is not a workspace package"));
         };
-        let mut deps = Vec::new();
-        let mut collect = |t: &toml::Table| {
-            for section in ["dependencies", "dev-dependencies", "build-dependencies"] {
-                if let Some(toml::Value::Table(d)) = t.get(section) {
+        roots.insert(dir.clone());
+        queue.push(dir.clone());
+    }
+    let mut out = BTreeSet::new();
+    while let Some(dir) = queue.pop() {
+        if !out.insert(format!("{dir}/")) {
+            continue;
+        }
+        let sections: &[&str] = if roots.contains(&dir) {
+            &["dependencies", "dev-dependencies", "build-dependencies"]
+        } else {
+            &["dependencies", "build-dependencies"]
+        };
+        let manifest = fs::read_to_string(root.join(&dir).join("Cargo.toml"))
+            .map_err(|e| format!("cannot read {dir}/Cargo.toml: {e}"))?;
+        let table: toml::Table = manifest
+            .parse()
+            .map_err(|e| format!("{dir}/Cargo.toml: {e}"))?;
+        let mut collect = |t: &toml::Table| -> Result<(), String> {
+            for section in sections {
+                if let Some(toml::Value::Table(d)) = t.get(*section) {
                     for (dep, spec) in d {
-                        if spec.get("path").is_some() {
-                            let real = spec
-                                .get("package")
-                                .and_then(toml::Value::as_str)
-                                .unwrap_or(dep);
-                            deps.push(real.to_owned());
+                        if let Some(rel) = spec.get("path").and_then(toml::Value::as_str) {
+                            queue.push(resolve_rel(&dir, rel)?);
+                        } else if spec.get("workspace").and_then(toml::Value::as_bool) == Some(true)
+                            && let Some(ws_dir) = ws_deps.get(dep)
+                        {
+                            queue.push(ws_dir.clone());
                         }
                     }
                 }
             }
+            Ok(())
         };
-        collect(&table);
+        collect(&table)?;
         if let Some(toml::Value::Table(targets)) = table.get("target") {
             for t in targets.values() {
                 if let toml::Value::Table(t) = t {
-                    collect(t);
+                    collect(t)?;
                 }
             }
-        }
-        packages.insert(name.to_owned(), (dir, deps));
-    }
-    let mut out = BTreeSet::new();
-    let mut queue: Vec<String> = names.to_vec();
-    while let Some(name) = queue.pop() {
-        let Some((dir, deps)) = packages.get(&name) else {
-            return Err(format!("package `{name}` is not a workspace package"));
-        };
-        if out.insert(format!("{dir}/")) {
-            queue.extend(deps.iter().cloned());
         }
     }
     Ok(out)
@@ -364,6 +483,10 @@ mod tests {
             self.git(&["add", "-A"]);
             self.git(&["commit", "-q", "-m", "x"]);
             self.git(&["rev-parse", "HEAD"])
+        }
+
+        fn commit_digest(&self, commit: &str) -> String {
+            sha256::to_hex(&commit_source_digest(&self.0, commit).unwrap())
         }
 
         fn evidence(&self, name: &str, record: &str) {
@@ -439,7 +562,11 @@ mod tests {
 
         tree.put("Cargo.lock", "# lock\n");
         let commit = tree.commit();
-        tree.evidence("e", &campaign(5000, "PASS", "bb", &commit, "\"sp-a\""));
+        let commit_digest = tree.commit_digest(&commit);
+        tree.evidence(
+            "e",
+            &campaign(5000, "PASS", &commit_digest, &commit, "\"sp-a\""),
+        );
         // A change outside the closure (a crate sp-a does not depend on, the evidence directory) is allowed.
         tree.put("crates/sp-c/src/lib.rs", "// c changed\n");
         judge(&tree.0, "e", DIGEST).expect("sp-c is outside the closure of sp-a");
@@ -461,7 +588,11 @@ mod tests {
     fn a_change_to_a_storage_source_invalidates_the_evidence_of_a_storage_suite() {
         let tree = Tree::new();
         let commit = tree.commit();
-        tree.evidence("s", &campaign(5000, "PASS", "bb", &commit, "\"sp-b\""));
+        let commit_digest = tree.commit_digest(&commit);
+        tree.evidence(
+            "s",
+            &campaign(5000, "PASS", &commit_digest, &commit, "\"sp-b\""),
+        );
         judge(&tree.0, "s", DIGEST).expect("untouched");
         tree.put("crates/sp-b/src/lib.rs", "// fix\n");
         assert!(err(judge(&tree.0, "s", DIGEST)).contains("crates/sp-b/src/lib.rs"));
@@ -472,7 +603,11 @@ mod tests {
     fn an_untracked_source_file_in_a_tested_crate_invalidates_the_evidence() {
         let tree = Tree::new();
         let commit = tree.commit();
-        tree.evidence("u", &campaign(5000, "PASS", "bb", &commit, "\"sp-a\""));
+        let commit_digest = tree.commit_digest(&commit);
+        tree.evidence(
+            "u",
+            &campaign(5000, "PASS", &commit_digest, &commit, "\"sp-a\""),
+        );
         judge(&tree.0, "u", DIGEST).expect("untouched");
 
         // A new file that is not in the index changes the source digest, but is in no `git diff` against the commit: the
@@ -489,5 +624,134 @@ mod tests {
         tree.put(".gitignore", "crates/sp-a/target/\n");
         tree.put("crates/sp-a/target/out.rs", "// ignored\n");
         judge(&tree.0, "u", DIGEST).expect("only files outside the closure, or ignored, are new");
+    }
+
+    #[test]
+    fn pkg2_closure_follows_external_path_deps_and_workspace_deps() {
+        let tree = Tree::new();
+        tree.put(
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"xtask\", \"crates/*\"]\n[workspace.dependencies]\nsp-c = { path = \"crates/sp-c\" }\n",
+        );
+        tree.put(
+            "crates/sp-a/Cargo.toml",
+            "[package]\nname = \"sp-a\"\n[dependencies]\nsp-b = { path = \"../sp-b\" }\nsp-c = { workspace = true }\next-dep = { path = \"../../third_party/ext/dep\" }\n",
+        );
+        tree.put(
+            "third_party/ext/dep/Cargo.toml",
+            "[package]\nname = \"ext-dep\"\n[dependencies]\next-proto = { path = \"../proto\" }\n",
+        );
+        tree.put(
+            "third_party/ext/proto/Cargo.toml",
+            "[package]\nname = \"ext-proto\"\n",
+        );
+        let dirs = closure(&tree.0, &["sp-a".to_owned()]).expect("closure succeeds");
+        for expected in [
+            "crates/sp-a/",
+            "crates/sp-b/",
+            "crates/sp-c/",
+            "third_party/ext/dep/",
+            "third_party/ext/proto/",
+        ] {
+            assert!(
+                dirs.contains(expected),
+                "expected {expected} in closure {dirs:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn pkg2_another_digest_must_match_the_recorded_commits_source_digest() {
+        let tree = Tree::new();
+        let commit = tree.commit();
+        // Record claims an arbitrary unrelated digest "deadbeef" while pointing at the current commit.
+        tree.evidence(
+            "spoof",
+            &campaign(5000, "PASS", "deadbeef", &commit, "\"sp-a\""),
+        );
+        let detail = err(judge(&tree.0, "spoof", DIGEST));
+        assert!(
+            detail.contains("does not match") || detail.contains("digest"),
+            "spoofed digest with current commit must fail: {detail}"
+        );
+        // Empty digest with a commit must also be refused.
+        tree.evidence("empty", &campaign(5000, "PASS", "", &commit, "\"sp-a\""));
+        assert!(judge(&tree.0, "empty", DIGEST).is_err());
+    }
+
+    #[test]
+    fn pkg2_latency_ceilings_reject_over_budget_p95() {
+        let tree = Tree::new();
+        let latency = |with_f: i64, without_f: i64| {
+            format!(
+                "{{\"id\": \"lat\", \"kind\": \"latency\", \"verdict\": \"PASS\", \"digest\": \"{DIGEST}\", \"commit\": \"\", \"packages\": [\"sp-a\"], \"counts\": {{\"samples\": 1000, \"p95_us_with_frontier\": {with_f}, \"p95_us_without_frontier\": {without_f}}}}}"
+            )
+        };
+        tree.evidence("ok-lat", &latency(11040, 9540));
+        judge(&tree.0, "ok-lat", DIGEST).expect("within ceiling passes");
+        tree.evidence("edge-lat", &latency(249_999, 249_999));
+        judge(&tree.0, "edge-lat", DIGEST).expect("strictly below 250ms passes");
+        tree.evidence("slow-with", &latency(250_000, 9540));
+        assert!(
+            judge(&tree.0, "slow-with", DIGEST).is_err(),
+            "p95_us_with_frontier >= 250ms must fail"
+        );
+        tree.evidence("slow-without", &latency(11040, 250_000));
+        assert!(
+            judge(&tree.0, "slow-without", DIGEST).is_err(),
+            "p95_us_without_frontier >= 250ms must fail"
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn pkg2_commit_source_digest_matches_worktree_source_digest() {
+        use std::os::unix::fs::PermissionsExt;
+        let tree = Tree::new();
+        tree.put("scripts/tool.sh", "#!/bin/sh\necho hi\n");
+        fs::set_permissions(
+            tree.0.join("scripts/tool.sh"),
+            fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        let commit = tree.commit();
+        let from_commit = sha256::to_hex(&commit_source_digest(&tree.0, &commit).unwrap());
+        let from_worktree = sha256::to_hex(&crate::digest::source_digest(&tree.0).unwrap());
+        assert_eq!(from_commit, from_worktree);
+    }
+
+    #[test]
+    fn pkg2_review_closure_ignores_transitive_dev_deps_and_handles_special_paths() {
+        let tree = Tree::new();
+        tree.put(
+            "crates/sp-a/Cargo.toml",
+            "[package]\nname = \"sp-a\"\n[dependencies]\next-dep = { path = \"../../third_party/ext/dep\" }\n",
+        );
+        // External crate has a dev-dependency pointing to an unvendored path; Cargo never compiles it for sp-a.
+        tree.put(
+            "third_party/ext/dep/Cargo.toml",
+            "[package]\nname = \"ext-dep\"\n[dev-dependencies]\nunvendored = { path = \"../does-not-exist\" }\n",
+        );
+        tree.put("third_party/ext/dep/src/lib.rs", "// dep\n");
+        let dirs = closure(&tree.0, &["sp-a".to_owned()])
+            .expect("transitive dev-dependencies must not fail closure");
+        assert!(dirs.contains("crates/sp-a/"));
+        assert!(dirs.contains("third_party/ext/dep/"));
+
+        // Non-ASCII filename inside closure modified after commit must not be missed due to git C-quoting.
+        tree.put("crates/sp-a/src/файл.rs", "// v1\n");
+        let commit = tree.commit();
+        let commit_digest = tree.commit_digest(&commit);
+        tree.evidence(
+            "non-ascii",
+            &campaign(5000, "PASS", &commit_digest, &commit, "\"sp-a\""),
+        );
+        judge(&tree.0, "non-ascii", DIGEST).expect("untouched");
+        tree.put("crates/sp-a/src/файл.rs", "// v2\n");
+        let detail = err(judge(&tree.0, "non-ascii", DIGEST));
+        assert!(
+            detail.contains("crates/sp-a/src/файл.rs"),
+            "expected unquoted path in failure: {detail}"
+        );
     }
 }

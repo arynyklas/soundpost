@@ -2516,6 +2516,10 @@ exit "$(cat "$0.d/$cfg.code")"
             "a_sim",
             &format!("suite=s1 runs=3 seeds=0..3 digest={}\n", gate.digest()),
         );
+        gate.evidence(
+            "a_kill",
+            &format!("kill=1 point=renamed digest={}\n", gate.digest()),
+        );
         let (ok, text) = gate.run(&["--phase", "0"]);
         assert!(ok, "{text}");
         assert!(text.contains("3 cited tests passed"), "{text}");
@@ -2698,5 +2702,174 @@ exit "$(cat "$0.d/$cfg.code")"
             gate.tree.suites(good);
             assert_passes(gate.tree.check());
         }
+    }
+
+    #[test]
+    fn pkg2_attributes_with_trailing_comments_still_bind_citations() {
+        let tree = Tree::new("attr-trailing-comment", "0.2, 0.7", 0);
+        tree.ledger(&[row(
+            "I-x-1",
+            "production test",
+            "0.2",
+            &format!("{T}::single_line, {T}::multi_line"),
+        )]);
+        tree.write(
+            T,
+            concat!(
+                "// obligation: I-x-1\n",
+                "#[test] // trailing comment on #[test]\n",
+                "fn single_line() {}\n\n",
+                "// obligation: I-x-1\n",
+                "#[cfg_attr(\n",
+                "    unix,\n",
+                "    allow(dead_code)\n",
+                ")] // trailing comment after multiline attr\n",
+                "#[test]\n",
+                "fn multi_line() {}\n",
+            ),
+        );
+        assert_passes(tree.check());
+    }
+
+    #[test]
+    fn pkg2_unreadable_citation_file_is_an_error() {
+        let tree = Tree::new("unreadable-file", "0.2, 0.7", 0);
+        tree.ledger(&[row(
+            "I-x-1",
+            "production test",
+            "0.2",
+            &format!("{T}::cited"),
+        )]);
+        tree.tests(&[("I-x-1", "cited")]);
+        // Non-UTF-8 source file inside crates/ cannot be silently skipped.
+        let bad = tree.dir.join("crates/x/src/bad_utf8.rs");
+        fs::write(&bad, [0xffu8, 0xfe, 0x00]).expect("write invalid utf8");
+        assert_fails(tree.check(), "cannot read crates/x/src/bad_utf8.rs");
+    }
+
+    #[test]
+    fn pkg2_process_kill_requires_kill_evidence_under_build_digest() {
+        let gate = Gate::new("gate-kill-evidence", "0.2, 0.7", 0);
+        gate.tree
+            .ledger(&[row("I-x-1", "process-kill", "0.2", &format!("{T}::a_kill"))]);
+        gate.tree
+            .tests(&[("I-x-1 kind=process-kill suite=s2", "a_kill")]);
+        gate.exists(&["a_kill"]);
+
+        // Passing without any SIGKILL recorded by KillHarness must fail.
+        let (ok, text) = gate.run(&["--phase", "0"]);
+        assert!(!ok, "process-kill without kill evidence must fail: {text}");
+        assert!(
+            text.contains("KillHarness") || text.contains("kill"),
+            "{text}"
+        );
+
+        // Wrong digest must fail.
+        gate.evidence(
+            "a_kill",
+            &format!("kill=1 point=renamed digest={FOREIGN_DIGEST}\n"),
+        );
+        let (ok, text) = gate.run(&["--phase", "0"]);
+        assert!(!ok, "process-kill with wrong digest must fail: {text}");
+
+        // Zero kills with matching digest must fail.
+        gate.evidence(
+            "a_kill",
+            &format!("kill=0 point=renamed digest={}\n", gate.digest()),
+        );
+        let (ok, text) = gate.run(&["--phase", "0"]);
+        assert!(!ok, "process-kill with 0 kills must fail: {text}");
+
+        // Matching digest passes.
+        gate.evidence(
+            "a_kill",
+            &format!("kill=1 point=renamed digest={}\n", gate.digest()),
+        );
+        let (ok, text) = gate.run(&["--phase", "0"]);
+        assert!(
+            ok,
+            "process-kill with matching kill evidence must pass: {text}"
+        );
+    }
+
+    #[test]
+    fn pkg2_models_judge_verifies_tool_pins_and_optional_schedules() {
+        let gate = Gate::new("gate-models-pins", "0.2, 0.7", 0);
+        gate.model_fixture();
+        let digest = gate.digest();
+        gate.model_check(&digest);
+        let (ok, text) = gate.run(&["--phase", "0"]);
+        assert!(ok, "baseline must pass: {text}");
+
+        // Tampered tla2tools_sha256 in result.json must be rejected by models::judge.
+        let result_path = gate.tree.dir.join("target/models/result.json");
+        let original = fs::read_to_string(&result_path).expect("result.json");
+        let bad_jar = original.replace(
+            "\"tla2tools_sha256\": \"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\"",
+            "\"tla2tools_sha256\": \"0000000000000000000000000000000000000000000000000000000000000000\"",
+        );
+        assert_ne!(bad_jar, original);
+        fs::write(&result_path, &bad_jar).expect("write bad jar");
+        let (ok, text) = gate.run(&["--phase", "0"]);
+        assert!(!ok, "wrong tla2tools_sha256 must fail judge: {text}");
+        assert!(text.contains("tla2tools"), "{text}");
+
+        // Tampered java_version in result.json must be rejected by models::judge.
+        let bad_java = original.replace(
+            "\"java_version\": \"21.0.13.1\"",
+            "\"java_version\": \"17.0.0\"",
+        );
+        assert_ne!(bad_java, original);
+        fs::write(&result_path, &bad_java).expect("write bad java");
+        let (ok, text) = gate.run(&["--phase", "0"]);
+        assert!(!ok, "wrong java_version must fail judge: {text}");
+        assert!(text.contains("Java"), "{text}");
+
+        // Restore result.json, then add a stale OPTIONAL schedule (apply_before_sync.json is not in REQUIRED_SCHEDULES).
+        fs::write(&result_path, &original).expect("restore");
+        gate.tree.write(
+            "models/schedules/apply_before_sync.json",
+            "{\"stale\": true}\n",
+        );
+        let (ok, text) = gate.run(&["--phase", "0"]);
+        assert!(!ok, "stale optional schedule must fail judge: {text}");
+        assert!(
+            text.contains("apply_before_sync.json"),
+            "expected error naming apply_before_sync.json: {text}"
+        );
+    }
+
+    #[test]
+    fn pkg2_review_attribute_parser_handles_escaped_char_raw_bytes_and_block_comments() {
+        let tree = Tree::new("attr-edge-cases", "0.2, 0.7", 0);
+        tree.ledger(&[row(
+            "I-x-1",
+            "production test",
+            "0.2",
+            &format!("{T}::escaped_char, {T}::raw_byte_str, {T}::block_comment_between, {T}::nested_block_comment"),
+        )]);
+        tree.write(
+            T,
+            concat!(
+                "// obligation: I-x-1\n",
+                "#[my_attr('\\'',']')]\n",
+                "#[test]\n",
+                "fn escaped_char() {}\n\n",
+                "// obligation: I-x-1\n",
+                "#[my_attr(br#\"\\\"#, \"]\", cr#\"\\\"#, \"]\")]\n",
+                "#[test]\n",
+                "fn raw_byte_str() {}\n\n",
+                "// obligation: I-x-1\n",
+                "/* multiline block comment\n",
+                "   sitting between citation and test */\n",
+                "#[test]\n",
+                "fn block_comment_between() {}\n\n",
+                "// obligation: I-x-1\n",
+                "#[allow(dead_code)] /* outer /* inner */\n",
+                "   still comment */ #[test]\n",
+                "fn nested_block_comment() {}\n",
+            ),
+        );
+        assert_passes(tree.check());
     }
 }

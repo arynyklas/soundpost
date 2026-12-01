@@ -892,19 +892,31 @@ fn skipped(name: &str) -> bool {
     name.starts_with('.') || SKIPPED_DIRS.contains(&name)
 }
 
-fn walk(root: &Path, rel: &str, out: &mut Vec<String>) {
-    let Ok(entries) = fs::read_dir(root.join(rel)) else {
-        return;
+fn walk(
+    root: &Path,
+    rel: &str,
+    allow_missing: bool,
+    out: &mut Vec<String>,
+    errors: &mut Vec<String>,
+) {
+    let entries = match fs::read_dir(root.join(rel)) {
+        Ok(entries) => entries,
+        Err(e) if allow_missing && e.kind() == std::io::ErrorKind::NotFound => return,
+        Err(e) => {
+            errors.push(format!("cannot read {rel}: {e}"));
+            return;
+        }
     };
-    let mut names: Vec<(String, bool)> = entries
-        .filter_map(Result::ok)
-        .map(|e| {
-            (
+    let mut names: Vec<(String, bool)> = Vec::new();
+    for entry in entries {
+        match entry {
+            Ok(e) => names.push((
                 e.file_name().to_string_lossy().into_owned(),
                 e.path().is_dir(),
-            )
-        })
-        .collect();
+            )),
+            Err(e) => errors.push(format!("cannot read {rel}: {e}")),
+        }
+    }
     names.sort();
     for (name, is_dir) in names {
         if skipped(&name) {
@@ -916,65 +928,70 @@ fn walk(root: &Path, rel: &str, out: &mut Vec<String>) {
             format!("{rel}/{name}")
         };
         if is_dir {
-            walk(root, &child, out);
+            walk(root, &child, false, out, errors);
         } else if name.ends_with(".rs") || name.ends_with(".tla") {
             out.push(child);
         }
     }
 }
 
-fn is_test_attribute(attr: &str) -> bool {
-    let inner = attr.trim_start_matches("#[").trim_end_matches(']');
-    let name = inner.split('(').next().unwrap_or("").trim();
-    name == "test" || name.ends_with("::test")
-}
-
-/// The name of the function a line declares, if it declares one.
-fn fn_name(line: &str) -> Option<&str> {
-    let mut s = line.trim_start();
-    while let Some(rest) = [
-        "pub(crate) ",
-        "pub(super) ",
-        "pub ",
-        "async ",
-        "const ",
-        "unsafe ",
-    ]
-    .iter()
-    .find_map(|p| s.strip_prefix(p))
-    {
-        s = rest.trim_start();
-    }
-    let rest = s.strip_prefix("fn ")?.trim_start();
-    let end = rest
-        .find(|c: char| !(c.is_alphanumeric() || c == '_'))
-        .unwrap_or(rest.len());
-    (end > 0).then(|| &rest[..end])
-}
-
-/// From `start`, skips comment and attribute lines and returns the function declared next, with whether an attribute
-/// marked it a test. `None` when anything else (a blank line, an item that is not a function) comes first.
+/// From `start`, skips comment and attribute lines (including multiline and nested `/* ... */` block comments) and
+/// returns the function declared next, with whether an attribute marked it a test. `None` when anything else (a blank
+/// line outside a block comment, an item that is not a function) comes first.
 fn next_function(lines: &[&str], start: usize) -> Option<(String, bool)> {
     let mut is_test = false;
     let mut i = start;
+    let mut col = 0usize;
+    let mut block_comment = 0usize;
     while let Some(line) = lines.get(i) {
-        let t = line.trim();
-        if t.starts_with("#[") {
-            if is_test_attribute(t) {
+        if col == 0 && block_comment == 0 && line.trim().is_empty() {
+            return None;
+        }
+        let bytes = line.as_bytes();
+        while col < bytes.len() {
+            if block_comment > 0 {
+                if bytes[col] == b'/' && bytes.get(col + 1) == Some(&b'*') {
+                    block_comment += 1;
+                    col += 2;
+                } else if bytes[col] == b'*' && bytes.get(col + 1) == Some(&b'/') {
+                    block_comment -= 1;
+                    col += 2;
+                } else {
+                    col += 1;
+                }
+                continue;
+            }
+            if bytes[col].is_ascii_whitespace() {
+                col += 1;
+                continue;
+            }
+            if bytes[col] == b'/' && bytes.get(col + 1) == Some(&b'/') {
+                col = bytes.len();
+                break;
+            }
+            if bytes[col] == b'/' && bytes.get(col + 1) == Some(&b'*') {
+                block_comment = 1;
+                col += 2;
+                continue;
+            }
+            break;
+        }
+        if col >= bytes.len() {
+            i += 1;
+            col = 0;
+            continue;
+        }
+        let tail = &line[col..];
+        if tail.starts_with("#[") {
+            let (end_line, after_bracket, inner) = rustmods::consume_attribute(lines, i, col + 1)?;
+            if rustmods::is_test_attribute_inner(&inner) {
                 is_test = true;
             }
-            while !lines.get(i).is_some_and(|l| l.trim_end().ends_with(']')) {
-                i += 1;
-                if i >= lines.len() {
-                    return None;
-                }
-            }
-        } else if t.starts_with("//") {
-            // another comment (or citation) above the same function
-        } else {
-            return fn_name(t).map(|n| (n.to_owned(), is_test));
+            i = end_line;
+            col = after_bracket;
+            continue;
         }
-        i += 1;
+        return rustmods::fn_name(tail).map(|n| (n.to_owned(), is_test));
     }
     None
 }
@@ -1093,11 +1110,15 @@ fn scan(root: &Path) -> Scan {
     let mut out = Scan::default();
     let mut files = Vec::new();
     for dir in CITATION_ROOTS {
-        walk(root, dir, &mut files);
+        walk(root, dir, true, &mut files, &mut out.errors);
     }
     for file in files {
-        let Ok(text) = fs::read_to_string(root.join(&file)) else {
-            continue;
+        let text = match fs::read_to_string(root.join(&file)) {
+            Ok(t) => t,
+            Err(e) => {
+                out.errors.push(format!("cannot read {file}: {e}"));
+                continue;
+            }
         };
         if file.ends_with(".tla") {
             scan_tla(&file, &text, &mut out);
@@ -1811,6 +1832,66 @@ fn require_campaign(
     outcome
 }
 
+/// One SIGKILL a `process-kill` test recorded (`sp_durablefs::KillHarness` appends `kill=1 point=<name>
+/// digest=<build digest>` per killed child to the evidence file).
+struct KillRecord {
+    kills: u64,
+    digest: String,
+}
+
+fn kill_records(records: &str) -> Vec<KillRecord> {
+    let mut out = Vec::new();
+    for line in records.lines() {
+        let (mut kills, mut digest) = (None, String::new());
+        for field in line.split_whitespace() {
+            if let Some(n) = field.strip_prefix("kill=") {
+                kills = n.parse().ok();
+            } else if let Some(d) = field.strip_prefix("digest=") {
+                d.clone_into(&mut digest);
+            }
+        }
+        if let Some(kills) = kills {
+            out.push(KillRecord { kills, digest });
+        }
+    }
+    out
+}
+
+/// A `process-kill` test that passed is credited only if that test itself killed at least one child process through
+/// `KillHarness` under the build digest the gate evaluates. Each `process-kill` test runs in its own Cargo
+/// invocation with its own evidence file, so a record is never a sibling's.
+fn require_kill(
+    job: &Job,
+    full: &str,
+    outcome: Outcome,
+    records: &[KillRecord],
+    digest: &str,
+) -> Outcome {
+    if job.kind != Kind::ProcessKill || !outcome.pass {
+        return outcome;
+    }
+    let fail = |detail: String| Outcome::fail("fail", detail);
+    if records.is_empty() {
+        return fail(format!(
+            "`{full}` passed but recorded no SIGKILL through `KillHarness`: a process-kill test must kill a child process through `KillHarness`"
+        ));
+    }
+    let bound: Vec<&KillRecord> = records.iter().filter(|r| r.digest == digest).collect();
+    if bound.is_empty() {
+        let other = &records[0].digest;
+        return fail(format!(
+            "`{full}` ran `KillHarness`, but its kill record is bound to build digest {other}, not {digest}: evidence is bound to the build the gate evaluates"
+        ));
+    }
+    let total: u64 = bound.iter().map(|r| r.kills).sum();
+    if total == 0 {
+        return fail(format!(
+            "`{full}` recorded 0 SIGKILLs through `KillHarness`: a process-kill test must kill at least one child process"
+        ));
+    }
+    outcome
+}
+
 /// The tests a target compiles: `cargo test -- --list` prints `path: test` for each.
 fn list_tests(
     cargo: &std::ffi::OsStr,
@@ -1898,16 +1979,16 @@ impl Runner for CargoRunner {
             if members.is_empty() {
                 continue;
             }
-            // `sim` tests run one per Cargo invocation, so that a campaign record is the test's own; the others
-            // share one.
-            let (sim, other): (Vec<_>, Vec<_>) = members
+            // `sim` and `process-kill` tests run one per Cargo invocation, so that a campaign or kill record is the
+            // test's own; the others share one.
+            let (isolated, other): (Vec<_>, Vec<_>) = members
                 .into_iter()
-                .partition(|(i, _)| jobs[*i].kind == Kind::Sim);
+                .partition(|(i, _)| matches!(jobs[*i].kind, Kind::Sim | Kind::ProcessKill));
             let mut batches = Vec::new();
             if !other.is_empty() {
                 batches.push(other);
             }
-            for member in sim {
+            for member in isolated {
                 batches.push(vec![member]);
             }
             for (batch_index, members) in batches.into_iter().enumerate() {
@@ -1949,17 +2030,17 @@ impl Runner for CargoRunner {
                 let stderr = String::from_utf8_lossy(&output.stderr);
                 let results = libtest_results(&stdout);
                 let succeeded = output.status.success();
-                let records =
-                    campaign_records(&fs::read_to_string(&evidence_file).unwrap_or_default());
+                let evidence_text = fs::read_to_string(&evidence_file).unwrap_or_default();
+                let records = campaign_records(&evidence_text);
+                let kills = kill_records(&evidence_text);
                 let _ = fs::remove_file(&evidence_file);
                 let judged: Vec<(usize, Outcome)> = members
                     .iter()
                     .map(|(i, full)| {
                         let outcome = judge(full, &results, succeeded, &stderr);
-                        (
-                            *i,
-                            require_campaign(&jobs[*i], full, outcome, &records, digest),
-                        )
+                        let outcome = require_campaign(&jobs[*i], full, outcome, &records, digest);
+                        let outcome = require_kill(&jobs[*i], full, outcome, &kills, digest);
+                        (*i, outcome)
                     })
                     .collect();
                 // A non-zero exit that no judged test explains (a failing sibling, a missing line) is itself a failure.

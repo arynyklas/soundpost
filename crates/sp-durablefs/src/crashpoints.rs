@@ -248,6 +248,7 @@ impl KillHarness {
                         )));
                     }
                 }
+                record_kill_evidence(point)?;
                 Ok(seen)
             }
         }
@@ -269,6 +270,23 @@ impl KillHarness {
             .spawn()?;
         Ok(Running { child })
     }
+}
+
+/// Appends `kill=1 point=<point> digest=<build digest>` to `SP_SIM_EVIDENCE`, if set, so the phase gate can verify
+/// that a `process-kill` test actually SIGKILLed a child under the evaluated build digest.
+fn record_kill_evidence(point: &str) -> std::io::Result<()> {
+    if let Some(path) = std::env::var_os("SP_SIM_EVIDENCE") {
+        let digest = std::env::var("SP_BUILD_DIGEST")
+            .ok()
+            .filter(|d| !d.is_empty())
+            .unwrap_or_else(|| "unbound".to_owned());
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)?;
+        writeln!(file, "kill=1 point={point} digest={digest}")?;
+    }
+    Ok(())
 }
 
 /// A child started by [`KillHarness::start`].

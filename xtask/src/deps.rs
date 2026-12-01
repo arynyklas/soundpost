@@ -15,7 +15,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::toolchain;
@@ -80,6 +80,7 @@ fn lock_packages(lock: &str) -> Result<Vec<LockPackage>, String> {
 }
 
 /// Names of the first-party packages that ship: workspace members other than the build tool.
+#[cfg(test)]
 pub fn product_packages(lock: &str) -> Result<Vec<String>, String> {
     Ok(lock_packages(lock)?
         .into_iter()
@@ -200,7 +201,19 @@ fn testing_features(edges: &[Edge]) -> Vec<String> {
 }
 
 /// Checks `Cargo.lock` against the ledger and the resolved non-dev feature graph (`edges`).
+#[cfg(test)]
 pub fn check(lock: &str, ledger: &str, edges: &[Edge]) -> Result<(), Vec<String>> {
+    check_with_third_party(lock, ledger, edges, &BTreeSet::new())
+}
+
+/// Checks `Cargo.lock` against the ledger and the resolved non-dev feature graph (`edges`), also treating any path
+/// crate in `third_party_paths` (crates under `third_party/`) as a third-party package that must carry a locked row.
+pub fn check_with_third_party(
+    lock: &str,
+    ledger: &str,
+    edges: &[Edge],
+    third_party_paths: &BTreeSet<(String, String)>,
+) -> Result<(), Vec<String>> {
     let packages = lock_packages(lock).map_err(|e| vec![e])?;
     let rows = ledger_rows(ledger).map_err(|e| vec![e])?;
     let mut errors = Vec::new();
@@ -230,9 +243,12 @@ pub fn check(lock: &str, ledger: &str, edges: &[Edge]) -> Result<(), Vec<String>
         }
     }
 
+    let is_third_party = |p: &LockPackage| {
+        p.source.is_some() || third_party_paths.contains(&(p.name.clone(), p.version.clone()))
+    };
     let third_party: BTreeSet<(&str, &str)> = packages
         .iter()
-        .filter(|p| p.source.is_some())
+        .filter(|p| is_third_party(p))
         .map(|p| (p.name.as_str(), p.version.as_str()))
         .collect();
     for (name, version) in &third_party {
@@ -264,7 +280,7 @@ pub fn check(lock: &str, ledger: &str, edges: &[Edge]) -> Result<(), Vec<String>
     for row in rows.iter().filter(|r| r.status == Status::Candidate) {
         if packages
             .iter()
-            .any(|p| p.source.is_some() && p.name == row.name)
+            .any(|p| is_third_party(p) && p.name == row.name)
         {
             errors.push(format!(
                 "{} is in Cargo.lock but its {LEDGER} row says candidate, not locked",
@@ -383,7 +399,144 @@ pub fn check_licenses(
     }
 }
 
-/// The `license` of every vendored crate, from `vendor-rust/*/Cargo.toml`.
+type ManifestLicense = ((String, String), Option<String>);
+
+/// Reads `(name, version)` and optional `license` from a package manifest.
+fn manifest_license(path: &Path) -> Result<Option<ManifestLicense>, String> {
+    let text =
+        fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let manifest: toml::Table = text
+        .parse()
+        .map_err(|e| format!("{} is not valid TOML: {e}", path.display()))?;
+    let Some(package) = manifest.get("package").and_then(toml::Value::as_table) else {
+        return Ok(None);
+    };
+    let field = |key: &str| package.get(key).and_then(toml::Value::as_str);
+    let (Some(name), Some(version)) = (field("name"), field("version")) else {
+        return Err(format!("{} has no package name or version", path.display()));
+    };
+    Ok(Some((
+        (name.to_owned(), version.to_owned()),
+        field("license").map(str::to_owned),
+    )))
+}
+
+/// Directories under `dir` that hold a `Cargo.toml` with a `[package]`, in path order.
+fn third_party_package_dirs(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    let mut entries: Vec<PathBuf> = fs::read_dir(dir)
+        .map_err(|e| format!("cannot read {}: {e}", dir.display()))?
+        .map(|e| e.map(|e| e.path()).map_err(|e| e.to_string()))
+        .collect::<Result<_, _>>()?;
+    entries.sort();
+    let manifest = dir.join("Cargo.toml");
+    if manifest.is_file() {
+        out.push(dir.to_path_buf());
+    }
+    for path in entries {
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default();
+        if path.is_dir()
+            && !name.starts_with('.')
+            && !matches!(name, "src" | "tests" | "benches" | "examples" | "target")
+        {
+            third_party_package_dirs(&path, out)?;
+        }
+    }
+    Ok(())
+}
+
+/// The `(name, version)` of every first-party workspace member declared in the root `Cargo.toml`'s `[workspace].members`.
+pub fn workspace_members(root: &Path) -> Result<BTreeSet<(String, String)>, String> {
+    let manifest_path = root.join("Cargo.toml");
+    let text =
+        fs::read_to_string(&manifest_path).map_err(|e| format!("cannot read Cargo.toml: {e}"))?;
+    let table: toml::Table = text
+        .parse()
+        .map_err(|e| format!("Cargo.toml is not valid TOML: {e}"))?;
+    let ws = table
+        .get("workspace")
+        .and_then(toml::Value::as_table)
+        .ok_or_else(|| "Cargo.toml has no [workspace]".to_owned())?;
+    let ws_version = ws
+        .get("package")
+        .and_then(toml::Value::as_table)
+        .and_then(|p| p.get("version"))
+        .and_then(toml::Value::as_str);
+    let members = ws
+        .get("members")
+        .and_then(toml::Value::as_array)
+        .ok_or_else(|| "Cargo.toml has no [workspace].members".to_owned())?;
+    let mut dirs = Vec::new();
+    for item in members {
+        let Some(pat) = item.as_str() else {
+            continue;
+        };
+        if let Some(prefix) = pat.strip_suffix("/*") {
+            let parent = root.join(prefix);
+            let entries = fs::read_dir(&parent)
+                .map_err(|e| format!("cannot read {}: {e}", parent.display()))?;
+            for entry in entries {
+                let path = entry.map_err(|e| e.to_string())?.path();
+                if path.join("Cargo.toml").is_file() {
+                    dirs.push(path);
+                }
+            }
+        } else {
+            dirs.push(root.join(pat));
+        }
+    }
+    let mut out = BTreeSet::new();
+    for dir in dirs {
+        let manifest = dir.join("Cargo.toml");
+        let text = fs::read_to_string(&manifest)
+            .map_err(|e| format!("cannot read {}: {e}", manifest.display()))?;
+        let parsed: toml::Table = text
+            .parse()
+            .map_err(|e| format!("{} is not valid TOML: {e}", manifest.display()))?;
+        let Some(pkg) = parsed.get("package").and_then(toml::Value::as_table) else {
+            continue;
+        };
+        let Some(name) = pkg.get("name").and_then(toml::Value::as_str) else {
+            return Err(format!("{} has no package name", manifest.display()));
+        };
+        let version = pkg
+            .get("version")
+            .and_then(|v| {
+                v.as_str().or_else(|| {
+                    (v.get("workspace").and_then(toml::Value::as_bool) == Some(true))
+                        .then_some(ws_version)
+                        .flatten()
+                })
+            })
+            .ok_or_else(|| format!("{} has no package version", manifest.display()))?;
+        out.insert((name.to_owned(), version.to_owned()));
+    }
+    Ok(out)
+}
+
+/// The `(name, version) -> license` of every path crate under `third_party/`.
+pub fn third_party_manifests(
+    root: &Path,
+) -> Result<BTreeMap<(String, String), Option<String>>, String> {
+    let mut out = BTreeMap::new();
+    let third_party = root.join("third_party");
+    if !third_party.is_dir() {
+        return Ok(out);
+    }
+    let mut dirs = Vec::new();
+    third_party_package_dirs(&third_party, &mut dirs)?;
+    for dir in dirs {
+        if let Some((key, license)) = manifest_license(&dir.join("Cargo.toml"))? {
+            out.insert(key, license);
+        }
+    }
+    Ok(out)
+}
+
+/// The `license` of every vendored crate (`vendor-rust/*/Cargo.toml`) and every third-party path crate under
+/// `third_party/`.
 pub fn vendored_licenses(
     root: &Path,
 ) -> Result<BTreeMap<(String, String), Option<String>>, String> {
@@ -395,23 +548,13 @@ pub fn vendored_licenses(
         if !path.is_file() {
             continue;
         }
-        let text = fs::read_to_string(&path)
-            .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-        let manifest: toml::Table = text
-            .parse()
-            .map_err(|e| format!("{} is not valid TOML: {e}", path.display()))?;
-        let package = manifest
-            .get("package")
-            .and_then(toml::Value::as_table)
-            .ok_or_else(|| format!("{} has no [package]", path.display()))?;
-        let field = |key: &str| package.get(key).and_then(toml::Value::as_str);
-        let (Some(name), Some(version)) = (field("name"), field("version")) else {
-            return Err(format!("{} has no package name or version", path.display()));
+        let Some((key, license)) = manifest_license(&path)? else {
+            return Err(format!("{} has no [package]", path.display()));
         };
-        out.insert(
-            (name.to_owned(), version.to_owned()),
-            field("license").map(str::to_owned),
-        );
+        out.insert(key, license);
+    }
+    for (key, license) in third_party_manifests(root)? {
+        out.entry(key).or_insert(license);
     }
     Ok(out)
 }
@@ -556,8 +699,47 @@ pub struct ReleasePlan {
 impl ReleasePlan {
     /// The plan of the workspace of `lock` and the targets of `toolchain_toml`; an empty package set or an empty
     /// target set is an error, because the gate would then verify nothing.
+    #[cfg(test)]
     pub fn new(lock: &str, toolchain_toml: &str) -> Result<ReleasePlan, String> {
-        let packages = product_packages(lock)?;
+        Self::new_excluding(lock, toolchain_toml, &BTreeSet::new())
+    }
+
+    /// The plan of the workspace at `root`, selecting only first-party workspace members (excluding `xtask` and any
+    /// non-workspace path crates).
+    pub fn new_for_root(
+        root: &Path,
+        lock: &str,
+        toolchain_toml: &str,
+    ) -> Result<ReleasePlan, String> {
+        let excluded: BTreeSet<(String, String)> = if root.join("Cargo.toml").is_file() {
+            let members = workspace_members(root)?;
+            lock_packages(lock)?
+                .into_iter()
+                .filter(|p| {
+                    p.source.is_none() && !members.contains(&(p.name.clone(), p.version.clone()))
+                })
+                .map(|p| (p.name, p.version))
+                .collect()
+        } else {
+            third_party_manifests(root)?.into_keys().collect()
+        };
+        Self::new_excluding(lock, toolchain_toml, &excluded)
+    }
+
+    fn new_excluding(
+        lock: &str,
+        toolchain_toml: &str,
+        third_party: &BTreeSet<(String, String)>,
+    ) -> Result<ReleasePlan, String> {
+        let packages: Vec<String> = lock_packages(lock)?
+            .into_iter()
+            .filter(|p| {
+                p.source.is_none()
+                    && p.name != TOOL_PACKAGE
+                    && !third_party.contains(&(p.name.clone(), p.version.clone()))
+            })
+            .map(|p| p.name)
+            .collect();
         require_products(&packages)?;
         let targets = toolchain::pinned_targets(toolchain_toml)?;
         if targets.is_empty() {
@@ -623,7 +805,7 @@ pub fn require_roots(output: &str, expected: &[String]) -> Result<(), String> {
 pub fn product_edges(root: &Path, lock: &str) -> Result<(Vec<Edge>, usize), String> {
     let toolchain_toml = fs::read_to_string(root.join("rust-toolchain.toml"))
         .map_err(|e| format!("cannot read rust-toolchain.toml: {e}"))?;
-    let plan = ReleasePlan::new(lock, &toolchain_toml)?;
+    let plan = ReleasePlan::new_for_root(root, lock, &toolchain_toml)?;
     let mut edges = Vec::new();
     let mut graphs = 0;
     // all packages at once, as the release builds them: Cargo unifies features across the selected packages
@@ -656,8 +838,14 @@ pub fn run(root: &Path, args: &[String]) -> Result<String, String> {
     let lock = read("Cargo.lock")?;
     let ledger = read(LEDGER)?;
     let (edges, graphs) = product_edges(root, &lock)?;
+    let members = workspace_members(root)?;
+    let third_party_paths: BTreeSet<(String, String)> = lock_packages(&lock)?
+        .into_iter()
+        .filter(|p| p.source.is_none() && !members.contains(&(p.name.clone(), p.version.clone())))
+        .map(|p| (p.name, p.version))
+        .collect();
     let mut errors = Vec::new();
-    if let Err(e) = check(&lock, &ledger, &edges) {
+    if let Err(e) = check_with_third_party(&lock, &ledger, &edges, &third_party_paths) {
         errors.extend(e);
     }
     if let Err(e) = check_licenses(&ledger, &vendored_licenses(root)?) {
@@ -666,7 +854,10 @@ pub fn run(root: &Path, args: &[String]) -> Result<String, String> {
     if errors.is_empty() {
         let locked = lock_packages(&lock)?
             .iter()
-            .filter(|p| p.source.is_some())
+            .filter(|p| {
+                p.source.is_some()
+                    || third_party_paths.contains(&(p.name.clone(), p.version.clone()))
+            })
             .count();
         Ok(format!(
             "ok {locked} locked packages in the ledger, {graphs} feature graphs without a testing feature"

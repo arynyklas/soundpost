@@ -214,7 +214,7 @@ pub fn run(default_root: &Path, args: &[String]) -> Result<String, String> {
         fs::read_to_string(root.join(name)).map_err(|e| format!("cannot read {name}: {e}"))
     };
     let (lock, toolchain_toml) = (read("Cargo.lock")?, read("rust-toolchain.toml")?);
-    let plan = ReleasePlan::new(&lock, &toolchain_toml)?;
+    let plan = ReleasePlan::new_for_root(&root, &lock, &toolchain_toml)?;
 
     digest::require_clean(&root)?;
     let commit = digest::head_commit(&root)?;

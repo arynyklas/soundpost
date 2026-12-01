@@ -185,8 +185,9 @@ fn legal(items: &[Item], order: &[usize]) -> bool {
                     (Stored::Absent, Expect::Ack(r)) => *slot = Stored::Known(r),
                     (Stored::Absent, Expect::Free) => *slot = Stored::Unknown,
                     (Stored::Absent, _) => return false,
-                    // A replay of an applied batch changes nothing.
-                    (_, Expect::Rejected | Expect::Free) => {}
+                    // A replay of an applied batch changes nothing; an identical replay cannot be rejected.
+                    (_, Expect::Free) => {}
+                    (_, Expect::Rejected) if !same => {}
                     (Stored::Known(x), Expect::Ack(r)) if same && x == r => {}
                     (Stored::Unknown, Expect::Ack(r)) if same => *slot = Stored::Known(r),
                     _ => return false,
@@ -242,7 +243,7 @@ fn brute_force(events: &[Event]) -> bool {
         start: usize,
         reply: Option<(usize, Reply)>,
         no_proposal: bool,
-        applied: Option<(usize, u64)>,
+        applied: Option<(usize, u64, u64)>,
     }
     let mut raws: Vec<Raw> = Vec::new();
     let mut crashes: Vec<usize> = Vec::new();
@@ -265,8 +266,11 @@ fn brute_force(events: &[Event]) -> bool {
             }
             Event::Outcome {
                 op,
-                outcome: Outcome::Applied { index, .. },
-            } => raws.iter_mut().find(|r| r.id == *op).unwrap().applied = Some((at, *index)),
+                outcome: Outcome::Applied { index, receipt },
+            } => {
+                raws.iter_mut().find(|r| r.id == *op).unwrap().applied =
+                    Some((at, *index, receipt.0))
+            }
             Event::Proposed { .. } | Event::NodeFailure { .. } => {}
             Event::Crash => crashes.push(at),
             Event::Recovery { .. } => recoveries.push(at),
@@ -292,7 +296,7 @@ fn brute_force(events: &[Event]) -> bool {
         // A durable apply is visible to everything invoked after the first recovery that follows its record.
         let bound = raw
             .applied
-            .and_then(|(outcome_at, _)| recoveries.iter().copied().find(|r| *r > outcome_at))
+            .and_then(|(outcome_at, _, _)| recoveries.iter().copied().find(|r| *r > outcome_at))
             .unwrap_or(NEVER);
         let mut item = Item {
             kind,
@@ -302,7 +306,7 @@ fn brute_force(events: &[Event]) -> bool {
             expect: Expect::Free,
             start: raw.start,
             end: cutoff,
-            index: raw.applied.map(|(_, index)| index),
+            index: raw.applied.map(|(_, index, _)| index),
         };
         match &raw.reply {
             Some((_, Reply::Failed)) => {}
@@ -321,7 +325,8 @@ fn brute_force(events: &[Event]) -> bool {
             _ => {
                 if matches!(kind, Kind::Read | Kind::Lookup) || raw.no_proposal {
                     // Nothing took effect.
-                } else if raw.applied.is_some() {
+                } else if let Some((_, _, receipt)) = raw.applied {
+                    item.expect = Expect::Ack(receipt);
                     item.end = item.end.min(bound);
                     required.push(item);
                 } else {
@@ -2404,4 +2409,193 @@ fn a_malformed_log_is_reported_not_passed() {
         }
         other => panic!("{other:?}"),
     }
+}
+
+#[test]
+fn pkg2_failed_reply_with_applied_outcome_is_rejected_by_both_checkers() {
+    let mut h = History::new();
+    let w = committed(&mut h, 1, 1, 7, 1, 11);
+    h.observed(w, Reply::Failed);
+    assert!(
+        check_durable(&h).is_err(),
+        "durable checker must reject Reply::Failed with Outcome::Applied"
+    );
+    assert!(
+        lin(&h).is_err(),
+        "linearizability checker must reject Reply::Failed with Outcome::Applied"
+    );
+
+    let mut h2 = History::new();
+    let w2 = committed(&mut h2, 1, 1, 7, 1, 11);
+    h2.sent(w2, Reply::Failed);
+    assert!(
+        check_durable(&h2).is_err(),
+        "durable checker must reject Sent(Failed) with Outcome::Applied"
+    );
+}
+
+#[test]
+fn pkg2_sent_ack_with_failed_or_ambiguous_observed_is_rejected() {
+    for seen_reply in [Reply::Failed, Reply::Ambiguous] {
+        let mut h = History::new();
+        let w = committed(&mut h, 1, 1, 7, 1, 11);
+        h.release(w);
+        h.sent(w, ack(11));
+        h.observed(w, seen_reply.clone());
+        let violations = durable_violations(&h);
+        assert!(
+            violations.contains(&Violation::ResponseChanged { op: w }),
+            "Sent(Ack) + Observed({seen_reply:?}) must report ResponseChanged, got {violations:?}"
+        );
+    }
+}
+
+#[test]
+fn pkg2_duplicate_apply_index_for_different_batches_is_rejected_by_both_checkers() {
+    let mut h = History::new();
+    acknowledged(&mut h, 1, 1, 7, 5, 11);
+    acknowledged(&mut h, 2, 2, 8, 5, 12);
+    assert!(
+        check_durable(&h).is_err(),
+        "durable checker must reject duplicate apply index for distinct batches"
+    );
+    assert!(
+        lin(&h).is_err(),
+        "linearizability checker must reject duplicate apply index for distinct batches"
+    );
+}
+
+#[test]
+fn pkg2_identical_replay_of_applied_batch_cannot_be_rejected() {
+    let mut h = History::new();
+    let w = h.invoke(write(1, 1, 7));
+    h.observed(w, ack(11));
+    let replay = h.invoke(write(1, 1, 7));
+    h.observed(replay, Reply::Rejected);
+    assert!(
+        lin(&h).is_err(),
+        "an identical replay of an already applied batch must not be answered with Rejected"
+    );
+}
+
+#[test]
+fn pkg2_expired_receipt_cannot_be_returned_by_lookup_or_recovery() {
+    // Lookup invoked after ExpireReceipt must not return the expired receipt.
+    let mut h = History::new();
+    acknowledged(&mut h, 1, 1, 7, 1, 11);
+    h.authorized(Authorization::ExpireReceipt(BatchId(1)));
+    let l = h.invoke(lookup(1));
+    h.observed(l, Reply::Lookup(Some(Receipt(11))));
+    assert!(
+        check_durable(&h).is_err(),
+        "durable checker must reject Lookup(Some) invoked after ExpireReceipt"
+    );
+
+    // Recovery after ExpireReceipt must not restore the expired receipt.
+    let mut h2 = History::new();
+    acknowledged(&mut h2, 1, 1, 7, 1, 11);
+    h2.authorized(Authorization::ExpireReceipt(BatchId(1)));
+    h2.crash();
+    h2.recovery(snapshot(&[(1, 7, 1)], &[(1, 11)]));
+    assert!(
+        check_durable(&h2).is_err(),
+        "durable checker must reject Recovery holding an expired receipt"
+    );
+}
+
+#[test]
+fn pkg2_conflicting_commit_call_and_earlier_commit_overwrite_are_rejected() {
+    // Two Applied outcomes for the same batch with same index and receipt, but different content.
+    let mut h = History::new();
+    let w1 = h.invoke(write(1, 1, 7));
+    let w2 = h.invoke(write(1, 1, 8));
+    // w2 commits first in log order (commit.at < first.at), w1 commits second.
+    h.proposed(w2);
+    h.outcome(w2, applied(1, 11));
+    h.proposed(w1);
+    h.outcome(w1, applied(1, 11));
+    assert!(
+        check_durable(&h).is_err(),
+        "conflicting calls for the same committed batch must fail check_durable"
+    );
+    // Also ensure an earlier conflicting commit does not overwrite `first` when receipts differ.
+    let mut h2 = History::new();
+    let a = h2.invoke(write(1, 1, 7));
+    let b = h2.invoke(write(1, 1, 7));
+    h2.proposed(b);
+    h2.outcome(b, applied(1, 99));
+    h2.proposed(a);
+    h2.outcome(a, applied(1, 11));
+    // Recovery has receipt 11 (first in invocation order), not 99; either way check_durable fails,
+    // and receipt 99 must not silently replace 11 as the expected commit.
+    let violations = durable_violations(&h2);
+    assert!(
+        violations.iter().any(|v| matches!(
+            v,
+            Violation::ReceiptChanged {
+                expected: Receipt(11),
+                found: Receipt(99),
+                ..
+            }
+        )),
+        "expected ReceiptChanged(11 -> 99), got {violations:?}"
+    );
+}
+
+#[test]
+fn pkg2_pending_applied_outcome_enforces_its_receipt() {
+    // Write is pending (no Observed), durably Applied with receipt 11.
+    // A subsequent Lookup returns receipt 99: linearizability checker must reject it.
+    let mut h = History::new();
+    committed(&mut h, 1, 1, 7, 1, 11);
+    let l = h.invoke(lookup(1));
+    h.observed(l, Reply::Lookup(Some(Receipt(99))));
+    assert!(
+        lin(&h).is_err(),
+        "linearizability checker must enforce the receipt recorded in pending Outcome::Applied"
+    );
+}
+
+#[test]
+fn pkg2_conflicting_repeated_sent_events_are_rejected() {
+    let mut h = History::new();
+    let w = committed(&mut h, 1, 1, 7, 1, 11);
+    h.release(w);
+    h.sent(w, ack(11));
+    h.sent(w, ack(99));
+    h.observed(w, ack(11));
+    assert!(
+        matches!(
+            check_durable(&h).unwrap_err().violation,
+            Violation::ConflictingEvidence { op } if op == w
+        ),
+        "conflicting repeated Event::Sent must fail check_durable"
+    );
+    assert!(
+        matches!(
+            lin(&h).unwrap_err().violation,
+            Violation::ConflictingEvidence { op } if op == w
+        ),
+        "conflicting repeated Event::Sent must fail check_linearizable"
+    );
+}
+
+#[test]
+fn pkg2_review_linearizable_rejects_applied_with_sent_rejected_and_no_proposal() {
+    let mut h1 = History::new();
+    let w1 = committed(&mut h1, 1, 1, 7, 1, 11);
+    h1.sent(w1, Reply::Rejected);
+    assert!(
+        lin(&h1).is_err(),
+        "Outcome::Applied paired with Sent(Rejected) must fail check_linearizable"
+    );
+
+    let mut h2 = History::new();
+    let w2 = h2.invoke(write(1, 1, 7));
+    h2.no_proposal(w2);
+    h2.outcome(w2, applied(1, 11));
+    assert!(
+        lin(&h2).is_err(),
+        "NoProposal paired with Outcome::Applied must fail check_linearizable"
+    );
 }

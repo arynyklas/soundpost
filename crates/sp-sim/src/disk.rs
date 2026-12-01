@@ -188,6 +188,9 @@ struct Inode {
     data: Vec<u8>,
     /// What a crash that loses everything unsynced leaves.
     durable: Vec<u8>,
+    /// Media bit flips beyond `durable.len()` (in unsynced extensions), applied to the zero-filled base sector so
+    /// media damage survives any crash that keeps the extension.
+    durable_flips: BTreeMap<usize, u8>,
     /// Sector index to the versions written since the last sync, oldest first, each a whole sector; the last equals
     /// the current content of the sector.
     pending: BTreeMap<u64, Vec<Vec<u8>>>,
@@ -212,6 +215,22 @@ fn sector_of(buf: &[u8], s: u64, ss: usize) -> Vec<u8> {
 }
 
 impl Inode {
+    fn base_sector(&self, s: u64, ss: usize) -> Vec<u8> {
+        let mut sector = sector_of(&self.durable, s, ss);
+        let lo = usize::try_from(s).unwrap_or(usize::MAX).saturating_mul(ss);
+        let hi = lo.saturating_add(ss);
+        for (&off, &mask) in self.durable_flips.range(lo..hi) {
+            sector[off - lo] ^= mask;
+        }
+        sector
+    }
+
+    fn has_durable_flip(&self, s: u64, ss: usize) -> bool {
+        let lo = usize::try_from(s).unwrap_or(usize::MAX).saturating_mul(ss);
+        let hi = lo.saturating_add(ss);
+        self.durable_flips.range(lo..hi).next().is_some()
+    }
+
     fn record(&mut self, s: u64, ss: usize) {
         let version = sector_of(&self.data, s, ss);
         let versions = self.pending.entry(s).or_default();
@@ -236,12 +255,13 @@ impl Inode {
         self.data.resize(len, 0);
         if len > old {
             // The sectors the file gains read as zeros. A gained sector that no crash can show as anything but
-            // zeros (past the synced image, never written) needs no version of its own.
+            // zeros (past the synced image, never written and undamaged) needs no version of its own.
             let first = old.div_ceil(ss) as u64;
             let end = len.div_ceil(ss) as u64;
             for s in first..end {
                 let past_synced = (s as usize).saturating_mul(ss) >= self.durable.len();
-                if !(past_synced && !self.pending.contains_key(&s)) {
+                if !(past_synced && !self.pending.contains_key(&s) && !self.has_durable_flip(s, ss))
+                {
                     self.record(s, ss);
                 }
             }
@@ -269,6 +289,11 @@ impl Inode {
     /// Everything written so far is now what a crash leaves.
     fn promote(&mut self, ss: usize) {
         self.durable.resize(self.data.len(), 0);
+        for (off, mask) in std::mem::take(&mut self.durable_flips) {
+            if off < self.durable.len() {
+                self.durable[off] ^= mask;
+            }
+        }
         for s in self.pending.keys() {
             let lo = usize::try_from(*s).unwrap_or(usize::MAX).saturating_mul(ss);
             if lo < self.data.len() {
@@ -296,7 +321,7 @@ impl Inode {
         for s in 0..final_len.div_ceil(ss) {
             let lo = s * ss;
             let hi = (lo + ss).min(final_len);
-            let base = sector_of(&self.durable, s as u64, ss);
+            let base = self.base_sector(s as u64, ss);
             let chosen = match self.pending.get(&(s as u64)) {
                 None => base,
                 Some(versions) => match policy {
@@ -331,6 +356,7 @@ impl Inode {
         }
         self.data = image.clone();
         self.durable = image;
+        self.durable_flips.clear();
         self.pending.clear();
         self.lengths.clear();
         self.latched = false;
@@ -340,24 +366,26 @@ impl Inode {
         self.misdirect = None;
     }
 
-    /// Damages the medium: flips a bit in the content, the synced image and every version of its sector. A flip in
-    /// a sector no synced image covers (an extension never written) is recorded as a version of that sector, so it
-    /// is on the medium wherever the extension survives or is synced.
+    /// Damages the medium: flips a bit in the content, the synced image (or its extended base when past
+    /// `durable.len()`) and every version of its sector, so it is on the medium wherever the extension survives or
+    /// is synced.
     fn flip(&mut self, offset: usize, bit: u8, ss: usize) {
         let mask = 1u8 << (bit % 8);
         self.data[offset] ^= mask;
         if offset < self.durable.len() {
             self.durable[offset] ^= mask;
+        } else {
+            let entry = self.durable_flips.entry(offset).or_default();
+            *entry ^= mask;
+            if *entry == 0 {
+                self.durable_flips.remove(&offset);
+            }
         }
         let sector = (offset / ss) as u64;
-        match self.pending.get_mut(&sector) {
-            Some(versions) => {
-                for version in versions {
-                    version[offset % ss] ^= mask;
-                }
+        if let Some(versions) = self.pending.get_mut(&sector) {
+            for version in versions {
+                version[offset % ss] ^= mask;
             }
-            None if offset >= self.durable.len() => self.record(sector, ss),
-            None => {}
         }
     }
 }

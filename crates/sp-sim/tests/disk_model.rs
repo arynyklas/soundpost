@@ -928,3 +928,90 @@ fn many_unsynced_overwrites_of_one_sector_keep_every_intermediate_outcome_possib
         );
     }
 }
+
+#[test]
+fn pkg2_bit_flip_in_extended_unwritten_sector_survives_subset_crashes_when_extension_survives() {
+    let mut kept_extension = 0usize;
+    for seed in 0..64 {
+        let mut d = disk(seed);
+        let f = d.create(p("x")).expect("create");
+        d.sync_dir(p("")).expect("sync dir");
+        d.set_len(f, SS as u64).expect("extend");
+        d.flip_bit(p("x"), 10, 3).expect("flip");
+        d.crash(CrashPolicy::Subset);
+        let f = d.open(p("x")).expect("open");
+        if d.len(f).expect("len") == SS as u64 {
+            kept_extension += 1;
+            assert_eq!(
+                read(&mut d, f, 10, 1),
+                [0b1000],
+                "seed {seed}: media damage vanished even though the extended sector survived"
+            );
+        }
+    }
+    assert!(kept_extension > 0, "at least one seed kept the extension");
+
+    // Same when the file already had a non-sector-aligned synced prefix and was extended within the same sector.
+    let mut kept_partial = 0usize;
+    for seed in 0..64 {
+        let mut d = disk(seed);
+        let f = d.create(p("y")).expect("create");
+        d.write_all_at(f, 0, &[0x55; 100]).expect("write");
+        d.sync_data(f).expect("sync");
+        d.sync_dir(p("")).expect("sync dir");
+        d.set_len(f, SS as u64).expect("extend");
+        d.flip_bit(p("y"), 200, 5).expect("flip");
+        d.crash(CrashPolicy::Subset);
+        let f = d.open(p("y")).expect("open");
+        if d.len(f).expect("len") == SS as u64 {
+            kept_partial += 1;
+            assert_eq!(
+                read(&mut d, f, 200, 1),
+                [1 << 5],
+                "seed {seed}: media damage past non-sector-aligned synced length vanished"
+            );
+        }
+    }
+    assert!(kept_partial > 0, "at least one seed kept partial extension");
+}
+
+#[test]
+fn pkg2_review_bit_flip_truncate_reextend_and_torn_sector() {
+    // set_len(SS) -> flip -> set_len(0) -> set_len(SS) -> sync_data() must leave zeroed sector,
+    // and crash(Subset) with tear_within_sector must never lose media damage on surviving extended sector.
+    let mut d = disk(7);
+    let f = d.create(p("z")).expect("create");
+    d.sync_dir(p("")).expect("sync dir");
+    d.set_len(f, SS as u64).expect("extend");
+    d.flip_bit(p("z"), 10, 3).expect("flip");
+    d.set_len(f, 0).expect("truncate");
+    d.set_len(f, SS as u64).expect("re-extend");
+    d.sync_data(f).expect("sync");
+    d.crash(CrashPolicy::Lose);
+    let f = d.open(p("z")).expect("open");
+    assert_eq!(
+        read(&mut d, f, 10, 1),
+        [0],
+        "truncate+re-extend+sync must persist zero-filled sector"
+    );
+
+    let mut torn_kept = 0usize;
+    for seed in 0..64 {
+        let cfg = DiskConfig {
+            tear_within_sector: true,
+            ..DiskConfig::default()
+        };
+        let mut d = SimDisk::standalone(cfg, Seed(seed));
+        let f = d.create(p("t")).expect("create");
+        d.sync_dir(p("")).expect("sync dir");
+        d.set_len(f, SS as u64).expect("extend");
+        d.flip_bit(p("t"), 10, 3).expect("flip");
+        d.crash(CrashPolicy::Subset);
+        let f = d.open(p("t")).expect("open");
+        if d.len(f).expect("len") == SS as u64 {
+            torn_kept += 1;
+            assert_eq!(read(&mut d, f, 10, 1), [0b1000], "seed {seed}: torn flip");
+        }
+    }
+    assert!(torn_kept > 0);
+}

@@ -179,3 +179,88 @@ fn a_consumer_whose_default_feature_forwards_sp_auth_testing_fails() {
     assert!(text.contains("sp-auth feature \"testing\""), "{text}");
     assert!(text.contains("sp-probe"), "the enabler is named: {text}");
 }
+
+#[test]
+fn pkg2_third_party_path_crate_must_have_ledger_row_and_verified_license() {
+    // An unapproved path crate under third_party/ must not silently bypass deps check.
+    let manifest = format!(
+        "{PROBE_HEAD}[dependencies]\next-unlisted = {{ path = \"../../third_party/ext-unlisted\" }}\n"
+    );
+    let repo = Repo::new("third-party-unlisted", None);
+    repo.write(
+        "third_party/ext-unlisted/Cargo.toml",
+        "[package]\nname = \"ext-unlisted\"\nversion = \"0.1.0\"\nedition = \"2024\"\nlicense = \"MIT\"\n",
+    );
+    repo.write("third_party/ext-unlisted/src/lib.rs", "");
+    repo.write("crates/sp-probe/Cargo.toml", &manifest);
+    repo.write("crates/sp-probe/src/lib.rs", "");
+    let out = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()))
+        .args(["metadata", "--offline", "--format-version", "1"])
+        .current_dir(&repo.dir)
+        .output()
+        .expect("run cargo metadata");
+    assert!(
+        out.status.success(),
+        "cargo metadata failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let (ok, text) = repo.deps_check();
+    assert!(
+        !ok,
+        "an unlisted third_party path crate must fail deps check: {text}"
+    );
+    assert!(
+        text.contains("ext-unlisted 0.1.0"),
+        "expected missing ledger row for ext-unlisted 0.1.0: {text}"
+    );
+
+    // Adding a locked row with the WRONG license must still fail license verification.
+    let ledger = fs::read_to_string(repo.dir.join("docs/support/rust-dependencies.md")).unwrap();
+    let with_wrong_license = ledger.replace(
+        "| `thiserror-impl` | 1.0.69 | MIT OR Apache-2.0 | locked | `#[derive(Error)]` of `thiserror` (proc macro) | owner decision D112, Task 2.1 |",
+        "| `thiserror-impl` | 1.0.69 | MIT OR Apache-2.0 | locked | `#[derive(Error)]` of `thiserror` (proc macro) | owner decision D112, Task 2.1 |\n| `ext-unlisted` | 0.1.0 | Apache-2.0 | locked | test path crate | test approver |",
+    );
+    repo.write("docs/support/rust-dependencies.md", &with_wrong_license);
+    let (ok, text) = repo.deps_check();
+    assert!(
+        !ok,
+        "a third_party path crate with mismatched license must fail deps check: {text}"
+    );
+    assert!(
+        text.contains("ext-unlisted 0.1.0") && text.contains("MIT"),
+        "expected license mismatch for ext-unlisted 0.1.0: {text}"
+    );
+}
+
+#[test]
+fn pkg2_review_path_crate_outside_third_party_cannot_bypass_deps_check() {
+    let manifest =
+        format!("{PROBE_HEAD}[dependencies]\nsneaky-ext = {{ path = \"../../ext/sneaky-ext\" }}\n");
+    let repo = Repo::new("outside-third-party", None);
+    repo.write(
+        "ext/sneaky-ext/Cargo.toml",
+        "[package]\nname = \"sneaky-ext\"\nversion = \"0.1.0\"\nedition = \"2024\"\nlicense = \"MIT\"\n",
+    );
+    repo.write("ext/sneaky-ext/src/lib.rs", "");
+    repo.write("crates/sp-probe/Cargo.toml", &manifest);
+    repo.write("crates/sp-probe/src/lib.rs", "");
+    let out = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()))
+        .args(["metadata", "--offline", "--format-version", "1"])
+        .current_dir(&repo.dir)
+        .output()
+        .expect("run cargo metadata");
+    assert!(
+        out.status.success(),
+        "cargo metadata failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let (ok, text) = repo.deps_check();
+    assert!(
+        !ok,
+        "a non-workspace path crate outside third_party/ must fail deps check: {text}"
+    );
+    assert!(
+        text.contains("sneaky-ext 0.1.0"),
+        "expected missing ledger row for sneaky-ext 0.1.0: {text}"
+    );
+}

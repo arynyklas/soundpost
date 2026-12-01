@@ -471,8 +471,10 @@ impl History {
                                     op.0
                                 )));
                             }
-                            if view.sent.is_none() {
-                                view.sent = Some((at, reply.clone()));
+                            match &view.sent {
+                                None => view.sent = Some((at, reply.clone())),
+                                Some((_, first)) if first == reply => {}
+                                Some(_) => return Err(Violation::ConflictingEvidence { op: *op }),
                             }
                         }
                         _ => {}
