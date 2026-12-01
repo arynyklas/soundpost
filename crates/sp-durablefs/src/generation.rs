@@ -989,6 +989,14 @@ fn is_sync_failure(e: &DiskError) -> bool {
     matches!(e, DiskError::SyncFailed | DiskError::Latched)
 }
 
+/// Whether a failed write or sync leaves an unknown or lost disk outcome (or the underlying domain already latched).
+fn write_or_sync_latches(e: &DiskError, gate: MemberGate) -> bool {
+    is_sync_failure(e)
+        || *e == DiskError::DiskLost
+        || matches!(e, DiskError::ShortWrite { .. })
+        || gate != MemberGate::Ready
+}
+
 /// Why writing the verified-set record failed, and whether the domain must be latched for it.
 struct RecordFailure {
     error: DiskError,
@@ -1135,7 +1143,12 @@ impl<D: Member, C: CrashPoints> GenerationRoot<D, C> {
         self.disk.close(file);
         if let Err(e) = written {
             self.burn(n);
-            if is_sync_failure(&e) {
+            // Non-`DiskLost` short writes during staging burn `n` without latching (obligation `I-fs-14`);
+            // `ENOSPC`/`EIO` (`DiskLost`), sync failures, or an already-latched domain fail closed.
+            if is_sync_failure(&e)
+                || e == DiskError::DiskLost
+                || self.disk.gate() != MemberGate::Ready
+            {
                 self.latch(Some(n));
             }
             return Err(Error::Disk(e));
@@ -1491,7 +1504,10 @@ impl<D: Member, C: CrashPoints> GenerationRoot<D, C> {
                 let _ = self.discard(n);
             }
             Err(Error::Disk(_)) if matches!(self.state, State::Open) => self.latch(Some(n)),
-            Err(Error::Corrupt(damage)) => self.state = State::Failed(damage.clone()),
+            Err(Error::Corrupt(damage)) => {
+                self.state = State::Failed(damage.clone());
+                self.disk.fail_closed_domain();
+            }
             _ => {}
         }
         result.map(Some)
@@ -1618,7 +1634,7 @@ impl<D: Member, C: CrashPoints> GenerationRoot<D, C> {
             self.disk.close(file);
             if let Err(e) = synced {
                 // The data of this file is in an unknown state, and a later success would certify nothing.
-                if is_sync_failure(&e) {
+                if write_or_sync_latches(&e, self.disk.gate()) {
                     self.latch(Some(n));
                 }
                 return Err(Error::Disk(e));
@@ -1628,7 +1644,7 @@ impl<D: Member, C: CrashPoints> GenerationRoot<D, C> {
         if !names.is_empty() {
             // The files' entries in their directory, that directory's entry, and so on up to the root.
             if let Err(e) = sync_dir_chain(&mut self.disk, &staging) {
-                if is_sync_failure(&e) {
+                if is_sync_failure(&e) || e == DiskError::DiskLost || e == DiskError::Exhausted {
                     self.latch(Some(n));
                 }
                 return Err(Error::Disk(e));
@@ -1683,14 +1699,16 @@ impl<D: Member, C: CrashPoints> GenerationRoot<D, C> {
             if let Err(e) = written {
                 // a refused write or sync reached the file: for a merge, whose refusals of an open or a create latch
                 // nothing, it is the unknown outcome (R-39), and the merge's caller must not take it for a refusal
-                if is_sync_failure(&e) || (merging && e == DiskError::Exhausted) {
+                if write_or_sync_latches(&e, self.disk.gate())
+                    || (merging && e == DiskError::Exhausted)
+                {
                     self.latch(Some(n));
                 }
                 return Err(Error::Disk(e));
             }
             // its entry in the generation directory, like the staged files'
             if let Err(e) = sync_dir_chain(&mut self.disk, &staging) {
-                if is_sync_failure(&e) {
+                if is_sync_failure(&e) || e == DiskError::DiskLost || e == DiskError::Exhausted {
                     self.latch(Some(n));
                 }
                 return Err(Error::Disk(e));
@@ -1748,7 +1766,8 @@ impl<D: Member, C: CrashPoints> GenerationRoot<D, C> {
             .and_then(|()| self.disk.sync_data(file));
         self.disk.close(file);
         if let Err(e) = written {
-            if is_sync_failure(&e) || (merging && e == DiskError::Exhausted) {
+            if write_or_sync_latches(&e, self.disk.gate()) || (merging && e == DiskError::Exhausted)
+            {
                 self.latch(Some(n));
             }
             return Err(Error::Disk(e));
@@ -1756,7 +1775,7 @@ impl<D: Member, C: CrashPoints> GenerationRoot<D, C> {
         // The root's entry (and, on the first commit, the domain directory's own) must be durable before CURRENT can
         // name the root: a crash must never keep the rename of CURRENT and lose the create of the root.
         if let Err(e) = sync_dir_chain(&mut self.disk, &self.dir) {
-            if is_sync_failure(&e) {
+            if is_sync_failure(&e) || e == DiskError::DiskLost || e == DiskError::Exhausted {
                 self.latch(Some(n));
             }
             return Err(Error::Disk(e));
@@ -1775,7 +1794,7 @@ impl<D: Member, C: CrashPoints> GenerationRoot<D, C> {
         ) {
             Ok(()) => {}
             Err(ReplaceError::Unchanged(e)) => {
-                if is_sync_failure(&e) {
+                if write_or_sync_latches(&e, self.disk.gate()) {
                     self.latch(Some(n));
                 }
                 return Err(Error::Disk(e));
@@ -2077,6 +2096,7 @@ impl<D: Member, C: CrashPoints> GenerationRoot<D, C> {
                     Ok(_) => {}
                     Err(Error::Corrupt(damage)) => {
                         self.state = State::Failed(damage.clone());
+                        self.disk.fail_closed_domain();
                         return Err(Error::FailedClosed(damage));
                     }
                     Err(other) => return Err(other),
@@ -2092,6 +2112,7 @@ impl<D: Member, C: CrashPoints> GenerationRoot<D, C> {
                 }
                 Err(Error::Corrupt(damage)) => {
                     self.state = State::Failed(damage.clone());
+                    self.disk.fail_closed_domain();
                     Err(Error::FailedClosed(damage))
                 }
                 Err(other) => Err(other),

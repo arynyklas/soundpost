@@ -120,9 +120,13 @@ impl<M: Member> Shared<M> {
         match f(disk, file) {
             Ok(value) => Ok(value),
             Err(e) => {
-                // the restart barrier opens directories to sync them: a refusal for resources there synced nothing, and
-                // the open it belongs to can be repeated (ruling R-34)
-                if e == DiskError::Exhausted && op == "restart barrier" {
+                // the restart barrier opens directories to sync them: a refusal for resources there synced nothing only
+                // if the domain did not latch; if the domain already latched (e.g. `sync_data` or `sync_dir` failed
+                // with `Exhausted`), latch the adapter too so the caller never treats it as retryable (ruling R-34)
+                if e == DiskError::Exhausted
+                    && op == "restart barrier"
+                    && disk.gate() == MemberGate::Ready
+                {
                     return Err(e);
                 }
                 self.latched.store(true, Ordering::SeqCst);
@@ -147,7 +151,10 @@ impl<M: Member> Shared<M> {
     pub(crate) fn sync_barrier(&self, dir: &Path) -> DiskResult<()> {
         self.call("restart barrier", |disk, file| {
             disk.sync_data(file)?;
-            sync_dir_chain(disk, dir)
+            for ancestor in dir.ancestors() {
+                disk.sync_dir_barrier(ancestor)?;
+            }
+            Ok(())
         })
     }
 }

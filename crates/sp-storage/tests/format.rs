@@ -16,7 +16,7 @@ use sp_storage::wal::Locator;
 use sp_storage::window::{Row, Window};
 
 fn rich_batch(t: &Tenant, s: RouteSlot) -> NormalizedBatch {
-    batch(
+    let mut b = batch(
         t,
         s,
         7,
@@ -36,7 +36,9 @@ fn rich_batch(t: &Tenant, s: RouteSlot) -> NormalizedBatch {
             metric(t, s, 2, 7, Value::Count(u64::MAX), RETAIN + 2),
             log_record(t, s, 0, 8, &[0u8, 255, 7, 9]),
         ],
-    )
+    );
+    b.policy_epoch = 5;
+    b
 }
 
 // obligation: C03-7, C01-2

@@ -248,7 +248,9 @@ fn a_deny_is_published_before_it_reports_success_and_survives_a_restart() {
         project: id(9),
         ..t
     };
-    applied(engine.append(&ctx(), &other.scope(), &one(&other, s1, 4, 0, 40, 4)));
+    let mut other_batch = one(&other, s1, 4, 0, 40, 4);
+    other_batch.policy_epoch = 2;
+    applied(engine.append(&ctx(), &other.scope_at(2), &other_batch));
     engine.close().expect("close");
 
     // a restart: the fence is replayed before the engine opens, so intake never sees a gap
@@ -279,7 +281,8 @@ fn after_a_fence_a_matching_write_is_rejected_and_the_rest_are_admitted_under_th
     committed(f.engine.deny(&ctx(), &admin(&t, 2), &[middle(&t)]));
     let scope = t.scope_at(2);
     // a write inside the denied range is rejected, ordered and durably (never an ACK, no receipt)
-    let inside = one(&t, s1, 7, 0, 35, 70);
+    let mut inside = one(&t, s1, 7, 0, 35, 70);
+    inside.policy_epoch = 2;
     match f.engine.append(&ctx(), &scope, &inside) {
         Outcome::AppliedRejected(fault) => assert_eq!(fault.code(), Code::Forbidden),
         other => panic!("a write inside the denied range was answered {other:?}"),
@@ -297,15 +300,16 @@ fn after_a_fence_a_matching_write_is_rejected_and_the_rest_are_admitted_under_th
         Outcome::AppliedRejected(_)
     ));
     // outside the range, in the same project, and in another project: admitted
-    applied(f.engine.append(&ctx(), &scope, &one(&t, s2, 8, 0, 55, 80)));
+    let mut outside = one(&t, s2, 8, 0, 55, 80);
+    outside.policy_epoch = 2;
+    applied(f.engine.append(&ctx(), &scope, &outside));
     let other = Tenant {
         project: id(9),
         ..t
     };
-    applied(
-        f.engine
-            .append(&ctx(), &other.scope(), &one(&other, s1, 9, 0, 35, 90)),
-    );
+    let mut other_batch = one(&other, s1, 9, 0, 35, 90);
+    other_batch.policy_epoch = 2;
+    applied(f.engine.append(&ctx(), &other.scope_at(2), &other_batch));
     // the row written before the fence is hidden, its receipt is still the original (it lives until its dedup_until)
     let mut scan = f.engine.scan(&ctx(), &scope, everything(&t)).expect("scan");
     assert_eq!(values_of(&drain(&mut scan).expect("rows")), [1, 5, 80, 6]);
@@ -553,8 +557,15 @@ impl SimEnv {
         )
     }
 
-    fn write(&self, world: &mut World<SimEvent>, group: &mut SimGroup, no: u64, time_ns: i64) {
-        let b = batch(
+    fn write(
+        &self,
+        world: &mut World<SimEvent>,
+        group: &mut SimGroup,
+        no: u64,
+        time_ns: i64,
+        epoch: u64,
+    ) {
+        let mut b = batch(
             &self.t,
             self.s,
             no,
@@ -568,8 +579,9 @@ impl SimEnv {
                 RETAIN,
             )],
         );
+        b.policy_epoch = epoch;
         let meta = OpMeta {
-            scope: self.t.scope(),
+            scope: self.t.scope_at(epoch),
             org: self.t.org,
             project: self.t.project,
             source: self.t.source,
@@ -605,10 +617,10 @@ fn restart_suite(world: &mut World<SimEvent>) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     // the log: a write inside the range (before the fence), the fence, a write inside the range (after it), a write
     // outside it
-    env.write(world, &mut group, 1, 150);
+    env.write(world, &mut group, 1, 150, 1);
     env.fence(world, &mut group, 2, range_over(&env.t));
-    env.write(world, &mut group, 3, 160);
-    env.write(world, &mut group, 4, 300);
+    env.write(world, &mut group, 3, 160, 2);
+    env.write(world, &mut group, 4, 300, 2);
     while group.persisted() < 4 {
         if !group.pump(world) {
             return Err("the entries were never certified".to_owned());
@@ -673,7 +685,7 @@ fn latch_suite(world: &mut World<SimEvent>) -> Result<(), String> {
     let mut group = env
         .open(world, &ProbeState::new())
         .map_err(|e| e.to_string())?;
-    env.write(world, &mut group, 1, 150);
+    env.write(world, &mut group, 1, 150, 1);
     group.run(world);
     if group.take_replies().len() != 1 {
         return Err("the first write was not answered".to_owned());
@@ -711,7 +723,7 @@ fn order_suite(world: &mut World<SimEvent>) -> Result<(), String> {
     let mut rng = world.seed().fork("fence").rng();
     for step in 0..6u64 {
         match step {
-            0..=2 => env.write(world, &mut group, step + 1, 10 + step as i64),
+            0..=2 => env.write(world, &mut group, step + 1, 10 + step as i64, 1),
             3 => env.fence(
                 world,
                 &mut group,
@@ -720,7 +732,7 @@ fn order_suite(world: &mut World<SimEvent>) -> Result<(), String> {
                     project: env.t.project,
                 },
             ),
-            _ => env.write(world, &mut group, step + 1, 10 + step as i64),
+            _ => env.write(world, &mut group, step + 1, 10 + step as i64, 2),
         }
         for _ in 0..rng.below(8) {
             group.pump(world);

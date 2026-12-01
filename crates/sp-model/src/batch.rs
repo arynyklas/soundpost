@@ -26,6 +26,9 @@ pub const MAX_OWNER_KEY: usize = 64 * 1024;
 /// The longest body of a record: 256 KiB (design section 6).
 pub const MAX_BODY: usize = 256 * 1024;
 
+/// The largest aggregate payload of one normalized batch: 4 MiB (design section 6).
+pub const MAX_BATCH_BYTES: usize = 4 * 1024 * 1024;
+
 /// The class of a source (design section 5): `structured` is the default, `restricted_raw` is a named source whose raw
 /// logs and messages are read only by a scope that holds `telemetry.read`, `raw.read` and the reader grant of that source
 /// (design section 4, controller ruling R-28). The batch and the segment header carry the class as a code, an internal
@@ -185,18 +188,25 @@ impl NormalizedBatch {
         if self.records.is_empty() || self.records.len() > MAX_RECORDS {
             return Err(InvalidReason::Batch);
         }
+        let mut total_bytes: usize = 0;
         for record in &self.records {
             if record.owner_key.is_empty() || record.owner_key.len() > MAX_OWNER_KEY {
                 return Err(InvalidReason::Batch);
             }
-            match (&record.kind, &record.payload) {
-                (Signal::Metric, Payload::Sample(_)) => {}
+            let payload_len = match (&record.kind, &record.payload) {
+                (Signal::Metric, Payload::Sample(_)) => 16,
                 (Signal::Metric, Payload::Body(_)) => return Err(InvalidReason::Batch),
                 (_, Payload::Sample(_)) => return Err(InvalidReason::Batch),
                 (_, Payload::Body(body)) if body.len() > MAX_BODY => {
                     return Err(InvalidReason::Batch);
                 }
-                (_, Payload::Body(_)) => {}
+                (_, Payload::Body(body)) => body.len(),
+            };
+            total_bytes = total_bytes
+                .saturating_add(record.owner_key.len())
+                .saturating_add(payload_len);
+            if total_bytes > MAX_BATCH_BYTES {
+                return Err(InvalidReason::Batch);
             }
             let owner = RouteSlot::owner(&self.org, &self.project, record.kind, &record.owner_key);
             if owner != self.slot {

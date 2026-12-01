@@ -273,7 +273,8 @@ impl<D: Member, C: CrashPoints> WalIo<D, C> {
         let completion = self.driver.execute(&mut self.disk, action);
         match &completion.result {
             Err(DiskError::Exhausted)
-                if matches!(action, Action::Rotate { .. }) && self.final_gate().is_ok() =>
+                if matches!(action, Action::Rotate { id, .. } if id.op == 0)
+                    && self.final_gate().is_ok() =>
             {
                 Ok(completion)
             }

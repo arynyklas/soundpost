@@ -236,6 +236,16 @@ where
     erased: SlotErasure,
 }
 
+impl<X: DurableDisk + Send + 'static> PendingInstall<X>
+where
+    X::File: Send + Sync + 'static,
+{
+    pub(crate) fn close(self) -> Result<(), Fault> {
+        drop(self.staged.wal.into_disk());
+        self.staged.store.close()
+    }
+}
+
 /// The number in a name of the form `<prefix><n>`.
 fn number_of(name: &str, prefix: &str) -> Option<u64> {
     name.strip_prefix(prefix)?.parse().ok()
@@ -550,7 +560,7 @@ where
         if let Err(e) = check().and_then(|()| {
             self.root
                 .commit(generation, Some(self.generation), &publication)
-                .map_err(root_fault)
+                .map_err(|e| self.map_root_fault(e))
         }) {
             drop(staged);
             self.abandon(generation);
@@ -720,7 +730,7 @@ where
         for (name, bytes) in &staged_files {
             self.root
                 .stage_file(generation, name, bytes)
-                .map_err(root_fault)?;
+                .map_err(|e| self.map_root_fault(e))?;
         }
         // the snapshot is sealed when its files read back as they were built
         let mut disk = self.disk.clone();
@@ -834,6 +844,7 @@ where
                 add(&mut disk, name, live.generation, FileClass::Other, true)?;
             }
         }
+        let pending_file_gen = self.pending.as_ref().map(|p| p.file_generation);
         for dir in disk.list_other(&base).map_err(disk_fault)? {
             let names = disk.list(&base.join(&dir)).map_err(disk_fault)?;
             for name in names {
@@ -849,13 +860,12 @@ where
                     } else {
                         FileClass::Other
                     };
-                    add(
-                        &mut disk,
-                        path,
-                        n,
-                        class,
-                        in_live || class == FileClass::Other,
-                    )?;
+                    let is_live = if class == FileClass::Other {
+                        n == live.generation
+                    } else {
+                        in_live
+                    };
+                    add(&mut disk, path, n, class, is_live)?;
                 } else if let Some(g) = child_generation(&dir, "wal") {
                     let class = if name == "frontier" {
                         FileClass::Frontier
@@ -864,20 +874,31 @@ where
                     } else {
                         FileClass::Other
                     };
-                    add(&mut disk, path, g, class, g == self.file_generation)?;
+                    let is_live = g == self.file_generation || pending_file_gen == Some(g);
+                    add(&mut disk, path, g, class, is_live)?;
                 } else if let Some(g) = child_generation(&dir, "meta") {
                     let class = if name.starts_with("meta.redb") {
                         FileClass::Metadata
                     } else {
                         FileClass::Other
                     };
-                    add(&mut disk, path, g, class, g == self.file_generation)?;
+                    let is_live = g == self.file_generation || pending_file_gen == Some(g);
+                    add(&mut disk, path, g, class, is_live)?;
                 } else {
                     add(&mut disk, path, live.generation, FileClass::Other, true)?;
                 }
             }
             // a file below a subdirectory of a member directory is not one the store wrote: it is listed, as an unknown file
             // that is never reclaimed, so that nothing under the domain is outside the report (row `O110-4`)
+            let (sub_gen, sub_live) = if let Some(n) = number_of(&dir, "gen-") {
+                (n, n == live.generation)
+            } else if let Some(g) = child_generation(&dir, "wal") {
+                (g, g == self.file_generation || pending_file_gen == Some(g))
+            } else if let Some(g) = child_generation(&dir, "meta") {
+                (g, g == self.file_generation || pending_file_gen == Some(g))
+            } else {
+                (live.generation, true)
+            };
             let mut below: Vec<String> = disk
                 .list_other(&base.join(&dir))
                 .map_err(disk_fault)?
@@ -889,9 +910,9 @@ where
                     add(
                         &mut disk,
                         format!("{sub}/{name}"),
-                        live.generation,
+                        sub_gen,
                         FileClass::Other,
-                        true,
+                        sub_live,
                     )?;
                 }
                 for deeper in disk.list_other(&base.join(&sub)).map_err(disk_fault)? {
@@ -912,6 +933,11 @@ where
         leases: &BTreeSet<String>,
         guard: &dyn EraseGuard,
     ) -> Result<Reclaimed, Fault> {
+        // Do not reclaim while a committed erasure is waiting for read-back/install: the live root already names the
+        // new generation whose WAL and metadata database have not yet been installed into `self.file_generation`.
+        if self.pending.is_some() {
+            return Err(read_fault(DiskError::Exhausted));
+        }
         let inventory = self.inventory(slot)?;
         let mut disk = self.disk.clone();
         let base = disk.root();

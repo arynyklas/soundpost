@@ -230,7 +230,7 @@ mod drill {
                     grants.push((project.id, Permission::TelemetryIngest));
                     grants.push((project.id, Permission::TelemetryRead));
                 }
-                let scope = issue_scope(org, source, PolicyEpoch::new(1), &grants, &[]);
+                let scope = issue_scope(org, source, PolicyEpoch::new(5), &grants, &[]);
                 orgs.push(Org {
                     id: org,
                     source,

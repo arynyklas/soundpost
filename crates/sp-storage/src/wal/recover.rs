@@ -695,7 +695,7 @@ pub fn sync_proven<D: DurableDisk>(
     disk.close(file);
     synced?;
     for ancestor in paths.dir().ancestors() {
-        disk.sync_dir(ancestor)?;
+        disk.sync_dir_barrier(ancestor)?;
     }
     Ok(())
 }

@@ -239,7 +239,7 @@ pub fn decode_row(bytes: &[u8]) -> Result<SegRow, Fault> {
 /// header against what the rows say.
 fn walk(
     bytes: &[u8],
-    mut visit: impl FnMut(u64, u32, SegRow) -> Result<(), Fault>,
+    mut visit: impl FnMut(&SegmentHeader, u64, u32, SegRow) -> Result<(), Fault>,
 ) -> Result<SegmentHeader, Fault> {
     let (header, rows_crc) = parse_header(bytes)?;
     let rows = &bytes[HEADER_LEN..];
@@ -265,7 +265,12 @@ fn walk(
         min_time = min_time.min(row.record.time_ns);
         max_time = max_time.max(row.record.time_ns);
         let off = (HEADER_LEN + at) as u64;
-        visit(off, u32::try_from(total).map_err(|_| corrupt())?, row)?;
+        visit(
+            &header,
+            off,
+            u32::try_from(total).map_err(|_| corrupt())?,
+            row,
+        )?;
         at += total;
         count += 1;
     }
@@ -282,7 +287,7 @@ fn walk(
 /// The header and the rows of a segment file; every checksum is verified and the whole file must be used.
 pub fn decode(bytes: &[u8]) -> Result<(SegmentHeader, Vec<SegRow>), Fault> {
     let mut out = Vec::new();
-    let header = walk(bytes, |_, _, row| {
+    let header = walk(bytes, |_, _, _, row| {
         out.push(row);
         Ok(())
     })?;
@@ -327,14 +332,22 @@ pub struct Segment {
 impl Segment {
     /// The segment of the file `path` whose bytes are `bytes` (the index is built from them).
     pub fn open(path: &str, bytes: &[u8]) -> Result<Segment, Fault> {
-        let org = org_of(bytes)?;
-        let project = project_of(bytes)?;
+        Segment::open_with(path, bytes, |_, _| {})
+    }
+
+    /// Like [`Segment::open`], invoking `on_row` once per decoded row in the same single pass.
+    pub fn open_with(
+        path: &str,
+        bytes: &[u8],
+        mut on_row: impl FnMut(&SegmentHeader, &SegRow),
+    ) -> Result<Segment, Fault> {
         let mut index = Vec::new();
-        let header = walk(bytes, |offset, len, row| {
+        let header = walk(bytes, |header, offset, len, row| {
+            on_row(header, &row);
             index.push(IndexEntry {
                 key: index_key(
-                    &org,
-                    &project,
+                    &header.org,
+                    &header.project,
                     row.record.kind,
                     &row.record.owner_key,
                     row.record.time_ns,
@@ -354,14 +367,6 @@ impl Segment {
             index,
         })
     }
-}
-
-fn org_of(bytes: &[u8]) -> Result<Id, Fault> {
-    Reader::new(bytes.get(8..24).ok_or_else(corrupt)?).id()
-}
-
-fn project_of(bytes: &[u8]) -> Result<Id, Fault> {
-    Reader::new(bytes.get(24..40).ok_or_else(corrupt)?).id()
 }
 
 /// The sealed segments of a generation, as one immutable set.

@@ -300,7 +300,13 @@ where
             .create_with_backend(Backend(shared.clone()))
             .map_err(|e| open_error(&shared, e))?;
         // The restart barrier: what a restart reads from the page cache is not certified until it is synced.
-        shared.sync_barrier(&dir).map_err(owner_error)?;
+        shared.sync_barrier(&dir).map_err(|e| {
+            if shared.is_latched() || shared.gate() != MemberGate::Ready {
+                MetaError::Disk(e)
+            } else {
+                owner_error(e)
+            }
+        })?;
         Ok(MetaStore {
             db: Some(db),
             latch: shared.latch_flag(),

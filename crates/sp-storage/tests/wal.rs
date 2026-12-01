@@ -2524,19 +2524,25 @@ fn a_refused_create_of_a_segment_gives_the_batches_back_and_every_other_failure_
         })
     };
 
-    // the first rotation refused: given back, not latched, and the same batch is certified afterwards
+    // the first rotation refused BEFORE any write in this group commit (seg-0 is already full): given back, not
+    // latched, and the same batch is certified afterwards
     let mut rig = fresh(31);
+    let fill_seg0: Vec<Input> = (1..=2).map(|i| e(i, 1, i as u8, 3000)).collect();
+    let rest: Vec<Input> = (3..=5).map(|i| e(i, 1, i as u8, 3000)).collect();
+    assert_eq!(rig.certify(fill_seg0).len(), 2);
     let action = rig
-        .stage(batch(), &|a| matches!(a, Action::Rotate { segment: 1, .. }))
+        .stage(rest.clone(), &|a| {
+            matches!(a, Action::Rotate { segment: 1, .. })
+        })
         .expect("the first rotation");
     let out = fail(&mut rig, &action, DiskError::Exhausted);
     assert_eq!(out.events, vec![WalEvent::Refused]);
     assert!(out.actions.is_empty());
     assert!(matches!(rig.core.status(), Status::Ready));
     assert!(rig.core.is_idle());
-    assert_eq!(rig.core.certified_upto().index, 0);
-    let frames = rig.certify(batch());
-    assert_eq!(frames.len(), 5);
+    assert_eq!(rig.core.certified_upto().index, 2);
+    let frames = rig.certify(rest);
+    assert_eq!(frames.len(), 3);
     assert_eq!(rig.core.certified_upto().index, 5);
 
     // the second rotation of the same group commit: the first new segment exists

@@ -168,7 +168,7 @@ pub fn batch(
         slot,
         batch: batch_id(batch_no),
         hash: hash_of(batch_no, content),
-        policy_epoch: 5,
+        policy_epoch: 1,
         policy_hash: [0x77; 32],
         source_class: 2,
         quota_token: QuotaToken([0x42; 16]),

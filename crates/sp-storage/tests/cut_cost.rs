@@ -178,7 +178,12 @@ fn a_segment_header_carries_its_version_scope_bounds_rows_class_policy_encoding_
     let t = Tenant::new();
     let s = slot(21);
     let engine = rig.open(&[21], limits(), 1);
-    commands(&engine, &t, s, 0, 6);
+    let scope = t.scope_at(5);
+    for i in 0..6u64 {
+        let mut b = one(&t, s, i + 1, 0, 1_000 + i as i64, i + 1);
+        b.policy_epoch = 5;
+        applied(engine.append(&ctx(), &scope, &b));
+    }
     let report = engine.cut_now(&ctx(), s).expect("cut").expect("sealed");
     engine.close().expect("close");
     let files = segment_files(&rig, "data/g21");

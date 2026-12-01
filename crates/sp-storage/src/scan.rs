@@ -523,6 +523,9 @@ pub(crate) fn start(
                 return Err(Fault::from(Cause::Invalid(InvalidReason::Id)));
             };
             loop {
+                if env.closing.load(Ordering::SeqCst) {
+                    return Err(Fault::from(Cause::Closing));
+                }
                 let view = read.cell.current();
                 let reached = visible_last(&view, &scan.query, &env.deny_sets())
                     .is_some_and(|last| last >= min.index);
@@ -531,14 +534,14 @@ pub(crate) fn start(
                 }
                 read.source.gate()?;
                 if let Err(fault) = ctx.check(&*env.clock) {
+                    if fault.code() == sp_model::Code::Cancelled {
+                        return Err(fault);
+                    }
                     if request.fence.allow_partial {
                         late = true;
                         break;
                     }
-                    return Err(match fault.code() {
-                        sp_model::Code::Cancelled => fault,
-                        _ => Fault::from(Cause::ReadBehind),
-                    });
+                    return Err(Fault::from(Cause::ReadBehind));
                 }
                 let _ = read.cell.wait_for(view.cut.saturating_add(1), POLL);
             }
@@ -762,21 +765,29 @@ impl Scan {
                 return Ok(false);
             }
             let end = (pin.next + limits.page_rows.max(1)).min(pin.candidates.len());
-            fill(
+            let before_bytes = pin.bytes;
+            if let Err(fault) = fill(
                 env,
                 *id,
                 &pin.groups,
                 &pin.candidates[pin.next..end],
                 buf,
                 &mut pin.bytes,
-            )?;
+            ) {
+                pin.bytes = before_bytes;
+                return Err(fault);
+            }
             env.hooks.fire(ReadSite::BeforeHandoff { scan: *id });
             // a context that ended, or an engine that closed, while the page was being built: nothing of it is handed over
             // (row `O105-4`)
             if env.closing.load(Ordering::SeqCst) {
+                pin.bytes = before_bytes;
                 return Err(Fault::from(Cause::Closing));
             }
-            ctx.check(&*env.clock)?;
+            if let Err(fault) = ctx.check(&*env.clock) {
+                pin.bytes = before_bytes;
+                return Err(fault);
+            }
             // the handoff: one step over one snapshot of the published epochs (scope, epoch, deny, domain, retention)
             let (org, signal) = (binding.org, *signal);
             let (mask, lost) = env.deliver(

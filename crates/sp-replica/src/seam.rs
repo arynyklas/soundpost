@@ -24,6 +24,12 @@ pub const MAX_INFLIGHT_MSGS_LIMIT: usize = 4096;
 /// Upper bound of `max_committed_size_per_ready` the profile accepts: 64 MiB (a placeholder of the audit).
 pub const MAX_COMMITTED_SIZE_PER_READY_LIMIT: u64 = 64 * 1024 * 1024;
 
+/// Upper bound of `max_size_per_msg` the profile accepts: 16 MiB (a placeholder of the audit).
+pub const MAX_SIZE_PER_MSG_LIMIT: u64 = 16 * 1024 * 1024;
+
+/// Upper bound of `max_uncommitted_size` the profile accepts: 256 MiB (a placeholder of the audit).
+pub const MAX_UNCOMMITTED_SIZE_LIMIT: u64 = 256 * 1024 * 1024;
+
 /// A [`TimeoutSource`] that draws from an [`Rng`]: uniform in `min..max`, one `Rng` draw per call.
 #[derive(Debug, Clone)]
 pub struct RngTimeouts<R> {
@@ -135,6 +141,12 @@ pub enum ProfileRefusal {
     InflightUnbounded(usize),
     /// `max_committed_size_per_ready` is 0 or above [`MAX_COMMITTED_SIZE_PER_READY_LIMIT`].
     CommittedPerReadyUnbounded(u64),
+    /// `max_size_per_msg` is 0 or above [`MAX_SIZE_PER_MSG_LIMIT`].
+    MaxSizePerMsgUnbounded(u64),
+    /// `max_uncommitted_size` is 0 or above [`MAX_UNCOMMITTED_SIZE_LIMIT`].
+    MaxUncommittedSizeUnbounded(u64),
+    /// `config.id` is 0 (which `raft-rs` rejects with a panic in `RawNode::new`).
+    ZeroNodeId,
     /// A follower would forward proposals; calls go to the leader instead.
     ProposalForwardingOn,
 }
@@ -158,6 +170,15 @@ impl fmt::Display for ProfileRefusal {
                 f,
                 "max_committed_size_per_ready {n} must be in 1..={MAX_COMMITTED_SIZE_PER_READY_LIMIT}"
             ),
+            ProfileRefusal::MaxSizePerMsgUnbounded(n) => write!(
+                f,
+                "max_size_per_msg {n} must be in 1..={MAX_SIZE_PER_MSG_LIMIT}"
+            ),
+            ProfileRefusal::MaxUncommittedSizeUnbounded(n) => write!(
+                f,
+                "max_uncommitted_size {n} must be in 1..={MAX_UNCOMMITTED_SIZE_LIMIT}"
+            ),
+            ProfileRefusal::ZeroNodeId => write!(f, "node id must be nonzero"),
             ProfileRefusal::ProposalForwardingOn => {
                 write!(f, "disable_proposal_forwarding must be on")
             }
@@ -169,6 +190,9 @@ impl std::error::Error for ProfileRefusal {}
 
 /// Checks `config` against the profile the audit (`docs/support/raft-audit.md`) established, first refusal first.
 pub fn validate_profile(config: &Config) -> Result<(), ProfileRefusal> {
+    if config.id == 0 {
+        return Err(ProfileRefusal::ZeroNodeId);
+    }
     if config.read_only_option != ReadOnlyOption::Safe {
         return Err(ProfileRefusal::LeaseBasedRead);
     }
@@ -197,6 +221,17 @@ pub fn validate_profile(config: &Config) -> Result<(), ProfileRefusal> {
     {
         return Err(ProfileRefusal::CommittedPerReadyUnbounded(
             config.max_committed_size_per_ready,
+        ));
+    }
+    if config.max_size_per_msg == 0 || config.max_size_per_msg > MAX_SIZE_PER_MSG_LIMIT {
+        return Err(ProfileRefusal::MaxSizePerMsgUnbounded(
+            config.max_size_per_msg,
+        ));
+    }
+    if config.max_uncommitted_size == 0 || config.max_uncommitted_size > MAX_UNCOMMITTED_SIZE_LIMIT
+    {
+        return Err(ProfileRefusal::MaxUncommittedSizeUnbounded(
+            config.max_uncommitted_size,
         ));
     }
     if !config.disable_proposal_forwarding {
@@ -586,9 +621,11 @@ impl<S: Storage> SeamedNode<S> {
     }
 
     /// A callback of the owner when entries it was asked for asynchronously are ready.
-    pub fn on_entries_fetched(&mut self, context: GetEntriesContext) {
+    pub fn on_entries_fetched(&mut self, context: GetEntriesContext) -> Result<(), CallError> {
+        self.idle()?;
         self.node.on_entries_fetched(context);
         self.guard();
+        Ok(())
     }
 
     pub fn has_ready(&self) -> bool {
@@ -622,21 +659,27 @@ impl<S: Storage> SeamedNode<S> {
     }
 
     /// Acknowledges that everything up to the `Ready` numbered `number` is persisted (cumulative).
-    pub fn on_persist_ready(&mut self, number: u64) {
+    pub fn on_persist_ready(&mut self, number: u64) -> Result<(), CallError> {
+        self.idle()?;
         self.node.on_persist_ready(number);
         self.guard();
+        Ok(())
     }
 
     /// Reports that the entries up to the last committed one of the previous `LightReady` are applied.
-    pub fn advance_apply(&mut self) {
+    pub fn advance_apply(&mut self) -> Result<(), CallError> {
+        self.idle()?;
         self.node.advance_apply();
         self.guard();
+        Ok(())
     }
 
     /// Reports that the entries up to `applied` are applied.
-    pub fn advance_apply_to(&mut self, applied: u64) {
+    pub fn advance_apply_to(&mut self, applied: u64) -> Result<(), CallError> {
+        self.idle()?;
         self.node.advance_apply_to(applied);
         self.guard();
+        Ok(())
     }
 
     /// The snapshot the node holds in its unstable log, if any.

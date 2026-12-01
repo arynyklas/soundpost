@@ -198,7 +198,10 @@ impl GroupCore {
     }
 
     fn mark(&mut self, index: u64, milestone: Milestone) {
+        #[cfg(any(test, feature = "testing"))]
         self.trace.push((index, milestone));
+        #[cfg(not(any(test, feature = "testing")))]
+        let _ = (index, milestone);
     }
 
     fn propose(&mut self, token: u64, payload: Vec<u8>, out: &mut Vec<Action>) {
@@ -414,6 +417,14 @@ impl GroupCore {
                 });
             }
         }
+    }
+
+    /// Latches the group from an external fatal failure (such as a corrupt cut): stops all future work and answers
+    /// every pending operation `Ambiguous(Latched)`.
+    pub fn fail_closed(&mut self) -> Vec<Action> {
+        let mut out = Vec::new();
+        self.latch(&mut out);
+        out
     }
 
     /// The milestones reached so far, as `(entry index, milestone)` in the order they were reached.
@@ -722,13 +733,28 @@ impl GroupRt {
     }
 
     /// The result of a cut: the new view moves readers to the sealed segments atomically. `None`: there was nothing to
-    /// seal up to the limit; an error leaves the old generation live and the next attempt `every` entries later.
+    /// seal up to the limit; a retryable error leaves the old generation live and the next attempt `every` entries
+    /// later; a non-retryable failure (such as corruption or a failed-closed root) latches the group and its domain.
     pub fn on_cut(&mut self, d: &mut dyn Dispatch, result: Result<Option<CutDone>, Fault>) {
         self.cut_inflight = false;
         let done = match result {
             Ok(Some(done)) => done,
-            Ok(None) | Err(_) => {
+            Ok(None) => {
                 self.schedule.next = self.cut_limit.saturating_add(self.schedule.every);
+                return;
+            }
+            Err(fault) if fault.retryable() => {
+                self.schedule.next = self.cut_limit.saturating_add(self.schedule.every);
+                return;
+            }
+            Err(fault)
+                if fault.code() == sp_model::Code::Unavailable && fault.detail() == "closing" =>
+            {
+                return;
+            }
+            Err(_) => {
+                let actions = self.core.fail_closed();
+                self.run(d, actions);
                 return;
             }
         };

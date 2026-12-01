@@ -82,6 +82,11 @@ pub trait Member: DurableDisk + sealed::Sealed {
     /// shared latch under the disk mutex and appends `note` to the `UNCERTAIN` marker at the domain root, best effort.
     fn latch_domain(&mut self, note: &str);
 
+    /// Fails the domain closed in-process (sets the shared latch under the disk mutex so every member refuses
+    /// service immediately) without writing an `UNCERTAIN` marker (used for read-side corruption such as bit-rot
+    /// found by a background verification pass or manifest merge).
+    fn fail_closed_domain(&mut self);
+
     /// Replaces the file `name` of the domain root with `content`, on the restricted internal path: it works while
     /// the domain is latched (the owners record what a failure left, e.g. a burned generation number) and only for a
     /// plain file name. `Ok` when it was written; otherwise the [`ReplaceError`] says whether the old content is
@@ -105,7 +110,14 @@ impl core::fmt::Display for ChildNameError {
 impl std::error::Error for ChildNameError {}
 
 /// The files of a generation root that a child directory must not shadow.
-const RESERVED: [&str; 5] = ["CURRENT", "VERIFIED", "UNCERTAIN", "LOCK", "staging"];
+const RESERVED: [&str; 6] = [
+    "CURRENT",
+    "VERIFIED",
+    "UNCERTAIN",
+    "LOCK",
+    "DOMAIN",
+    "staging",
+];
 
 /// Validates a domain-relative child name: one level (no separator, not `.` or `..`, not absolute), letters, digits,
 /// `_` and `-` only, and not a name the generation root uses.
@@ -248,9 +260,7 @@ pub enum LatchPolicy {
 impl LatchPolicy {
     fn latches(self, error: &DiskError, sync: bool) -> bool {
         match self {
-            LatchPolicy::SyncOnly => {
-                sync && matches!(error, DiskError::SyncFailed | DiskError::Latched)
-            }
+            LatchPolicy::SyncOnly => sync && !matches!(error, DiskError::InvalidPath),
             LatchPolicy::AnyError => true,
         }
     }
@@ -343,6 +353,11 @@ impl<D: DurableDisk> Member for DomainDisk<D> {
     fn latch_domain(&mut self, note: &str) {
         let mut core = self.inner.core();
         latch_locked(&mut core, &self.inner.root, note);
+    }
+
+    fn fail_closed_domain(&mut self) {
+        let core = self.inner.core();
+        core.state.latched.store(true, Ordering::SeqCst);
     }
 
     fn replace_in_root(&mut self, name: &str, content: &[u8]) -> Result<(), ReplaceError> {
@@ -481,6 +496,7 @@ impl<D: DurableDisk> Domain<D> {
         let mut core = self.handle.inner.core();
         match acknowledge_locked(&mut core.disk, root) {
             Ok(()) => {
+                core.disk.clear_latched();
                 core.state.latched.store(false, Ordering::SeqCst);
                 core.state.epoch.fetch_add(1, Ordering::SeqCst);
                 Ok(())
@@ -532,14 +548,11 @@ fn open_locked<D: DurableDisk>(disk: &mut D, root: &Path) -> Result<(Owner, bool
         .ok_or(Error::Owned)?;
     let mut latched = check_quarantine(disk, root).is_err();
     if !latched {
-        match disk.open(&root.join(UNCERTAIN_FILE)) {
-            Ok(marker) => {
-                disk.close(marker);
-                latched = true;
-            }
-            Err(DiskError::NotFound) => {}
-            Err(e) => return Err(Error::Disk(e)),
-        }
+        // Any entry named `UNCERTAIN` (regular file, read-only file, symlink, or directory) fails closed as latched,
+        // checked without `O_RDWR` or allocating a file descriptor.
+        latched = disk
+            .entry_exists(&root.join(UNCERTAIN_FILE))
+            .map_err(Error::Disk)?;
     }
     Ok((owner, latched))
 }
@@ -552,14 +565,7 @@ const DOMAIN_IDENTITY: &[u8] = b"soundpost write domain v1\n";
 
 /// Whether the entry `path` exists as a file; a link or another refusal of the path is "not a file of the domain".
 fn has_file<D: DurableDisk>(disk: &mut D, path: &Path) -> Result<bool, Error> {
-    match disk.open(path) {
-        Ok(file) => {
-            disk.close(file);
-            Ok(true)
-        }
-        Err(DiskError::NotFound | DiskError::InvalidPath) => Ok(false),
-        Err(e) => Err(Error::Disk(e)),
-    }
+    disk.file_exists(path).map_err(Error::Disk)
 }
 
 /// Claims the root: writes its `DOMAIN` identity file when it has none (creation), then refuses the root when
@@ -765,8 +771,9 @@ impl<D: DurableDisk> Disk for DomainDisk<D> {
         self.gated(None, true, |disk| disk.sync_data(file))
     }
     fn sync_dir(&mut self, dir: &Path) -> DiskResult<()> {
-        // the first step of a directory sync is opening the directory: a refusal for resources synced nothing
-        self.gated_with(Some(dir), true, Call::Open, |disk| disk.sync_dir(dir))
+        // Directory syncs follow filesystem mutations: any failure (including `Exhausted` when opening the directory)
+        // leaves the mutation's durability unknown and latches the domain.
+        self.gated(Some(dir), true, |disk| disk.sync_dir(dir))
     }
     fn rename(&mut self, from: &Path, to: &Path) -> DiskResult<()> {
         self.check_path(from, false)?;
@@ -839,6 +846,12 @@ impl<D: DurableDisk> DurableDisk for DomainDisk<D> {
     fn logical_block_size(&self, dir: &Path) -> DiskResult<Option<u32>> {
         self.check_path(dir, true)?;
         self.inner.core().disk.logical_block_size(dir)
+    }
+
+    fn sync_dir_barrier(&mut self, dir: &Path) -> DiskResult<()> {
+        // Open-time restart barrier (ruling R-18): no mutation was made by this operation, so `EMFILE` when opening
+        // the directory does not latch (ruling R-34); a failed `fsync` (`SyncFailed`) still latches.
+        self.gated_with(Some(dir), true, Call::Open, |disk| disk.sync_dir(dir))
     }
 }
 

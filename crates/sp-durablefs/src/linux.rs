@@ -208,13 +208,31 @@ impl LinuxDisk {
 /// valid after the disk's own handle is closed (ruling R-21).
 struct LinuxReader(File);
 
+fn map_read_io(e: &std::io::Error) -> DiskError {
+    if matches!(e.raw_os_error(), Some(12 | 23 | 24)) {
+        return DiskError::Exhausted;
+    }
+    match e.kind() {
+        ErrorKind::UnexpectedEof => DiskError::UnexpectedEof,
+        _ => DiskError::ReadFailed,
+    }
+}
+
+fn map_write_io(e: &std::io::Error, done: usize) -> DiskError {
+    // ENOSPC (28), EDQUOT (122), EIO (5), or StorageFull: full/lost disk latches, never ShortWrite.
+    if matches!(e.raw_os_error(), Some(5 | 28 | 122)) || e.kind() == ErrorKind::StorageFull {
+        return DiskError::DiskLost;
+    }
+    // ENOMEM (12) before any byte was written: resource exhaustion (ruling R-34).
+    if done == 0 && e.raw_os_error() == Some(12) {
+        return DiskError::Exhausted;
+    }
+    DiskError::ShortWrite { written: done }
+}
+
 impl PositionalRead for LinuxReader {
     fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> DiskResult<()> {
-        FileExt::read_exact_at(&self.0, buf, offset).map_err(|e| match e.kind() {
-            // a read that cannot be completed is a failed read, as in the simulator
-            ErrorKind::UnexpectedEof => DiskError::UnexpectedEof,
-            _ => DiskError::ReadFailed,
-        })
+        FileExt::read_exact_at(&self.0, buf, offset).map_err(|e| map_read_io(&e))
     }
 
     fn size(&self) -> DiskResult<u64> {
@@ -299,8 +317,13 @@ impl DurableDisk for LinuxDisk {
             match component {
                 Component::Normal(part) => {
                     out.push(part);
-                    if fs::symlink_metadata(&out).is_ok_and(|meta| meta.file_type().is_symlink()) {
-                        return Err(DiskError::InvalidPath);
+                    match fs::symlink_metadata(&out) {
+                        Ok(meta) if meta.file_type().is_symlink() => {
+                            return Err(DiskError::InvalidPath);
+                        }
+                        Ok(_) => {}
+                        Err(e) if e.kind() == ErrorKind::NotFound => {}
+                        Err(e) => return Err(map_io(&e)),
                     }
                 }
                 Component::CurDir | Component::RootDir => {}
@@ -325,6 +348,24 @@ impl DurableDisk for LinuxDisk {
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
             Err(e) => Err(map_io(&e)),
         }
+    }
+
+    fn file_exists(&mut self, path: &Path) -> DiskResult<bool> {
+        // `lstat` needs neither write permission (`O_RDWR`) nor a file descriptor and never follows symlinks.
+        let full = match self.resolve_file(path) {
+            Ok(full) => full,
+            Err(DiskError::InvalidPath) => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        match fs::symlink_metadata(&full) {
+            Ok(meta) => Ok(meta.file_type().is_file()),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(map_io(&e)),
+        }
+    }
+
+    fn clear_latched(&mut self) {
+        self.latched.clear();
     }
 
     fn logical_block_size(&self, dir: &Path) -> DiskResult<Option<u32>> {
@@ -384,10 +425,7 @@ impl Disk for LinuxDisk {
     fn read_exact_at(&mut self, file: LinuxFile, offset: u64, buf: &mut [u8]) -> DiskResult<()> {
         self.file(file)?
             .read_exact_at(buf, offset)
-            .map_err(|e| match e.kind() {
-                ErrorKind::UnexpectedEof => DiskError::UnexpectedEof,
-                _ => DiskError::ReadFailed,
-            })
+            .map_err(|e| map_read_io(&e))
     }
 
     fn write_all_at(&mut self, file: LinuxFile, offset: u64, data: &[u8]) -> DiskResult<()> {
@@ -402,7 +440,7 @@ impl Disk for LinuxDisk {
                 Ok(0) => return Err(DiskError::ShortWrite { written: done }),
                 Ok(n) => done += n,
                 Err(e) if e.kind() == ErrorKind::Interrupted => {}
-                Err(_) => return Err(DiskError::ShortWrite { written: done }),
+                Err(e) => return Err(map_write_io(&e, done)),
             }
         }
         Ok(())
@@ -471,5 +509,107 @@ impl Disk for LinuxDisk {
 
     fn bytes_submitted(&self) -> u64 {
         self.submitted
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Domain, Member};
+
+    fn tmp_dir(label: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!(
+            "sp-linux-unit-{label}-{}-{:?}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&p).expect("mkdir");
+        p
+    }
+
+    #[test]
+    fn write_all_at_maps_enospc_to_disk_lost_not_short_write() {
+        let base = tmp_dir("enospc");
+        let mut disk = LinuxDisk::new(&base).expect("disk");
+        let dev_full = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/full")
+            .expect("/dev/full");
+        let handle = disk.insert(dev_full).expect("insert");
+        let err = disk.write_all_at(handle, 0, b"hello").unwrap_err();
+        disk.close(handle);
+        let _ = fs::remove_dir_all(&base);
+        assert_eq!(
+            err,
+            DiskError::DiskLost,
+            "ENOSPC on write_all_at must map to DiskLost, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn acknowledge_uncertain_clears_linux_disk_latched_inodes() {
+        let base = tmp_dir("ack-latched");
+        let mut disk = LinuxDisk::new(&base).expect("disk");
+        let handle = disk.create(Path::new("w/f")).expect("create");
+        let id = disk.slot(handle).expect("slot").id;
+        disk.latched.insert(id);
+        assert_eq!(disk.sync_data(handle), Err(DiskError::Latched));
+        disk.close(handle);
+
+        let dom = Domain::open(disk, "w").expect("domain");
+        dom.disk().latch_domain("simulated sync failure");
+        dom.acknowledge_uncertain().expect("ack");
+        let mut fresh = dom.disk();
+        let reopened = fresh.open(Path::new("w/f")).expect("open");
+        let synced = fresh.sync_data(reopened);
+        fresh.close(reopened);
+        drop(fresh);
+        drop(dom);
+        let _ = fs::remove_dir_all(&base);
+        assert_eq!(
+            synced,
+            Ok(()),
+            "in-process acknowledge_uncertain must clear LinuxDisk.latched, got {synced:?}"
+        );
+    }
+
+    #[test]
+    fn map_read_io_and_map_write_io_classify_enomem_enospc_edquot_eio_and_partial_writes() {
+        // Read mapping: ENOMEM(12), ENFILE(23), EMFILE(24) -> Exhausted; UnexpectedEof; EIO -> ReadFailed.
+        for errno in [12, 23, 24] {
+            let err = std::io::Error::from_raw_os_error(errno);
+            assert_eq!(map_read_io(&err), DiskError::Exhausted, "errno={errno}");
+        }
+        assert_eq!(
+            map_read_io(&std::io::Error::new(ErrorKind::UnexpectedEof, "eof")),
+            DiskError::UnexpectedEof
+        );
+        assert_eq!(
+            map_read_io(&std::io::Error::from_raw_os_error(5)),
+            DiskError::ReadFailed
+        );
+
+        // Write mapping: EIO(5), ENOSPC(28), EDQUOT(122), StorageFull -> DiskLost regardless of done.
+        for errno in [5, 28, 122] {
+            let err = std::io::Error::from_raw_os_error(errno);
+            assert_eq!(map_write_io(&err, 0), DiskError::DiskLost, "errno={errno}");
+            assert_eq!(map_write_io(&err, 64), DiskError::DiskLost, "errno={errno}");
+        }
+        assert_eq!(
+            map_write_io(&std::io::Error::new(ErrorKind::StorageFull, "full"), 16),
+            DiskError::DiskLost
+        );
+
+        // ENOMEM(12): done == 0 -> Exhausted; done > 0 -> ShortWrite { written: done }.
+        let enomem = std::io::Error::from_raw_os_error(12);
+        assert_eq!(map_write_io(&enomem, 0), DiskError::Exhausted);
+        assert_eq!(
+            map_write_io(&enomem, 12),
+            DiskError::ShortWrite { written: 12 }
+        );
     }
 }

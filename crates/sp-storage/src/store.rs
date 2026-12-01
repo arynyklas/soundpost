@@ -40,7 +40,7 @@ use crate::entry::decode_batch;
 use crate::lease::FileLeases;
 use crate::meta::{self, Applied, MetaError, MetaStore, ReceiptKey, Snapshot};
 use crate::pool::Pool;
-use crate::segment::{self, Segment, SegmentSet};
+use crate::segment::{Segment, SegmentSet};
 use crate::snapshot::{GenerationSnapshot, SNAPSHOT_FILE};
 use crate::view::{RecordSource, View};
 use crate::wal::{
@@ -990,22 +990,21 @@ impl GroupStore {
         let base = loader.root();
         for path in sealed_files.iter().filter(|path| is_segment(path)) {
             let bytes = read_file(&mut loader, &base.join(path)).map_err(read_fault)?;
-            segments.push(Arc::new(Segment::open(path, &bytes)?));
-            let (header, rows) = segment::decode(&bytes)?;
-            if header.kind == Signal::Metric {
-                for row in rows {
-                    if let sp_model::Payload::Sample(value) = row.record.payload {
-                        let (key, sample) = ApplyState::sample_key(
-                            &header.org,
-                            &header.project,
-                            &row.record.owner_key,
-                            row.record.time_ns,
-                            value,
-                        );
-                        apply.load_sample(key, sample);
-                    }
+            let segment = Segment::open_with(path, &bytes, |header, row| {
+                if header.kind == Signal::Metric
+                    && let sp_model::Payload::Sample(value) = row.record.payload
+                {
+                    let (key, sample) = ApplyState::sample_key(
+                        &header.org,
+                        &header.project,
+                        &row.record.owner_key,
+                        row.record.time_ns,
+                        value,
+                    );
+                    apply.load_sample(key, sample);
                 }
-            }
+            })?;
+            segments.push(Arc::new(segment));
         }
 
         let certified = proven.last_index;
@@ -1128,10 +1127,28 @@ impl GroupStore {
     }
 }
 
+/// Outcome of [`MetaSide::cut_with_status`]: distinguishes a pre-publish staged-file read-back mismatch (`O110-15`,
+/// where the staged files are discarded and the previous generation keeps serving) from a live-store failure.
+pub(crate) enum CutResult {
+    Done(Option<CutDone>),
+    StagedMismatch(Fault),
+}
+
 impl<X: DurableDisk + Send + 'static> MetaSide<X>
 where
     X::File: Send + Sync + 'static,
 {
+    /// Maps a [`RootError`] to a [`Fault`], ensuring `DiskError::Exhausted` is never reported as retryable once the
+    /// write domain has already latched (e.g. a post-mutation `sync_dir` failure inside `GenerationRoot`).
+    pub(crate) fn map_root_fault(&self, e: RootError) -> Fault {
+        if self.disk.gate() != sp_durablefs::MemberGate::Ready
+            && matches!(e, RootError::Disk(DiskError::Exhausted))
+        {
+            return Fault::from(Cause::Latched);
+        }
+        root_fault(e)
+    }
+
     /// Applies `entries` and commits the metadata transaction (the applied cut, the receipts and the terminal outcome of
     /// every entry): one commit per cohort. The outcomes are removed again by the cut that seals their entries.
     pub fn apply(&mut self, entries: &[EntryRef]) -> Result<Staged, Fault> {
@@ -1204,10 +1221,17 @@ where
     /// as a generation of its own (at most one, bounded by the merge budget); its cost is reported apart, and a failed
     /// merge does not undo the cut.
     pub fn cut(&mut self, limit: u64) -> Result<Option<CutDone>, Fault> {
+        match self.cut_with_status(limit)? {
+            CutResult::Done(done) => Ok(done),
+            CutResult::StagedMismatch(fault) => Err(fault),
+        }
+    }
+
+    pub(crate) fn cut_with_status(&mut self, limit: u64) -> Result<CutResult, Fault> {
         self.ensure_store()?;
         let prev_sealed = self.apply.sealed_cut();
         if limit <= prev_sealed {
-            return Ok(None);
+            return Ok(CutResult::Done(None));
         }
         let split = self.unsealed.partition_point(|row| row.index <= limit);
         let rows: Vec<Row> = self.unsealed[..split].to_vec();
@@ -1229,7 +1253,10 @@ where
             }
         }
         let pre_merge_bytes = Disk::bytes_submitted(&self.disk) - before_pre_merges;
-        let generation = self.root.next_generation().map_err(root_fault)?;
+        let generation = self
+            .root
+            .next_generation()
+            .map_err(|e| self.map_root_fault(e))?;
         let before = Disk::bytes_submitted(&self.disk);
         let (mut frames_read, mut bytes_read) = (0u64, 0u64);
         let reader = &mut self.reader;
@@ -1242,11 +1269,12 @@ where
         // before the root names them, every new sealed file is read back and must be what was meant to be written
         // (length and content, hence digest): a file that does not leaves the previous generation current and the staged
         // one discarded
+        let mut read_back_mismatch = false;
         let staged = (|| {
             for file in &built {
                 self.root
                     .stage_file(generation, &file.name, &file.bytes)
-                    .map_err(root_fault)?;
+                    .map_err(|e| self.map_root_fault(e))?;
             }
             let mut disk = self.disk.clone();
             let base = disk.root();
@@ -1254,6 +1282,7 @@ where
                 let found = read_file(&mut disk, &base.join(sealed_path(generation, &file.name)))
                     .map_err(read_fault)?;
                 if found != file.bytes {
+                    read_back_mismatch = true;
                     return Err(Fault::from(Cause::Corrupt));
                 }
             }
@@ -1261,6 +1290,9 @@ where
         })();
         if let Err(fault) = staged {
             let _ = self.root.discard(generation);
+            if read_back_mismatch {
+                return Ok(CutResult::StagedMismatch(fault));
+            }
             return Err(fault);
         }
         let publication = Publication {
@@ -1277,11 +1309,12 @@ where
             Err(e) => {
                 // a commit that was refused for resources published nothing (it reads `CURRENT` first, and `CURRENT` is
                 // replaced last): the previous generation is live and the files staged for this one go, or the next cut
-                // would meet them
-                if matches!(e, RootError::Disk(DiskError::Exhausted)) {
+                // would meet them; if the domain already latched, report `Latched` (non-retryable)
+                let fault = self.map_root_fault(e);
+                if fault.retryable() {
                     let _ = self.root.discard(generation);
                 }
-                return Err(root_fault(e));
+                return Err(fault);
             }
         };
         self.generation = generation;
@@ -1306,7 +1339,7 @@ where
                 (Some(merged.generation), None)
             }
             Ok(None) => (None, None),
-            Err(e) => (None, Some(root_fault(e))),
+            Err(e) => (None, Some(self.map_root_fault(e))),
         };
         let report = CutReport {
             cut: limit,
@@ -1323,14 +1356,15 @@ where
             merge_error,
             record_error,
         };
-        Ok(Some(CutDone {
+        Ok(CutResult::Done(Some(CutDone {
             report,
             segments: built.into_iter().map(|b| b.segment).collect(),
-        }))
+        })))
     }
 
     /// The stored receipt of an identity, as of the last commit (a read of the metadata store, not a write).
     pub fn lookup(&mut self, key: &ReceiptKey) -> Result<Option<meta::Receipt>, Fault> {
+        self.ensure_store()?;
         self.store
             .as_ref()
             .ok_or_else(|| Fault::from(Cause::Closing))?
@@ -1341,6 +1375,7 @@ where
     /// The stored terminal outcome of entry `index`, as of the last commit: present from the transaction that applied
     /// the entry until the cut that sealed it removes it (a read of the metadata store, not a write).
     pub fn outcome(&mut self, index: u64) -> Result<Option<meta::Outcome>, Fault> {
+        self.ensure_store()?;
         self.store
             .as_ref()
             .ok_or_else(|| Fault::from(Cause::Closing))?
@@ -1363,7 +1398,10 @@ where
             if !self.root.pass_due(now_ms) {
                 return Ok(None);
             }
-            self.pass = self.root.background_pass().map_err(root_fault)?;
+            self.pass = self
+                .root
+                .background_pass()
+                .map_err(|e| self.map_root_fault(e))?;
         }
         let Some(pass) = self.pass.as_mut() else {
             return Ok(None);
@@ -1380,17 +1418,23 @@ where
             }
             Err(e) => {
                 self.pass = None;
-                Err(root_fault(e))
+                Err(self.map_root_fault(e))
             }
         }
     }
 
     /// Closes the metadata database cleanly (a latched store refuses, and the error says so).
     pub fn close(self) -> Result<(), Fault> {
-        match self.store {
+        let mut result = match self.store {
             Some(store) => store.close(),
             None => Ok(()),
+        };
+        if let Some(pending) = self.pending
+            && let Err(fault) = pending.close()
+        {
+            result = Err(fault);
         }
+        result
     }
 }
 

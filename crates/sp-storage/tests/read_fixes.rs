@@ -543,10 +543,13 @@ fn after_a_fence_a_write_admitted_under_an_older_policy_epoch_is_rejected() {
         &admin(&t, 7),
         &[DeletePredicate::Project { project: id(9) }],
     ));
-    // `batch` admits under policy epoch 5: older than the fence's 7
-    let old = one(&t, s, 1, 0, 10, 1);
+    // `old` admits under policy epoch 5: older than the fence's 7
+    let old = sp_model::NormalizedBatch {
+        policy_epoch: 5,
+        ..one(&t, s, 1, 0, 10, 1)
+    };
     assert_eq!(old.policy_epoch, 5);
-    match engine.append(&ctx(), &t.scope_at(7), &old) {
+    match engine.append(&ctx(), &t.scope_at(5), &old) {
         Outcome::AppliedRejected(fault) => assert_eq!(fault.code(), Code::Forbidden),
         other => panic!("a write of an older epoch was answered {other:?}"),
     }

@@ -131,7 +131,7 @@ impl Cl {
             let mut light = call!(cov, n, "advance", advance(rd));
             out.extend(light.take_messages());
             apply(cov, n, store, confs, light.take_committed_entries());
-            call!(cov, n, "advance_apply", advance_apply());
+            call!(cov, n, "advance_apply", advance_apply()).expect("advance_apply");
         }
         out
     }
@@ -160,10 +160,10 @@ impl Cl {
             let last = committed.last().map(|e| e.index);
             apply(cov, n, store, confs, committed);
             call!(cov, n, "advance_append_async", advance_append_async(rd));
-            call!(cov, n, "on_persist_ready", on_persist_ready(number));
+            call!(cov, n, "on_persist_ready", on_persist_ready(number)).expect("on_persist_ready");
             out.extend(held);
             if let Some(i) = last {
-                call!(cov, n, "advance_apply_to", advance_apply_to(i));
+                call!(cov, n, "advance_apply_to", advance_apply_to(i)).expect("advance_apply_to");
             }
         }
         out
@@ -373,7 +373,8 @@ fn every_public_method_of_the_seam_keeps_the_profile_and_the_apply_limit_at_zero
     cl.stores[&1].set_log_unavailable(false);
     for ctx in fetches {
         let n = cl.nodes.get_mut(&1).expect("node");
-        call!(cl.cov, n, "on_entries_fetched", on_entries_fetched(ctx));
+        call!(cl.cov, n, "on_entries_fetched", on_entries_fetched(ctx))
+            .expect("on_entries_fetched");
     }
     cl.settle();
 

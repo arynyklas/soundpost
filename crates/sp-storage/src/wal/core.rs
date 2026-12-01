@@ -23,10 +23,10 @@
 //! core **latches** ([`Status::Latched`], with the operation and the disk error), drops what is queued, accepts
 //! nothing more and issues nothing more: a sync is never retried to certify the old write. Recovery (a new core after
 //! [`super::open`]) is the only way forward. The one exception is a refusal before any byte reached a file (ruling
-//! R-39): the create of a new segment refused for want of a resource ([`DiskError::Exhausted`]), when no earlier
-//! segment of the group commit was made. It has a known outcome: [`WalEvent::Refused`] gives back every batch that was
-//! not certified, and the core goes on from the last certified frame (what the group commit wrote before the refusal
-//! lies beyond the frontier, as after a crash, and is overwritten or never read).
+//! R-39): the create of a new segment refused for want of a resource ([`DiskError::Exhausted`]), when it is the first
+//! step of the group commit (no earlier write or rotation of this group commit has touched a file). It has a known
+//! outcome: [`WalEvent::Refused`] gives back every batch that was not certified, and the core goes on from the last
+//! certified frame.
 //!
 //! # Completions
 //!
@@ -267,8 +267,8 @@ struct Inflight {
     next_op: u64,
     /// The action issued and not yet answered.
     pending: Option<(CompletionId, &'static str)>,
-    /// A segment of this group commit was created: the commit can no longer be given back whole.
-    rotated: bool,
+    /// An earlier step of this group commit already wrote to or created a file: the commit can no longer be given back.
+    touched: bool,
     rollback: Rollback,
     frames: Vec<CertifiedFrame>,
     after: Certified,
@@ -409,16 +409,17 @@ impl WalCore {
             inflight.pending = None;
         }
         if let Err(error) = completion.result {
-            // The create of a new segment was refused for want of a resource, and no earlier rotation of this group
-            // commit made a file: the driver reports `Exhausted` for a create only (its later steps report an unknown
-            // outcome as a failed sync), so no byte of the new segment was written. The group commit is given back
-            // whole (ruling R-39); anything else latches (R-14).
+            // The create of a new segment was refused for want of a resource before any step of this group commit
+            // wrote to or created a file: the driver reports `Exhausted` for a create only (its later steps report an
+            // unknown outcome as a failed sync), so no byte reached any file. The group commit is given back whole
+            // (ruling R-39); anything else (including a rotation after a write to an earlier segment, or a second
+            // rotation in the same group commit) latches (R-14).
             let clean = op == "rotate"
                 && error == DiskError::Exhausted
                 && self
                     .inflight
                     .as_ref()
-                    .is_some_and(|inflight| !inflight.rotated);
+                    .is_some_and(|inflight| !inflight.touched);
             if clean {
                 self.give_back();
                 out.events.push(WalEvent::Refused);
@@ -431,10 +432,8 @@ impl WalCore {
             out.events.push(WalEvent::Latched(latch));
             return out;
         }
-        if op == "rotate"
-            && let Some(inflight) = self.inflight.as_mut()
-        {
-            inflight.rotated = true;
+        if let Some(inflight) = self.inflight.as_mut() {
+            inflight.touched = true;
         }
         self.advance(&mut out);
         out
@@ -641,7 +640,7 @@ impl WalCore {
             steps,
             next_op: 0,
             pending: None,
-            rotated: false,
+            touched: false,
             rollback,
             frames,
             after: Certified {

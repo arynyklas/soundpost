@@ -9,6 +9,20 @@ use read_support::*;
 use sp_model::{Outcome, Signal};
 use sp_storage::deny::{DeletePredicate, DenyCursor};
 
+fn put_at(
+    engine: &E,
+    t: &Tenant,
+    s: sp_model::RouteSlot,
+    epoch: u64,
+    no: u64,
+    time_ns: i64,
+    value: u64,
+) {
+    let mut b = one(t, s, no, 0, time_ns, value);
+    b.policy_epoch = epoch;
+    applied(engine.append(&ctx(), &t.scope_at(epoch), &b));
+}
+
 fn committed(outcome: Outcome<DenyCursor>) -> DenyCursor {
     match outcome {
         Outcome::Applied(done) => done,
@@ -43,7 +57,7 @@ fn committing_a_deny_already_in_force_is_idempotent() {
 
     // a retry, a periodic checkpoint: the same deny under the same capability. Nothing advances, nothing is rejected that
     // the first commit admitted, and the answer is the original one.
-    put(&engine, &t, s, 2, 0, 20, 2);
+    put_at(&engine, &t, s, 2, 2, 20, 2);
     let again = committed(engine.deny(&ctx(), &admin(&t, 2), &predicates));
     assert_eq!(again, first, "the original cursor, not a new fence");
     let after = engine.deny_set(s).expect("an open slot");
@@ -53,7 +67,7 @@ fn committing_a_deny_already_in_force_is_idempotent() {
         Some(2),
         "the policy epoch did not advance"
     );
-    put(&engine, &t, s, 3, 0, 30, 3);
+    put_at(&engine, &t, s, 2, 3, 30, 3);
     let mut scan = engine
         .scan(&ctx(), &t.scope_at(2), everything(&t))
         .expect("a scan");
@@ -122,11 +136,11 @@ fn a_retried_deny_gets_the_cursor_of_its_own_original_commit() {
     };
     let (a, b) = (range(p, 100, 200), range(p, 0, 1_000));
     let first_a = deny(2, &[a]);
-    put(&engine, &t, s, 2, 0, 5_000_001, 2);
+    put_at(&engine, &t, s, 2, 2, 5_000_001, 2);
     let first_b = deny(2, &[b]);
     assert!(first_b.fences[0].index > first_a.fences[0].index);
     // retry of the narrow range after the wider one: its own original cursor, not the wider fence's and not the cut
-    put(&engine, &t, s, 3, 0, 5_000_002, 3);
+    put_at(&engine, &t, s, 2, 3, 5_000_002, 3);
     assert_eq!(deny(2, &[a]), first_a);
     assert_eq!(deny(2, &[b]), first_b);
     // a range a denied range already contains is in force: answered with the earliest fence that contains it
@@ -154,7 +168,7 @@ fn a_retried_deny_gets_the_cursor_of_its_own_original_commit() {
     // a newer capability is a new fence, of its own cursor, whatever covers the range at the older epoch
     let newer = deny(3, &[a]);
     assert!(newer.fences[0].index > d2.fences[0].index);
-    put(&engine, &t, s, 4, 0, 5_000_003, 4);
+    put_at(&engine, &t, s, 3, 4, 5_000_003, 4);
     assert_eq!(deny(3, &[a]), newer);
     // an unrelated advance of the organization's epoch does not make a newer-capability deny look in force
     deny(

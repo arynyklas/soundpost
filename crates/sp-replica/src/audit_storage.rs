@@ -213,7 +213,7 @@ impl AuditStorage {
         inner.entries.clear();
         inner.conf_state = meta.get_conf_state().clone();
         inner.hard_state.term = inner.hard_state.term.max(meta.term);
-        inner.hard_state.commit = meta.index;
+        inner.hard_state.commit = inner.hard_state.commit.max(meta.index);
         inner.committed_floor = inner.committed_floor.max(meta.index);
         Ok(())
     }

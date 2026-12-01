@@ -299,6 +299,11 @@ impl TombstoneKey {
     }
 
     pub(crate) fn decode(bytes: &[u8; TOMBSTONE_KEY_LEN]) -> Result<TombstoneKey, Corrupt> {
+        if Signal::from_code(bytes[32]).is_none() {
+            return Err(Corrupt(
+                "a tombstone key holds a signal code this build does not write",
+            ));
+        }
         Ok(TombstoneKey {
             org: id_at(bytes, 0, "a tombstone key holds a zero organization")?,
             project: id_at(bytes, 16, "a tombstone key holds a zero project")?,
@@ -591,4 +596,22 @@ pub(crate) fn outcome_key(group: &Id, index: u64) -> [u8; OUTCOME_KEY_LEN] {
 /// The group of an `applied` key.
 pub(crate) fn applied_key(group: &Id) -> [u8; APPLIED_KEY_LEN] {
     *group.as_bytes()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tombstone_key_decode_rejects_unknown_signal_code() {
+        let mut bytes = [0u8; TOMBSTONE_KEY_LEN];
+        bytes[0..16].fill(1);
+        bytes[16..32].fill(2);
+        bytes[32] = 99; // invalid signal code
+        bytes[41..57].fill(3);
+        assert!(
+            TombstoneKey::decode(&bytes).is_err(),
+            "TombstoneKey::decode must reject unknown signal codes"
+        );
+    }
 }

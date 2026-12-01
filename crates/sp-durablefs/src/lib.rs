@@ -164,6 +164,31 @@ pub trait DurableDisk: Disk {
             Err(e) => Err(e),
         }
     }
+
+    /// Whether `path` exists as a regular file, checked without requiring write permission (`O_RDWR`).
+    /// A link or a path refusal is `Ok(false)`; real I/O errors are returned.
+    fn file_exists(&mut self, path: &Path) -> DiskResult<bool> {
+        match self.open(path) {
+            Ok(file) => {
+                self.close(file);
+                Ok(true)
+            }
+            Err(DiskError::NotFound | DiskError::InvalidPath) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Clears any per-inode sync latches held by this disk instance after an explicit
+    /// `Domain::acknowledge_uncertain`.
+    fn clear_latched(&mut self) {}
+
+    /// Syncs `dir` as part of an open-time restart barrier (ruling R-18), where no filesystem mutation was made by
+    /// this operation: on a `DomainDisk`, `DiskError::Exhausted` (`EMFILE` when opening the directory) does not latch
+    /// the domain (ruling R-34), whereas a failed `fsync` still latches. Post-mutation directory syncs must use
+    /// [`Disk::sync_dir`].
+    fn sync_dir_barrier(&mut self, dir: &Path) -> DiskResult<()> {
+        self.sync_dir(dir)
+    }
 }
 
 impl DurableDisk for SimDisk {

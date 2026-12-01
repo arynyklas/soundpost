@@ -461,7 +461,22 @@ impl Feed {
             return Ok(Step::End);
         }
         let n = self.groups.len();
+        let mut first_pass = true;
         loop {
+            if self.env.closing.load(Ordering::SeqCst) {
+                self.end();
+                return Ok(Step::End);
+            }
+            if let Err(fault) = ctx.check(&*self.env.clock) {
+                if fault.code() == sp_model::Code::Cancelled {
+                    self.end();
+                    return Err(fault);
+                }
+                if !first_pass {
+                    return Err(fault);
+                }
+            }
+            first_pass = false;
             // the scope and the epoch are looked at again each time round, not only when the call starts
             if crate::handoff::check_visible(&self.env.deny_sets(), &self.binding, &self.projects)
                 .is_err()
@@ -494,7 +509,17 @@ impl Feed {
                         self.next_group = (g + 1) % n;
                         return Ok(Step::Stale(fault));
                     }
-                    Err(fault) => return Err(fault),
+                    Err(fault) => {
+                        if let Some(group) = self.groups.get(g) {
+                            *group
+                                .staged
+                                .slot
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner) = Staged::default();
+                        }
+                        self.end();
+                        return Err(fault);
+                    }
                 }
             }
             if !moved {
@@ -600,7 +625,7 @@ impl Feed {
             return self.page(g, &mut staged, &view, &wake, ctx);
         }
         // inside the limit: the rows of the next commits, from the published view
-        let upto = view.cut.min(delivered + FEED_RANGE_COMMITS);
+        let upto = view.cut.min(delivered.saturating_add(FEED_RANGE_COMMITS));
         let pinned = vec![PinnedGroup {
             read_ix,
             view: view.clone(),
