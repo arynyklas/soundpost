@@ -354,7 +354,10 @@ dependencies = [
  "raft",
  "sha2",
  "slog",
+ "sp-durablefs",
+ "sp-model",
  "sp-sim",
+ "sp-storage",
 ]
 
 [[package]]

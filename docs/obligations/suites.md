@@ -50,6 +50,12 @@ Registration is bound to execution: a `sim` test runs its suite through `sp_sim:
 | stall-sim | sim | sp-storage | 4 | 360000 |
 | erase-kill | process-kill | sp-storage | — | — |
 | cluster-sim | sim | sp-sim | 16 | 10000 |
+| repl-commit-sim | sim | sp-replica | 16 | 10000 |
+| repl-crash-sim | sim | sp-replica | 16 | 10000 |
+| repl-partition-sim | sim | sp-replica | 16 | 10000 |
+| repl-elect-sim | sim | sp-replica | 16 | 10000 |
+| repl-tick-sim | sim | sp-replica | 16 | 10000 |
+| repl-model-sim | sim | sp-replica | 8 | 10000 |
 
 | suite | test |
 |---|---|
@@ -103,3 +109,17 @@ Registration is bound to execution: a `sim` test runs its suite through `sp_sim:
 | cluster-sim | crates/sp-sim/tests/cluster.rs::cluster_run_with_history_checks_durability_and_linearizability_with_per_node_outcomes |
 | cluster-sim | crates/sp-sim/tests/cluster.rs::cluster_run_with_history_detects_per_node_outcome_divergence_and_violations |
 | cluster-sim | crates/sp-sim/tests/schedule.rs::a_schedule_replay_counts_skipped_events |
+| repl-commit-sim | crates/sp-replica/tests/ready_order.rs::a_follower_sends_no_response_before_its_entries_and_hard_state_are_certified |
+| repl-commit-sim | crates/sp-replica/tests/ready_order.rs::no_message_of_a_ready_leaves_before_the_ready_is_certified_for_leader_and_follower |
+| repl-commit-sim | crates/sp-replica/tests/ready_order.rs::advance_apply_is_not_called_before_the_apply_is_durable |
+| repl-commit-sim | crates/sp-replica/tests/ready_order.rs::committed_entries_are_applied_only_after_local_persistence |
+| repl-commit-sim | crates/sp-replica/tests/cluster_sim.rs::commit_needs_two_durable_copies_of_three_and_never_counts_an_unpersisted_leader_entry |
+| repl-crash-sim | crates/sp-replica/tests/cluster_sim.rs::a_vote_is_never_granted_twice_in_a_term_across_a_crash |
+| repl-crash-sim | crates/sp-replica/tests/cluster_sim.rs::restart_recovers_hard_state_conf_state_and_applied_cut_and_replays_committed_unapplied_entries_before_serving |
+| repl-partition-sim | crates/sp-replica/tests/cluster_sim.rs::a_conflicting_suffix_on_a_follower_is_replaced_and_the_old_entries_are_never_applied_or_acknowledged |
+| repl-partition-sim | crates/sp-replica/tests/cluster_sim.rs::a_deposed_leader_never_acknowledges_an_entry_that_did_not_commit |
+| repl-elect-sim | crates/sp-replica/tests/cluster_sim.rs::the_same_seed_gives_the_same_trace_for_three_voters_across_1000_seeds |
+| repl-tick-sim | crates/sp-replica/tests/tick.rs::ticks_and_heartbeats_are_processed_on_schedule_while_the_disk_is_stalled_and_apply_is_slow |
+| repl-tick-sim | crates/sp-replica/tests/tick.rs::a_stalled_leader_disk_migrates_leadership_without_acking_while_an_unaffected_group_keeps_its_leader |
+| repl-model-sim | crates/sp-replica/tests/schedules.rs::replays_follower_acks_before_persist_and_leader_counts_own_before_persist_schedules |
+| repl-model-sim | crates/sp-replica/tests/schedules.rs::replays_all_three_voter_model_schedules_counting_skipped_events_and_asserting_boundaries |

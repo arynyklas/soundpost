@@ -671,3 +671,52 @@ fn pkg2_review_rand_prelude_rngs_seedable_and_grouped_rand_core_are_forbidden() 
         assert_fails(tree.lint(), needle);
     }
 }
+
+#[test]
+fn raft_f12_forbids_bare_rawnode_raft_and_light_ready_outside_seam() {
+    // Allowed inside `crates/sp-replica/src/seam.rs`.
+    let ok_tree = Tree::new("f12-seam-ok", "");
+    ok_tree.write(
+        "crates/sp-replica/src/seam.rs",
+        "pub fn ok() { let _ = RawNode::with_timeout_source; let _ = LightReady; }\n",
+    );
+    assert_passes(ok_tree.lint());
+
+    // Forbidden everywhere else in core `src/` (including turbofish spellings and `LightReady`).
+    for (name, code, needle) in [
+        (
+            "rawnode-new",
+            "pub fn bad() { let _ = RawNode::new(); }\n",
+            "RawNode::new bypasses SeamedNode::new",
+        ),
+        (
+            "rawnode-turbofish",
+            "pub fn bad() { let _ = RawNode::<MyStore>::new(); }\n",
+            "RawNode::new bypasses SeamedNode::new",
+        ),
+        (
+            "rawnode-timeout-source",
+            "pub fn bad() { let _ = RawNode::<S>::with_timeout_source(); }\n",
+            "RawNode::with_timeout_source bypasses SeamedNode::new",
+        ),
+        (
+            "raft-new",
+            "pub fn bad() { let _ = Raft::new(); }\n",
+            "Raft::new bypasses SeamedNode::new",
+        ),
+        (
+            "raft-turbofish",
+            "pub fn bad() { let _ = Raft::<S>::with_timeout_source(); }\n",
+            "Raft::with_timeout_source bypasses SeamedNode::new",
+        ),
+        (
+            "light-ready",
+            "pub fn bad(_lr: LightReady) {}\n",
+            "LightReady is forbidden",
+        ),
+    ] {
+        let tree = Tree::new(&format!("f12-{name}"), "");
+        tree.write("crates/sp-replica/src/node.rs", code);
+        assert_fails(tree.lint(), needle);
+    }
+}

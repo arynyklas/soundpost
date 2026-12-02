@@ -553,6 +553,55 @@ fn violations(text: &str) -> Vec<(usize, String)> {
     found
 }
 
+/// Forbids direct construction of bare `RawNode::new` / `RawNode::with_timeout_source` /
+/// `Raft::new` / `Raft::with_timeout_source` (including turbofish spellings like
+/// `RawNode::<S>::new`) and `LightReady` outside `crates/sp-replica/src/seam.rs`
+/// (`docs/support/raft-audit.md`, finding F12; Global Constraint 1).
+fn raft_seam_violations(text: &str) -> Vec<(usize, String)> {
+    let tokens = tokenize(text);
+    let mut found = Vec::new();
+    for (k, token) in tokens.iter().enumerate() {
+        let Tok::Ident(ty) = &token.tok else {
+            continue;
+        };
+        if ty == "LightReady" {
+            found.push((
+                token.line,
+                "LightReady is forbidden on the async Ready path (Global Constraint 1)".to_owned(),
+            ));
+            continue;
+        }
+        if (ty == "RawNode" || ty == "Raft") && is(&tokens, k + 1, &Tok::PathSep) {
+            let mut next = k + 2;
+            // Skip optional turbofish generic arguments `::<...>::`.
+            if is(&tokens, next, &Tok::Other('<')) {
+                let mut depth = 1usize;
+                next += 1;
+                while next < tokens.len() && depth > 0 {
+                    match tokens[next].tok {
+                        Tok::Other('<') => depth += 1,
+                        Tok::Other('>') => depth -= 1,
+                        _ => {}
+                    }
+                    next += 1;
+                }
+                if is(&tokens, next, &Tok::PathSep) {
+                    next += 1;
+                } else {
+                    continue;
+                }
+            }
+            if let Some(ctor @ ("new" | "with_timeout_source")) = ident(&tokens, next) {
+                found.push((
+                    token.line,
+                    format!("{ty}::{ctor} bypasses SeamedNode::new (audit finding F12)"),
+                ));
+            }
+        }
+    }
+    found
+}
+
 /// The `.rs` files below `rel`, as paths relative to `root` with `/` separators, in a stable order. A symbolic link
 /// and an unreadable entry are errors: what cannot be scanned must not pass.
 fn rust_files(
@@ -690,6 +739,11 @@ fn lint(root: &Path) -> Result<String, String> {
                 errors.push(format!(
                     "{file}:{line}: {pattern} in core crate {core}: a core consumes events and emits actions; the driver owns the clock, randomness, files, sockets, threads and processes"
                 ));
+            }
+            if file != "crates/sp-replica/src/seam.rs" {
+                for (line, pattern) in raft_seam_violations(&text) {
+                    errors.push(format!("{file}:{line}: {pattern}"));
+                }
             }
         }
     }
