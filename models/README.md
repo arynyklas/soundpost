@@ -104,17 +104,137 @@ The exhaustive search covers every interleaving within these bounds; it is not a
 On a lab VM (no network, nothing is installed; [docs/support/rust-toolchain.md](../docs/support/rust-toolchain.md) says where the JDK and the jar live and pins their sha256):
 
 ```
-cargo xtask models check [--build-digest <64 lowercase hex>]   # the whole pinned matrix
-cargo xtask models check --mutants                             # the mutants and witnesses only (a partial run, no gate evidence)
-cargo xtask models check --only early_ack,correct
-cargo xtask models export early_ack                            # models/schedules/early_ack.json from the recorded trace
+cargo xtask models check [--build-digest <64 lowercase hex>]   # every active model's whole pinned matrix
+cargo xtask models check --model replica                       # one model (a partial run, no gate evidence)
+cargo xtask models check --mutants                             # the mutants and witnesses only (a partial run)
+cargo xtask models check --only early_ack,replica/AckBeforeApply
+cargo xtask models export early_ack                            # models/schedules/early_ack.json
+cargo xtask models export replica/AckBeforeApply               # models/schedules/replica/AckBeforeApply.json
 ```
 
-`check` parses every `.cfg` by TLC's own grammar (keywords with their arguments, comments and layout aside), so an indented, same-line or continued keyword is seen and refused like any other; it runs TLC once per configuration (always with one worker for a mutant or a witness, whatever `--workers` says, because only the one-worker breadth-first search returns the same shortest counterexample run to run and the committed schedules are compared with it; `correct` uses the workers asked for, all cores by default), judges each run (a pass needs exit status 0, terminal statistics and, for `correct`, at least a million distinct states; a violation needs TLC's violation status, a counterexample of at least two states and, where the schedule is recorded, a `sched` that reads back; any other error line is a failure), and writes `target/models/result.json` (the bounds, states, depth, time and exit status of every configuration, the sha256 of the specification, of each configuration, of each TLC output and of the jar, the build digest, whether the run is complete) and the full output of every run as `target/models/<config>.out.txt`. It exits non-zero when an expectation is not met, when the matrix is not the pinned one, when a required schedule (`early_ack`, `tail_as_torn`, `reach_live_certify_then_damage`) is missing or no longer the counterexample of its configuration, or when the tools are not the pinned ones. The gate's `model` runner treats the record as an index only: it needs a complete record bound to the gate's build digest, made of the files as they are now (exactly the pinned matrix), and it derives every verdict again from the recorded outputs (sha256 checked) and exit statuses with the same judgement, never from a recorded `ok`; the required schedules must be the recorded counterexamples; the invariant must be in `correct`'s list (a cited `Unreachable_*` property is credited by the `reach_*` configuration that violated it).
+`check` parses every `.cfg` by TLC's own grammar (keywords with their arguments, comments and layout aside), so an indented, same-line or continued keyword is seen and refused like any other; it runs TLC once per configuration (always with one worker for every `Record = TRUE` configuration and every Phase 0 counterexample, whatever `--workers` says, because only the one-worker breadth-first search returns the same shortest counterexample run to run and committed schedules are compared with it; `correct` and non-recording Phase 2 counterexamples use the workers asked for, all cores by default), judges each run (a pass needs exit status 0, terminal statistics and, for `correct`, at least a million distinct states; a violation needs TLC's violation status, a counterexample of at least two states and, where the schedule is recorded, a `sched` that reads back; any other error line is a failure), and writes `target/models/result.json` (broken down per model in `"models": [...]` with bounds, states, depth, time and exit status of every configuration, the sha256 of each specification, of each configuration, of each TLC output and of the jar, the build digest, whether the run is complete) and the full output of every run as `target/models/<config>.out.txt` (for `wal`) or `target/models/replica/<config>.out.txt` (for `replica`). It exits non-zero when an expectation is not met, when any active model's matrix is not the pinned one, when a required schedule (`early_ack`, `tail_as_torn`, `reach_live_certify_then_damage` for `wal`; `FollowerAcksBeforePersist`, `LeaderCountsOwnBeforePersist`, `AckBeforeApply`, `ReadIndexWithoutQuorum`, `TruncateCommitted` for `replica`) is missing or no longer the counterexample of its configuration, or when the tools are not the pinned ones. The gate's `model` runner treats the record as an index only: it needs a complete record bound to the gate's build digest, made of the files as they are now (exactly the pinned matrix), and it derives every verdict again from the recorded outputs (sha256 checked) and exit statuses with the same judgement, never from a recorded `ok`; the required schedules must be the recorded counterexamples; the invariant must be in `correct`'s list (a cited `Unreachable_*` property is credited by the `reach_*` configuration that violated it).
 
-## Schedules (`schedules/<name>.json`)
+## `replica/ThreeVoter.tla`: three-voter commit, durable apply, ACK and read (Task 2.3)
 
-A counterexample of a mutant, reduced to the events the outside world decides. `sp-sim` drives them against the real cores (Task 1.4 `WalCore` replays `tail_as_torn.json`; Task 1.6 `GroupCore` replays `early_ack.json`): the cores' own steps (commit advance, apply, publish, release check) are derived by the core and are not in the file.
+One Raft group of three voters (`Voters = {v1, v2, v3}`, symmetry-reduced) over a network that reorders, delays, drops, duplicates and partitions messages, with voter crashes, restarts and failed persists.
+
+**Strict PR-2 (owner decision D112).** Every Ready message class (`VoteReq`, `VoteResp`, `AppendReq`, `AppendResp`) leaves a voter only after its certified local dependency (entries and hard state) is durable. There is no leader-send-before-persist configuration switch in the model or gate; `SendBeforeSync` is strictly a negative mutant verifying `NoSendBeforePersist`.
+
+**Milestones:** `Timeout` (candidate volatile term/self-vote) → `PersistDone` (certifies hard state and emits certified Ready messages) → `DeliverVoteReq` / `PersistDone` / `DeliverVoteResp` (election quorum) → `Propose` (leader volatile append) → `PersistDone` (certifies leader log and emits `AppendReq`) → `DeliverAppendReq` (follower volatile append / Raft conflict truncation) → `PersistDone` (follower certifies log/hard state and emits `AppendResp`) → `DeliverAppendResp` (durable current-term acks only; advances `commitIdx` when two durable copies of three hold a current-term entry) → `PersistDone` (certifies commit-only hard state) → `Apply` (durable `applyCut`) → `PublishView` (leader view publication) → `Reply` (ACK release requiring commit, durable apply, published view and current-term quorum observation) and `Retry` (retried batch answered from stored receipt). Linearizable reads follow Safe ReadIndex: `StartRead` (requires a committed entry in the leader's current term) → `ConfirmReadQuorum` (quorum heartbeat round in the leader's current term) → `CompleteRead` (waits for `applyCut` and `view` to cover `readIdx`).
+
+**Faults:** `Crash` discards volatile state while keeping certified durable state (`durTerm`, `durVote`, `durLog`, `durCommit`, `applyCut`); uncertified writes either stay synced or land unsynced (reusing `WalApplyAck`'s certified-vs-uncertified boundary). A failed `PersistDone` leaves an unknown outcome (synced or unsynced) and latches the voter (`status = "latched"`); only `Crash` + `Restart` recovers it. `DropMsg`, `DuplicateMsg`, and `Partition`/`Heal` (isolating one voter and dropping in-flight messages on cut links) exercise network faults.
+
+**Ghost history:** `commitHist` is an append-only committed-prefix sequence independent of every voter's mutable log, so no later overwrite or catch-up can mask a committed-prefix violation.
+
+**Not modelled** (stated, not withheld silently): snapshot install and rejoin (Task 2.4); membership changes and joint consensus (Task 2.5); composed admission/erasure barriers (Tasks 2.6–2.7); disk sector checksums and WAL rotation internals (Task 0.10 `WalApplyAck` models them on the single voter); more than 3 voters; asymmetric partitions (`Partition` cuts both directions of the isolated voter's links); concurrent read rounds on the same leader; `must_sync` (a plan-audit fact, not a model invariant). Exhaustive numbers below hold within the recorded bounds only.
+
+### Invariants (`ThreeVoter.tla`)
+
+Each invariant cites `I-rmodel-2` (or `I-rmodel-3` for `ScheduleExogenousOnly`) and is checked by `correct`.
+
+| invariant | row | discharges | statement |
+|---|---|---|---|
+| `ElectionSafety` | I-rmodel-2 | | at most one leader is elected in any term |
+| `LogMatching` | I-rmodel-2 | | logs sharing an index and term share the identical prefix, and terms are monotonic |
+| `LeaderCompleteness` | I-rmodel-2 | `D7.1-17` | every leader holds every committed entry whose term is at most the leader's term in both durable and volatile logs |
+| `CommittedOnTwoDurable` | I-rmodel-2 | `D7.1-17`, `D16-1` | every entry in `commitHist` is durably persisted on at least two of the three voters |
+| `NoAckBeforeQuorumDurable` | I-rmodel-2 | `D7.1-17`, `D7.1-20` | every ACKed batch was quorum-durable in `commitHist` at its ACK point |
+| `NoAckBeforeApply` | I-rmodel-2 | `D7.1-17`, `D7.1-20` | every ACKed batch was durably applied (`applyCut`) and published (`view`) on the leader before ACK |
+| `AckedSurvivesAnySingleNodeLoss` | I-rmodel-2 | `R11-2`, `D7.2-3` | for every ACKed batch and any single lost voter, at least one remaining voter durably holds it matching `commitHist` |
+| `StateMachineSafety` | I-rmodel-2 | | every voter's applied durable prefix matches `commitHist` |
+| `FollowerNeverAcksUnpersisted` | I-rmodel-2 | `D7.1-12` | no follower sends a positive `AppendResp` before persisting the covered log entries |
+| `NoDoubleVote` | I-rmodel-2 | `D7.1-12` | no voter ever sends votes for two different candidates in the same term |
+| `TruncationNeverCommitted` | I-rmodel-2 | `D7.1-23` | no truncation ever removes a committed entry, and `durCommit` / `commitIdx` never exceed log length |
+| `ReplacedEntryNeverAcked` | I-rmodel-2 | `D7.1-23` | no entry replaced by conflict truncation was ever ACKed at that `(idx, term, batch)` |
+| `ReceiptStable` | I-rmodel-2 | `D7.1-20` | a batch's first receipt index stays unique, matches `commitHist`, and never changes on retry |
+| `ReadSeesEveryEarlierAck` | I-rmodel-2 | `D7.2-4` | every completed linearizable read sees every batch ACKed before the read started |
+| `NoAckByLeaderWithoutQuorumObservation` | I-rmodel-2 | `C05-15` | no leader releases an ACK without observing a current-term quorum |
+| `DurableApplyAtMostCommit` | I-rmodel-2 | | durable `applyCut` never exceeds `commitHist`, `durCommit`, `durLog` or volatile `commitIdx`, and `view <= applyCut` |
+| `LeaderAdvancesByCurrentTermMatch` | I-rmodel-2 | | commit advances only by a current-term quorum match on durable logs, never by previous-term counts or stale-term acks |
+| `ReadResultCarriesCurrentTermProof` | I-rmodel-2 | | every completed ReadIndex carries current-term leadership, quorum confirmation, a commit in that term and `applyCut >= readIdx` |
+| `NoSendBeforePersist` | I-rmodel-2 | | strict PR-2 (D112): no Ready message class leaves a voter before its certified local dependency is persisted |
+| `ScheduleExogenousOnly` | I-rmodel-3 | | `sched` records version-2 exogenous events only (empty when `Record = FALSE`) |
+
+### Configurations (`models/replica/*.cfg`)
+
+Pinned in `xtask/src/models.rs` (`REPLICA_REQUIRED`): 1 passing `correct` configuration, 16 single-fault mutants and 10 reachability witnesses. Each mutant enables exactly one mutation switch and pins its expected violated invariant; the five mutants marked with `*` set `Record = TRUE` and have committed version-2 schedules in `models/schedules/replica/`.
+
+| configuration | wrong transition | must violate |
+|---|---|---|
+| `correct` | none | nothing (all 20 invariants + `TypeOK` + `ScheduleExogenousOnly` hold) |
+| `FollowerAcksBeforePersist` `*` | follower emits `AppendResp` before persisting log entries | `FollowerNeverAcksUnpersisted` |
+| `LeaderCountsOwnBeforePersist` `*` | leader sends volatile `AppendReq` and counts its own unpersisted log toward quorum | `CommittedOnTwoDurable` |
+| `CommitPreviousTermByCount` | leader commits a previous-term entry by replica count alone (Raft Figure 8) | `LeaderAdvancesByCurrentTermMatch` |
+| `AckBeforeApply` `*` | leader releases ACK before durable `Apply` | `NoAckBeforeApply` |
+| `AckBeforeView` | leader releases ACK after `Apply` but before `PublishView` | `NoAckBeforeApply` |
+| `ApplyBeforeCommit` | voter advances `applyCut` up to `durLog` without waiting for `durCommit` | `DurableApplyAtMostCommit` |
+| `VoteBeforePersist` | voter emits `VoteResp` before persisting hard state, then crashes and votes again | `NoDoubleVote` |
+| `AcceptStaleTermAppend` | follower accepts a stale-term `AppendReq`, overwriting committed entries | `TruncationNeverCommitted` |
+| `TruncateCommitted` `*` | follower unconditionally truncates at `prevIdx` on duplicate `AppendReq`, dropping committed entries | `TruncationNeverCommitted` |
+| `ReadIndexWithoutQuorum` `*` | leader completes ReadIndex without quorum heartbeat confirmation | `ReadResultCarriesCurrentTermProof` |
+| `ReadIndexBeforeCommitInTerm` | leader starts ReadIndex before committing an entry in its current term | `ReadResultCarriesCurrentTermProof` |
+| `CountStaleTermAck` | leader counts a stale-term `AppendResp` toward current-term match/commit | `LeaderAdvancesByCurrentTermMatch` |
+| `SendBeforeSync` | candidate sends `VoteReq` before persisting term and self-vote (PR-2 negative mutant) | `NoSendBeforePersist` |
+| `CommitOnlyHardStateLoss` | voter applies up to volatile `commitIdx` before persisting `durCommit`, then crashes | `DurableApplyAtMostCommit` |
+| `DelayedOldReadIndex` | deposed leader retains and completes a stale ReadIndex round after stepping down | `ReadResultCarriesCurrentTermProof` |
+| `AckWithoutQuorumObservation` | partitioned leader releases ACK without observing a current-term quorum | `NoAckByLeaderWithoutQuorumObservation` |
+
+**Reachability witnesses (`I-rmodel-3`):** each runs on the unmutated model and expects its `Unreachable_*` action property to be violated:
+
+| configuration | step reached |
+|---|---|
+| `reach_ack_after_leader_change` | a batch is ACKed by a new leader in term >= 2 after an earlier term-1 leader |
+| `reach_conflict_suffix_replaced` | a follower replaces an uncommitted conflicting suffix from an earlier term |
+| `reach_retry_answered_from_receipt` | a retried batch is answered from its stored receipt |
+| `reach_read_by_new_leader` | a new leader in term >= 2 completes a linearizable read seeing an earlier ACK |
+| `reach_leader_crash_after_ack_kept` | the leader crashes after releasing an ACK and a new leader is elected holding the entry |
+| `reach_restart_with_longer_persisted_suffix` | a voter restarts with a persisted suffix longer than its last sent index |
+| `reach_view_published_after_apply` | a leader publishes its serving view after durable `Apply` |
+| `reach_commit_only_hard_state_persisted` | a voter persists a commit-only hard-state advance without new log entries |
+| `reach_delayed_readindex_discarded` | a leader stepping down to a higher term discards its active ReadIndex round |
+| `reach_failed_persist_latches_and_restarts` | a failed persist latches a voter and `Crash` + `Restart` recovers it |
+
+### Bounds and results (`ThreeVoter.tla`)
+
+Recorded by `cargo xtask models check --workers 14` on a lab build VM (16 cores, TLC 2.19 on Temurin 21.0.13.1, tools jar v1.7.4), model files of the commit that last changed them.
+
+`correct`: 3 voters (symmetry-reduced via `VoterSymmetry == Permutations(Voters)`), `Batches = {b1}`, `MaxTerms = 2`, `MaxTimeouts = 2`, `MaxEntries = 1`, `MaxCrashes = 1`, `MaxFails = 1`, `MaxDups = 1`, `MaxDrops = 1`, `MaxPartitions = 1`, `MaxFaults = 1` (bounds total combined faults `crashes + fails + dups + drops + parts` so every fault class and ReadIndex interleaves exhaustively within the 16-core time budget), `MaxReads = 1`. Mutants and witnesses use the least bounds (1–2 terms, 1–2 entries, 0–2 faults) that reach their target transition.
+
+| configuration | verdict | states generated | distinct states | depth | time (workers) |
+|---|---|---|---|---|---|
+| `correct` | no violation | 658,424,069 | 94,166,742 | 47 | 1,787.1 s (14) |
+| `AcceptStaleTermAppend` | `TruncationNeverCommitted` violated | 59,486 | 19,935 | 20 | 2.4 s (14) |
+| `AckBeforeApply` | `NoAckBeforeApply` violated | 774 | 672 | 13 | 1.1 s (1) |
+| `AckBeforeView` | `NoAckBeforeApply` violated | 446 | 233 | 17 | 1.2 s (14) |
+| `AckWithoutQuorumObservation` | `NoAckByLeaderWithoutQuorumObservation` violated | 4,713 | 1,862 | 18 | 1.9 s (14) |
+| `ApplyBeforeCommit` | `DurableApplyAtMostCommit` violated | 42 | 24 | 12 | 1.0 s (14) |
+| `CommitOnlyHardStateLoss` | `DurableApplyAtMostCommit` violated | 782 | 372 | 16 | 1.2 s (14) |
+| `CommitPreviousTermByCount` | `LeaderAdvancesByCurrentTermMatch` violated | 245,187 | 66,977 | 25 | 3.2 s (14) |
+| `CountStaleTermAck` | `LeaderAdvancesByCurrentTermMatch` violated | 225,968 | 75,053 | 21 | 3.7 s (14) |
+| `DelayedOldReadIndex` | `ReadResultCarriesCurrentTermProof` violated | 75,617 | 23,286 | 21 | 2.8 s (14) |
+| `FollowerAcksBeforePersist` | `FollowerNeverAcksUnpersisted` violated | 92 | 72 | 10 | 1.0 s (1) |
+| `LeaderCountsOwnBeforePersist` | `CommittedOnTwoDurable` violated | 287 | 235 | 11 | 1.1 s (1) |
+| `ReadIndexBeforeCommitInTerm` | `ReadResultCarriesCurrentTermProof` violated | 208 | 89 | 13 | 1.1 s (14) |
+| `ReadIndexWithoutQuorum` | `ReadResultCarriesCurrentTermProof` violated | 13,013 | 11,930 | 16 | 1.6 s (1) |
+| `SendBeforeSync` | `NoSendBeforePersist` violated | 45 | 32 | 11 | 1.0 s (14) |
+| `TruncateCommitted` | `TruncationNeverCommitted` violated | 11,191 | 9,154 | 13 | 1.6 s (1) |
+| `VoteBeforePersist` | `NoDoubleVote` violated | 2,631 | 870 | 12 | 1.4 s (14) |
+| `reach_ack_after_leader_change` | `Unreachable_AckAfterLeaderChange` violated | 87,884 | 27,269 | 22 | 2.3 s (14) |
+| `reach_commit_only_hard_state_persisted` | `Unreachable_CommitOnlyHardStatePersisted` violated | 151 | 84 | 16 | 1.0 s (14) |
+| `reach_conflict_suffix_replaced` | `Unreachable_ConflictSuffixReplaced` violated | 9,453 | 3,656 | 17 | 1.7 s (14) |
+| `reach_delayed_readindex_discarded` | `Unreachable_DelayedReadIndexDiscarded` violated | 11,372 | 4,205 | 18 | 1.8 s (14) |
+| `reach_failed_persist_latches_and_restarts` | `Unreachable_FailedPersistLatchesAndRestarts` violated | 159 | 80 | 8 | 1.0 s (14) |
+| `reach_leader_crash_after_ack_kept` | `Unreachable_LeaderCrashAfterAckKept` violated | 1,399,205 | 396,997 | 23 | 7.1 s (14) |
+| `reach_read_by_new_leader` | `Unreachable_ReadByNewLeader` violated | 1,388,156 | 402,210 | 21 | 6.6 s (14) |
+| `reach_restart_with_longer_persisted_suffix` | `Unreachable_RestartWithLongerPersistedSuffix` violated | 636 | 298 | 15 | 1.2 s (14) |
+| `reach_retry_answered_from_receipt` | `Unreachable_RetryAnsweredFromReceipt` violated | 867 | 366 | 18 | 1.2 s (14) |
+| `reach_view_published_after_apply` | `Unreachable_ViewPublishedAfterApply` violated | 385 | 212 | 18 | 1.2 s (14) |
+
+## Schedules (`schedules/<name>.json` and `schedules/replica/<name>.json`)
+
+A counterexample of a mutant, reduced to the events the outside world decides. `sp-sim` drives them against the real cores (Task 1.4 `WalCore` replays `tail_as_torn.json`; Task 1.6 `GroupCore` replays `early_ack.json`; Tasks 2.10/2.11 replay `schedules/replica/*.json`): the cores' own steps (commit advance, publish, release check) are derived by the core and are not in the file.
+
+### Version 1 (`schedules/<name>.json`, `WalApplyAck.tla`)
 
 ```
 {
@@ -150,8 +270,39 @@ The run starts from a freshly created domain: generation 0, an empty WAL with on
 | `crash` | `survive` | power loss; for every sector that had unsynced versions, `survive` lists the one it keeps: `{"sector": {"file", "gen", "n"}, "version": <content>, "kept": "synced" or "unsynced"}`; `file` is `wal` (the content is the batch), `frontier` (a record `{seq, idx, fb, inc, bad}`), `segment` or `generation` (`"present"`/`"absent"`: the directory entry of segment `n`, or of generation `gen`), `current` (the generation number `CURRENT` names), `sealed` (the log prefix) or `root` (a record `{gen, digest}`); a sector not listed keeps its synced version |
 | `reopen` | | the process restarts and recovers |
 
-Fields are exactly those listed and typed by the file kind; `xtask` validates a fixture on export and in its tests (`validate_schedule`).
+### Version 2 (`schedules/replica/<name>.json`, `ThreeVoter.tla`)
+
+```
+{
+  "version": 2,
+  "name": "FollowerAcksBeforePersist",
+  "model": "models/replica/ThreeVoter.tla",
+  "config": "FollowerAcksBeforePersist",
+  "violates": "FollowerNeverAcksUnpersisted",
+  "constants": {"Voters": ["v1", "v2", "v3"], "Batches": ["b1"], "MaxTerms": 1, "MaxEntries": 1},
+  "events": [ {"ev": "tick", "node": "v1"}, ... ]
+}
+```
+
+The five committed fixtures (`FollowerAcksBeforePersist.json`, `LeaderCountsOwnBeforePersist.json`, `AckBeforeApply.json`, `ReadIndexWithoutQuorum.json`, `TruncateCommitted.json`) start from three empty followers at term 0 with no messages in flight. Tasks 2.10/2.11 replay them in `sp-sim`, counting skipped events and asserting the safety boundary each fixture names.
+
+| event | fields | meaning |
+|---|---|---|
+| `propose` | `batch`, `node` | a client submits (or retries) `batch` at `node` |
+| `tick` | `node` | an election-timeout expiry fires on `node` |
+| `deliver` | `from`, `kind`, `term`, `to` | deliver an in-flight message of `kind` (`VoteReq`, `VoteResp`, `AppendReq`, `AppendResp`, `HbReq`, `HbResp`) and `term` from `from` to `to` |
+| `drop` | `from`, `kind`, `term`, `to` | drop an in-flight message matching `(from, to, kind, term)` |
+| `duplicate` | `from`, `kind`, `term`, `to` | duplicate an in-flight message matching `(from, to, kind, term)` |
+| `persist_done` | `node`, `ok` | local persistence of `node`'s volatile log/hard state completes (`ok: false` fails and latches `node`) |
+| `apply_done` | `cut`, `node` | durable state-machine apply advances `node`'s `applyCut` to `cut` |
+| `crash` | `node`, `survive` | power loss on `node`; `survive` lists `{"kept": "synced" | "unsynced", "sector": {"file": "wal" | "hard_state", "n": <index>}}` for each dirty state component |
+| `restart` | `node` | `node` restarts from its certified durable state |
+| `partition` | `node` | isolate `node` from the other voters, dropping in-flight messages on cut links |
+| `heal` | `node` | heal the partition isolating `node` |
+| `read` | `node` | a client initiates a linearizable ReadIndex request at `node` |
+
+Fields are exactly those listed and typed by the schema version; `xtask` validates every fixture on export and in its tests (`validate_schedule`, `xtask/tests/models.rs`).
 
 ## Adding a model
 
-`xtask/src/models.rs` knows one model, `models/wal/WalApplyAck.tla`. A second model (Phase 2: three-voter commit, snapshot install, membership, erasure across voters) adds its directory, cites an obligation row above every invariant (`\* obligation: <ID>`), states the expectation of each configuration in the first comment lines of its `.cfg`, pins its matrix next to `REQUIRED`, and extends `models.rs` to run and judge it.
+`xtask/src/models.rs` drives a pinned list of models (`MODELS`: currently `wal` for `models/wal/WalApplyAck.tla` and `replica` for `models/replica/ThreeVoter.tla`). Each additional Phase 2 model (Tasks 2.4 to 2.7: snapshot install, membership, composed barriers, erasure across voters) adds its directory, cites an obligation row above every invariant (`\* obligation: <ID>`), states the expectation of each configuration in the first comment lines of its `.cfg`, appends its `ModelSpec` and pinned matrix to `MODELS` in `xtask/src/models.rs`, and records its bounds and TLC figures here.

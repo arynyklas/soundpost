@@ -1,0 +1,782 @@
+//! Black-box tests of the generalized TLA+ model runner (`cargo xtask models check` / `export`) and the
+//! `ThreeVoter` matrix and version-2 schedule contract (Task 2.3; obligations `I-rmodel-1`, `I-rmodel-3`).
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+const FAKE_JAVA: &str = r##"#!/bin/sh
+cfg=
+workers=
+while [ $# -gt 0 ]; do
+  if [ "$1" = -config ]; then
+    cfg=$(basename "$2" .cfg)
+    dir=$(basename "$(dirname "$2")")
+  fi
+  if [ "$1" = -workers ]; then workers=$2; fi
+  shift
+done
+echo "$dir/$cfg $workers" >> "$0.d/calls"
+cat "$0.d/$dir-$cfg.out"
+exit "$(cat "$0.d/$dir-$cfg.code")"
+"##;
+
+const WAL_TRACE: &str = "Error: The behavior up to this point is:\nState 1: <Initial predicate>\n/\\ sched = <<>>\nState 2: <Propose line 1, col 1 to line 2, col 2 of module WalApplyAck>\n/\\ sched = <<[ev |-> \"propose\", batch |-> b1]>>\n7 states generated, 4 distinct states found, 1 states left on queue.\n";
+const REPLICA_TRACE: &str = "Error: The behavior up to this point is:\nState 1: <Initial predicate>\n/\\ sched = <<>>\nState 2: <Timeout line 1, col 1 to line 2, col 2 of module ThreeVoter>\n/\\ sched = <<[ev |-> \"tick\", node |-> v1]>>\n7 states generated, 4 distinct states found, 1 states left on queue.\n";
+const PASSED: &str = "Model checking completed. No error has been found.\n3000000 states generated, 2000000 distinct states found, 0 states left on queue.\nThe depth of the complete state graph search is 22.\n";
+
+const WAL_MATRIX: [(&str, &str); 19] = [
+    ("correct", "pass"),
+    ("early_ack", "violates NoReleaseBeforeSync"),
+    ("apply_before_sync", "violates ReleasedIsDurable"),
+    (
+        "tail_as_torn",
+        "violates RecoveryNeverDropsAProvenDurableFrame",
+    ),
+    (
+        "tail_as_torn_slot",
+        "violates RecoveryNeverDropsAProvenDurableFrame",
+    ),
+    (
+        "ignore_older_bad_slot",
+        "violates RecoveryNeverDropsAProvenDurableFrame",
+    ),
+    (
+        "serve_before_current_synced",
+        "violates OnlyCurrentGenerationServed",
+    ),
+    ("root_not_synced", "violates OnlyCurrentGenerationServed"),
+    (
+        "reach_release_after_live_sync",
+        "reaches Unreachable_ReleaseAfterLiveSync",
+    ),
+    (
+        "reach_release_after_recovery_proof",
+        "reaches Unreachable_ReleaseAfterRecoveryProof",
+    ),
+    (
+        "reach_replay_after_crash",
+        "reaches Unreachable_ReplayAfterCrash",
+    ),
+    (
+        "reach_recovery_truncates_tail",
+        "reaches Unreachable_RecoveryTruncatesTail",
+    ),
+    ("reach_slot_reuse", "reaches Unreachable_SlotReuse"),
+    (
+        "reach_generation_switch_completes",
+        "reaches Unreachable_GenerationSwitchCompletes",
+    ),
+    (
+        "reach_recovery_on_new_generation",
+        "reaches Unreachable_RecoveryOnNewGeneration",
+    ),
+    (
+        "reach_refusal_after_damage",
+        "reaches Unreachable_RefusalAfterDamage",
+    ),
+    (
+        "reach_recovery_proof_after_failed_frontier_write",
+        "reaches Unreachable_RecoveryProofAfterFailedFrontierWrite",
+    ),
+    (
+        "reach_recovery_proof_after_failed_frontier_sync",
+        "reaches Unreachable_RecoveryProofAfterFailedFrontierSync",
+    ),
+    (
+        "reach_live_certify_then_damage",
+        "reaches Unreachable_LiveCertifiedFrameDamagedIsCorrupt",
+    ),
+];
+
+const REPLICA_MATRIX: [(&str, &str); 27] = [
+    ("correct", "pass"),
+    (
+        "FollowerAcksBeforePersist",
+        "violates FollowerNeverAcksUnpersisted",
+    ),
+    (
+        "LeaderCountsOwnBeforePersist",
+        "violates CommittedOnTwoDurable",
+    ),
+    (
+        "CommitPreviousTermByCount",
+        "violates LeaderAdvancesByCurrentTermMatch",
+    ),
+    ("AckBeforeApply", "violates NoAckBeforeApply"),
+    ("AckBeforeView", "violates NoAckBeforeApply"),
+    ("ApplyBeforeCommit", "violates DurableApplyAtMostCommit"),
+    ("VoteBeforePersist", "violates NoDoubleVote"),
+    ("AcceptStaleTermAppend", "violates TruncationNeverCommitted"),
+    ("TruncateCommitted", "violates TruncationNeverCommitted"),
+    (
+        "ReadIndexWithoutQuorum",
+        "violates ReadResultCarriesCurrentTermProof",
+    ),
+    (
+        "ReadIndexBeforeCommitInTerm",
+        "violates ReadResultCarriesCurrentTermProof",
+    ),
+    (
+        "CountStaleTermAck",
+        "violates LeaderAdvancesByCurrentTermMatch",
+    ),
+    ("SendBeforeSync", "violates NoSendBeforePersist"),
+    (
+        "CommitOnlyHardStateLoss",
+        "violates DurableApplyAtMostCommit",
+    ),
+    (
+        "DelayedOldReadIndex",
+        "violates ReadResultCarriesCurrentTermProof",
+    ),
+    (
+        "AckWithoutQuorumObservation",
+        "violates NoAckByLeaderWithoutQuorumObservation",
+    ),
+    (
+        "reach_ack_after_leader_change",
+        "reaches Unreachable_AckAfterLeaderChange",
+    ),
+    (
+        "reach_conflict_suffix_replaced",
+        "reaches Unreachable_ConflictSuffixReplaced",
+    ),
+    (
+        "reach_retry_answered_from_receipt",
+        "reaches Unreachable_RetryAnsweredFromReceipt",
+    ),
+    (
+        "reach_read_by_new_leader",
+        "reaches Unreachable_ReadByNewLeader",
+    ),
+    (
+        "reach_leader_crash_after_ack_kept",
+        "reaches Unreachable_LeaderCrashAfterAckKept",
+    ),
+    (
+        "reach_restart_with_longer_persisted_suffix",
+        "reaches Unreachable_RestartWithLongerPersistedSuffix",
+    ),
+    (
+        "reach_view_published_after_apply",
+        "reaches Unreachable_ViewPublishedAfterApply",
+    ),
+    (
+        "reach_commit_only_hard_state_persisted",
+        "reaches Unreachable_CommitOnlyHardStatePersisted",
+    ),
+    (
+        "reach_delayed_readindex_discarded",
+        "reaches Unreachable_DelayedReadIndexDiscarded",
+    ),
+    (
+        "reach_failed_persist_latches_and_restarts",
+        "reaches Unreachable_FailedPersistLatchesAndRestarts",
+    ),
+];
+
+const REPLICA_REQUIRED_SCHEDULES: [&str; 5] = [
+    "FollowerAcksBeforePersist",
+    "LeaderCountsOwnBeforePersist",
+    "AckBeforeApply",
+    "ReadIndexWithoutQuorum",
+    "TruncateCommitted",
+];
+
+fn repo() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .map(PathBuf::from)
+        .expect("workspace root")
+}
+
+fn copy_dir(src: &Path, dst: &Path) {
+    fs::create_dir_all(dst).expect("mkdir");
+    for entry in fs::read_dir(src).expect("read_dir") {
+        let entry = entry.expect("entry");
+        let path = entry.path();
+        let target = dst.join(entry.file_name());
+        if path.is_dir() {
+            copy_dir(&path, &target);
+        } else {
+            fs::copy(&path, &target).expect("copy file");
+        }
+    }
+}
+
+struct Fixture {
+    dir: PathBuf,
+}
+
+impl Fixture {
+    fn new(name: &str) -> Fixture {
+        let dir = std::env::temp_dir().join(format!("xtask-rmodels-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("temp dir");
+        let f = Fixture { dir };
+        copy_dir(&repo().join("models/wal"), &f.dir.join("models/wal"));
+        copy_dir(
+            &repo().join("models/replica"),
+            &f.dir.join("models/replica"),
+        );
+        f.write(
+            "docs/obligations/README.md",
+            "# Obligations\n\nLanded tasks: 0.10, 2.3\nCurrent phase: 2\n",
+        );
+        f.write(
+            "docs/support/rust-toolchain.md",
+            "| Tool | Version | Source | sha256 |\n|---|---|---|---|\n| Java runtime (Eclipse Temurin JDK, for TLA+) | 21.0.13.1+2 | `https://example/jdk` | `bb8a93f9ae6e7a693b2b721e85dbeff26ae1a77447985a8d7afcdd9c7cf6222e` |\n| TLA+ tools jar | v1.7.4 | `https://example/jar` | `ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad` |\n",
+        );
+        f.write("tools/tla2tools.jar", "abc");
+        f.write("tools/jdk/release", "JAVA_VERSION=\"21.0.13.1\"\n");
+        f.write("tools/jdk/bin/java", FAKE_JAVA);
+        fs::set_permissions(
+            f.dir.join("tools/jdk/bin/java"),
+            fs::Permissions::from_mode(0o755),
+        )
+        .expect("chmod fake java");
+        f.write(".gitignore", "/target\n/tools\n/out.json\n");
+        let git = Command::new("git")
+            .arg("-C")
+            .arg(&f.dir)
+            .args(["init", "-q"])
+            .output()
+            .expect("git init");
+        assert!(
+            git.status.success(),
+            "git init: {}",
+            String::from_utf8_lossy(&git.stderr)
+        );
+        f.install_default_tlc_outputs();
+        f
+    }
+
+    fn write(&self, rel: &str, text: &str) {
+        let path = self.dir.join(rel);
+        fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        fs::write(path, text).expect("write");
+    }
+
+    fn set_tlc(&self, model_dir: &str, cfg: &str, output: &str, code: i32) {
+        self.write(
+            &format!("tools/jdk/bin/java.d/{model_dir}-{cfg}.out"),
+            output,
+        );
+        self.write(
+            &format!("tools/jdk/bin/java.d/{model_dir}-{cfg}.code"),
+            &code.to_string(),
+        );
+    }
+
+    fn install_default_tlc_outputs(&self) {
+        for (model_dir, matrix, trace) in [
+            ("wal", WAL_MATRIX.as_slice(), WAL_TRACE),
+            ("replica", REPLICA_MATRIX.as_slice(), REPLICA_TRACE),
+        ] {
+            for &(name, expect) in matrix {
+                let (out, code) = if expect == "pass" {
+                    (PASSED.to_owned(), 0)
+                } else if let Some(inv) = expect.strip_prefix("violates ") {
+                    (format!("Error: Invariant {inv} is violated.\n{trace}"), 12)
+                } else if let Some(prop) = expect.strip_prefix("reaches ") {
+                    (
+                        format!("Error: Action property {prop} is violated.\n{trace}"),
+                        13,
+                    )
+                } else {
+                    panic!("unknown expectation: {expect}");
+                };
+                self.set_tlc(model_dir, name, &out, code);
+            }
+        }
+    }
+
+    fn run(&self, args: &[&str]) -> (bool, String) {
+        let out = Command::new(env!("CARGO_BIN_EXE_xtask"))
+            .arg("models")
+            .args(args)
+            .arg("--root")
+            .arg(&self.dir)
+            .env("SP_TLA_JAVA", self.dir.join("tools/jdk/bin/java"))
+            .env("SP_TLA2TOOLS", self.dir.join("tools/tla2tools.jar"))
+            .env_remove("SP_BUILD_DIGEST")
+            .output()
+            .expect("run xtask");
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        (out.status.success(), text)
+    }
+
+    fn export_required_schedules(&self) {
+        let _ = self.run(&["check"]);
+        for name in [
+            "early_ack",
+            "tail_as_torn",
+            "reach_live_certify_then_damage",
+        ] {
+            let (ok, text) = self.run(&["export", name]);
+            assert!(ok, "export wal {name}: {text}");
+        }
+        for name in REPLICA_REQUIRED_SCHEDULES {
+            let (ok, text) = self.run(&["export", &format!("replica/{name}")]);
+            assert!(ok, "export replica {name}: {text}");
+        }
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+// obligation: I-rmodel-1
+#[test]
+fn phase2_runner_checks_both_models_and_records_per_model_results() {
+    let f = Fixture::new("both");
+    f.export_required_schedules();
+
+    let _ = fs::remove_file(f.dir.join("tools/jdk/bin/java.d/calls"));
+    let (ok, text) = f.run(&["check", "--workers", "8"]);
+    assert!(ok, "full multi-model check failed: {text}");
+
+    let calls = fs::read_to_string(f.dir.join("tools/jdk/bin/java.d/calls")).expect("calls");
+    assert_eq!(
+        calls.lines().count(),
+        WAL_MATRIX.len() + REPLICA_MATRIX.len(),
+        "every configuration of both models must run: {calls}"
+    );
+    // Recording schedules and Phase 0 counterexamples always run with one worker; passing `correct` runs use `--workers`.
+    for line in calls.lines() {
+        let (target, workers) = line.split_once(' ').expect("target and workers");
+        if target.ends_with("/correct") {
+            assert_eq!(workers, "8", "{target}: {line}");
+        } else if target.starts_with("wal/")
+            || REPLICA_REQUIRED_SCHEDULES
+                .iter()
+                .any(|s| target == format!("replica/{s}"))
+        {
+            assert_eq!(workers, "1", "recording config {target} must use 1 worker");
+        }
+    }
+
+    let result = fs::read_to_string(f.dir.join("target/models/result.json")).expect("result.json");
+    assert!(result.contains("\"complete\": true"), "{result}");
+    assert!(result.contains("\"ok\": true"), "{result}");
+    assert!(result.contains("\"id\": \"wal\""), "{result}");
+    assert!(result.contains("\"id\": \"replica\""), "{result}");
+    assert!(
+        result.contains("\"spec\": \"models/wal/WalApplyAck.tla\""),
+        "{result}"
+    );
+    assert!(
+        result.contains("\"spec\": \"models/replica/ThreeVoter.tla\""),
+        "{result}"
+    );
+    assert!(
+        f.dir.join("target/models/correct.out.txt").is_file(),
+        "wal outputs stay at target/models/<cfg>.out.txt"
+    );
+    assert!(
+        f.dir
+            .join("target/models/replica/correct.out.txt")
+            .is_file(),
+        "replica outputs live under target/models/replica/<cfg>.out.txt"
+    );
+
+    // `--model replica` runs only replica and marks the top-level result partial (complete: false).
+    let _ = fs::remove_file(f.dir.join("tools/jdk/bin/java.d/calls"));
+    let (ok, text) = f.run(&["check", "--model", "replica"]);
+    assert!(ok, "--model replica failed: {text}");
+    let calls = fs::read_to_string(f.dir.join("tools/jdk/bin/java.d/calls")).expect("calls");
+    assert_eq!(calls.lines().count(), REPLICA_MATRIX.len(), "{calls}");
+    assert!(calls.lines().all(|l| l.starts_with("replica/")), "{calls}");
+    let partial = fs::read_to_string(f.dir.join("target/models/result.json")).expect("result");
+    assert!(partial.contains("\"complete\": false"), "{partial}");
+
+    // `--only replica/<cfg>` runs a single configuration.
+    let _ = fs::remove_file(f.dir.join("tools/jdk/bin/java.d/calls"));
+    let (ok, text) = f.run(&["check", "--only", "replica/FollowerAcksBeforePersist"]);
+    assert!(ok, "--only failed: {text}");
+    let calls = fs::read_to_string(f.dir.join("tools/jdk/bin/java.d/calls")).expect("calls");
+    assert_eq!(calls.trim(), "replica/FollowerAcksBeforePersist 1");
+
+    // Unknown model is refused.
+    let (ok, text) = f.run(&["check", "--model", "no_such_model"]);
+    assert!(!ok, "unknown model must fail");
+    assert!(text.contains("unknown model"), "{text}");
+}
+
+// obligation: I-rmodel-1
+#[test]
+fn replica_matrix_refuses_missing_extra_reexpecting_or_shrunk_correct_config() {
+    let f = Fixture::new("matrix");
+    f.export_required_schedules();
+
+    // Missing mutant is refused.
+    let ack_path = f.dir.join("models/replica/AckBeforeApply.cfg");
+    let ack_orig = fs::read_to_string(&ack_path).expect("AckBeforeApply.cfg");
+    fs::remove_file(&ack_path).expect("remove");
+    let (ok, text) = f.run(&["check", "--model", "replica"]);
+    assert!(!ok, "missing mutant must fail");
+    assert!(
+        text.contains("required configuration models/replica/AckBeforeApply.cfg is missing"),
+        "{text}"
+    );
+    fs::write(&ack_path, &ack_orig).expect("restore");
+
+    // Missing witness is refused.
+    let wit_path = f.dir.join("models/replica/reach_read_by_new_leader.cfg");
+    let wit_orig = fs::read_to_string(&wit_path).expect("witness");
+    fs::remove_file(&wit_path).expect("remove");
+    let (ok, text) = f.run(&["check", "--model", "replica"]);
+    assert!(!ok, "missing witness must fail");
+    assert!(text.contains("is missing"), "{text}");
+    fs::write(&wit_path, &wit_orig).expect("restore");
+
+    // Extra unpinned configuration is refused.
+    let extra_path = f.dir.join("models/replica/ExtraMutant.cfg");
+    fs::write(&extra_path, &ack_orig).expect("extra");
+    let (ok, text) = f.run(&["check", "--model", "replica"]);
+    assert!(!ok, "extra config must fail");
+    assert!(text.contains("is not in the matrix"), "{text}");
+    fs::remove_file(&extra_path).expect("remove");
+
+    // Re-expecting a mutant is refused.
+    fs::write(
+        &ack_path,
+        ack_orig.replace("violates NoAckBeforeApply", "violates ReceiptStable"),
+    )
+    .expect("edit");
+    let (ok, text) = f.run(&["check", "--model", "replica"]);
+    assert!(!ok, "changed expectation must fail");
+    assert!(
+        text.contains("must expect") || text.contains("only the invariant"),
+        "{text}"
+    );
+    fs::write(&ack_path, &ack_orig).expect("restore");
+
+    // Forbidden directive and shrunk bounds or dropped invariant on `correct.cfg` are refused.
+    let correct_path = f.dir.join("models/replica/correct.cfg");
+    let correct_orig = fs::read_to_string(&correct_path).expect("correct.cfg");
+    for (label, mutated, needle) in [
+        (
+            "forbidden constraint",
+            format!("{correct_orig}CONSTRAINT Quiescent\n"),
+            "is not allowed",
+        ),
+        (
+            "two voters",
+            correct_orig.replace("Voters = {v1, v2, v3}", "Voters = {v1, v2}"),
+            "Voters must name 3 voters",
+        ),
+        (
+            "shrunk MaxTerms",
+            correct_orig.replace("MaxTerms = 2", "MaxTerms = 1"),
+            "MaxTerms must be at least",
+        ),
+        (
+            "shrunk MaxTimeouts",
+            correct_orig.replace("MaxTimeouts = 2", "MaxTimeouts = 1"),
+            "MaxTimeouts must be at least",
+        ),
+        (
+            "shrunk MaxEntries",
+            correct_orig.replace("MaxEntries = 1", "MaxEntries = 0"),
+            "MaxEntries must be at least",
+        ),
+        (
+            "shrunk MaxCrashes",
+            correct_orig.replace("MaxCrashes = 1", "MaxCrashes = 0"),
+            "MaxCrashes must be at least",
+        ),
+        (
+            "shrunk MaxFails",
+            correct_orig.replace("MaxFails = 1", "MaxFails = 0"),
+            "MaxFails must be at least",
+        ),
+        (
+            "shrunk MaxFaults",
+            correct_orig.replace("MaxFaults = 1", "MaxFaults = 0"),
+            "MaxFaults must be at least",
+        ),
+        (
+            "dropped invariant",
+            correct_orig.replace("    NoSendBeforePersist\n", ""),
+            "must check invariant NoSendBeforePersist",
+        ),
+    ] {
+        assert_ne!(mutated, correct_orig, "{label}: mutation did not apply");
+        fs::write(&correct_path, &mutated).expect("write mutated correct");
+        let (ok, text) = f.run(&["check", "--model", "replica"]);
+        assert!(!ok, "{label} must fail");
+        assert!(
+            text.contains(needle),
+            "{label}: expected `{needle}`, got {text}"
+        );
+    }
+    fs::write(&correct_path, &correct_orig).expect("restore correct");
+
+    // Exhaustive `correct` searching fewer than the minimum distinct states floor is refused.
+    f.set_tlc(
+        "replica",
+        "correct",
+        "Model checking completed. No error has been found.\n500 states generated, 200 distinct states found, 0 states left on queue.\nThe depth of the complete state graph search is 5.\n",
+        0,
+    );
+    let (ok, text) = f.run(&["check", "--model", "replica", "--only", "replica/correct"]);
+    assert!(!ok, "below minimum distinct states must fail");
+    assert!(text.contains("fewer than"), "{text}");
+}
+
+// obligation: I-rmodel-1
+#[test]
+fn phase0_model_matrix_and_schedules_are_unchanged() {
+    let wal_dir = repo().join("models/wal");
+    let mut cfgs: Vec<String> = fs::read_dir(&wal_dir)
+        .expect("models/wal")
+        .filter_map(Result::ok)
+        .filter_map(|e| e.file_name().to_str().map(str::to_owned))
+        .filter_map(|n| n.strip_suffix(".cfg").map(str::to_owned))
+        .collect();
+    cfgs.sort();
+    let mut expected: Vec<String> = WAL_MATRIX.iter().map(|(n, _)| (*n).to_owned()).collect();
+    expected.sort();
+    assert_eq!(cfgs, expected, "Phase 0 WalApplyAck matrix changed");
+
+    let sched_dir = repo().join("models/schedules");
+    let mut v1_schedules: Vec<String> = fs::read_dir(&sched_dir)
+        .expect("models/schedules")
+        .filter_map(Result::ok)
+        .filter(|e| e.path().is_file())
+        .filter_map(|e| e.file_name().to_str().map(str::to_owned))
+        .filter(|n| n.ends_with(".json"))
+        .collect();
+    v1_schedules.sort();
+    assert_eq!(
+        v1_schedules,
+        vec![
+            "early_ack.json".to_owned(),
+            "reach_live_certify_then_damage.json".to_owned(),
+            "tail_as_torn.json".to_owned(),
+        ],
+        "Phase 0 schedule fixtures changed"
+    );
+}
+
+// obligation: I-rmodel-3
+#[test]
+fn version2_schedule_vocabulary_accepts_all_exogenous_events_and_rejects_invalid_ones() {
+    let f = Fixture::new("vocab");
+    let full_sched = "<<\
+        [ev |-> \"tick\", node |-> v1],\
+        [ev |-> \"persist_done\", node |-> v1, ok |-> TRUE],\
+        [ev |-> \"deliver\", from |-> v1, to |-> v2, kind |-> \"VoteReq\", term |-> 1],\
+        [ev |-> \"duplicate\", from |-> v1, to |-> v2, kind |-> \"AppendReq\", term |-> 1],\
+        [ev |-> \"drop\", from |-> v2, to |-> v1, kind |-> \"AppendResp\", term |-> 1],\
+        [ev |-> \"propose\", node |-> v1, batch |-> b1],\
+        [ev |-> \"apply_done\", node |-> v1, cut |-> 1],\
+        [ev |-> \"read\", node |-> v1],\
+        [ev |-> \"partition\", node |-> v3],\
+        [ev |-> \"heal\", node |-> v3],\
+        [ev |-> \"crash\", node |-> v2, survive |-> {[sector |-> [file |-> \"wal\", n |-> 1], kept |-> \"synced\"], [sector |-> [file |-> \"hard_state\", n |-> 0], kept |-> \"unsynced\"]}],\
+        [ev |-> \"restart\", node |-> v2]>>";
+    let trace = format!(
+        "Error: Invariant FollowerNeverAcksUnpersisted is violated.\nError: The behavior up to this point is:\nState 1: <Initial predicate>\n/\\ sched = <<>>\nState 2: <Step>\n/\\ sched = {full_sched}\n20 states generated, 10 distinct states found, 2 states left on queue.\n"
+    );
+    f.write(
+        "target/models/replica/FollowerAcksBeforePersist.out.txt",
+        &trace,
+    );
+    let out_path = f.dir.join("out.json");
+    let (ok, text) = f.run(&[
+        "export",
+        "replica/FollowerAcksBeforePersist",
+        "--out",
+        out_path.to_str().expect("utf8 path"),
+    ]);
+    assert!(ok, "export of all 12 version-2 events failed: {text}");
+    let json = fs::read_to_string(&out_path).expect("exported json");
+    assert!(json.contains("\"version\": 2"), "{json}");
+    assert!(
+        json.contains("\"model\": \"models/replica/ThreeVoter.tla\""),
+        "{json}"
+    );
+    assert!(
+        json.contains("\"violates\": \"FollowerNeverAcksUnpersisted\""),
+        "{json}"
+    );
+    for ev in [
+        "propose",
+        "tick",
+        "deliver",
+        "drop",
+        "duplicate",
+        "persist_done",
+        "apply_done",
+        "crash",
+        "restart",
+        "partition",
+        "heal",
+        "read",
+    ] {
+        assert!(
+            json.contains(&format!("\"ev\": \"{ev}\"")),
+            "missing exported event {ev}: {json}"
+        );
+    }
+
+    // Invalid events, fields, survivors and traces must all be refused on export.
+    for (label, bad_sched) in [
+        (
+            "internal event commit",
+            "<<[ev |-> \"commit\", node |-> v1]>>",
+        ),
+        (
+            "internal event reply",
+            "<<[ev |-> \"reply\", node |-> v1, batch |-> b1]>>",
+        ),
+        (
+            "missing field on deliver",
+            "<<[ev |-> \"deliver\", from |-> v1, to |-> v2, kind |-> \"VoteReq\"]>>",
+        ),
+        (
+            "extra field on tick",
+            "<<[ev |-> \"tick\", node |-> v1, term |-> 1]>>",
+        ),
+        (
+            "malformed bool on persist_done",
+            "<<[ev |-> \"persist_done\", node |-> v1, ok |-> 1]>>",
+        ),
+        (
+            "unknown message kind on deliver",
+            "<<[ev |-> \"deliver\", from |-> v1, to |-> v2, kind |-> \"UnknownMsg\", term |-> 1]>>",
+        ),
+        (
+            "bad survivor kept on crash",
+            "<<[ev |-> \"crash\", node |-> v1, survive |-> {[sector |-> [file |-> \"wal\", n |-> 1], kept |-> \"maybe\"]}]>>",
+        ),
+        (
+            "bad survivor file on crash",
+            "<<[ev |-> \"crash\", node |-> v1, survive |-> {[sector |-> [file |-> \"frontier\", n |-> 0], kept |-> \"synced\"]}]>>",
+        ),
+        ("empty schedule", "<<>>"),
+    ] {
+        let bad_trace = format!(
+            "Error: Invariant FollowerNeverAcksUnpersisted is violated.\nError: The behavior up to this point is:\nState 1: <Initial predicate>\n/\\ sched = <<>>\nState 2: <Step>\n/\\ sched = {bad_sched}\n10 states generated, 5 distinct states found, 1 states left on queue.\n"
+        );
+        f.write(
+            "target/models/replica/FollowerAcksBeforePersist.out.txt",
+            &bad_trace,
+        );
+        let (ok, text) = f.run(&[
+            "export",
+            "replica/FollowerAcksBeforePersist",
+            "--out",
+            out_path.to_str().expect("utf8 path"),
+        ]);
+        assert!(!ok, "{label} must be refused, got: {text}");
+    }
+
+    // Wrong violated invariant must be refused on export.
+    let wrong_inv = trace.replace("FollowerNeverAcksUnpersisted", "ElectionSafety");
+    f.write(
+        "target/models/replica/FollowerAcksBeforePersist.out.txt",
+        &wrong_inv,
+    );
+    let (ok, _) = f.run(&[
+        "export",
+        "replica/FollowerAcksBeforePersist",
+        "--out",
+        out_path.to_str().expect("utf8 path"),
+    ]);
+    assert!(!ok, "trace violating another invariant must be refused");
+}
+
+// obligation: I-rmodel-3
+#[test]
+fn committed_replica_schedules_validate_and_match_strict_pr2() {
+    let root = repo();
+    let spec =
+        fs::read_to_string(root.join("models/replica/ThreeVoter.tla")).expect("ThreeVoter.tla");
+    let correct =
+        fs::read_to_string(root.join("models/replica/correct.cfg")).expect("replica correct.cfg");
+
+    // Strict PR-2 (D112): no leader-send-before-persist production switch exists; `SendBeforeSync` is strictly
+    // a negative mutant (FALSE in `correct.cfg` and every witness, TRUE only in `SendBeforeSync.cfg`).
+    assert!(
+        !spec.contains("LeaderSendBeforePersist"),
+        "PR-2 forbids any LeaderSendBeforePersist mode switch"
+    );
+    assert!(
+        correct.contains("SendBeforeSync = FALSE"),
+        "correct.cfg must keep SendBeforeSync = FALSE"
+    );
+    let send_cfg = fs::read_to_string(root.join("models/replica/SendBeforeSync.cfg"))
+        .expect("SendBeforeSync.cfg");
+    assert!(
+        send_cfg.contains("SendBeforeSync = TRUE")
+            && send_cfg.contains("\\* expect: violates NoSendBeforePersist"),
+        "SendBeforeSync.cfg must be a negative mutant violating NoSendBeforePersist"
+    );
+
+    // Every committed replica schedule exists, is version 2 for ThreeVoter.tla, and names its mutant's invariant.
+    for &(name, expect) in &REPLICA_MATRIX {
+        if !REPLICA_REQUIRED_SCHEDULES.contains(&name) {
+            continue;
+        }
+        let inv = expect
+            .strip_prefix("violates ")
+            .expect("required schedule must be a mutant");
+        let path = root.join(format!("models/schedules/replica/{name}.json"));
+        let text = fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("missing required schedule {}: {e}", path.display()));
+        assert!(text.contains("\"version\": 2"), "{name}: {text}");
+        assert!(
+            text.contains("\"model\": \"models/replica/ThreeVoter.tla\""),
+            "{name}: {text}"
+        );
+        assert!(text.contains(&format!("\"name\": \"{name}\"")), "{name}");
+        assert!(text.contains(&format!("\"config\": \"{name}\"")), "{name}");
+        assert!(text.contains(&format!("\"violates\": \"{inv}\"")), "{name}");
+        assert!(
+            text.contains("\"ev\": \"tick\""),
+            "{name} starts elections via tick"
+        );
+        assert!(
+            !text.contains('\r'),
+            "{} must use LF line endings",
+            path.display()
+        );
+    }
+
+    // Check that every cited I-rmodel-2 invariant is in `correct.cfg` and every cited Unreachable_* witness has a cfg.
+    let lines: Vec<&str> = spec.lines().collect();
+    for (i, line) in lines.iter().enumerate() {
+        if let Some(ids) = line.trim().strip_prefix("\\* obligation:")
+            && let Some(def) = lines.get(i + 1)
+            && let Some((name, _)) = def.split_once("==")
+        {
+            let name = name.trim();
+            if ids.contains("I-rmodel-2") {
+                assert!(
+                    correct.lines().any(|l| l.trim() == name),
+                    "correct.cfg must check cited invariant {name}"
+                );
+            }
+            if name.starts_with("Unreachable_") {
+                assert!(
+                    REPLICA_MATRIX
+                        .iter()
+                        .any(|(_, exp)| exp == &format!("reaches {name}")),
+                    "cited witness {name} must be in REPLICA_MATRIX"
+                );
+            }
+        }
+    }
+}

@@ -1,17 +1,20 @@
-//! `cargo xtask models check` and `cargo xtask models export`: the TLA+ model of the single-voter write path
-//! (`models/wal/WalApplyAck.tla`, Task 0.10).
+//! `cargo xtask models check` and `cargo xtask models export`: the TLA+ models (`WalApplyAck` from Task 0.10
+//! and Phase 2 models starting with `ThreeVoter` from Task 2.3).
 //!
-//! - `check` runs TLC for every configuration of `models/wal/*.cfg` and compares the verdict with the expectation
-//!   its first comment line records (`\* expect: pass` or `\* expect: violates <Invariant>`). It installs nothing:
-//!   the JDK and the tools jar are looked up at the paths `docs/support/rust-toolchain.md` documents
+//! - `check` runs TLC for every configuration of every active model against its pinned matrix (`MODELS`) and
+//!   compares the verdict with the expectation its first comment line records (`\* expect: pass`,
+//!   `\* expect: violates <Invariant>` or `\* expect: reaches <Property>`). It installs nothing: the JDK and
+//!   the tools jar are looked up at the paths `docs/support/rust-toolchain.md` documents
 //!   (`~/opt/jdk-<version>/bin/java`, `~/dist/tools/tla/tla2tools.jar`; `SP_TLA_JAVA` and `SP_TLA2TOOLS` name
-//!   other places), the jar's sha256 must equal the pinned one and the JDK's `release` file its pinned version. The
-//!   run is recorded in `target/models/result.json` (bounds, states, depth, time, the sha256 of the specification and
-//!   of every configuration, the build digest), and every run leaves its full TLC output in
-//!   `target/models/<config>.out.txt` (named in the record by its sha256). The phase gate (`obligations run`) uses
-//!   the record only as an index: it derives each verdict again from those outputs, through [`judge`].
-//! - `export <config>` turns the trace of a violating run into a schedule fixture: a versioned JSON file of the
-//!   exogenous events of the counterexample (`models/schedules/<config>.json`, format in `models/README.md`).
+//!   other places), the jar's sha256 must equal the pinned one and the JDK's `release` file its pinned version.
+//!   The run is recorded in `target/models/result.json` (broken down per model: bounds, states, depth, time,
+//!   the sha256 of each specification and configuration, the build digest), and every run leaves its full TLC
+//!   output in `<model.out_dir>/<config>.out.txt` (named in the record by its sha256). The phase gate
+//!   (`obligations run`) uses the record only as an index: it derives each verdict again from those outputs,
+//!   through [`judge`].
+//! - `export [<model>/]<config>` turns the trace of a violating run into a schedule fixture: a versioned JSON
+//!   file of the exogenous events of the counterexample (`models/schedules/<config>.json` for version 1,
+//!   `models/schedules/replica/<config>.json` for version 2, format in `models/README.md`).
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -21,7 +24,7 @@ use std::time::Instant;
 use crate::digest::source_digest;
 use crate::sha256;
 
-const USAGE: &str = "usage: cargo xtask models check [--only <config>,...] [--mutants] [--workers N] [--build-digest <64 lowercase hex>] [--root DIR]\n       cargo xtask models export <config> [--out PATH] [--root DIR]";
+const USAGE: &str = "usage: cargo xtask models check [--model <id>,...] [--only <filter>,...] [--mutants] [--workers N] [--build-digest <64 lowercase hex>] [--root DIR]\n       cargo xtask models export [<model>/]<config> [--model <id>] [--out PATH] [--root DIR]";
 pub const SPEC: &str = "models/wal/WalApplyAck.tla";
 const CONFIG_DIR: &str = "models/wal";
 const SCHEDULE_DIR: &str = "models/schedules";
@@ -29,7 +32,33 @@ const RESULT_DIR: &str = "target/models";
 const RESULT_FILE: &str = "target/models/result.json";
 const TOOLS_DOC: &str = "docs/support/rust-toolchain.md";
 const FORMAT_VERSION: i64 = 1;
-/// The constants of the specification that each enable one wrong transition.
+
+/// Pinned specification, configuration matrix, schedule vocabulary and `correct` floors of one TLA+ model.
+#[derive(Clone, Copy)]
+pub struct ModelSpec {
+    pub id: &'static str,
+    pub spec: &'static str,
+    pub config_dir: &'static str,
+    pub schedule_dir: &'static str,
+    pub out_dir: &'static str,
+    pub schedule_version: i64,
+    pub min_phase: u8,
+    pub owning_task: &'static str,
+    pub symmetry: Option<&'static str>,
+    pub symmetry_on_all: bool,
+    pub record_all_mutants: bool,
+    pub single_worker_all_counterexamples: bool,
+    pub mutations: &'static [&'static str],
+    pub switches: &'static [&'static str],
+    pub required: &'static [(&'static str, &'static str)],
+    pub required_schedules: &'static [&'static str],
+    pub correct_invariants: &'static [&'static str],
+    pub correct_min_distinct: u64,
+    pub events: &'static [(&'static str, &'static [&'static str])],
+    pub check_correct: fn(&Config, &str) -> Result<(), String>,
+}
+
+/// The constants of `WalApplyAck` that each enable one wrong transition.
 const MUTATIONS: [&str; 6] = [
     "EarlyAck",
     "ApplyBeforeSync",
@@ -38,12 +67,12 @@ const MUTATIONS: [&str; 6] = [
     "ServeBeforeCurrentSynced",
     "RootNotSynced",
 ];
-/// The other switches of a configuration (each TRUE or FALSE).
+/// The other switches of a `WalApplyAck` configuration (each TRUE or FALSE).
 const SWITCHES: [&str; 4] = ["Record", "DamageFrames", "DamageSlots", "DamageRoots"];
-/// The matrix of configurations `models check` and the gate require, with the expectation of each. It is pinned
-/// here, not in the files: a configuration that is missing, extra or expects something else is an error, so a green
-/// run cannot leave out a mutant or a witness. A `reach_*` witness expects the violation of its `Unreachable_*`
-/// property: the risky step is reachable in the unmutated model.
+/// The matrix of configurations `models check` and the gate require for `WalApplyAck`, with the expectation of
+/// each. It is pinned here, not in the files: a configuration that is missing, extra or expects something else is
+/// an error, so a green run cannot leave out a mutant or a witness. A `reach_*` witness expects the violation of
+/// its `Unreachable_*` property: the risky step is reachable in the unmutated model.
 const REQUIRED: [(&str, &str); 19] = [
     ("correct", "pass"),
     ("early_ack", "violates NoReleaseBeforeSync"),
@@ -107,15 +136,16 @@ const REQUIRED: [(&str, &str); 19] = [
         "reaches Unreachable_LiveCertifiedFrameDamagedIsCorrupt",
     ),
 ];
-/// The counterexamples (of a mutant) and witnesses (of a reachable step) that are committed schedule fixtures: each
-/// must exist and be current.
+/// The counterexamples (of a mutant) and witnesses (of a reachable step) that are committed schedule fixtures for
+/// `WalApplyAck`: each must exist and be current.
 const REQUIRED_SCHEDULES: [&str; 3] = [
     "early_ack",
     "tail_as_torn",
     "reach_live_certify_then_damage",
 ];
-/// What `correct` must check, and the least it must search: the invariants, the bounds that make the risky steps
-/// reachable (the witnesses prove they are) and an exhaustive search of at least this many distinct states.
+/// What `WalApplyAck` `correct` must check, and the least it must search: the invariants, the bounds that make the
+/// risky steps reachable (the witnesses prove they are) and an exhaustive search of at least this many distinct
+/// states.
 const CORRECT_INVARIANTS: [&str; 8] = [
     "TypeOK",
     "NoReleaseBeforeSync",
@@ -127,7 +157,7 @@ const CORRECT_INVARIANTS: [&str; 8] = [
     "OnlyCurrentGenerationServed",
 ];
 const CORRECT_MIN_DISTINCT: u64 = 1_000_000;
-/// The exogenous events of a schedule and the exact fields of each (`ev` aside).
+/// The exogenous events of a version-1 schedule and the exact fields of each (`ev` aside).
 const EVENTS: [(&str, &[&str]); 16] = [
     ("propose", &["batch"]),
     ("wal_write", &["gen", "index", "ok"]),
@@ -146,6 +176,208 @@ const EVENTS: [(&str, &[&str]); 16] = [
     ("crash", &["survive"]),
     ("reopen", &[]),
 ];
+
+/// The constants of `ThreeVoter` that each enable one negative mutation (strict PR-2: no leader-send-before-persist
+/// production mode).
+const REPLICA_MUTATIONS: [&str; 16] = [
+    "FollowerAcksBeforePersist",
+    "LeaderCountsOwnBeforePersist",
+    "CommitPreviousTermByCount",
+    "AckBeforeApply",
+    "AckBeforeView",
+    "ApplyBeforeCommit",
+    "VoteBeforePersist",
+    "AcceptStaleTermAppend",
+    "TruncateCommitted",
+    "ReadIndexWithoutQuorum",
+    "ReadIndexBeforeCommitInTerm",
+    "CountStaleTermAck",
+    "SendBeforeSync",
+    "CommitOnlyHardStateLoss",
+    "DelayedOldReadIndex",
+    "AckWithoutQuorumObservation",
+];
+const REPLICA_SWITCHES: [&str; 1] = ["Record"];
+const REPLICA_REQUIRED: [(&str, &str); 27] = [
+    ("correct", "pass"),
+    (
+        "FollowerAcksBeforePersist",
+        "violates FollowerNeverAcksUnpersisted",
+    ),
+    (
+        "LeaderCountsOwnBeforePersist",
+        "violates CommittedOnTwoDurable",
+    ),
+    (
+        "CommitPreviousTermByCount",
+        "violates LeaderAdvancesByCurrentTermMatch",
+    ),
+    ("AckBeforeApply", "violates NoAckBeforeApply"),
+    ("AckBeforeView", "violates NoAckBeforeApply"),
+    ("ApplyBeforeCommit", "violates DurableApplyAtMostCommit"),
+    ("VoteBeforePersist", "violates NoDoubleVote"),
+    ("AcceptStaleTermAppend", "violates TruncationNeverCommitted"),
+    ("TruncateCommitted", "violates TruncationNeverCommitted"),
+    (
+        "ReadIndexWithoutQuorum",
+        "violates ReadResultCarriesCurrentTermProof",
+    ),
+    (
+        "ReadIndexBeforeCommitInTerm",
+        "violates ReadResultCarriesCurrentTermProof",
+    ),
+    (
+        "CountStaleTermAck",
+        "violates LeaderAdvancesByCurrentTermMatch",
+    ),
+    ("SendBeforeSync", "violates NoSendBeforePersist"),
+    (
+        "CommitOnlyHardStateLoss",
+        "violates DurableApplyAtMostCommit",
+    ),
+    (
+        "DelayedOldReadIndex",
+        "violates ReadResultCarriesCurrentTermProof",
+    ),
+    (
+        "AckWithoutQuorumObservation",
+        "violates NoAckByLeaderWithoutQuorumObservation",
+    ),
+    (
+        "reach_ack_after_leader_change",
+        "reaches Unreachable_AckAfterLeaderChange",
+    ),
+    (
+        "reach_conflict_suffix_replaced",
+        "reaches Unreachable_ConflictSuffixReplaced",
+    ),
+    (
+        "reach_retry_answered_from_receipt",
+        "reaches Unreachable_RetryAnsweredFromReceipt",
+    ),
+    (
+        "reach_read_by_new_leader",
+        "reaches Unreachable_ReadByNewLeader",
+    ),
+    (
+        "reach_leader_crash_after_ack_kept",
+        "reaches Unreachable_LeaderCrashAfterAckKept",
+    ),
+    (
+        "reach_restart_with_longer_persisted_suffix",
+        "reaches Unreachable_RestartWithLongerPersistedSuffix",
+    ),
+    (
+        "reach_view_published_after_apply",
+        "reaches Unreachable_ViewPublishedAfterApply",
+    ),
+    (
+        "reach_commit_only_hard_state_persisted",
+        "reaches Unreachable_CommitOnlyHardStatePersisted",
+    ),
+    (
+        "reach_delayed_readindex_discarded",
+        "reaches Unreachable_DelayedReadIndexDiscarded",
+    ),
+    (
+        "reach_failed_persist_latches_and_restarts",
+        "reaches Unreachable_FailedPersistLatchesAndRestarts",
+    ),
+];
+const REPLICA_REQUIRED_SCHEDULES: [&str; 5] = [
+    "FollowerAcksBeforePersist",
+    "LeaderCountsOwnBeforePersist",
+    "AckBeforeApply",
+    "ReadIndexWithoutQuorum",
+    "TruncateCommitted",
+];
+const REPLICA_CORRECT_INVARIANTS: [&str; 20] = [
+    "TypeOK",
+    "ElectionSafety",
+    "LogMatching",
+    "LeaderCompleteness",
+    "CommittedOnTwoDurable",
+    "NoAckBeforeQuorumDurable",
+    "NoAckBeforeApply",
+    "AckedSurvivesAnySingleNodeLoss",
+    "StateMachineSafety",
+    "FollowerNeverAcksUnpersisted",
+    "NoDoubleVote",
+    "TruncationNeverCommitted",
+    "ReplacedEntryNeverAcked",
+    "ReceiptStable",
+    "ReadSeesEveryEarlierAck",
+    "NoAckByLeaderWithoutQuorumObservation",
+    "DurableApplyAtMostCommit",
+    "LeaderAdvancesByCurrentTermMatch",
+    "ReadResultCarriesCurrentTermProof",
+    "NoSendBeforePersist",
+];
+const REPLICA_CORRECT_MIN_DISTINCT: u64 = 1_000_000;
+/// The exogenous events of a version-2 schedule (`plan2#task-2.3`) and the exact fields of each (`ev` aside).
+const REPLICA_EVENTS: [(&str, &[&str]); 12] = [
+    ("propose", &["batch", "node"]),
+    ("tick", &["node"]),
+    ("deliver", &["from", "kind", "term", "to"]),
+    ("drop", &["from", "kind", "term", "to"]),
+    ("duplicate", &["from", "kind", "term", "to"]),
+    ("persist_done", &["node", "ok"]),
+    ("apply_done", &["cut", "node"]),
+    ("crash", &["node", "survive"]),
+    ("restart", &["node"]),
+    ("partition", &["node"]),
+    ("heal", &["node"]),
+    ("read", &["node"]),
+];
+
+pub const WAL_MODEL: ModelSpec = ModelSpec {
+    id: "wal",
+    spec: SPEC,
+    config_dir: CONFIG_DIR,
+    schedule_dir: SCHEDULE_DIR,
+    out_dir: RESULT_DIR,
+    schedule_version: 1,
+    min_phase: 0,
+    owning_task: "0.10",
+    symmetry: Some("BatchSymmetry"),
+    symmetry_on_all: false,
+    record_all_mutants: true,
+    single_worker_all_counterexamples: true,
+    mutations: &MUTATIONS,
+    switches: &SWITCHES,
+    required: &REQUIRED,
+    required_schedules: &REQUIRED_SCHEDULES,
+    correct_invariants: &CORRECT_INVARIANTS,
+    correct_min_distinct: CORRECT_MIN_DISTINCT,
+    events: &EVENTS,
+    check_correct: wal_check_correct,
+};
+
+pub const REPLICA_MODEL: ModelSpec = ModelSpec {
+    id: "replica",
+    spec: "models/replica/ThreeVoter.tla",
+    config_dir: "models/replica",
+    schedule_dir: "models/schedules/replica",
+    out_dir: "target/models/replica",
+    schedule_version: 2,
+    min_phase: 2,
+    owning_task: "2.3",
+    symmetry: Some("VoterSymmetry"),
+    symmetry_on_all: true,
+    record_all_mutants: false,
+    single_worker_all_counterexamples: false,
+    mutations: &REPLICA_MUTATIONS,
+    switches: &REPLICA_SWITCHES,
+    required: &REPLICA_REQUIRED,
+    required_schedules: &REPLICA_REQUIRED_SCHEDULES,
+    correct_invariants: &REPLICA_CORRECT_INVARIANTS,
+    correct_min_distinct: REPLICA_CORRECT_MIN_DISTINCT,
+    events: &REPLICA_EVENTS,
+    check_correct: replica_check_correct,
+};
+
+/// Every model `xtask models` and the phase gate know. Adding a Phase 2 model appends one entry here.
+pub const MODELS: [&ModelSpec; 2] = [&WAL_MODEL, &REPLICA_MODEL];
 
 // ---------------------------------------------------------------------------------------------------------------
 // Values: what TLC prints for `sched` (records, sequences, sets, strings, numbers, model values) and JSON
@@ -672,12 +904,12 @@ fn cfg_value(tokens: &[String], at: &mut usize, name: &str) -> Result<String, St
     Ok(format!("{{{}}}", items.join(", ")))
 }
 
-/// Parses a configuration by TLC's grammar: keywords with their arguments, in any layout. The word list of
-/// `INVARIANTS` and `PROPERTY`, the `Name = Value` pairs of `CONSTANTS`, and the arguments of every other keyword are
-/// read as tokens, so an indented keyword, a keyword on the line of another or one inside a list is a keyword and is
-/// seen (and refused by `validate_config`); a word that is not an argument of a keyword is an error.
-pub fn parse_config(name: &str, source: &str) -> Result<Config, String> {
-    let at = format!("{CONFIG_DIR}/{name}.cfg");
+/// Parses a configuration for `model` by TLC's grammar: keywords with their arguments, in any layout. The word list
+/// of `INVARIANTS` and `PROPERTY`, the `Name = Value` pairs of `CONSTANTS`, and the arguments of every other keyword
+/// are read as tokens, so an indented keyword, a keyword on the line of another or one inside a list is a keyword
+/// and is seen (and refused by `validate_config_for`); a word that is not an argument of a keyword is an error.
+pub fn parse_config_for(model: &ModelSpec, name: &str, source: &str) -> Result<Config, String> {
+    let at = format!("{}/{name}.cfg", model.config_dir);
     let mut expect = None;
     for line in source.lines() {
         if let Some(rest) = line.trim().strip_prefix("\\* expect:") {
@@ -758,6 +990,11 @@ pub fn parse_config(name: &str, source: &str) -> Result<Config, String> {
     })
 }
 
+#[cfg(test)]
+pub fn parse_config(name: &str, source: &str) -> Result<Config, String> {
+    parse_config_for(&WAL_MODEL, name, source)
+}
+
 /// The definitions the specification has (a line `Name ==` at column 0).
 fn defined(spec: &str, name: &str) -> bool {
     spec.lines().any(|l| {
@@ -766,13 +1003,15 @@ fn defined(spec: &str, name: &str) -> bool {
     })
 }
 
-/// What `correct` must keep: the bounds that make the risky steps reachable and every pinned invariant.
-fn check_correct(config: &Config, at: &str) -> Result<(), String> {
-    let at_least =
-        |name: &str, least: i64| match config.constant(name).and_then(|v| v.parse::<i64>().ok()) {
-            Some(v) if v >= least => Ok(()),
-            _ => Err(format!("{at}: {name} must be at least {least}")),
-        };
+fn at_least_const(config: &Config, at: &str, name: &str, least: i64) -> Result<(), String> {
+    match config.constant(name).and_then(|v| v.parse::<i64>().ok()) {
+        Some(v) if v >= least => Ok(()),
+        _ => Err(format!("{at}: {name} must be at least {least}")),
+    }
+}
+
+/// What `WalApplyAck` `correct` must keep: the bounds that make the risky steps reachable and every pinned invariant.
+fn wal_check_correct(config: &Config, at: &str) -> Result<(), String> {
     for (name, least) in [
         ("MaxIdx", 3),
         ("MaxCrashes", 2),
@@ -780,7 +1019,7 @@ fn check_correct(config: &Config, at: &str) -> Result<(), String> {
         ("MaxDamage", 1),
         ("MaxSwitches", 1),
     ] {
-        at_least(name, least)?;
+        at_least_const(config, at, name, least)?;
     }
     if config.constant("SegSize") != Some("1") {
         return Err(format!("{at}: SegSize must be 1 (every frame rotates)"));
@@ -796,24 +1035,53 @@ fn check_correct(config: &Config, at: &str) -> Result<(), String> {
             return Err(format!("{at}: {name} must be TRUE"));
         }
     }
-    for inv in CORRECT_INVARIANTS {
-        if !config.invariants.iter().any(|i| i == inv) {
-            return Err(format!("{at}: `correct` must check invariant {inv}"));
-        }
+    Ok(())
+}
+
+/// What `ThreeVoter` `correct` must keep: three voters, the recorded bounds and every pinned invariant.
+fn replica_check_correct(config: &Config, at: &str) -> Result<(), String> {
+    let voters = config
+        .constant("Voters")
+        .map_or(0, |v| v.split(',').count());
+    if voters != 3 {
+        return Err(format!("{at}: Voters must name 3 voters"));
+    }
+    let batches = config
+        .constant("Batches")
+        .map_or(0, |b| b.split(',').count());
+    if batches < 1 {
+        return Err(format!("{at}: Batches must name at least 1 batch"));
+    }
+    for (name, least) in [
+        ("MaxTerms", 2),
+        ("MaxTimeouts", 2),
+        ("MaxEntries", 1),
+        ("MaxCrashes", 1),
+        ("MaxFails", 1),
+        ("MaxDups", 1),
+        ("MaxDrops", 1),
+        ("MaxPartitions", 1),
+        ("MaxFaults", 1),
+        ("MaxReads", 1),
+    ] {
+        at_least_const(config, at, name, least)?;
     }
     Ok(())
 }
 
 /// A configuration is coherent: the graph is the specification's (`SPECIFICATION Spec` and nothing that cuts or
 /// reshapes it), it lists defined invariants or properties, switches are TRUE or FALSE, `correct`-style
-/// configurations enable no mutation, a mutant enables exactly one, records the schedule and lists only the invariant
-/// it must violate, and a witness enables none and lists only the property it expects to be violated.
-pub fn validate_config(config: &Config, spec: &str) -> Result<(), String> {
-    let at = format!("{CONFIG_DIR}/{}.cfg", config.name);
+/// configurations enable no mutation, a mutant enables exactly one (and records the schedule when required),
+/// listing only the invariant it must violate, and a witness enables none and lists only its `Unreachable_*`
+/// property.
+pub fn validate_config_for(model: &ModelSpec, config: &Config, spec: &str) -> Result<(), String> {
+    let at = format!("{}/{}.cfg", model.config_dir, config.name);
     for (key, value) in &config.directives {
         match (key.as_str(), value.as_str()) {
             ("SPECIFICATION", "Spec") | ("CHECK_DEADLOCK", "FALSE") => {}
-            ("SYMMETRY", "BatchSymmetry") if config.name == "correct" => {}
+            ("SYMMETRY", sym)
+                if model.symmetry == Some(sym)
+                    && (model.symmetry_on_all || config.name == "correct") => {}
             _ => {
                 return Err(format!(
                     "{at}: directive `{key} {value}` is not allowed: a configuration selects `SPECIFICATION Spec` and no constraint, view, init or next of its own"
@@ -830,17 +1098,19 @@ pub fn validate_config(config: &Config, spec: &str) -> Result<(), String> {
     }
     for name in config.invariants.iter().chain(&config.properties) {
         if !defined(spec, name) {
-            return Err(format!("{at}: {name} is not defined in {SPEC}"));
+            return Err(format!("{at}: {name} is not defined in {}", model.spec));
         }
     }
-    for switch in MUTATIONS.iter().chain(&SWITCHES) {
+    for switch in model.mutations.iter().chain(model.switches) {
         match config.constant(switch) {
             Some("TRUE" | "FALSE") => {}
             _ => return Err(format!("{at}: constant {switch} must be TRUE or FALSE")),
         }
     }
-    let enabled = MUTATIONS.iter().filter(|m| config.on(m)).count();
+    let enabled = model.mutations.iter().filter(|m| config.on(m)).count();
     let record = config.on("Record");
+    let must_record =
+        model.record_all_mutants || model.required_schedules.contains(&config.name.as_str());
     match &config.expect {
         Expect::Pass => {
             if config.invariants.is_empty() || !config.properties.is_empty() {
@@ -854,12 +1124,17 @@ pub fn validate_config(config: &Config, spec: &str) -> Result<(), String> {
                 ));
             }
             if config.name == "correct" {
-                check_correct(config, &at)?;
+                (model.check_correct)(config, &at)?;
+                for inv in model.correct_invariants {
+                    if !config.invariants.iter().any(|i| i == inv) {
+                        return Err(format!("{at}: `correct` must check invariant {inv}"));
+                    }
+                }
             }
             Ok(())
         }
         Expect::Violates(inv) => {
-            if enabled != 1 || !record {
+            if enabled != 1 || (must_record && !record) {
                 Err(format!(
                     "{at}: a mutant configuration enables exactly one mutation and records the schedule"
                 ))
@@ -889,14 +1164,20 @@ pub fn validate_config(config: &Config, spec: &str) -> Result<(), String> {
     }
 }
 
+#[cfg(test)]
+pub fn validate_config(config: &Config, spec: &str) -> Result<(), String> {
+    validate_config_for(&WAL_MODEL, config, spec)
+}
+
 fn read(root: &Path, file: &str) -> Result<String, String> {
     fs::read_to_string(root.join(file)).map_err(|e| format!("cannot read {file}: {e}"))
 }
 
-/// Every configuration of `models/wal`, validated, in name order. The set must be exactly the pinned matrix.
-fn load_configs(root: &Path, spec: &str) -> Result<Vec<Config>, String> {
-    let dir = root.join(CONFIG_DIR);
-    let entries = fs::read_dir(&dir).map_err(|e| format!("cannot read {CONFIG_DIR}: {e}"))?;
+/// Every configuration of `model`, validated, in name order. The set must be exactly its pinned matrix.
+pub fn load_configs_for(model: &ModelSpec, root: &Path, spec: &str) -> Result<Vec<Config>, String> {
+    let dir = root.join(model.config_dir);
+    let entries =
+        fs::read_dir(&dir).map_err(|e| format!("cannot read {}: {e}", model.config_dir))?;
     let mut names: Vec<String> = entries
         .filter_map(Result::ok)
         .filter_map(|e| e.file_name().to_str().map(str::to_owned))
@@ -905,21 +1186,23 @@ fn load_configs(root: &Path, spec: &str) -> Result<Vec<Config>, String> {
     names.sort();
     let mut configs = Vec::new();
     for name in names {
-        let source = read(root, &format!("{CONFIG_DIR}/{name}.cfg"))?;
-        let config = parse_config(&name, &source)?;
-        validate_config(&config, spec)?;
+        let source = read(root, &format!("{}/{name}.cfg", model.config_dir))?;
+        let config = parse_config_for(model, &name, &source)?;
+        validate_config_for(model, &config, spec)?;
         configs.push(config);
     }
-    for (name, want) in REQUIRED {
+    for &(name, want) in model.required {
         match configs.iter().find(|c| c.name == name) {
             None => {
                 return Err(format!(
-                    "required configuration {CONFIG_DIR}/{name}.cfg is missing"
+                    "required configuration {}/{name}.cfg is missing",
+                    model.config_dir
                 ));
             }
             Some(c) if c.expect.describe() != want => {
                 return Err(format!(
-                    "{CONFIG_DIR}/{name}.cfg must expect `{want}`, it expects `{}`",
+                    "{}/{name}.cfg must expect `{want}`, it expects `{}`",
+                    model.config_dir,
                     c.expect.describe()
                 ));
             }
@@ -928,14 +1211,19 @@ fn load_configs(root: &Path, spec: &str) -> Result<Vec<Config>, String> {
     }
     if let Some(extra) = configs
         .iter()
-        .find(|c| !REQUIRED.iter().any(|(name, _)| *name == c.name))
+        .find(|c| !model.required.iter().any(|(name, _)| *name == c.name))
     {
         return Err(format!(
-            "{CONFIG_DIR}/{}.cfg is not in the matrix pinned in xtask/src/models.rs (add it there with its expectation)",
-            extra.name
+            "{}/{}.cfg is not in the matrix pinned in xtask/src/models.rs (add it there with its expectation)",
+            model.config_dir, extra.name
         ));
     }
     Ok(configs)
+}
+
+#[cfg(test)]
+fn load_configs(root: &Path, spec: &str) -> Result<Vec<Config>, String> {
+    load_configs_for(&WAL_MODEL, root, spec)
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1125,13 +1413,63 @@ struct Run {
     code: Option<i32>,
 }
 
-fn run_tlc(tools: &Tools, root: &Path, config: &Config, workers: &str) -> Result<Run, String> {
-    let dir = root.join(CONFIG_DIR);
-    let metadir = root.join(RESULT_DIR).join("states").join(&config.name);
+fn model_by_id(id: &str) -> Option<&'static ModelSpec> {
+    MODELS.iter().copied().find(|m| m.id == id)
+}
+
+fn model_by_spec(spec: &str) -> Option<&'static ModelSpec> {
+    MODELS.iter().copied().find(|m| m.spec == spec)
+}
+
+fn landed_tasks(root: &Path) -> Vec<String> {
+    let Ok(text) = fs::read_to_string(root.join("docs/obligations/README.md")) else {
+        return Vec::new();
+    };
+    for line in text.lines() {
+        if let Some(rest) = line.trim().strip_prefix("Landed tasks:") {
+            return rest
+                .split(',')
+                .map(|s| s.trim().trim_end_matches('.').to_owned())
+                .filter(|s| !s.is_empty())
+                .collect();
+        }
+    }
+    Vec::new()
+}
+
+/// Models active in `root`: Phase 0 models are always active, and later models are active whenever their spec,
+/// config directory or landed task is present in `root`.
+fn active_models(root: &Path) -> Vec<&'static ModelSpec> {
+    let landed = landed_tasks(root);
+    MODELS
+        .iter()
+        .copied()
+        .filter(|m| {
+            m.min_phase == 0
+                || root.join(m.spec).exists()
+                || root.join(m.config_dir).exists()
+                || landed.iter().any(|t| t == m.owning_task)
+        })
+        .collect()
+}
+
+fn run_tlc(
+    model: &ModelSpec,
+    tools: &Tools,
+    root: &Path,
+    config: &Config,
+    workers: &str,
+) -> Result<Run, String> {
+    let dir = root.join(model.config_dir);
+    let metadir = root
+        .join(RESULT_DIR)
+        .join("states")
+        .join(model.id)
+        .join(&config.name);
     let _ = fs::remove_dir_all(&metadir);
     fs::create_dir_all(&metadir)
         .map_err(|e| format!("cannot create {}: {e}", metadir.display()))?;
-    let spec_name = Path::new(SPEC)
+    let spec_name = Path::new(model.spec)
         .file_name()
         .ok_or("the specification has no file name")?;
     let started = Instant::now();
@@ -1163,10 +1501,10 @@ fn run_tlc(tools: &Tools, root: &Path, config: &Config, workers: &str) -> Result
 }
 
 /// Whether a TLC run is what the configuration expects. A pass needs exit status 0, the terminal statistics of an
-/// exhaustive search (and, for `correct`, at least `CORRECT_MIN_DISTINCT` states); a violation needs TLC's violation
-/// status (12 for an invariant, 13 for a property), a counterexample of at least two states and, where the
-/// schedule is recorded, a `sched` that reads back.
-fn judge_run(config: &Config, run: &Run, tlc: &Tlc) -> Result<(), String> {
+/// exhaustive search (and, for `correct`, at least `model.correct_min_distinct` states); a violation needs TLC's
+/// violation status (12 for an invariant, 13 for a property), a counterexample of at least two states and, where
+/// the schedule is recorded, a `sched` that reads back.
+fn judge_run_for(model: &ModelSpec, config: &Config, run: &Run, tlc: &Tlc) -> Result<(), String> {
     let reported = match &tlc.verdict {
         Verdict::Pass => "no violation".to_owned(),
         Verdict::Violation(name) => format!("a violation of {name}"),
@@ -1185,10 +1523,10 @@ fn judge_run(config: &Config, run: &Run, tlc: &Tlc) -> Result<(), String> {
                     "TLC printed no terminal statistics: not an exhaustive search".to_owned(),
                 );
             }
-            if config.name == "correct" && tlc.distinct < CORRECT_MIN_DISTINCT {
+            if config.name == "correct" && tlc.distinct < model.correct_min_distinct {
                 return Err(format!(
-                    "`correct` searched {} distinct states, fewer than the {CORRECT_MIN_DISTINCT} that make the search meaningful",
-                    tlc.distinct
+                    "`correct` searched {} distinct states, fewer than the {} that make the search meaningful",
+                    tlc.distinct, model.correct_min_distinct
                 ));
             }
             Ok(())
@@ -1217,10 +1555,16 @@ fn judge_run(config: &Config, run: &Run, tlc: &Tlc) -> Result<(), String> {
     }
 }
 
+#[cfg(test)]
+fn judge_run(config: &Config, run: &Run, tlc: &Tlc) -> Result<(), String> {
+    judge_run_for(&WAL_MODEL, config, run, tlc)
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // check
 
 struct CheckArgs {
+    models: Option<Vec<String>>,
     only: Option<Vec<String>>,
     mutants: bool,
     workers: Option<String>,
@@ -1229,6 +1573,7 @@ struct CheckArgs {
 
 fn check_args(args: &[String]) -> Result<CheckArgs, String> {
     let mut parsed = CheckArgs {
+        models: None,
         only: None,
         mutants: false,
         workers: None,
@@ -1244,6 +1589,10 @@ fn check_args(args: &[String]) -> Result<CheckArgs, String> {
                 .ok_or_else(|| format!("{what} needs a value\n{USAGE}"))
         };
         match arg.as_str() {
+            "--model" => {
+                let names = value("--model")?;
+                parsed.models = Some(names.split(',').map(str::to_owned).collect());
+            }
             "--only" => {
                 let names = value("--only")?;
                 parsed.only = Some(names.split(',').map(str::to_owned).collect());
@@ -1267,6 +1616,16 @@ fn check_args(args: &[String]) -> Result<CheckArgs, String> {
     Ok(parsed)
 }
 
+fn filter_matches(model: &ModelSpec, config: &Config, filter: &str) -> bool {
+    if filter == model.id {
+        return true;
+    }
+    if let Some((mid, cname)) = filter.split_once('/') {
+        return mid == model.id && cname == config.name;
+    }
+    config.name == filter
+}
+
 fn check(root: &Path, args: &[String]) -> Result<String, String> {
     let args = check_args(args)?;
     // The record is stamped with the digest of the tree this run evaluates, computed here; a digest that is passed in
@@ -1280,8 +1639,29 @@ fn check(root: &Path, args: &[String]) -> Result<String, String> {
         ));
     }
     let doc = read(root, TOOLS_DOC)?;
-    let spec = read(root, SPEC)?;
-    let all = load_configs(root, &spec)?;
+    let active = active_models(root);
+    let selected_models: Vec<&'static ModelSpec> = match &args.models {
+        Some(ids) => {
+            let mut out = Vec::new();
+            for id in ids {
+                let m = model_by_id(id).ok_or_else(|| {
+                    let known: Vec<&str> = MODELS.iter().map(|m| m.id).collect();
+                    format!("unknown model `{id}` (known: {})", known.join(", "))
+                })?;
+                if !out.iter().any(|x: &&ModelSpec| x.id == m.id) {
+                    out.push(m);
+                }
+            }
+            out
+        }
+        None => active.clone(),
+    };
+    let mut loaded: Vec<(&'static ModelSpec, String, Vec<Config>)> = Vec::new();
+    for model in &selected_models {
+        let spec = read(root, model.spec)?;
+        let configs = load_configs_for(model, root, &spec)?;
+        loaded.push((*model, spec, configs));
+    }
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let tools = locate(
         &doc,
@@ -1290,161 +1670,211 @@ fn check(root: &Path, args: &[String]) -> Result<String, String> {
         std::env::var_os("SP_TLA2TOOLS").map(PathBuf::from),
     )?;
     if let Some(only) = &args.only {
-        for name in only {
-            if !all.iter().any(|c| &c.name == name) {
-                return Err(format!("no configuration {name} in {CONFIG_DIR}"));
+        for item in only {
+            let matched = loaded
+                .iter()
+                .any(|(m, _, cfgs)| cfgs.iter().any(|c| filter_matches(m, c, item)));
+            if !matched {
+                return Err(format!("no configuration {item}"));
             }
         }
     }
-    let selected: Vec<&Config> = all
-        .iter()
-        .filter(|c| {
-            args.only.as_ref().is_none_or(|o| o.contains(&c.name))
-                && (!args.mutants || c.expect != Expect::Pass)
-        })
-        .collect();
-    if selected.is_empty() {
-        return Err("no configuration selected".to_owned());
-    }
-    let out_dir = root.join(RESULT_DIR);
-    fs::create_dir_all(&out_dir)
-        .map_err(|e| format!("cannot create {}: {e}", out_dir.display()))?;
-
-    let mut records = Vec::new();
+    let mut total_selected = 0usize;
+    let mut model_records = Vec::new();
     let mut lines = Vec::new();
     let mut failures = Vec::new();
-    for config in selected {
-        // The shortest counterexample of a breadth-first search is only the same trace run to run with one worker
-        // (several workers return any of the equally short ones), and the committed schedules are compared with it:
-        // a mutant or a witness always runs with one worker, whatever `--workers` says. Only `correct` (a pass,
-        // nothing to compare) uses the workers asked for, `auto` by default.
-        let workers = if config.expect == Expect::Pass {
-            args.workers.clone().unwrap_or_else(|| "auto".to_owned())
-        } else {
-            "1".to_owned()
-        };
-        let run = run_tlc(&tools, root, config, &workers)?;
-        let tlc = parse_tlc(&run.output);
-        let out_path = out_dir.join(format!("{}.out.txt", config.name));
-        fs::write(&out_path, &run.output)
-            .map_err(|e| format!("cannot write {}: {e}", out_path.display()))?;
-        let (outcome, violated) = match &tlc.verdict {
-            Verdict::Pass => ("pass".to_owned(), None),
-            Verdict::Violation(inv) => ("violation".to_owned(), Some(inv.clone())),
-            Verdict::Failed(why) => (format!("error: {why}"), None),
-        };
-        let verdict_ok = judge_run(config, &run, &tlc);
-        let mut ok = verdict_ok.is_ok();
-        if let Err(why) = verdict_ok {
-            failures.push(format!("{}: {why}", config.name));
+    let mut all_models_complete = loaded.len() == active.len()
+        && active
+            .iter()
+            .all(|a| loaded.iter().any(|(m, _, _)| m.id == a.id));
+
+    for (model, spec, all) in &loaded {
+        let selected: Vec<&Config> = all
+            .iter()
+            .filter(|c| {
+                args.only
+                    .as_ref()
+                    .is_none_or(|o| o.iter().any(|f| filter_matches(model, c, f)))
+                    && (!args.mutants || c.expect != Expect::Pass)
+            })
+            .collect();
+        if selected.is_empty() {
+            all_models_complete = false;
+            continue;
         }
-        // The committed schedule of a mutant must be the one this run's counterexample exports; the required ones
-        // must exist.
-        let required = REQUIRED_SCHEDULES.contains(&config.name.as_str());
-        let schedule_file = root
-            .join(SCHEDULE_DIR)
-            .join(format!("{}.json", config.name));
-        let schedule = if !ok {
-            "none"
-        } else {
-            match fs::read_to_string(&schedule_file) {
-                Ok(committed) => {
-                    if schedule_from_trace(config, &run.output)
-                        .is_ok_and(|fresh| fresh == committed)
-                    {
-                        "current"
-                    } else {
+        total_selected += selected.len();
+        let out_dir = root.join(model.out_dir);
+        fs::create_dir_all(&out_dir)
+            .map_err(|e| format!("cannot create {}: {e}", out_dir.display()))?;
+
+        let mut records = Vec::new();
+        let mut model_ok = true;
+        for config in selected {
+            // The shortest counterexample of a breadth-first search is only the same trace run to run with one worker
+            // (several workers return any of the equally short ones), and committed schedules are compared with it:
+            // every configuration that records a schedule (and every counterexample of a Phase 0 model) runs with one
+            // worker, whatever `--workers` says. Passing configurations and non-recording Phase 2 counterexamples use
+            // the workers asked for, `auto` by default.
+            let single_worker = config.expect != Expect::Pass
+                && (model.single_worker_all_counterexamples || config.on("Record"));
+            let workers = if single_worker {
+                "1".to_owned()
+            } else {
+                args.workers.clone().unwrap_or_else(|| "auto".to_owned())
+            };
+            let run = run_tlc(model, &tools, root, config, &workers)?;
+            let tlc = parse_tlc(&run.output);
+            let out_path = out_dir.join(format!("{}.out.txt", config.name));
+            fs::write(&out_path, &run.output)
+                .map_err(|e| format!("cannot write {}: {e}", out_path.display()))?;
+            let (outcome, violated) = match &tlc.verdict {
+                Verdict::Pass => ("pass".to_owned(), None),
+                Verdict::Violation(inv) => ("violation".to_owned(), Some(inv.clone())),
+                Verdict::Failed(why) => (format!("error: {why}"), None),
+            };
+            let verdict_ok = judge_run_for(model, config, &run, &tlc);
+            let mut ok = verdict_ok.is_ok();
+            if let Err(why) = verdict_ok {
+                failures.push(format!("{}: {why}", config.name));
+            }
+            // The committed schedule of a mutant must be the one this run's counterexample exports; the required ones
+            // must exist.
+            let required = model.required_schedules.contains(&config.name.as_str());
+            let schedule_file = root
+                .join(model.schedule_dir)
+                .join(format!("{}.json", config.name));
+            let schedule = if !ok {
+                "none"
+            } else {
+                match fs::read_to_string(&schedule_file) {
+                    Ok(committed) => {
+                        if schedule_from_trace_for(model, config, &run.output)
+                            .is_ok_and(|fresh| fresh == committed)
+                        {
+                            "current"
+                        } else {
+                            let export_arg = if model.id == "wal" {
+                                config.name.clone()
+                            } else {
+                                format!("{}/{}", model.id, config.name)
+                            };
+                            failures.push(format!(
+                                "{}: {}/{}.json is not the schedule of this counterexample (run `cargo xtask models export {export_arg}`)",
+                                config.name, model.schedule_dir, config.name
+                            ));
+                            "stale"
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound && !required => "none",
+                    Err(e) => {
                         failures.push(format!(
-                            "{}: {SCHEDULE_DIR}/{}.json is not the schedule of this counterexample (run `cargo xtask models export {}`)",
-                            config.name, config.name, config.name
+                            "{}: the required schedule {}/{}.json cannot be read: {e}",
+                            config.name, model.schedule_dir, config.name
                         ));
-                        "stale"
+                        "missing"
                     }
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound && !required => "none",
-                Err(e) => {
-                    failures.push(format!(
-                        "{}: the required schedule {SCHEDULE_DIR}/{}.json cannot be read: {e}",
-                        config.name, config.name
-                    ));
-                    "missing"
-                }
+            };
+            if matches!(schedule, "stale" | "missing") {
+                ok = false;
             }
-        };
-        if matches!(schedule, "stale" | "missing") {
-            ok = false;
-        }
-        lines.push(format!(
-            "{:<28} {:<48} {:>12} states generated {:>11} distinct, depth {:>3}, {:>7.1} s, workers {workers}{}",
-            config.name,
-            config.expect.describe(),
-            tlc.generated,
-            tlc.distinct,
-            tlc.depth,
-            run.millis as f64 / 1000.0,
-            if ok { "" } else { "  MISMATCH" }
-        ));
-        records.push(rec(vec![
-            ("name", text(&config.name)),
-            (
-                "cfg_sha256",
-                Value::Str(sha256::hex(
-                    read(root, &format!("{CONFIG_DIR}/{}.cfg", config.name))?.as_bytes(),
-                )),
-            ),
-            (
-                "output_sha256",
-                Value::Str(sha256::hex(run.output.as_bytes())),
-            ),
-            ("expect", text(&config.expect.describe())),
-            (
-                "invariants",
-                Value::Seq(config.invariants.iter().map(|i| text(i)).collect()),
-            ),
-            (
-                "constants",
-                Value::Rec(
-                    config
-                        .constants
-                        .iter()
-                        .map(|(k, v)| (k.clone(), text(v)))
-                        .collect(),
+            if !ok {
+                model_ok = false;
+            }
+            let label = if loaded.len() > 1 {
+                format!("{}/{}", model.id, config.name)
+            } else {
+                config.name.clone()
+            };
+            lines.push(format!(
+                "{:<46} {:<48} {:>12} states generated {:>11} distinct, depth {:>3}, {:>7.1} s, workers {workers}{}",
+                label,
+                config.expect.describe(),
+                tlc.generated,
+                tlc.distinct,
+                tlc.depth,
+                run.millis as f64 / 1000.0,
+                if ok { "" } else { "  MISMATCH" }
+            ));
+            records.push(rec(vec![
+                ("name", text(&config.name)),
+                (
+                    "cfg_sha256",
+                    Value::Str(sha256::hex(
+                        read(root, &format!("{}/{}.cfg", model.config_dir, config.name))?
+                            .as_bytes(),
+                    )),
                 ),
-            ),
-            ("outcome", text(&outcome)),
-            ("violated", violated.map_or_else(|| text(""), Value::Str)),
-            ("exit_code", Value::Int(run.code.map_or(-1, i64::from))),
-            ("states_generated", count(tlc.generated)),
-            ("distinct_states", count(tlc.distinct)),
-            ("depth", count(tlc.depth)),
-            ("millis", count(run.millis)),
-            ("workers", text(&workers)),
-            ("schedule", text(schedule)),
-            ("ok", Value::Bool(ok)),
+                (
+                    "output_sha256",
+                    Value::Str(sha256::hex(run.output.as_bytes())),
+                ),
+                ("expect", text(&config.expect.describe())),
+                (
+                    "invariants",
+                    Value::Seq(config.invariants.iter().map(|i| text(i)).collect()),
+                ),
+                (
+                    "constants",
+                    Value::Rec(
+                        config
+                            .constants
+                            .iter()
+                            .map(|(k, v)| (k.clone(), text(v)))
+                            .collect(),
+                    ),
+                ),
+                ("outcome", text(&outcome)),
+                ("violated", violated.map_or_else(|| text(""), Value::Str)),
+                ("exit_code", Value::Int(run.code.map_or(-1, i64::from))),
+                ("states_generated", count(tlc.generated)),
+                ("distinct_states", count(tlc.distinct)),
+                ("depth", count(tlc.depth)),
+                ("millis", count(run.millis)),
+                ("workers", text(&workers)),
+                ("schedule", text(schedule)),
+                ("ok", Value::Bool(ok)),
+            ]));
+        }
+        let model_complete = records.len() == all.len();
+        if !model_complete {
+            all_models_complete = false;
+        }
+        model_records.push(rec(vec![
+            ("id", text(model.id)),
+            ("spec", text(model.spec)),
+            ("spec_sha256", Value::Str(sha256::hex(spec.as_bytes()))),
+            ("complete", Value::Bool(model_complete)),
+            ("ok", Value::Bool(model_ok)),
+            ("configs", Value::Seq(records)),
         ]));
     }
 
-    let complete = records.len() == all.len();
+    if total_selected == 0 {
+        return Err("no configuration selected".to_owned());
+    }
+
     let result = rec(vec![
         ("version", Value::Int(FORMAT_VERSION)),
-        ("complete", Value::Bool(complete)),
+        ("complete", Value::Bool(all_models_complete)),
         ("ok", Value::Bool(failures.is_empty())),
         ("build_digest", text(&digest)),
-        ("spec", text(SPEC)),
-        ("spec_sha256", Value::Str(sha256::hex(spec.as_bytes()))),
         ("tla2tools_sha256", Value::Str(tools.jar_sha256.clone())),
         ("java_version", Value::Str(tools.java_version.clone())),
-        ("configs", Value::Seq(records)),
+        ("models", Value::Seq(model_records)),
     ]);
     let mut json = String::new();
     pretty(&result, 0, &mut json);
     json.push('\n');
+    let result_dir = root.join(RESULT_DIR);
+    fs::create_dir_all(&result_dir)
+        .map_err(|e| format!("cannot create {}: {e}", result_dir.display()))?;
     let path = root.join(RESULT_FILE);
     fs::write(&path, json).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
 
     let mut report = lines.join("\n");
     report.push_str(&format!("\nresults in {RESULT_FILE}"));
-    if !complete {
+    if !all_models_complete {
         report.push_str(" (partial run: the phase gate refuses it)");
     }
     if failures.is_empty() {
@@ -1457,7 +1887,7 @@ fn check(root: &Path, args: &[String]) -> Result<String, String> {
 // ---------------------------------------------------------------------------------------------------------------
 // Schedules
 
-/// A schedule fixture (`models/schedules/<name>.json`) read back and checked.
+/// A schedule fixture (`models/schedules/<name>.json` or `models/schedules/replica/<name>.json`) read back and checked.
 #[derive(Debug)]
 pub struct Schedule {
     pub name: String,
@@ -1479,9 +1909,9 @@ fn word(event: &Value, key: &str) -> bool {
     matches!(event.get(key), Some(Value::Str(s)) if !s.is_empty())
 }
 
-/// A survivor of a crash: the sector (its file kind, generation and number), the version it keeps (typed by the
-/// file kind) and whether that is the synced one.
-fn survivor_ok(survivor: &Value) -> bool {
+/// A version-1 survivor of a crash: the sector (its file kind, generation and number), the version it keeps (typed
+/// by the file kind) and whether that is the synced one.
+fn survivor_v1_ok(survivor: &Value) -> bool {
     let Some(sector) = survivor.get("sector") else {
         return false;
     };
@@ -1508,12 +1938,31 @@ fn survivor_ok(survivor: &Value) -> bool {
         }
 }
 
-fn check_event(event: &Value, at: &str) -> Result<(), String> {
+/// A version-2 survivor of a crash: `{kept: "synced"|"unsynced", sector: {file: "wal"|"hard_state", n: >=0}}`.
+fn survivor_v2_ok(survivor: &Value) -> bool {
+    let Some(sector) = survivor.get("sector") else {
+        return false;
+    };
+    survivor.keys().len() == 2
+        && matches!(
+            survivor.get("kept").and_then(Value::as_str),
+            Some("synced" | "unsynced")
+        )
+        && sector.keys().len() == 2
+        && matches!(
+            sector.get("file").and_then(Value::as_str),
+            Some("wal" | "hard_state")
+        )
+        && number(sector, "n")
+}
+
+fn check_event_for(model: &ModelSpec, event: &Value, at: &str) -> Result<(), String> {
     let kind = event
         .get("ev")
         .and_then(Value::as_str)
         .ok_or_else(|| format!("{at}: an event has no `ev`"))?;
-    let (_, fields) = EVENTS
+    let (_, fields) = model
+        .events
         .iter()
         .find(|(name, _)| *name == kind)
         .ok_or_else(|| format!("{at}: `{kind}` is not an exogenous event"))?;
@@ -1525,18 +1974,34 @@ fn check_event(event: &Value, at: &str) -> Result<(), String> {
         ));
     }
     for field in *fields {
-        let good = match *field {
-            "ok" | "durable" => flag(event, field),
-            "batch" => word(event, field),
-            "file" => matches!(
-                event.get("file").and_then(Value::as_str),
-                Some("wal" | "frontier" | "root" | "sealed")
-            ),
-            "survive" => match event.get(field) {
-                Some(Value::Seq(items)) => items.iter().all(survivor_ok),
-                _ => false,
-            },
-            _ => number(event, field),
+        let good = if model.schedule_version == 1 {
+            match *field {
+                "ok" | "durable" => flag(event, field),
+                "batch" => word(event, field),
+                "file" => matches!(
+                    event.get("file").and_then(Value::as_str),
+                    Some("wal" | "frontier" | "root" | "sealed")
+                ),
+                "survive" => match event.get(field) {
+                    Some(Value::Seq(items)) => items.iter().all(survivor_v1_ok),
+                    _ => false,
+                },
+                _ => number(event, field),
+            }
+        } else {
+            match *field {
+                "ok" => flag(event, field),
+                "batch" | "node" | "from" | "to" => word(event, field),
+                "kind" => matches!(
+                    event.get("kind").and_then(Value::as_str),
+                    Some("VoteReq" | "VoteResp" | "AppendReq" | "AppendResp" | "HbReq" | "HbResp")
+                ),
+                "survive" => match event.get(field) {
+                    Some(Value::Seq(items)) => items.iter().all(survivor_v2_ok),
+                    _ => false,
+                },
+                _ => number(event, field),
+            }
         };
         if !good {
             return Err(format!("{at}: event {kind}: field `{field}` is malformed"));
@@ -1545,42 +2010,64 @@ fn check_event(event: &Value, at: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Reads a schedule fixture: version 1, the model, the configuration, the invariant it violates and events that
-/// are exogenous only, each with exactly its fields.
+/// Reads a schedule fixture: checks its format version for its model (version 1 for `WalApplyAck`, version 2 for
+/// Phase 2 models), its configuration, its claim (`violates` or `reaches`), its constants and its exogenous events.
 pub fn validate_schedule(source: &str) -> Result<Schedule, String> {
     let doc = parse_json(source)?;
-    if doc.get("version").and_then(Value::as_int) != Some(FORMAT_VERSION) {
-        return Err(format!("`version` must be {FORMAT_VERSION}"));
-    }
     let string = |key: &str| {
         doc.get(key)
             .and_then(Value::as_str)
             .map(str::to_owned)
             .ok_or_else(|| format!("`{key}` must be a string"))
     };
+    let model_path = string("model")?;
+    let model = model_by_spec(&model_path)
+        .ok_or_else(|| format!("`model` `{model_path}` is not a known model"))?;
+    if doc.get("version").and_then(Value::as_int) != Some(model.schedule_version) {
+        return Err(format!(
+            "`version` must be {} for {}",
+            model.schedule_version, model.spec
+        ));
+    }
     let (name, config) = (string("name")?, string("config")?);
     let (violates, reaches) = match (doc.get("violates"), doc.get("reaches")) {
         (Some(Value::Str(v)), None) => (v.clone(), false),
         (None, Some(Value::Str(r))) => (r.clone(), true),
         _ => return Err("exactly one of `violates` and `reaches` must be a string".to_owned()),
     };
-    if string("model")? != SPEC {
-        return Err(format!("`model` must be {SPEC}"));
-    }
     if name != config {
         return Err("`name` and `config` must agree".to_owned());
     }
-    let constants_ok = doc.get("constants").is_some_and(|c| {
-        c.keys().len() == 3
-            && matches!(
-                c.get("Batches"),
-                Some(Value::Seq(b)) if !b.is_empty() && b.iter().all(|x| x.as_str().is_some())
-            )
-            && number(c, "MaxIdx")
-            && number(c, "SegSize")
-    });
-    if !constants_ok {
-        return Err("`constants` must be {Batches, MaxIdx, SegSize}".to_owned());
+    if model.schedule_version == 1 {
+        let constants_ok = doc.get("constants").is_some_and(|c| {
+            c.keys().len() == 3
+                && matches!(
+                    c.get("Batches"),
+                    Some(Value::Seq(b)) if !b.is_empty() && b.iter().all(|x| x.as_str().is_some())
+                )
+                && number(c, "MaxIdx")
+                && number(c, "SegSize")
+        });
+        if !constants_ok {
+            return Err("`constants` must be {Batches, MaxIdx, SegSize}".to_owned());
+        }
+    } else {
+        let constants_ok = doc.get("constants").is_some_and(|c| {
+            c.keys().len() == 4
+                && matches!(
+                    c.get("Voters"),
+                    Some(Value::Seq(v)) if !v.is_empty() && v.iter().all(|x| x.as_str().is_some())
+                )
+                && matches!(
+                    c.get("Batches"),
+                    Some(Value::Seq(b)) if !b.is_empty() && b.iter().all(|x| x.as_str().is_some())
+                )
+                && number(c, "MaxTerms")
+                && number(c, "MaxEntries")
+        });
+        if !constants_ok {
+            return Err("`constants` must be {Voters, Batches, MaxTerms, MaxEntries}".to_owned());
+        }
     }
     let Some(Value::Seq(events)) = doc.get("events") else {
         return Err("`events` must be an array".to_owned());
@@ -1589,7 +2076,7 @@ pub fn validate_schedule(source: &str) -> Result<Schedule, String> {
         return Err("`events` is empty".to_owned());
     }
     for (i, event) in events.iter().enumerate() {
-        check_event(event, &format!("events[{i}]"))?;
+        check_event_for(model, event, &format!("events[{i}]"))?;
     }
     Ok(Schedule {
         name,
@@ -1626,9 +2113,26 @@ fn last_sched(trace: &str) -> Result<Value, String> {
     )
 }
 
+fn set_constant(config: &Config, name: &str) -> Vec<Value> {
+    config
+        .constant(name)
+        .map(|b| {
+            b.trim_matches(|c| c == '{' || c == '}')
+                .split(',')
+                .map(|n| Value::Str(n.trim().to_owned()))
+                .filter(|v| v.as_str().is_some_and(|s| !s.is_empty()))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// The schedule fixture of a counterexample (a mutant's violation) or of a witness (a reached step): the exogenous
 /// events of the trace TLC printed.
-pub fn schedule_from_trace(config: &Config, trace: &str) -> Result<String, String> {
+pub fn schedule_from_trace_for(
+    model: &ModelSpec,
+    config: &Config,
+    trace: &str,
+) -> Result<String, String> {
     let (want, reaches) = match &config.expect {
         Expect::Violates(want) => (want, false),
         Expect::Reaches(want) => (want, true),
@@ -1651,15 +2155,6 @@ pub fn schedule_from_trace(config: &Config, trace: &str) -> Result<String, Strin
     let Value::Seq(events) = last_sched(trace)? else {
         return Err("`sched` is not a sequence".to_owned());
     };
-    let batches = config
-        .constant("Batches")
-        .map(|b| {
-            b.trim_matches(|c| c == '{' || c == '}')
-                .split(',')
-                .map(|n| Value::Str(n.trim().to_owned()))
-                .collect()
-        })
-        .unwrap_or_default();
     let number_of = |name: &str| {
         config
             .constant(name)
@@ -1667,15 +2162,25 @@ pub fn schedule_from_trace(config: &Config, trace: &str) -> Result<String, Strin
             .map(Value::Int)
             .ok_or_else(|| format!("{} has no number {name}", config.name))
     };
-    let constants = rec(vec![
-        ("Batches", Value::Seq(batches)),
-        ("MaxIdx", number_of("MaxIdx")?),
-        ("SegSize", number_of("SegSize")?),
-    ]);
+    let constants = if model.schedule_version == 1 {
+        rec(vec![
+            ("Batches", Value::Seq(set_constant(config, "Batches"))),
+            ("MaxIdx", number_of("MaxIdx")?),
+            ("SegSize", number_of("SegSize")?),
+        ])
+    } else {
+        rec(vec![
+            ("Voters", Value::Seq(set_constant(config, "Voters"))),
+            ("Batches", Value::Seq(set_constant(config, "Batches"))),
+            ("MaxTerms", number_of("MaxTerms")?),
+            ("MaxEntries", number_of("MaxEntries")?),
+        ])
+    };
     let mut out = format!(
-        "{{\n  \"version\": {FORMAT_VERSION},\n  \"name\": {},\n  \"model\": {},\n  \"config\": {},\n  \"{}\": {},\n  \"constants\": {},\n  \"events\": [\n",
+        "{{\n  \"version\": {},\n  \"name\": {},\n  \"model\": {},\n  \"config\": {},\n  \"{}\": {},\n  \"constants\": {},\n  \"events\": [\n",
+        model.schedule_version,
         json_string(&config.name),
-        json_string(SPEC),
+        json_string(model.spec),
         json_string(&config.name),
         if reaches { "reaches" } else { "violates" },
         json_string(want),
@@ -1698,38 +2203,82 @@ pub fn schedule_from_trace(config: &Config, trace: &str) -> Result<String, Strin
     Ok(out)
 }
 
+#[cfg(test)]
+pub fn schedule_from_trace(config: &Config, trace: &str) -> Result<String, String> {
+    schedule_from_trace_for(&WAL_MODEL, config, trace)
+}
+
 fn export(root: &Path, args: &[String]) -> Result<String, String> {
-    let (name, mut out) = match args.split_first() {
-        Some((name, rest)) if !name.starts_with("--") => {
-            let mut out = None;
-            let mut it = rest.iter();
-            while let Some(arg) = it.next() {
-                match arg.as_str() {
-                    "--out" => out = it.next().map(PathBuf::from),
-                    _ => return Err(USAGE.to_owned()),
-                }
+    let mut target: Option<String> = None;
+    let mut model_opt: Option<String> = None;
+    let mut out: Option<PathBuf> = None;
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--model" => {
+                model_opt = Some(it.next().cloned().ok_or_else(|| USAGE.to_owned())?);
             }
-            (name.clone(), out)
+            "--out" => {
+                out = Some(PathBuf::from(it.next().ok_or_else(|| USAGE.to_owned())?));
+            }
+            s if !s.starts_with("--") && target.is_none() => target = Some(s.to_owned()),
+            _ => return Err(USAGE.to_owned()),
         }
-        _ => return Err(USAGE.to_owned()),
+    }
+    let raw_target = target.ok_or_else(|| USAGE.to_owned())?;
+    let (explicit_model, name) = if let Some(m) = model_opt {
+        (Some(m), raw_target.clone())
+    } else if let Some((m, c)) = raw_target.split_once('/') {
+        (Some(m.to_owned()), c.to_owned())
+    } else {
+        (None, raw_target.clone())
     };
-    let spec = read(root, SPEC)?;
-    let config = load_configs(root, &spec)?
-        .into_iter()
-        .find(|c| c.name == name)
-        .ok_or_else(|| format!("no configuration {name} in {CONFIG_DIR}"))?;
+    let candidates: Vec<&'static ModelSpec> = match explicit_model {
+        Some(id) => vec![model_by_id(&id).ok_or_else(|| format!("unknown model `{id}`"))?],
+        None => active_models(root),
+    };
+    let mut matches: Vec<(&'static ModelSpec, Config)> = Vec::new();
+    for model in candidates {
+        let spec = read(root, model.spec)?;
+        if let Some(cfg) = load_configs_for(model, root, &spec)?
+            .into_iter()
+            .find(|c| c.name == name)
+        {
+            matches.push((model, cfg));
+        }
+    }
+    let (model, config) = match matches.len() {
+        0 => return Err(format!("no configuration {raw_target}")),
+        1 => matches.remove(0),
+        _ => {
+            if matches
+                .iter()
+                .all(|(_, c)| matches!(c.expect, Expect::Pass))
+            {
+                return Err(format!(
+                    "{name} expects `pass` and has no counterexample: nothing to export"
+                ));
+            }
+            let ids: Vec<&str> = matches.iter().map(|(m, _)| m.id).collect();
+            return Err(format!(
+                "configuration {name} exists in multiple models ({}): qualify as `<model>/{name}`",
+                ids.join(", ")
+            ));
+        }
+    };
     if matches!(config.expect, Expect::Pass) {
         return Err(format!(
             "{name} expects `{}` and has no counterexample: nothing to export",
             config.expect.describe()
         ));
     }
-    let trace = read(root, &format!("{RESULT_DIR}/{name}.out.txt"))
-        .map_err(|e| format!("{e}: run `cargo xtask models check --only {name}` first"))?;
-    let json = schedule_from_trace(&config, &trace)?;
+    let trace_rel = format!("{}/{name}.out.txt", model.out_dir);
+    let trace = read(root, &trace_rel)
+        .map_err(|e| format!("{e}: run `cargo xtask models check --only {raw_target}` first"))?;
+    let json = schedule_from_trace_for(model, &config, &trace)?;
     let path = out
         .take()
-        .unwrap_or_else(|| root.join(SCHEDULE_DIR).join(format!("{name}.json")));
+        .unwrap_or_else(|| root.join(model.schedule_dir).join(format!("{name}.json")));
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
@@ -1757,6 +2306,9 @@ pub fn judge(
     let stale = |detail: String| ("not run", detail);
     let fail = |detail: String| ("fail", detail);
     let rerun = "run `cargo xtask models check` on a lab VM with the pinned tools";
+    let Some(model) = model_by_spec(spec_file) else {
+        return Err(fail(format!("unknown model specification {spec_file}")));
+    };
     let record = fs::read_to_string(root.join(RESULT_FILE))
         .map_err(|e| stale(format!("no model result ({RESULT_FILE}: {e}): {rerun}")))?;
     let result = parse_json(&record)
@@ -1765,9 +2317,6 @@ pub fn judge(
         return Err(stale(format!(
             "{RESULT_FILE} has another format version: {rerun}"
         )));
-    }
-    if result.get("spec").and_then(Value::as_str) != Some(spec_file) {
-        return Err(fail(format!("the model result is not for {spec_file}")));
     }
     if result.get("complete") != Some(&Value::Bool(true)) {
         return Err(stale(format!("the model result is a partial run: {rerun}")));
@@ -1816,20 +2365,52 @@ pub fn judge(
             )));
         }
     }
+    let model_entry: &Value = match result.get("models") {
+        Some(Value::Seq(list)) => {
+            let mut mine = list
+                .iter()
+                .filter(|m| m.get("spec").and_then(Value::as_str) == Some(spec_file));
+            match (mine.next(), mine.next()) {
+                (Some(entry), None) => entry,
+                (None, _) => {
+                    return Err(fail(format!("the model result is not for {spec_file}")));
+                }
+                (Some(_), Some(_)) => {
+                    return Err(fail(format!(
+                        "the model result has duplicate entries for {spec_file}"
+                    )));
+                }
+            }
+        }
+        None => {
+            if result.get("spec").and_then(Value::as_str) != Some(spec_file) {
+                return Err(fail(format!("the model result is not for {spec_file}")));
+            }
+            &result
+        }
+        Some(_) => {
+            return Err(stale(format!("{RESULT_FILE}: `models` must be an array")));
+        }
+    };
+    if model_entry.get("complete") != Some(&Value::Bool(true)) {
+        return Err(stale(format!("the model result is a partial run: {rerun}")));
+    }
     let current = |file: &str| {
         fs::read(root.join(file))
             .map(|b| sha256::hex(&b))
             .map_err(|e| stale(format!("cannot read {file}: {e}")))
     };
-    if result.get("spec_sha256").and_then(Value::as_str) != Some(current(spec_file)?.as_str()) {
+    if model_entry.get("spec_sha256").and_then(Value::as_str) != Some(current(spec_file)?.as_str())
+    {
         return Err(stale(format!(
             "{spec_file} changed since the model run: {rerun}"
         )));
     }
     let spec_text = fs::read_to_string(root.join(spec_file))
         .map_err(|e| stale(format!("cannot read {spec_file}: {e}")))?;
-    let configs = load_configs(root, &spec_text).map_err(|e| stale(format!("{e}: {rerun}")))?;
-    let Some(Value::Seq(records)) = result.get("configs") else {
+    let configs =
+        load_configs_for(model, root, &spec_text).map_err(|e| stale(format!("{e}: {rerun}")))?;
+    let Some(Value::Seq(records)) = model_entry.get("configs") else {
         return Err(stale("the model result has no configurations".to_owned()));
     };
     for config in &configs {
@@ -1842,13 +2423,13 @@ pub fn judge(
                 "configuration {name} has no record, or more than one, in the model result"
             )));
         };
-        let file = format!("{CONFIG_DIR}/{name}.cfg");
+        let file = format!("{}/{name}.cfg", model.config_dir);
         if entry.get("cfg_sha256").and_then(Value::as_str) != Some(current(&file)?.as_str()) {
             return Err(stale(format!(
                 "{file} changed since the model run: {rerun}"
             )));
         }
-        let out_file = format!("{RESULT_DIR}/{name}.out.txt");
+        let out_file = format!("{}/{name}.out.txt", model.out_dir);
         let output = fs::read_to_string(root.join(&out_file))
             .map_err(|e| stale(format!("cannot read {out_file}: {e}: {rerun}")))?;
         if entry.get("output_sha256").and_then(Value::as_str)
@@ -1868,39 +2449,48 @@ pub fn judge(
             millis: 0,
             code,
         };
-        judge_run(config, &run, &tlc).map_err(|why| fail(format!("{name}: {why}")))?;
-        let required = REQUIRED_SCHEDULES.contains(&name.as_str());
-        let schedule_path = root.join(SCHEDULE_DIR).join(format!("{name}.json"));
+        judge_run_for(model, config, &run, &tlc).map_err(|why| fail(format!("{name}: {why}")))?;
+        let required = model.required_schedules.contains(&name.as_str());
+        let schedule_path = root.join(model.schedule_dir).join(format!("{name}.json"));
         match fs::read_to_string(&schedule_path) {
             Ok(committed) => {
-                if schedule_from_trace(config, &run.output).ok().as_deref()
+                if schedule_from_trace_for(model, config, &run.output)
+                    .ok()
+                    .as_deref()
                     != Some(committed.as_str())
                 {
                     return Err(fail(format!(
-                        "{SCHEDULE_DIR}/{name}.json is not the schedule of the recorded counterexample of {name}"
+                        "{}/{name}.json is not the schedule of the recorded counterexample of {name}",
+                        model.schedule_dir
                     )));
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound && !required => {}
             Err(e) => {
                 return Err(stale(format!(
-                    "cannot read {SCHEDULE_DIR}/{name}.json: {e}"
+                    "cannot read {}/{name}.json: {e}",
+                    model.schedule_dir
                 )));
             }
         }
     }
-    let sched_dir = root.join(SCHEDULE_DIR);
+    let sched_dir = root.join(model.schedule_dir);
     if sched_dir.is_dir() {
         let entries = fs::read_dir(&sched_dir)
-            .map_err(|e| stale(format!("cannot read {SCHEDULE_DIR}: {e}")))?;
+            .map_err(|e| stale(format!("cannot read {}: {e}", model.schedule_dir)))?;
         for entry in entries {
-            let entry = entry.map_err(|e| stale(format!("cannot read {SCHEDULE_DIR}: {e}")))?;
+            let entry =
+                entry.map_err(|e| stale(format!("cannot read {}: {e}", model.schedule_dir)))?;
+            if !entry.path().is_file() {
+                continue;
+            }
             let file_name = entry.file_name().to_string_lossy().into_owned();
             if let Some(stem) = file_name.strip_suffix(".json")
                 && !configs.iter().any(|c| c.name == stem)
             {
                 return Err(fail(format!(
-                    "{SCHEDULE_DIR}/{file_name} has no matching configuration in {CONFIG_DIR}"
+                    "{}/{file_name} has no matching configuration in {}",
+                    model.schedule_dir, model.config_dir
                 )));
             }
         }

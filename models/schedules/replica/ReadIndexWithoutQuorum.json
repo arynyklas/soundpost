@@ -1,0 +1,23 @@
+{
+  "version": 2,
+  "name": "ReadIndexWithoutQuorum",
+  "model": "models/replica/ThreeVoter.tla",
+  "config": "ReadIndexWithoutQuorum",
+  "violates": "ReadResultCarriesCurrentTermProof",
+  "constants": {"Voters": ["v1", "v2", "v3"], "Batches": ["b1"], "MaxTerms": 1, "MaxEntries": 1},
+  "events": [
+    {"ev": "tick", "node": "v1"},
+    {"ev": "persist_done", "node": "v1", "ok": true},
+    {"ev": "deliver", "from": "v1", "kind": "VoteReq", "term": 1, "to": "v2"},
+    {"ev": "persist_done", "node": "v2", "ok": true},
+    {"ev": "deliver", "from": "v2", "kind": "VoteResp", "term": 1, "to": "v1"},
+    {"ev": "propose", "batch": "b1", "node": "v1"},
+    {"ev": "persist_done", "node": "v1", "ok": true},
+    {"ev": "deliver", "from": "v1", "kind": "AppendReq", "term": 1, "to": "v2"},
+    {"ev": "persist_done", "node": "v2", "ok": true},
+    {"ev": "deliver", "from": "v2", "kind": "AppendResp", "term": 1, "to": "v1"},
+    {"ev": "persist_done", "node": "v1", "ok": true},
+    {"ev": "apply_done", "cut": 1, "node": "v1"},
+    {"ev": "read", "node": "v1"}
+  ]
+}
