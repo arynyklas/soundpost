@@ -1,0 +1,14 @@
+{
+  "version": 2,
+  "name": "ReleaseWithoutFence",
+  "model": "models/composed/TwoSlotControl.tla",
+  "config": "ReleaseWithoutFence",
+  "violates": "NoCommitAfterRelease",
+  "constants": {"Slot1": "s0", "Slot2": "s1", "ResIds": ["r1"], "QuotaCap": 1, "MaxLog": 1, "MaxSagas": 0},
+  "events": [
+    {"ev": "reserve", "epoch": 1, "res": "r1", "slot": "s0"},
+    {"ev": "propose_batch", "res": "r1", "slot": "s0"},
+    {"ev": "start_cancel", "res": "r1"},
+    {"ev": "deliver_proposal", "res": "r1", "slot": "s0"}
+  ]
+}

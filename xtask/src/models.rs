@@ -614,12 +614,159 @@ pub const MEMBERSHIP_MODEL: ModelSpec = ModelSpec {
     check_correct: membership_check_correct,
 };
 
+/// The constants of `TwoSlotControl` that each enable one negative mutation (Task 2.6).
+const COMPOSED_MUTATIONS: [&str; 12] = [
+    "RefundOnTimeout",
+    "ReleaseWithoutFence",
+    "EvidenceBeforeFence",
+    "ReleaseOnPreFenceEvidence",
+    "EvidenceFromAppliedState",
+    "EvidenceFromFollowerRead",
+    "CompleteWithoutSlotTwo",
+    "ReadyBeforeBarrier",
+    "ConsumeTwice",
+    "ApplyStaleEpochAfterBarrier",
+    "FinalizeWithoutDedup",
+    "RecordWrongCursor",
+];
+const COMPOSED_SWITCHES: [&str; 1] = ["Record"];
+const COMPOSED_REQUIRED: [(&str, &str); 21] = [
+    ("correct", "pass"),
+    ("RefundOnTimeout", "violates TimeoutNeverRefunds"),
+    ("ReleaseWithoutFence", "violates NoCommitAfterRelease"),
+    ("EvidenceBeforeFence", "violates NoRefundOfCommitted"),
+    ("ReleaseOnPreFenceEvidence", "violates FenceBeforeEvidence"),
+    (
+        "EvidenceFromAppliedState",
+        "violates CancelVersusCommittedUnappliedResolvesOnce",
+    ),
+    ("EvidenceFromFollowerRead", "violates NoRefundOfCommitted"),
+    (
+        "CompleteWithoutSlotTwo",
+        "violates UnavailableSlotBlocksCompletion",
+    ),
+    ("ReadyBeforeBarrier", "violates JoinerInheritsBarriers"),
+    ("ConsumeTwice", "violates ConsumedExactlyOnce"),
+    (
+        "ApplyStaleEpochAfterBarrier",
+        "violates NoSuccessAfterCompletion",
+    ),
+    ("FinalizeWithoutDedup", "violates EffectAppliedOnce"),
+    (
+        "RecordWrongCursor",
+        "violates AllBarriersRecordedBeforeComplete",
+    ),
+    (
+        "reach_cancel_vs_unapplied_batch_wins",
+        "reaches Unreachable_CancelVsUnappliedBatchWins",
+    ),
+    (
+        "reach_cancel_vs_unapplied_fence_wins",
+        "reaches Unreachable_CancelVsUnappliedFenceWins",
+    ),
+    (
+        "reach_ambiguous_proposal_keeps_charge",
+        "reaches Unreachable_AmbiguousProposalKeepsCharge",
+    ),
+    (
+        "reach_saga_completes_after_heal",
+        "reaches Unreachable_SagaCompletesAfterHeal",
+    ),
+    (
+        "reach_late_replica_inherits_barrier",
+        "reaches Unreachable_LateReplicaInheritsBarrier",
+    ),
+    (
+        "reach_source_policy_change_fenced",
+        "reaches Unreachable_SourcePolicyChangeFenced",
+    ),
+    (
+        "reach_snapshot_covered_batch_prevents_refund",
+        "reaches Unreachable_SnapshotCoveredBatchPreventsRefund",
+    ),
+    (
+        "reach_old_epoch_before_barrier_succeeds",
+        "reaches Unreachable_OldEpochBeforeBarrierSucceeds",
+    ),
+];
+const COMPOSED_REQUIRED_SCHEDULES: [&str; 3] = [
+    "EvidenceFromAppliedState",
+    "ReleaseWithoutFence",
+    "ReadyBeforeBarrier",
+];
+const COMPOSED_CORRECT_INVARIANTS: [&str; 17] = [
+    "TypeOK",
+    "ChargeConservation",
+    "ConsumedExactlyOnce",
+    "EffectAppliedOnce",
+    "NoRefundOfCommitted",
+    "NoCommitAfterRelease",
+    "AmbiguityKeepsCharge",
+    "TimeoutNeverRefunds",
+    "FenceBeforeEvidence",
+    "CancelVersusCommittedUnappliedResolvesOnce",
+    "NoSuccessAfterCompletion",
+    "AllBarriersRecordedBeforeComplete",
+    "UnavailableSlotBlocksCompletion",
+    "JoinerInheritsBarriers",
+    "ClosingEpochDeniesNewGrants",
+    "SourcePolicyChangeFencedLikeDeletion",
+    "ScheduleExogenousOnly",
+];
+const COMPOSED_CORRECT_MIN_DISTINCT: u64 = 1_000_000;
+/// The exogenous events of a version-2 composed schedule (`plan2#task-2.6`) and the exact fields of each (`ev` aside).
+const COMPOSED_EVENTS: [(&str, &[&str]); 19] = [
+    ("begin_saga", &["epoch", "kind"]),
+    ("commit_barrier", &["epoch", "slot"]),
+    ("deliver_effect", &["idx", "res", "slot"]),
+    ("deliver_fence", &["res", "slot"]),
+    ("deliver_proposal", &["res", "slot"]),
+    ("drop_call", &["kind", "res"]),
+    ("join_ready", &["slot"]),
+    ("join_start", &["mode", "slot"]),
+    ("propose_batch", &["res", "slot"]),
+    ("read_evidence", &["res", "slot", "source"]),
+    ("reserve", &["epoch", "res", "slot"]),
+    ("router_crash", &[]),
+    ("router_restart", &[]),
+    ("slot_apply", &["idx", "slot"]),
+    ("slot_down", &["slot"]),
+    ("slot_heal", &["slot"]),
+    ("slot_snapshot", &["cut", "slot"]),
+    ("start_cancel", &["res"]),
+    ("timeout", &["res"]),
+];
+
+pub const COMPOSED_MODEL: ModelSpec = ModelSpec {
+    id: "composed",
+    spec: "models/composed/TwoSlotControl.tla",
+    config_dir: "models/composed",
+    schedule_dir: "models/schedules/composed",
+    out_dir: "target/models/composed",
+    schedule_version: 2,
+    min_phase: 2,
+    owning_task: "2.6",
+    symmetry: Some("ResSymmetry"),
+    symmetry_on_all: false,
+    record_all_mutants: false,
+    single_worker_all_counterexamples: false,
+    mutations: &COMPOSED_MUTATIONS,
+    switches: &COMPOSED_SWITCHES,
+    required: &COMPOSED_REQUIRED,
+    required_schedules: &COMPOSED_REQUIRED_SCHEDULES,
+    correct_invariants: &COMPOSED_CORRECT_INVARIANTS,
+    correct_min_distinct: COMPOSED_CORRECT_MIN_DISTINCT,
+    events: &COMPOSED_EVENTS,
+    check_correct: composed_check_correct,
+};
+
 /// Every model `xtask models` and the phase gate know. Adding a Phase 2 model appends one entry here.
-pub const MODELS: [&ModelSpec; 4] = [
+pub const MODELS: [&ModelSpec; 5] = [
     &WAL_MODEL,
     &REPLICA_MODEL,
     &SNAPSHOT_MODEL,
     &MEMBERSHIP_MODEL,
+    &COMPOSED_MODEL,
 ];
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1368,6 +1515,39 @@ fn membership_check_correct(config: &Config, at: &str) -> Result<(), String> {
         ("MaxLocalPublishes", 1),
         ("MaxStepDowns", 1),
         ("MaxFaults", 2),
+    ] {
+        at_least_const(config, at, name, least)?;
+    }
+    Ok(())
+}
+
+/// What `TwoSlotControl` `correct` must keep: two distinct slots, at least two reservations, the recorded bounds
+/// and every pinned invariant.
+fn composed_check_correct(config: &Config, at: &str) -> Result<(), String> {
+    let s1 = config.constant("Slot1");
+    let s2 = config.constant("Slot2");
+    if s1.is_none_or(str::is_empty) || s2.is_none_or(str::is_empty) || s1 == s2 {
+        return Err(format!(
+            "{at}: Slot1 and Slot2 must name two distinct slots"
+        ));
+    }
+    let res_ids = config
+        .constant("ResIds")
+        .map_or(0, |r| r.split(',').count());
+    if res_ids < 2 {
+        return Err(format!("{at}: ResIds must name at least 2 reservations"));
+    }
+    for (name, least) in [
+        ("QuotaCap", 1),
+        ("MaxLog", 2),
+        ("MaxSagas", 1),
+        ("MaxRouterCrashes", 1),
+        ("MaxSlotDowns", 1),
+        ("MaxDrops", 1),
+        ("MaxDupEffects", 1),
+        ("MaxSnapshots", 1),
+        ("MaxJoins", 1),
+        ("MaxFaults", 1),
     ] {
         at_least_const(config, at, name, least)?;
     }
@@ -2336,6 +2516,27 @@ fn check_event_for(model: &ModelSpec, event: &Value, at: &str) -> Result<(), Str
                 ),
                 _ => number(event, field),
             }
+        } else if model.id == "composed" {
+            match (kind, *field) {
+                ("drop_call", "kind") => matches!(
+                    event.get("kind").and_then(Value::as_str),
+                    Some("proposal" | "fence" | "evidence")
+                ),
+                ("begin_saga", "kind") => matches!(
+                    event.get("kind").and_then(Value::as_str),
+                    Some("deletion" | "source_policy_change")
+                ),
+                (_, "source") => matches!(
+                    event.get("source").and_then(Value::as_str),
+                    Some("linearizable" | "applied" | "follower" | "pre_fence")
+                ),
+                (_, "mode") => matches!(
+                    event.get("mode").and_then(Value::as_str),
+                    Some("log" | "snapshot")
+                ),
+                (_, "res" | "slot") => word(event, field),
+                _ => number(event, field),
+            }
         } else {
             match *field {
                 "ok" => flag(event, field),
@@ -2431,6 +2632,24 @@ pub fn validate_schedule(source: &str) -> Result<Schedule, String> {
             return Err(
                 "`constants` must be {Nodes, PrimarySlot, OtherSlot, MaxTerms, MaxLog, MaxChanges}"
                     .to_owned(),
+            );
+        }
+    } else if model.id == "composed" {
+        let constants_ok = doc.get("constants").is_some_and(|c| {
+            c.keys().len() == 6
+                && word(c, "Slot1")
+                && word(c, "Slot2")
+                && matches!(
+                    c.get("ResIds"),
+                    Some(Value::Seq(r)) if !r.is_empty() && r.iter().all(|x| x.as_str().is_some())
+                )
+                && number(c, "QuotaCap")
+                && number(c, "MaxLog")
+                && number(c, "MaxSagas")
+        });
+        if !constants_ok {
+            return Err(
+                "`constants` must be {Slot1, Slot2, ResIds, QuotaCap, MaxLog, MaxSagas}".to_owned(),
             );
         }
     } else {
@@ -2573,6 +2792,15 @@ pub fn schedule_from_trace_for(
             ("MaxTerms", number_of("MaxTerms")?),
             ("MaxLog", number_of("MaxLog")?),
             ("MaxChanges", number_of("MaxChanges")?),
+        ])
+    } else if model.id == "composed" {
+        rec(vec![
+            ("Slot1", word_of("Slot1")?),
+            ("Slot2", word_of("Slot2")?),
+            ("ResIds", Value::Seq(set_constant(config, "ResIds"))),
+            ("QuotaCap", number_of("QuotaCap")?),
+            ("MaxLog", number_of("MaxLog")?),
+            ("MaxSagas", number_of("MaxSagas")?),
         ])
     } else {
         rec(vec![

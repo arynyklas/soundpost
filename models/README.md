@@ -108,15 +108,17 @@ cargo xtask models check [--build-digest <64 lowercase hex>]   # every active mo
 cargo xtask models check --model replica                       # one model (a partial run, no gate evidence)
 cargo xtask models check --model snapshot                      # one model (a partial run, no gate evidence)
 cargo xtask models check --model membership                    # one model (a partial run, no gate evidence)
+cargo xtask models check --model composed                      # one model (a partial run, no gate evidence)
 cargo xtask models check --mutants                             # the mutants and witnesses only (a partial run)
-cargo xtask models check --only early_ack,replica/AckBeforeApply,snapshot/InstallInPlace,membership/SkipJointForTwoChanges
+cargo xtask models check --only early_ack,replica/AckBeforeApply,snapshot/InstallInPlace,membership/SkipJointForTwoChanges,composed/EvidenceFromAppliedState
 cargo xtask models export early_ack                            # models/schedules/early_ack.json
 cargo xtask models export replica/AckBeforeApply               # models/schedules/replica/AckBeforeApply.json
 cargo xtask models export snapshot/InstallInPlace              # models/schedules/snapshot/InstallInPlace.json
 cargo xtask models export membership/SkipJointForTwoChanges    # models/schedules/membership/SkipJointForTwoChanges.json
+cargo xtask models export composed/EvidenceFromAppliedState    # models/schedules/composed/EvidenceFromAppliedState.json
 ```
 
-`check` parses every `.cfg` by TLC's own grammar (keywords with their arguments, comments and layout aside), so an indented, same-line or continued keyword is seen and refused like any other; it runs TLC once per configuration (always with one worker for every `Record = TRUE` configuration and every Phase 0 counterexample, whatever `--workers` says, because only the one-worker breadth-first search returns the same shortest counterexample run to run and committed schedules are compared with it; `correct` and non-recording Phase 2 counterexamples use the workers asked for, all cores by default), judges each run (a pass needs exit status 0, terminal statistics and, for `correct`, at least a million distinct states; a violation needs TLC's violation status, a counterexample of at least two states and, where the schedule is recorded, a `sched` that reads back; any other error line is a failure), and writes `target/models/result.json` (broken down per model in `"models": [...]` with bounds, states, depth, time and exit status of every configuration, the sha256 of each specification, of each configuration, of each TLC output and of the jar, the build digest, whether the run is complete) and the full output of every run as `target/models/<config>.out.txt` (for `wal`), `target/models/replica/<config>.out.txt` (for `replica`), `target/models/snapshot/<config>.out.txt` (for `snapshot`) or `target/models/membership/<config>.out.txt` (for `membership`). It exits non-zero when an expectation is not met, when any active model's matrix is not the pinned one, when a required schedule (`early_ack`, `tail_as_torn`, `reach_live_certify_then_damage` for `wal`; `FollowerAcksBeforePersist`, `LeaderCountsOwnBeforePersist`, `AckBeforeApply`, `ReadIndexWithoutQuorum`, `TruncateCommitted` for `replica`; `InstallInPlace`, `AckBeforeInstall` for `snapshot`; `PromoteBeforeCatchUp`, `RemoveBeforePromote`, `SkipJointForTwoChanges` for `membership`) is missing or no longer the counterexample of its configuration, or when the tools are not the pinned ones. The gate's `model` runner treats the record as an index only: it needs a complete record bound to the gate's build digest, made of the files as they are now (exactly the pinned matrix), and it derives every verdict again from the recorded outputs (sha256 checked) and exit statuses with the same judgement, never from a recorded `ok`; the required schedules must be the recorded counterexamples; the invariant must be in `correct`'s list (a cited `Unreachable_*` property is credited by the `reach_*` configuration that violated it).
+`check` parses every `.cfg` by TLC's own grammar (keywords with their arguments, comments and layout aside), so an indented, same-line or continued keyword is seen and refused like any other; it runs TLC once per configuration (always with one worker for every `Record = TRUE` configuration and every Phase 0 counterexample, whatever `--workers` says, because only the one-worker breadth-first search returns the same shortest counterexample run to run and committed schedules are compared with it; `correct` and non-recording Phase 2 counterexamples use the workers asked for, all cores by default), judges each run (a pass needs exit status 0, terminal statistics and, for `correct`, at least a million distinct states; a violation needs TLC's violation status, a counterexample of at least two states and, where the schedule is recorded, a `sched` that reads back; any other error line is a failure), and writes `target/models/result.json` (broken down per model in `"models": [...]` with bounds, states, depth, time and exit status of every configuration, the sha256 of each specification, of each configuration, of each TLC output and of the jar, the build digest, whether the run is complete) and the full output of every run as `target/models/<config>.out.txt` (for `wal`), `target/models/replica/<config>.out.txt` (for `replica`), `target/models/snapshot/<config>.out.txt` (for `snapshot`), `target/models/membership/<config>.out.txt` (for `membership`) or `target/models/composed/<config>.out.txt` (for `composed`). It exits non-zero when an expectation is not met, when any active model's matrix is not the pinned one, when a required schedule (`early_ack`, `tail_as_torn`, `reach_live_certify_then_damage` for `wal`; `FollowerAcksBeforePersist`, `LeaderCountsOwnBeforePersist`, `AckBeforeApply`, `ReadIndexWithoutQuorum`, `TruncateCommitted` for `replica`; `InstallInPlace`, `AckBeforeInstall` for `snapshot`; `PromoteBeforeCatchUp`, `RemoveBeforePromote`, `SkipJointForTwoChanges` for `membership`; `EvidenceFromAppliedState`, `ReleaseWithoutFence`, `ReadyBeforeBarrier` for `composed`) is missing or no longer the counterexample of its configuration, or when the tools are not the pinned ones. The gate's `model` runner treats the record as an index only: it needs a complete record bound to the gate's build digest, made of the files as they are now (exactly the pinned matrix), and it derives every verdict again from the recorded outputs (sha256 checked) and exit statuses with the same judgement, never from a recorded `ok`; the required schedules must be the recorded counterexamples; the invariant must be in `correct`'s list (a cited `Unreachable_*` property is credited by the `reach_*` configuration that violated it).
 
 ## `replica/ThreeVoter.tla`: three-voter commit, durable apply, ACK and read (Task 2.3)
 
@@ -414,9 +416,113 @@ Recorded by `cargo xtask models check --model membership --workers 14` on a lab 
 | `reach_refused_member` | `Unreachable_RefusedMember` violated | 5 | 5 | 3 | 0.9 s (14) |
 | `reach_replace_node_end_to_end` | `Unreachable_ReplaceNodeEndToEnd` violated | 4,548 | 1,734 | 14 | 1.4 s (14) |
 
-## Schedules (`schedules/<name>.json`, `schedules/replica/<name>.json`, `schedules/snapshot/<name>.json`, `schedules/membership/<name>.json`)
+## `composed/TwoSlotControl.tla`: two slots plus control — reservations, cancellation and the barrier saga (Task 2.6)
 
-A counterexample of a mutant, reduced to the events the outside world decides. `sp-sim` drives them against the real cores (Task 1.4 `WalCore` replays `tail_as_torn.json`; Task 1.6 `GroupCore` replays `early_ack.json`; Tasks 2.10/2.11 replay `schedules/replica/*.json`; Task 2.13 replays `schedules/snapshot/*.json`; Task 2.14 replays `schedules/membership/*.json`): the cores' own steps (commit advance, publish, release check, restore validation, root CAS, membership apply) are derived by the core and are not in the file.
+Composition of the control group and two data slots (`Slot1 = s0`, `Slot2 = s1`), each modelled as an atomic append-only committed log (per-group replication and linearizable ReadIndex are proved by Task 2.3 `ThreeVoter.tla`; this model states that assumption and composes cross-group protocols on top), together with a router that can crash/restart and time out, and leader calls (batch proposals, cancellation fences, cancellation evidence reads) that can be dropped.
+
+**Amendment bound here (`C12-14`, fence-before-evidence):**
+- Cancellation commits a `cancel_fence` entry into the owner slot's log **first**, then reads owner-group linearizable evidence under a ReadIndex round at or after the fence cursor (`readIdx >= fenceIdx`), evaluating the reservation against **every** preceding committed entry `1..(fenceIdx - 1)` — including snapshot-covered (`<= slotSnapCut[s]`), live applied (`<= slotApplied[s]`), and **committed-but-unapplied** (`(slotApplied[s]..fenceIdx - 1]`) entries.
+- Release/refund (`ControlRelease`) is permitted **only** if the fence won (`outcome = "fence_won"`) and the evidence is tied to the exact owner slot and committed fence cursor (`slot = res[r].slot`, `ValidFenceCursor(slot, r, fenceIdx)`, `readIdx >= fenceIdx`, `source = "linearizable"`).
+- If a batch preceded the fence (`batchIdx < fenceIdx`), the batch won: control never refunds it, and the batch is consumed and finalized once via deduplicated effect `(slot, idx, res)`.
+- A dropped/unknown proposal, fence, or evidence call, router crash, or TTL timeout alone leaves the quota charge held.
+
+**Barrier saga (`C12-1`, `C12-8`..`C12-12`):** Control commits a closing epoch and operation (`deletion` or `source_policy_change`, advancing `ctrlEpoch` so new grants in the closing epoch are denied immediately); each available slot drains work ordered before its barrier and commits its barrier entry (rejecting old-epoch proposals ordered after it at apply); control records every slot's exact barrier cursor once applied and completes only after all slots are recorded; an unavailable slot blocks completion; a replica joining by log or snapshot inherits current applied barriers before becoming ready.
+
+**Milestones:** Admission (`ControlReserve` → `RouterProposeBatch` → `SlotCommitBatch` → `SlotApply` → `DeliverEffectToControl` with `(slot, idx, res)` deduplication); Cancellation (`ControlStartCancel` → `SlotCommitCancelFence` → `ReadCancelEvidenceLinearizable` → `ControlRelease`); Snapshot compaction (`SlotSnapshot`, preserving `slotSnapBatches` proof); Barrier saga (`ControlBeginBarrierSaga` → `SlotCommitBarrier` → `SlotApply` → `ControlRecordBarrier` → `ControlCompleteSaga`); Late joiner (`JoinStart` → `JoinInheritBarriers` → `JoinBecomeReady`).
+
+**Faults:** `RouterCrash` / `RouterRestart`, `RouterTimeout`, `DropLeaderCall` (`proposal`, `fence`, `evidence`), `SlotGoDown` / `SlotHeal`, duplicate `DeliverEffectToControl`.
+
+**Not modelled** (stated, not withheld silently): per-group Raft election, Ready persistence, and ReadIndex heartbeat mechanics (Task 2.3 `ThreeVoter.tla`); chunk-level snapshot transfer/staging (Task 2.4 `SnapshotInstall.tla`); membership joint-consensus transitions (Task 2.5 `Membership.tla`); erasure-era physical WAL/segment reclamation across voters (Task 2.7 `ErasureVoters.tla`); all 64 slots simultaneously (modeled via `Slot1` and `Slot2`); per-series cardinality accounting and explicit cap tightening arithmetic (tested in Task 2.18). Exhaustive numbers below hold within the recorded bounds only.
+
+### Invariants (`TwoSlotControl.tla`)
+
+Each safety invariant cites `I-rmodel-8` and is checked by `correct`; `ScheduleExogenousOnly` cites `I-rmodel-9` and is also checked by `correct`.
+
+| invariant | row | discharges | statement |
+|---|---|---|---|
+| `ChargeConservation` | I-rmodel-8 | `C12-2` | `quotaUsed` equals the count of non-init, non-released reservations (`reserved`, `cancelling`, `consumed`) and never exceeds `QuotaCap` |
+| `ConsumedExactlyOnce` | I-rmodel-8 | `C12-2`, `C05-17` | every reservation is consumed by slot apply at most once, at a committed batch on its owner slot with no preceding cancellation fence |
+| `EffectAppliedOnce` | I-rmodel-8 | `C05-17`, `C12-2` | every `(slot, idx, res)` consumption effect is finalized in control at most once even under duplicate delivery |
+| `NoRefundOfCommitted` | I-rmodel-8 | `C12-14` | no reservation with a winning committed batch (or consumed/finalized) is ever released/refunded |
+| `NoCommitAfterRelease` | I-rmodel-8 | `C12-14` | no released reservation ever has a winning committed batch or non-zero consumption |
+| `AmbiguityKeepsCharge` | I-rmodel-8 | `C12-13` | every release requires valid linearizable post-fence evidence tied to `(slot, fenceIdx)`; dropped/unknown proposals, fences or evidence keep the charge |
+| `TimeoutNeverRefunds` | I-rmodel-8 | `C12-13` | router timeout or crash alone never refunds a reservation |
+| `FenceBeforeEvidence` | I-rmodel-8 | `C12-14` | cancellation evidence is read strictly at or after the committed fence on the owner slot under linearizable ReadIndex, and release matches `(slot, fenceIdx)` |
+| `CancelVersusCommittedUnappliedResolvesOnce` | I-rmodel-8 | `C12-14` | when a batch and a cancellation fence both commit, whichever is ordered first wins uniquely (never both consumed and refunded) |
+| `NoSuccessAfterCompletion` | I-rmodel-8 | `C12-8` | no old-epoch batch ordered after its slot's barrier is accepted, and none succeeds after saga completion |
+| `AllBarriersRecordedBeforeComplete` | I-rmodel-8 | `C12-9` | saga completion requires every slot's exact committed and applied barrier cursor to be recorded in control |
+| `UnavailableSlotBlocksCompletion` | I-rmodel-8 | `C12-9` | an unavailable slot without a committed and applied barrier blocks saga completion |
+| `JoinerInheritsBarriers` | I-rmodel-8 | `C12-10` | any joining replica that reaches `ready` has inherited at least `slotBarrierEpoch[s]` |
+| `ClosingEpochDeniesNewGrants` | I-rmodel-8 | `C12-1` | once a closing epoch starts, `ctrlEpoch > sagaClosingEpoch` and no new reservation is granted for `<= sagaClosingEpoch` |
+| `SourcePolicyChangeFencedLikeDeletion` | I-rmodel-8 | `C12-12` | `source_policy_change` completes only through the identical all-slot barrier saga as deletion, rejecting stale-epoch work and fencing joiners |
+| `ScheduleExogenousOnly` | I-rmodel-9 | | `sched` records version-2 exogenous composed events only (empty when `Record = FALSE`) |
+
+### Configurations (`models/composed/*.cfg`)
+
+Pinned in `xtask/src/models.rs` (`COMPOSED_REQUIRED`): 1 passing `correct` configuration, 12 single-fault mutants and 8 reachability witnesses. The three mutants marked with `*` set `Record = TRUE` and have committed version-2 schedules in `models/schedules/composed/`.
+
+| configuration | wrong transition | must violate |
+|---|---|---|
+| `correct` | none | nothing (all 16 cited invariants + `TypeOK` hold) |
+| `RefundOnTimeout` | router timeout immediately releases/refunds reservation without fence or evidence | `TimeoutNeverRefunds` |
+| `ReleaseWithoutFence` `*` | control releases reservation without committing a cancellation fence; in-flight batch then commits | `NoCommitAfterRelease` |
+| `EvidenceBeforeFence` | negative read precedes fence; batch commits between read and fence; release refunds committed batch | `NoRefundOfCommitted` |
+| `ReleaseOnPreFenceEvidence` | control releases reservation using evidence read before the cancellation fence | `FenceBeforeEvidence` |
+| `EvidenceFromAppliedState` `*` | evidence scans only applied state, missing a committed-but-unapplied batch before the fence | `CancelVersusCommittedUnappliedResolvesOnce` |
+| `EvidenceFromFollowerRead` | evidence reads a lagging follower instead of leader ReadIndex, missing a committed batch | `NoRefundOfCommitted` |
+| `CompleteWithoutSlotTwo` | control completes barrier saga while `Slot2` is unavailable without its barrier | `UnavailableSlotBlocksCompletion` |
+| `ReadyBeforeBarrier` `*` | joining replica transitions to `ready` before inheriting the slot's committed barrier | `JoinerInheritsBarriers` |
+| `ConsumeTwice` | slot apply consumes an already-consumed reservation a second time | `ConsumedExactlyOnce` |
+| `ApplyStaleEpochAfterBarrier` | slot apply accepts an old-epoch batch ordered after its slot's barrier | `NoSuccessAfterCompletion` |
+| `FinalizeWithoutDedup` | control applies a duplicate `(slot, idx, res)` consumption effect without deduplication | `EffectAppliedOnce` |
+| `RecordWrongCursor` | control records a wrong barrier cursor index for a slot and completes the saga | `AllBarriersRecordedBeforeComplete` |
+
+**Reachability witnesses (`I-rmodel-9`):** each runs on the unmutated model and expects its `Unreachable_*` action property to be violated:
+
+| configuration | step reached |
+|---|---|
+| `reach_cancel_vs_unapplied_batch_wins` | cancel races a committed-but-unapplied batch and linearizable evidence sees `batch_won` before apply |
+| `reach_cancel_vs_unapplied_fence_wins` | cancel fence precedes batch, evidence proves `fence_won`, control releases, and apply rejects the later batch |
+| `reach_ambiguous_proposal_keeps_charge` | timed-out reservation under dropped call and router crash keeps its quota charge |
+| `reach_saga_completes_after_heal` | barrier saga blocked while a slot is unavailable completes after the slot heals and commits its barrier |
+| `reach_late_replica_inherits_barrier` | late replica joining a slot inherits the committed barrier before becoming ready |
+| `reach_source_policy_change_fenced` | `source_policy_change` saga fences both slots, rejects a stale-epoch batch after the barrier, and completes |
+| `reach_snapshot_covered_batch_prevents_refund` | snapshot-covered committed batch prevents refund under linearizable ReadIndex evidence |
+| `reach_old_epoch_before_barrier_succeeds` | old-epoch batch ordered before its slot's barrier finishes applying and finalizes before saga completion |
+
+### Bounds and results (`TwoSlotControl.tla`)
+
+Recorded by `cargo xtask models check --model composed --workers 14` on a lab build VM (16 cores, TLC 2.19 on Temurin 21.0.13.1, tools jar v1.7.4), model files of the commit that last changed them.
+
+`correct`: `Slot1 = s0`, `Slot2 = s1`, `ResIds = {r1, r2}` (symmetry-reduced via `ResSymmetry == Permutations(ResIds)`), `QuotaCap = 1` (enforcing the quota cap boundary and quota reuse after refund across both reservations, slots and epochs), `MaxLog = 2`, `MaxSagas = 1` (covering both `deletion` and `source_policy_change`), `MaxRouterCrashes = 1`, `MaxSlotDowns = 1`, `MaxDrops = 1`, `MaxDupEffects = 1`, `MaxSnapshots = 1`, `MaxJoins = 1`, `MaxFaults = 1` (exhaustively interleaving every fault class alongside admission, cancellation, snapshots, barrier sagas and late joiners). Mutants and witnesses use the least bounds that reach their target transition.
+
+| configuration | verdict | states generated | distinct states | depth | time (workers) |
+|---|---|---|---|---|---|
+| `correct` | no violation | 141,569,263 | 31,808,960 | 30 | 201.6 s (14) |
+| `ApplyStaleEpochAfterBarrier` | `NoSuccessAfterCompletion` violated | 2,908 | 1,517 | 9 | 1.2 s (14) |
+| `CompleteWithoutSlotTwo` | `UnavailableSlotBlocksCompletion` violated | 6,010 | 2,669 | 9 | 1.3 s (14) |
+| `ConsumeTwice` | `ConsumedExactlyOnce` violated | 97 | 73 | 9 | 1.0 s (14) |
+| `EvidenceBeforeFence` | `NoRefundOfCommitted` violated | 421 | 302 | 11 | 1.0 s (14) |
+| `EvidenceFromAppliedState` | `CancelVersusCommittedUnappliedResolvesOnce` violated | 182 | 178 | 8 | 1.0 s (1) |
+| `EvidenceFromFollowerRead` | `NoRefundOfCommitted` violated | 382 | 252 | 11 | 1.0 s (14) |
+| `FinalizeWithoutDedup` | `EffectAppliedOnce` violated | 105 | 81 | 9 | 0.9 s (14) |
+| `ReadyBeforeBarrier` | `JoinerInheritsBarriers` violated | 6,688 | 6,092 | 6 | 1.2 s (1) |
+| `RecordWrongCursor` | `AllBarriersRecordedBeforeComplete` violated | 3,925 | 1,740 | 11 | 1.3 s (14) |
+| `RefundOnTimeout` | `TimeoutNeverRefunds` violated | 29 | 25 | 7 | 0.9 s (14) |
+| `ReleaseOnPreFenceEvidence` | `FenceBeforeEvidence` violated | 151 | 127 | 10 | 1.0 s (14) |
+| `ReleaseWithoutFence` | `NoCommitAfterRelease` violated | 54 | 54 | 6 | 0.9 s (1) |
+| `reach_ambiguous_proposal_keeps_charge` | `Unreachable_AmbiguousProposalKeepsCharge` violated | 290 | 179 | 8 | 1.0 s (14) |
+| `reach_cancel_vs_unapplied_batch_wins` | `Unreachable_CancelVsUnappliedBatchWins` violated | 253 | 173 | 11 | 1.0 s (14) |
+| `reach_cancel_vs_unapplied_fence_wins` | `Unreachable_CancelVsUnappliedFenceWins` violated | 261 | 173 | 11 | 0.9 s (14) |
+| `reach_late_replica_inherits_barrier` | `Unreachable_LateReplicaInheritsBarrier` violated | 7,486 | 2,656 | 8 | 1.3 s (14) |
+| `reach_old_epoch_before_barrier_succeeds` | `Unreachable_OldEpochBeforeBarrierSucceeds` violated | 2,115 | 1,156 | 9 | 1.1 s (14) |
+| `reach_saga_completes_after_heal` | `Unreachable_SagaCompletesAfterHeal` violated | 22,372 | 8,228 | 12 | 1.5 s (14) |
+| `reach_snapshot_covered_batch_prevents_refund` | `Unreachable_SnapshotCoveredBatchPreventsRefund` violated | 469 | 297 | 12 | 1.0 s (14) |
+| `reach_source_policy_change_fenced` | `Unreachable_SourcePolicyChangeFenced` violated | 19,578 | 7,973 | 14 | 1.5 s (14) |
+
+## Schedules (`schedules/<name>.json`, `schedules/replica/<name>.json`, `schedules/snapshot/<name>.json`, `schedules/membership/<name>.json`, `schedules/composed/<name>.json`)
+
+A counterexample of a mutant, reduced to the events the outside world decides. `sp-sim` drives them against the real cores (Task 1.4 `WalCore` replays `tail_as_torn.json`; Task 1.6 `GroupCore` replays `early_ack.json`; Tasks 2.10/2.11 replay `schedules/replica/*.json`; Task 2.13 replays `schedules/snapshot/*.json`; Task 2.14 replays `schedules/membership/*.json`; Task 2.18 replays `schedules/composed/*.json`): the cores' own steps (commit advance, publish, release check, restore validation, root CAS, membership apply, reservation release, barrier recording, saga completion) are derived by the core and are not in the file.
 
 ### Version 1 (`schedules/<name>.json`, `WalApplyAck.tla`)
 
@@ -555,6 +661,44 @@ The three committed fixtures (`PromoteBeforeCatchUp.json`, `RemoveBeforePromote.
 | `bad_format` | `raft_id` | member `raft_id` presents incompatible format/layout version `old` |
 | `local_layout` | `node`, `rev` | `node` publishes node-local layout revision `rev` via local CAS |
 
+### Version 2 (`schedules/composed/<name>.json`, `TwoSlotControl.tla`)
+
+```
+{
+  "version": 2,
+  "name": "EvidenceFromAppliedState",
+  "model": "models/composed/TwoSlotControl.tla",
+  "config": "EvidenceFromAppliedState",
+  "violates": "CancelVersusCommittedUnappliedResolvesOnce",
+  "constants": {"Slot1": "s0", "Slot2": "s1", "ResIds": ["r1"], "QuotaCap": 1, "MaxLog": 2, "MaxSagas": 0},
+  "events": [ {"ev": "reserve", "epoch": 1, "res": "r1", "slot": "s0"}, ... ]
+}
+```
+
+The three committed fixtures (`EvidenceFromAppliedState.json`, `ReleaseWithoutFence.json`, `ReadyBeforeBarrier.json`) are replayed by Task 2.18 against the real quota reservation, fence-before-evidence canceller and barrier saga under `sp-sim`, counting skipped events and asserting committed-but-unapplied evidence coverage, fence-before-release and joiner barrier inheritance.
+
+| event | fields | meaning |
+|---|---|---|
+| `reserve` | `epoch`, `res`, `slot` | router reserves quota on control for `res` targeting `slot` at `epoch` |
+| `propose_batch` | `res`, `slot` | router dispatches batch proposal for `res` to `slot` |
+| `deliver_proposal` | `res`, `slot` | `slot` receives and commits the batch proposal for `res` |
+| `start_cancel` | `res` | cancellation initiated for `res` (dispatches cancellation fence) |
+| `deliver_fence` | `res`, `slot` | `slot` receives and commits `cancel_fence` for `res` |
+| `read_evidence` | `res`, `slot`, `source` | cancellation evidence read completes (`linearizable`, `applied`, `follower`, or `pre_fence`) |
+| `drop_call` | `kind`, `res` | leader call lost (`proposal`, `fence`, or `evidence`) |
+| `timeout` | `res` | router/TTL timeout fires for `res` |
+| `router_crash` | | router process crashes |
+| `router_restart` | | router process restarts |
+| `slot_apply` | `idx`, `slot` | `slot` applies committed log entry `idx` |
+| `slot_snapshot` | `cut`, `slot` | `slot` compacts applied prefix `1..cut` into a snapshot |
+| `deliver_effect` | `idx`, `res`, `slot` | data-to-control consumption effect `(slot, idx, res)` delivered to control |
+| `begin_saga` | `epoch`, `kind` | control commits closing `epoch` and barrier saga (`deletion` or `source_policy_change`) |
+| `commit_barrier` | `epoch`, `slot` | `slot` commits its barrier entry for `epoch` |
+| `slot_down` | `slot` | `slot` loses quorum and becomes unavailable |
+| `slot_heal` | `slot` | unavailable `slot` heals and regains quorum |
+| `join_start` | `mode`, `slot` | late replica starts joining `slot` by `log` or `snapshot` |
+| `join_ready` | `slot` | joining replica transitions to `ready` on `slot` |
+
 ## Adding a model
 
-`xtask/src/models.rs` drives a pinned list of models (`MODELS`: currently `wal` for `models/wal/WalApplyAck.tla`, `replica` for `models/replica/ThreeVoter.tla`, `snapshot` for `models/replica/SnapshotInstall.tla` and `membership` for `models/replica/Membership.tla`). Each additional Phase 2 model (Tasks 2.6 and 2.7: composed barriers, erasure across voters) adds its directory, cites an obligation row above every invariant (`\* obligation: <ID>`), states the expectation of each configuration in the first comment lines of its `.cfg`, appends its `ModelSpec` and pinned matrix to `MODELS` in `xtask/src/models.rs`, and records its bounds and TLC figures here.
+`xtask/src/models.rs` drives a pinned list of models (`MODELS`: currently `wal` for `models/wal/WalApplyAck.tla`, `replica` for `models/replica/ThreeVoter.tla`, `snapshot` for `models/replica/SnapshotInstall.tla`, `membership` for `models/replica/Membership.tla` and `composed` for `models/composed/TwoSlotControl.tla`). The remaining Phase 2 model (Task 2.7: erasure across voters) adds its directory, cites an obligation row above every invariant (`\* obligation: <ID>`), states the expectation of each configuration in the first comment lines of its `.cfg`, appends its `ModelSpec` and pinned matrix to `MODELS` in `xtask/src/models.rs`, and records its bounds and TLC figures here.

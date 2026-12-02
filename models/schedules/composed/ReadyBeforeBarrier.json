@@ -1,0 +1,15 @@
+{
+  "version": 2,
+  "name": "ReadyBeforeBarrier",
+  "model": "models/composed/TwoSlotControl.tla",
+  "config": "ReadyBeforeBarrier",
+  "violates": "JoinerInheritsBarriers",
+  "constants": {"Slot1": "s0", "Slot2": "s1", "ResIds": ["r1"], "QuotaCap": 1, "MaxLog": 1, "MaxSagas": 1},
+  "events": [
+    {"ev": "begin_saga", "epoch": 1, "kind": "deletion"},
+    {"ev": "commit_barrier", "epoch": 1, "slot": "s0"},
+    {"ev": "slot_apply", "idx": 1, "slot": "s0"},
+    {"ev": "join_start", "mode": "log", "slot": "s0"},
+    {"ev": "join_ready", "slot": "s0"}
+  ]
+}

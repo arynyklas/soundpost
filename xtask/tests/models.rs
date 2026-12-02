@@ -1,6 +1,6 @@
 //! Black-box tests of the generalized TLA+ model runner (`cargo xtask models check` / `export`) and the
-//! Phase 2 model matrices (`ThreeVoter`, `SnapshotInstall`, `Membership`) and version-2 schedule contracts
-//! (Tasks 2.3, 2.4 and 2.5; obligations `I-rmodel-1`, `I-rmodel-3`).
+//! Phase 2 model matrices (`ThreeVoter`, `SnapshotInstall`, `Membership`, `TwoSlotControl`) and version-2
+//! schedule contracts (Tasks 2.3, 2.4, 2.5 and 2.6; obligations `I-rmodel-1`, `I-rmodel-3`).
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -27,6 +27,7 @@ const WAL_TRACE: &str = "Error: The behavior up to this point is:\nState 1: <Ini
 const REPLICA_TRACE: &str = "Error: The behavior up to this point is:\nState 1: <Initial predicate>\n/\\ sched = <<>>\nState 2: <Timeout line 1, col 1 to line 2, col 2 of module ThreeVoter>\n/\\ sched = <<[ev |-> \"tick\", node |-> v1]>>\n7 states generated, 4 distinct states found, 1 states left on queue.\n";
 const SNAPSHOT_TRACE: &str = "Error: The behavior up to this point is:\nState 1: <Initial predicate>\n/\\ sched = <<>>\nState 2: <LeaderCommitEntry line 1, col 1 to line 2, col 2 of module SnapshotInstall>\n/\\ sched = <<[ev |-> \"commit_entry\", idx |-> 1, term |-> 1]>>\n7 states generated, 4 distinct states found, 1 states left on queue.\n";
 const MEMBERSHIP_TRACE: &str = "Error: The behavior up to this point is:\nState 1: <Initial predicate>\n/\\ sched = <<>>\nState 2: <ProposeRemoveBeforePromote line 1, col 1 to line 2, col 2 of module Membership>\n/\\ sched = <<[ev |-> \"propose_remove\", old_id |-> 2]>>\n7 states generated, 4 distinct states found, 1 states left on queue.\n";
+const COMPOSED_TRACE: &str = "Error: The behavior up to this point is:\nState 1: <Initial predicate>\n/\\ sched = <<>>\nState 2: <ControlReserve line 1, col 1 to line 2, col 2 of module TwoSlotControl>\n/\\ sched = <<[ev |-> \"reserve\", epoch |-> 1, res |-> r1, slot |-> s0]>>\n7 states generated, 4 distinct states found, 1 states left on queue.\n";
 const PASSED: &str = "Model checking completed. No error has been found.\n3000000 states generated, 2000000 distinct states found, 0 states left on queue.\nThe depth of the complete state graph search is 22.\n";
 
 const WAL_MATRIX: [(&str, &str); 19] = [
@@ -289,6 +290,72 @@ const MEMBERSHIP_REQUIRED_SCHEDULES: [&str; 3] = [
     "SkipJointForTwoChanges",
 ];
 
+const COMPOSED_MATRIX: [(&str, &str); 21] = [
+    ("correct", "pass"),
+    ("RefundOnTimeout", "violates TimeoutNeverRefunds"),
+    ("ReleaseWithoutFence", "violates NoCommitAfterRelease"),
+    ("EvidenceBeforeFence", "violates NoRefundOfCommitted"),
+    ("ReleaseOnPreFenceEvidence", "violates FenceBeforeEvidence"),
+    (
+        "EvidenceFromAppliedState",
+        "violates CancelVersusCommittedUnappliedResolvesOnce",
+    ),
+    ("EvidenceFromFollowerRead", "violates NoRefundOfCommitted"),
+    (
+        "CompleteWithoutSlotTwo",
+        "violates UnavailableSlotBlocksCompletion",
+    ),
+    ("ReadyBeforeBarrier", "violates JoinerInheritsBarriers"),
+    ("ConsumeTwice", "violates ConsumedExactlyOnce"),
+    (
+        "ApplyStaleEpochAfterBarrier",
+        "violates NoSuccessAfterCompletion",
+    ),
+    ("FinalizeWithoutDedup", "violates EffectAppliedOnce"),
+    (
+        "RecordWrongCursor",
+        "violates AllBarriersRecordedBeforeComplete",
+    ),
+    (
+        "reach_cancel_vs_unapplied_batch_wins",
+        "reaches Unreachable_CancelVsUnappliedBatchWins",
+    ),
+    (
+        "reach_cancel_vs_unapplied_fence_wins",
+        "reaches Unreachable_CancelVsUnappliedFenceWins",
+    ),
+    (
+        "reach_ambiguous_proposal_keeps_charge",
+        "reaches Unreachable_AmbiguousProposalKeepsCharge",
+    ),
+    (
+        "reach_saga_completes_after_heal",
+        "reaches Unreachable_SagaCompletesAfterHeal",
+    ),
+    (
+        "reach_late_replica_inherits_barrier",
+        "reaches Unreachable_LateReplicaInheritsBarrier",
+    ),
+    (
+        "reach_source_policy_change_fenced",
+        "reaches Unreachable_SourcePolicyChangeFenced",
+    ),
+    (
+        "reach_snapshot_covered_batch_prevents_refund",
+        "reaches Unreachable_SnapshotCoveredBatchPreventsRefund",
+    ),
+    (
+        "reach_old_epoch_before_barrier_succeeds",
+        "reaches Unreachable_OldEpochBeforeBarrierSucceeds",
+    ),
+];
+
+const COMPOSED_REQUIRED_SCHEDULES: [&str; 3] = [
+    "EvidenceFromAppliedState",
+    "ReleaseWithoutFence",
+    "ReadyBeforeBarrier",
+];
+
 fn repo() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -325,9 +392,13 @@ impl Fixture {
             &repo().join("models/replica"),
             &f.dir.join("models/replica"),
         );
+        copy_dir(
+            &repo().join("models/composed"),
+            &f.dir.join("models/composed"),
+        );
         f.write(
             "docs/obligations/README.md",
-            "# Obligations\n\nLanded tasks: 0.10, 2.3, 2.4, 2.5\nCurrent phase: 2\n",
+            "# Obligations\n\nLanded tasks: 0.10, 2.3, 2.4, 2.5, 2.6\nCurrent phase: 2\n",
         );
         f.write(
             "docs/support/rust-toolchain.md",
@@ -380,6 +451,7 @@ impl Fixture {
             ("replica", REPLICA_MATRIX.as_slice(), REPLICA_TRACE),
             ("snapshot", SNAPSHOT_MATRIX.as_slice(), SNAPSHOT_TRACE),
             ("membership", MEMBERSHIP_MATRIX.as_slice(), MEMBERSHIP_TRACE),
+            ("composed", COMPOSED_MATRIX.as_slice(), COMPOSED_TRACE),
         ] {
             for &(name, expect) in matrix {
                 let (out, code) = if expect == "pass" {
@@ -440,6 +512,10 @@ impl Fixture {
             let (ok, text) = self.run(&["export", &format!("membership/{name}")]);
             assert!(ok, "export membership {name}: {text}");
         }
+        for name in COMPOSED_REQUIRED_SCHEDULES {
+            let (ok, text) = self.run(&["export", &format!("composed/{name}")]);
+            assert!(ok, "export composed {name}: {text}");
+        }
     }
 }
 
@@ -462,7 +538,11 @@ fn phase2_runner_checks_both_models_and_records_per_model_results() {
     let calls = fs::read_to_string(f.dir.join("tools/jdk/bin/java.d/calls")).expect("calls");
     assert_eq!(
         calls.lines().count(),
-        WAL_MATRIX.len() + REPLICA_MATRIX.len() + SNAPSHOT_MATRIX.len() + MEMBERSHIP_MATRIX.len(),
+        WAL_MATRIX.len()
+            + REPLICA_MATRIX.len()
+            + SNAPSHOT_MATRIX.len()
+            + MEMBERSHIP_MATRIX.len()
+            + COMPOSED_MATRIX.len(),
         "every configuration of all active models must run: {calls}"
     );
     // Recording schedules and Phase 0 counterexamples always run with one worker; passing `correct` runs use `--workers`.
@@ -480,6 +560,9 @@ fn phase2_runner_checks_both_models_and_records_per_model_results() {
             || MEMBERSHIP_REQUIRED_SCHEDULES
                 .iter()
                 .any(|s| target == format!("membership/{s}"))
+            || COMPOSED_REQUIRED_SCHEDULES
+                .iter()
+                .any(|s| target == format!("composed/{s}"))
         {
             assert_eq!(workers, "1", "recording config {target} must use 1 worker");
         }
@@ -492,6 +575,7 @@ fn phase2_runner_checks_both_models_and_records_per_model_results() {
     assert!(result.contains("\"id\": \"replica\""), "{result}");
     assert!(result.contains("\"id\": \"snapshot\""), "{result}");
     assert!(result.contains("\"id\": \"membership\""), "{result}");
+    assert!(result.contains("\"id\": \"composed\""), "{result}");
     assert!(
         result.contains("\"spec\": \"models/wal/WalApplyAck.tla\""),
         "{result}"
@@ -506,6 +590,10 @@ fn phase2_runner_checks_both_models_and_records_per_model_results() {
     );
     assert!(
         result.contains("\"spec\": \"models/replica/Membership.tla\""),
+        "{result}"
+    );
+    assert!(
+        result.contains("\"spec\": \"models/composed/TwoSlotControl.tla\""),
         "{result}"
     );
     assert!(
@@ -530,6 +618,29 @@ fn phase2_runner_checks_both_models_and_records_per_model_results() {
             .is_file(),
         "membership outputs live under target/models/membership/<cfg>.out.txt"
     );
+    assert!(
+        f.dir
+            .join("target/models/composed/correct.out.txt")
+            .is_file(),
+        "composed outputs live under target/models/composed/<cfg>.out.txt"
+    );
+
+    // `--model composed` runs only composed and marks the top-level result partial (complete: false).
+    let _ = fs::remove_file(f.dir.join("tools/jdk/bin/java.d/calls"));
+    let (ok, text) = f.run(&["check", "--model", "composed"]);
+    assert!(ok, "--model composed failed: {text}");
+    let calls = fs::read_to_string(f.dir.join("tools/jdk/bin/java.d/calls")).expect("calls");
+    assert_eq!(calls.lines().count(), COMPOSED_MATRIX.len(), "{calls}");
+    assert!(calls.lines().all(|l| l.starts_with("composed/")), "{calls}");
+    let partial = fs::read_to_string(f.dir.join("target/models/result.json")).expect("result");
+    assert!(partial.contains("\"complete\": false"), "{partial}");
+
+    // `--only composed/<cfg>` runs a single configuration.
+    let _ = fs::remove_file(f.dir.join("tools/jdk/bin/java.d/calls"));
+    let (ok, text) = f.run(&["check", "--only", "composed/EvidenceFromAppliedState"]);
+    assert!(ok, "--only composed failed: {text}");
+    let calls = fs::read_to_string(f.dir.join("tools/jdk/bin/java.d/calls")).expect("calls");
+    assert_eq!(calls.trim(), "composed/EvidenceFromAppliedState 1");
 
     // `--model membership` runs only membership and marks the top-level result partial (complete: false).
     let _ = fs::remove_file(f.dir.join("tools/jdk/bin/java.d/calls"));
@@ -1554,6 +1665,310 @@ fn committed_membership_schedules_and_cited_obligations_are_valid() {
                         .iter()
                         .any(|(_, exp)| exp == &format!("reaches {name}")),
                     "cited membership witness {name} must be in MEMBERSHIP_MATRIX"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn composed_matrix_refuses_missing_extra_reexpecting_or_shrunk_correct_config() {
+    let f = Fixture::new("comp-matrix");
+    f.export_required_schedules();
+
+    // Missing mutant is refused.
+    let mut_path = f.dir.join("models/composed/EvidenceFromAppliedState.cfg");
+    let mut_orig = fs::read_to_string(&mut_path).expect("EvidenceFromAppliedState.cfg");
+    fs::remove_file(&mut_path).expect("remove");
+    let (ok, text) = f.run(&["check", "--model", "composed"]);
+    assert!(!ok, "missing composed mutant must fail");
+    assert!(
+        text.contains(
+            "required configuration models/composed/EvidenceFromAppliedState.cfg is missing"
+        ),
+        "{text}"
+    );
+    fs::write(&mut_path, &mut_orig).expect("restore");
+
+    // Missing witness is refused.
+    let wit_path = f
+        .dir
+        .join("models/composed/reach_cancel_vs_unapplied_batch_wins.cfg");
+    let wit_orig = fs::read_to_string(&wit_path).expect("witness");
+    fs::remove_file(&wit_path).expect("remove");
+    let (ok, text) = f.run(&["check", "--model", "composed"]);
+    assert!(!ok, "missing composed witness must fail");
+    assert!(text.contains("is missing"), "{text}");
+    fs::write(&wit_path, &wit_orig).expect("restore");
+
+    // Extra unpinned configuration is refused.
+    let extra_path = f.dir.join("models/composed/ExtraMutant.cfg");
+    fs::write(&extra_path, &mut_orig).expect("extra");
+    let (ok, text) = f.run(&["check", "--model", "composed"]);
+    assert!(!ok, "extra composed config must fail");
+    assert!(text.contains("is not in the matrix"), "{text}");
+    fs::remove_file(&extra_path).expect("remove");
+
+    // Re-expecting a mutant is refused.
+    fs::write(
+        &mut_path,
+        mut_orig.replace(
+            "violates CancelVersusCommittedUnappliedResolvesOnce",
+            "violates ChargeConservation",
+        ),
+    )
+    .expect("edit");
+    let (ok, text) = f.run(&["check", "--model", "composed"]);
+    assert!(!ok, "changed composed expectation must fail");
+    assert!(
+        text.contains("must expect") || text.contains("only the invariant"),
+        "{text}"
+    );
+    fs::write(&mut_path, &mut_orig).expect("restore");
+
+    // Forbidden directive and shrunk bounds or dropped invariant on `correct.cfg` are refused.
+    let correct_path = f.dir.join("models/composed/correct.cfg");
+    let correct_orig = fs::read_to_string(&correct_path).expect("correct.cfg");
+    for (label, mutated, needle) in [
+        (
+            "forbidden constraint",
+            format!("{correct_orig}CONSTRAINT Quiescent\n"),
+            "is not allowed",
+        ),
+        (
+            "identical slots",
+            correct_orig.replace("Slot2 = s1", "Slot2 = s0"),
+            "two distinct slots",
+        ),
+        (
+            "single reservation",
+            correct_orig.replace("ResIds = {r1, r2}", "ResIds = {r1}"),
+            "at least 2 reservations",
+        ),
+        (
+            "shrunk QuotaCap",
+            correct_orig.replace("QuotaCap = 1", "QuotaCap = 0"),
+            "QuotaCap must be at least",
+        ),
+        (
+            "shrunk MaxLog",
+            correct_orig.replace("MaxLog = 2", "MaxLog = 1"),
+            "MaxLog must be at least",
+        ),
+        (
+            "shrunk MaxSagas",
+            correct_orig.replace("MaxSagas = 1", "MaxSagas = 0"),
+            "MaxSagas must be at least",
+        ),
+        (
+            "shrunk MaxFaults",
+            correct_orig.replace("MaxFaults = 1", "MaxFaults = 0"),
+            "MaxFaults must be at least",
+        ),
+        (
+            "dropped invariant",
+            correct_orig.replace("    FenceBeforeEvidence\n", ""),
+            "must check invariant FenceBeforeEvidence",
+        ),
+    ] {
+        assert_ne!(mutated, correct_orig, "{label}: mutation did not apply");
+        fs::write(&correct_path, &mutated).expect("write mutated correct");
+        let (ok, text) = f.run(&["check", "--model", "composed"]);
+        assert!(!ok, "{label} must fail");
+        assert!(
+            text.contains(needle),
+            "{label}: expected `{needle}`, got {text}"
+        );
+    }
+    fs::write(&correct_path, &correct_orig).expect("restore correct");
+
+    // Exhaustive `correct` searching fewer than the minimum distinct states floor is refused.
+    f.set_tlc(
+        "composed",
+        "correct",
+        "Model checking completed. No error has been found.\n500 states generated, 200 distinct states found, 0 states left on queue.\nThe depth of the complete state graph search is 5.\n",
+        0,
+    );
+    let (ok, text) = f.run(&["check", "--model", "composed", "--only", "composed/correct"]);
+    assert!(!ok, "below minimum distinct states must fail");
+    assert!(text.contains("fewer than"), "{text}");
+}
+
+#[test]
+fn composed_schedule_vocabulary_accepts_all_exogenous_events_and_rejects_invalid_ones() {
+    let f = Fixture::new("comp-vocab");
+    let full_sched = "<<\
+        [ev |-> \"reserve\", epoch |-> 1, res |-> r1, slot |-> s0],\
+        [ev |-> \"propose_batch\", res |-> r1, slot |-> s0],\
+        [ev |-> \"deliver_proposal\", res |-> r1, slot |-> s0],\
+        [ev |-> \"start_cancel\", res |-> r1],\
+        [ev |-> \"deliver_fence\", res |-> r1, slot |-> s0],\
+        [ev |-> \"read_evidence\", res |-> r1, slot |-> s0, source |-> \"applied\"],\
+        [ev |-> \"drop_call\", kind |-> \"proposal\", res |-> r1],\
+        [ev |-> \"timeout\", res |-> r1],\
+        [ev |-> \"router_crash\"],\
+        [ev |-> \"router_restart\"],\
+        [ev |-> \"slot_apply\", idx |-> 1, slot |-> s0],\
+        [ev |-> \"slot_snapshot\", cut |-> 1, slot |-> s0],\
+        [ev |-> \"deliver_effect\", idx |-> 1, res |-> r1, slot |-> s0],\
+        [ev |-> \"begin_saga\", epoch |-> 1, kind |-> \"source_policy_change\"],\
+        [ev |-> \"commit_barrier\", epoch |-> 1, slot |-> s0],\
+        [ev |-> \"slot_down\", slot |-> s1],\
+        [ev |-> \"slot_heal\", slot |-> s1],\
+        [ev |-> \"join_start\", mode |-> \"snapshot\", slot |-> s0],\
+        [ev |-> \"join_ready\", slot |-> s0]>>";
+    let trace = format!(
+        "Error: Invariant CancelVersusCommittedUnappliedResolvesOnce is violated.\nError: The behavior up to this point is:\nState 1: <Initial predicate>\n/\\ sched = <<>>\nState 2: <Step>\n/\\ sched = {full_sched}\n20 states generated, 10 distinct states found, 2 states left on queue.\n"
+    );
+    f.write(
+        "target/models/composed/EvidenceFromAppliedState.out.txt",
+        &trace,
+    );
+    let out_path = f.dir.join("out.json");
+    let (ok, text) = f.run(&[
+        "export",
+        "composed/EvidenceFromAppliedState",
+        "--out",
+        out_path.to_str().expect("utf8 path"),
+    ]);
+    assert!(ok, "export of all 19 composed events failed: {text}");
+    let json = fs::read_to_string(&out_path).expect("exported json");
+    assert!(json.contains("\"version\": 2"), "{json}");
+    assert!(
+        json.contains("\"model\": \"models/composed/TwoSlotControl.tla\""),
+        "{json}"
+    );
+    assert!(
+        json.contains("\"violates\": \"CancelVersusCommittedUnappliedResolvesOnce\""),
+        "{json}"
+    );
+    for ev in [
+        "begin_saga",
+        "commit_barrier",
+        "deliver_effect",
+        "deliver_fence",
+        "deliver_proposal",
+        "drop_call",
+        "join_ready",
+        "join_start",
+        "propose_batch",
+        "read_evidence",
+        "reserve",
+        "router_crash",
+        "router_restart",
+        "slot_apply",
+        "slot_down",
+        "slot_heal",
+        "slot_snapshot",
+        "start_cancel",
+        "timeout",
+    ] {
+        assert!(
+            json.contains(&format!("\"ev\": \"{ev}\"")),
+            "missing exported composed event {ev}: {json}"
+        );
+    }
+
+    for (label, bad_sched) in [
+        (
+            "internal event control_release",
+            "<<[ev |-> \"control_release\", res |-> r1]>>",
+        ),
+        (
+            "missing field on reserve",
+            "<<[ev |-> \"reserve\", epoch |-> 1, res |-> r1]>>",
+        ),
+        (
+            "extra field on timeout",
+            "<<[ev |-> \"timeout\", res |-> r1, slot |-> s0]>>",
+        ),
+        (
+            "unknown source on read_evidence",
+            "<<[ev |-> \"read_evidence\", res |-> r1, slot |-> s0, source |-> \"bogus\"]>>",
+        ),
+        (
+            "unknown kind on begin_saga",
+            "<<[ev |-> \"begin_saga\", epoch |-> 1, kind |-> \"proposal\"]>>",
+        ),
+        (
+            "unknown kind on drop_call",
+            "<<[ev |-> \"drop_call\", kind |-> \"deletion\", res |-> r1]>>",
+        ),
+        (
+            "unknown mode on join_start",
+            "<<[ev |-> \"join_start\", mode |-> \"copy\", slot |-> s0]>>",
+        ),
+        ("empty schedule", "<<>>"),
+    ] {
+        let bad_trace = format!(
+            "Error: Invariant CancelVersusCommittedUnappliedResolvesOnce is violated.\nError: The behavior up to this point is:\nState 1: <Initial predicate>\n/\\ sched = <<>>\nState 2: <Step>\n/\\ sched = {bad_sched}\n10 states generated, 5 distinct states found, 1 states left on queue.\n"
+        );
+        f.write(
+            "target/models/composed/EvidenceFromAppliedState.out.txt",
+            &bad_trace,
+        );
+        let (ok, text) = f.run(&[
+            "export",
+            "composed/EvidenceFromAppliedState",
+            "--out",
+            out_path.to_str().expect("utf8 path"),
+        ]);
+        assert!(!ok, "{label} must be refused, got: {text}");
+    }
+}
+
+#[test]
+fn committed_composed_schedules_and_cited_obligations_are_valid() {
+    let root = repo();
+    let spec = fs::read_to_string(root.join("models/composed/TwoSlotControl.tla"))
+        .expect("TwoSlotControl.tla");
+    let correct =
+        fs::read_to_string(root.join("models/composed/correct.cfg")).expect("composed correct.cfg");
+
+    for &(name, expect) in &COMPOSED_MATRIX {
+        if !COMPOSED_REQUIRED_SCHEDULES.contains(&name) {
+            continue;
+        }
+        let inv = expect
+            .strip_prefix("violates ")
+            .expect("required composed schedule must be a mutant");
+        let path = root.join(format!("models/schedules/composed/{name}.json"));
+        let text = fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("missing required schedule {}: {e}", path.display()));
+        assert!(text.contains("\"version\": 2"), "{name}: {text}");
+        assert!(
+            text.contains("\"model\": \"models/composed/TwoSlotControl.tla\""),
+            "{name}: {text}"
+        );
+        assert!(text.contains(&format!("\"name\": \"{name}\"")), "{name}");
+        assert!(text.contains(&format!("\"config\": \"{name}\"")), "{name}");
+        assert!(text.contains(&format!("\"violates\": \"{inv}\"")), "{name}");
+        assert!(
+            !text.contains('\r'),
+            "{} must use LF line endings",
+            path.display()
+        );
+    }
+
+    let lines: Vec<&str> = spec.lines().collect();
+    for (i, line) in lines.iter().enumerate() {
+        if let Some(ids) = line.trim().strip_prefix("\\* obligation:")
+            && let Some(def) = lines.get(i + 1)
+            && let Some((name, _)) = def.split_once("==")
+        {
+            let name = name.trim();
+            if ids.contains("I-rmodel-8") {
+                assert!(
+                    correct.lines().any(|l| l.trim() == name),
+                    "composed correct.cfg must check cited invariant {name}"
+                );
+            }
+            if name.starts_with("Unreachable_") {
+                assert!(
+                    COMPOSED_MATRIX
+                        .iter()
+                        .any(|(_, exp)| exp == &format!("reaches {name}")),
+                    "cited composed witness {name} must be in COMPOSED_MATRIX"
                 );
             }
         }
