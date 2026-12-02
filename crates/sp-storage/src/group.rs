@@ -35,6 +35,7 @@ use sp_sim::{Completion, CompletionId};
 use crate::apply::{EntryOutcome, EntryRef, Staged};
 use crate::cut::CutDone;
 use crate::deny::DenyEpoch;
+use crate::entry::MAX_ENTRY;
 use crate::segment::{Segment, SegmentSet};
 use crate::view::{View, ViewCell};
 use crate::wal::core::{Action as WalAction, AppendError, CoreConfig, Input, IoResult, WalCore};
@@ -697,6 +698,14 @@ impl GroupRt {
     }
 
     fn propose_entry(&mut self, d: &mut dyn Dispatch, token: u64, payload: Vec<u8>) {
+        // Refuse replicated data-group entries above MAX_ENTRY before proposing to the WAL core
+        // (non-retryable TooLarge; D6-18). A latched group still reports Latched via GroupCore.
+        if !self.core.is_latched() && payload.len() > MAX_ENTRY {
+            self.ops.remove(&token);
+            self.fences.remove(&token);
+            d.reply(token, Outcome::not_committed(Cause::TooLarge));
+            return;
+        }
         let mut gate = RtGate {
             ops: &self.ops,
             fences: &self.fences,

@@ -433,7 +433,9 @@ fn an_expired_pin_ends_the_read_with_a_typed_fault() {
     let rig = Rig::new(47);
     let reads = limits_with(|r| {
         r.page_rows = 4;
-        r.pin_max_bytes = 1024;
+        // One page of 4 single-record SPBE v1 entries (232-byte header with D6-18 probe +
+        // consumption fields) is ~1,116 bytes; 1,536 admits page 1 and trips the budget on page 2.
+        r.pin_max_bytes = 1536;
     });
     let engine = open_reads(&rig, &[30], reads, 1);
     for no in 1..=40u64 {

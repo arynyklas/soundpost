@@ -31,10 +31,13 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use sp_auth::{EraseCapability, PolicyEpoch};
 use sp_model::{Cause, Cursor, Fault, Id, InvalidReason, NormalizedBatch, Signal};
 
-use crate::entry::{Reader, Writer};
+use crate::entry::{ErasureModePredicate, FenceProbe, Reader, Writer};
 
 /// The most predicates one deny carries.
 pub const MAX_PREDICATES: usize = 64;
+
+/// Fixed header size of a deny fence (`SPDN` version 1) before its predicates.
+pub const FENCE_HEADER_LEN: usize = 64;
 
 const MAGIC: [u8; 4] = *b"SPDN";
 const VERSION: u16 = 1;
@@ -100,6 +103,7 @@ struct RangeDeny {
 /// repeated deny is answered with, row `D12-14`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DenySet {
+    retired_orgs: BTreeSet<Id>,
     projects: BTreeMap<(Id, Id), u64>,
     project_fences: BTreeMap<(Id, Id), u64>,
     ranges: BTreeMap<(Id, Id, u8), Vec<RangeDeny>>,
@@ -287,9 +291,45 @@ impl DenySet {
         Some(original)
     }
 
+    /// Builds a [`DenySet`] representing a Phase 2 deletion mode (`retire_org`, `retire_project`,
+    /// or `historical_range`); refuses entity mode with typed non-retryable [`Cause::Unsupported`].
+    pub(crate) fn from_phase2_mode(mode: &ErasureModePredicate) -> Result<DenySet, Fault> {
+        mode.validate_phase2()?;
+        let mut set = DenySet::default();
+        match *mode {
+            ErasureModePredicate::RetireOrg { org } => {
+                set.retired_orgs.insert(org);
+            }
+            ErasureModePredicate::RetireProject { org, project } => {
+                set.add_project(org, project, 1, 1);
+            }
+            ErasureModePredicate::HistoricalRange {
+                org,
+                project,
+                signal,
+                start_ns,
+                end_ns,
+            } => {
+                set.add_range(
+                    (org, project, signal.code()),
+                    (bias(start_ns), bias(end_ns)),
+                    1,
+                    1,
+                );
+            }
+            ErasureModePredicate::Entity { .. } => unreachable!("validated above"),
+        }
+        Ok(set)
+    }
+
+    /// Whether every row of `org` is denied (`retire_org`).
+    pub fn denies_org(&self, org: Id) -> bool {
+        self.retired_orgs.contains(&org)
+    }
+
     /// Whether every row of `project` of `org` is denied.
     pub fn denies_project(&self, org: Id, project: Id) -> bool {
-        self.projects.contains_key(&(org, project))
+        self.denies_org(org) || self.projects.contains_key(&(org, project))
     }
 
     /// Whether a row of kind `kind` of `project` of `org` with a time in `[min_ns, max_ns]` may be hidden: the project
@@ -324,11 +364,12 @@ impl DenySet {
     /// Whether this set and `other` agree on everything that can hide a row of one of `projects` of `org`: the retirement
     /// of each project and its denied ranges of every signal. The policy epoch of the organization is judged separately.
     pub(crate) fn same_for(&self, other: &DenySet, org: Id, projects: &BTreeSet<Id>) -> bool {
-        projects.iter().all(|project| {
-            let key = (org, *project);
-            self.projects.get(&key) == other.projects.get(&key)
-                && self.ranges_of(org, *project) == other.ranges_of(org, *project)
-        })
+        self.denies_org(org) == other.denies_org(org)
+            && projects.iter().all(|project| {
+                let key = (org, *project);
+                self.projects.get(&key) == other.projects.get(&key)
+                    && self.ranges_of(org, *project) == other.ranges_of(org, *project)
+            })
     }
 
     /// The denied ranges of `project` of `org`, by signal.
@@ -353,7 +394,10 @@ impl DenySet {
 
     /// Whether the set denies nothing.
     pub fn is_empty(&self) -> bool {
-        self.projects.is_empty() && self.ranges.is_empty() && self.orgs.is_empty()
+        self.retired_orgs.is_empty()
+            && self.projects.is_empty()
+            && self.ranges.is_empty()
+            && self.orgs.is_empty()
     }
 }
 
@@ -413,12 +457,40 @@ impl DenyEpoch {
 
 /// A decoded fence entry.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Fence {
+pub struct Fence {
     pub org: Id,
     pub principal: Id,
     pub operation: Id,
     pub epoch: u64,
     pub predicates: Vec<DeletePredicate>,
+}
+
+/// Decodes only the 64-byte fixed header of a deny fence (`SPDN` version 1) without decoding its
+/// predicates (used by [`crate::entry::decode_probe`]).
+pub(crate) fn decode_fence_header(bytes: &[u8]) -> Result<FenceProbe, Fault> {
+    let corrupt = || Fault::from(Cause::Corrupt);
+    if bytes.len() < FENCE_HEADER_LEN {
+        return Err(corrupt());
+    }
+    let mut r = Reader::new(&bytes[..FENCE_HEADER_LEN]);
+    if r.array::<4>()? != MAGIC || r.u16()? != VERSION {
+        return Err(corrupt());
+    }
+    let predicate_count = r.u16()?;
+    if predicate_count == 0 || usize::from(predicate_count) > MAX_PREDICATES {
+        return Err(corrupt());
+    }
+    let org = r.id()?;
+    let principal = r.id()?;
+    let operation = r.id()?;
+    let policy_epoch = r.u64()?;
+    Ok(FenceProbe {
+        org,
+        principal,
+        operation,
+        policy_epoch,
+        predicate_count,
+    })
 }
 
 /// Whether a WAL entry payload is a fence (a batch begins with another magic).
@@ -470,8 +542,10 @@ pub fn fence_payload(
     Ok(w.0)
 }
 
-/// The fence an entry payload holds; the log is certified, so a payload that does not decode is damage (`corrupt`).
+/// The fence an entry payload holds; refuses payloads above [`crate::entry::MAX_ENTRY`] as
+/// non-retryable [`Cause::TooLarge`], and any malformed bytes as `corrupt`.
 pub(crate) fn decode_fence(bytes: &[u8]) -> Result<Fence, Fault> {
+    crate::entry::check_entry_bound(bytes.len())?;
     let corrupt = || Fault::from(Cause::Corrupt);
     let mut r = Reader::new(bytes);
     if r.array::<4>()? != MAGIC || r.u16()? != VERSION {

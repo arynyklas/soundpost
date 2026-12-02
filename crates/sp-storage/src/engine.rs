@@ -37,7 +37,7 @@ use sp_sim::{Clock, Completion, CompletionId, DiskError, Mono, Wall};
 use crate::apply::{EntryRef, Staged};
 use crate::cut::CutReport;
 use crate::deny::{DeletePredicate, DenyCursor, DenyEpoch, DenySet, fence_payload};
-use crate::entry::encode_batch;
+use crate::entry::{ErasureModePredicate, MAX_ENTRY, encode_batch_checked, encoded_batch_len};
 use crate::erase::{ErasePredicate, EraseReport, Installed, SlotErasure};
 use crate::erase_guard::EraseGuard;
 use crate::group::{CutSchedule, Dispatch, GroupCore, GroupCoreConfig, GroupRt, OpMeta};
@@ -1660,9 +1660,6 @@ where
         if slot.paused.load(Ordering::SeqCst) {
             return Outcome::not_committed(Cause::RetryableRefusal(Refusal::Overloaded));
         }
-        if let Err(reason) = batch.check() {
-            return Outcome::not_committed(Cause::Invalid(reason));
-        }
         let allowed = scope.org() == batch.org
             && scope.principal() == batch.source
             && batch.policy_epoch == scope.policy_epoch().get()
@@ -1671,7 +1668,17 @@ where
         if !allowed {
             return Outcome::not_committed(Cause::Forbidden);
         }
-        let payload = encode_batch(batch);
+        // Refuse proposals above MAX_ENTRY before encoding or proposing (`TooLarge`, non-retryable; `D6-18`).
+        if encoded_batch_len(batch) > MAX_ENTRY {
+            return Outcome::not_committed(Cause::TooLarge);
+        }
+        if let Err(reason) = batch.check() {
+            return Outcome::not_committed(Cause::Invalid(reason));
+        }
+        let payload = match encode_batch_checked(batch) {
+            Ok(payload) => payload,
+            Err(_) => return Outcome::not_committed(Cause::TooLarge),
+        };
         let bytes = payload.len() as u64;
         if let Err(cause) = shared.reserve(bytes) {
             return Outcome::not_committed(cause);
@@ -1964,6 +1971,49 @@ where
         guard: &dyn EraseGuard,
     ) -> Result<EraseReport, Fault> {
         self.erase_rows(ctx, cap, guard, Some(now.as_nanos()))
+    }
+
+    /// Physical erasure for an explicit Phase 2 deletion mode (`retire_org`, `retire_project`,
+    /// or `historical_range`). Entity-mode predicates (Phase 5, row `O110-20`) are refused with
+    /// typed non-retryable [`Cause::Unsupported`] before pausing admission or touching disk
+    /// (D112 PR-12, `D6-18`).
+    pub fn erase_with_mode(
+        &self,
+        ctx: &Ctx,
+        cap: &EraseCapability,
+        mode: &ErasureModePredicate,
+        guard: &dyn EraseGuard,
+    ) -> Result<EraseReport, Fault> {
+        if cap.org() != mode.org() {
+            return Err(refusal(Cause::Forbidden));
+        }
+        let predicate = ErasePredicate::from_mode(mode)?;
+        let shared = &self.shared;
+        if shared.closing.load(Ordering::SeqCst) {
+            return Err(refusal(Cause::Closing));
+        }
+        ctx.check(&*shared.clock)?;
+        let _serial = lock(&self.erase_serial);
+        let (mut erasures, mut removed, mut held) = (Vec::new(), 0usize, Vec::new());
+        let mut cleanup_ns = 0u64;
+        for slot in shared.slots.iter().flatten() {
+            let mut done = self.run_erasure(ctx, slot, predicate.clone())?;
+            while done.resumed {
+                lock(&slot.finished).push(done.erased);
+                lock(&slot.retired).push(done.retired);
+                done = self.run_erasure(ctx, slot, predicate.clone())?;
+            }
+            lock(&slot.retired).push(done.retired);
+            erasures.extend(lock(&slot.finished).drain(..));
+            erasures.push(done.erased);
+            let started = shared.clock.now_mono();
+            let reclaimed = self.reclaim_slot(ctx, slot, guard)?;
+            let took = shared.clock.now_mono().since(started).as_nanos();
+            cleanup_ns = cleanup_ns.saturating_add(u64::try_from(took).unwrap_or(u64::MAX));
+            removed += reclaimed.removed.len();
+            held.extend(reclaimed.held);
+        }
+        Ok(EraseReport::new(erasures, removed, held, cleanup_ns))
     }
 
     fn erase_rows(

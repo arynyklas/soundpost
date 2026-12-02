@@ -1116,7 +1116,11 @@ impl GroupStore {
         for path in sealed_files.iter().filter(|path| is_segment(path)) {
             let bytes = read_file(&mut loader, &base.join(path)).map_err(read_fault)?;
             let segment = Segment::open_with(path, &bytes, |header, row| {
-                if header.kind == Signal::Metric
+                // Only load samples at or below `meta_applied`; entries above `meta_applied`
+                // (e.g. during metadata rebuild or selector rollback) are replayed in log order
+                // below and must not see future sealed series or samples ahead of their position.
+                if row.index <= meta_applied
+                    && header.kind == Signal::Metric
                     && let sp_model::Payload::Sample(value) = row.record.payload
                 {
                     let (key, sample) = ApplyState::sample_key(

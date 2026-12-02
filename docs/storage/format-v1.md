@@ -457,14 +457,35 @@ slot plus one, big-endian, in the low eight bytes, which the WAL records as its 
 belongs to the domain: one per write domain, enforced by a domain-wide in-process lock (`I-meta-12`); each domain has one
 ordered metadata worker on a bounded pool shared by all domains.
 
-### The WAL entry (`SPBE`, version 1)
+### The WAL entry (`SPBE`, version 1) and replicated entry kinds (Task 2.9, `D6-18`)
 
-One entry is one normalized batch, little-endian: magic `SPBE`, version (2), route slot (2, below 64), org, project,
-source, producer and batch IDs (16 each), the canonical hash (32), policy epoch (8), policy hash (32), source class (1),
-the opaque quota-reservation token (16), admission time (8), dedup deadline (8), the record count (4), then each record:
-kind (1), owner key (4-byte length and bytes), time (8, signed), admission time (8), retention deadline (8), payload tag
-(1: float bits, 2: counter, 3: body) and the payload (8 bytes, 8 bytes, or a 4-byte length and bytes). A decode checks
-structure only; routing and payload-against-kind are checked again at apply. The payload is written once, in the WAL.
+A data-group WAL carries three replicated entry kinds, each identified by its four-byte magic and `u16` version (`1`),
+all integers little-endian, bounded by `MAX_ENTRY = 4,214,784` bytes (strictly below `MAX_PAYLOAD = 16 MiB`; derivation
+and derived Raft/transport limits in `docs/replication/peer-v1.md`):
+
+* **Batch (`SPBE`, version 1):** fixed **232-byte header** followed by `record_count` records: magic `SPBE` (4),
+  version `1` (2), route slot (2, below 64), org, project, source, producer and batch IDs (16 each), canonical hash of
+  the received input (32), admission policy epoch (8), policy hash (32), source class (1), reserved zero byte (1),
+  **pinned erasure probe summary** (`signals` 10-bit `u16` bitmask, `min_time_ns` signed 8, `max_time_ns` signed 8),
+  **quota consumption fields** (`reservation_id` 16 nonzero ID, `admitted_bytes` 8, `new_series_count` 8, replacing the
+  Phase 1 opaque token), admission time (8), dedup deadline (8), and record count (4, at most 512), then each record:
+  kind (1), owner key (4-byte length and bytes), time (8, signed), admission time (8), retention deadline (8), payload
+  tag (1: float bits, 2: counter, 3: body) and payload (8 bytes, 8 bytes, or a 4-byte length and bytes).
+  `decode_probe` reads the pinned erasure probe (`org`, `project`, `source`, `signals`, `min_time_ns`, `max_time_ns`,
+  `policy_epoch`) strictly from the 232-byte header without decoding records; `decode_batch` cross-checks the pinned
+  probe against the decoded records (`Cause::Corrupt` on discrepancy) and refuses buffers above `MAX_ENTRY` before
+  decode (`Cause::TooLarge`, non-retryable). Routing, payload-against-kind and quota consumption consistency
+  (`admitted_bytes` equals canonical record bytes, `new_series_count` bounded between unseen series at apply and
+  distinct metric series in the batch, reservation not cancelled) are checked at ordered apply; a mismatch is an
+  ordered durable rejection (`AppliedRejected`, never WAL corruption). The payload is written once, in the WAL.
+* **Deny fence (`SPDN`, version 1):** 64-byte fixed header plus 1..=64 predicates (see "The deny fence entry" below).
+* **Cancellation fence (`SPCF`, version 1):** fixed 24-byte entry: magic `SPCF` (4), version `1` (2), reserved zero
+  (2), nonzero 128-bit `reservation` ID (16). Ordered apply marks the reservation cancelled so any later `Batch`
+  carrying it is durably rejected (`AppliedRejected`, `OutcomeKind::Denied`).
+
+Proposals exceeding `MAX_ENTRY` are refused before proposal with non-retryable `Cause::TooLarge`. The pinned erasure
+probe covers the three Phase 2 deletion modes (`retire_org`, `retire_project`, `historical_range`); entity-mode
+predicates (replay, profile, artifact roots; Phase 5, `O110-20`) are refused with typed non-retryable `Unsupported`.
 
 ### Apply and the receipt
 
@@ -721,4 +742,4 @@ is exceeded, and unconditionally on erasure (because they hold payload bytes).
 
 ## Not yet specified
 
-The compacted page codecs belong to later tasks. Multi-voter WAL integration and snapshot installation belong to Phase 2 tasks 2.9–2.13.
+The compacted page codecs belong to later tasks. Multi-voter peer transport and snapshot installation belong to Phase 2 tasks 2.12–2.13.

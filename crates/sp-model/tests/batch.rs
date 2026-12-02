@@ -1,8 +1,8 @@
 //! Regression tests for `NormalizedBatch::check` bounds (Package 1 / M-9).
 
 use sp_model::{
-    Id, InvalidReason, MAX_BODY, NormalizedBatch, Payload, QuotaToken, Record, RouteSlot, Signal,
-    hash_canonical,
+    Id, InvalidReason, MAX_BODY, NormalizedBatch, Payload, QuotaConsumption, Record, RouteSlot,
+    Signal, hash_canonical,
 };
 
 fn id(n: u8) -> Id {
@@ -47,6 +47,7 @@ fn normalized_batch_check_rejects_oversized_aggregate_payload() {
     let records: Vec<Record> = (0..20)
         .map(|i| log_record_for(&org, &project, slot, i, MAX_BODY))
         .collect();
+    let consumption = QuotaConsumption::for_records(id(6), &records);
     let batch = NormalizedBatch {
         org,
         project,
@@ -58,7 +59,7 @@ fn normalized_batch_check_rejects_oversized_aggregate_payload() {
         policy_epoch: 1,
         policy_hash: [0u8; 32],
         source_class: 1,
-        quota_token: QuotaToken([1u8; 16]),
+        consumption,
         admitted_ns: 1_700_000_000_000_000_000,
         dedup_until_ns: 1_700_000_000_000_000_000 + 86_400_000_000_000,
         records,

@@ -7,8 +7,8 @@ use std::sync::Arc;
 use sp_auth::testing::issue_scope;
 use sp_auth::{Permission, PolicyEpoch, Scope};
 use sp_model::{
-    BatchHash, Ctx, Id, NormalizedBatch, Outcome, Payload, QuotaToken, Receipt, Record, RouteSlot,
-    Signal, Value, hash_canonical,
+    BatchHash, Ctx, Id, NormalizedBatch, Outcome, Payload, QuotaConsumption, Receipt, Record,
+    RouteSlot, Signal, Value, hash_canonical,
 };
 use sp_sim::{DiskConfig, Seed, SimClock, SimDisk};
 use sp_storage::engine::{Engine, EngineConfig, Limits};
@@ -160,6 +160,7 @@ pub fn batch(
     content: u64,
     records: Vec<Record>,
 ) -> NormalizedBatch {
+    let consumption = QuotaConsumption::for_records(id(0x42), &records);
     NormalizedBatch {
         org: t.org,
         project: t.project,
@@ -171,7 +172,7 @@ pub fn batch(
         policy_epoch: 1,
         policy_hash: [0x77; 32],
         source_class: 2,
-        quota_token: QuotaToken([0x42; 16]),
+        consumption,
         admitted_ns: ADMITTED,
         dedup_until_ns: ADMITTED + DEDUP,
         records,

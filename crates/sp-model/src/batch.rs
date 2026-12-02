@@ -3,9 +3,11 @@
 //!
 //! A [`NormalizedBatch`] is what the ingest layer hands to the store after it normalized the received document: the
 //! hash is the one of the **received** input (controller ruling R-12), the rest is the admission's own metadata
-//! (policy epoch and hash, admission and retention times, the route slot and an opaque quota-reservation token). The
-//! store persists all of it with the batch as internal seam state; the public [`Receipt`] exposes none of the internal
-//! fields.
+//! (policy epoch and hash, admission and retention times, the route slot and the durable quota-reservation consumption
+//! fields). The store persists all of it with the batch as internal seam state; the public [`Receipt`] exposes none of
+//! the internal fields.
+
+use std::collections::BTreeSet;
 
 use crate::cursor::Cursor;
 use crate::fault::{Cause, Fault, InvalidReason};
@@ -141,15 +143,52 @@ pub struct Record {
     pub payload: Payload,
 }
 
-/// The opaque durable quota-reservation token of an admission. The store persists it with the batch and never
-/// interprets it (validation and consumption are the control group's).
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub struct QuotaToken(pub [u8; 16]);
+/// The durable quota-reservation consumption fields carried by a replicated batch entry
+/// (design section 6, contracts C03 and C12, obligation `D6-18`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct QuotaConsumption {
+    /// The durable reservation ID allocated by the control group (nonzero 128-bit ID).
+    pub reservation_id: Id,
+    /// Canonical admitted payload bytes charged to the reservation, matching the batch's records.
+    pub admitted_bytes: u64,
+    /// Number of new canonical metric series charged to the reservation for this batch.
+    pub new_series_count: u64,
+}
 
-impl core::fmt::Debug for QuotaToken {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.write_str("QuotaToken(..)")
+impl QuotaConsumption {
+    /// Derives canonical consumption fields for `records` under `reservation_id`: exact canonical
+    /// admitted bytes and the full count of distinct metric series present in `records`.
+    pub fn for_records(reservation_id: Id, records: &[Record]) -> QuotaConsumption {
+        QuotaConsumption {
+            reservation_id,
+            admitted_bytes: records_admitted_bytes(records),
+            new_series_count: records_distinct_metric_series(records),
+        }
     }
+}
+
+fn record_canonical_bytes(record: &Record) -> u64 {
+    let payload_len: u64 = match &record.payload {
+        Payload::Sample(_) => 16,
+        Payload::Body(body) => body.len() as u64,
+    };
+    (record.owner_key.len() as u64).saturating_add(payload_len)
+}
+
+fn records_admitted_bytes(records: &[Record]) -> u64 {
+    records
+        .iter()
+        .fold(0u64, |acc, r| acc.saturating_add(record_canonical_bytes(r)))
+}
+
+fn records_distinct_metric_series(records: &[Record]) -> u64 {
+    let mut series: BTreeSet<&[u8]> = BTreeSet::new();
+    for record in records {
+        if record.kind == Signal::Metric {
+            series.insert(&record.owner_key);
+        }
+    }
+    series.len() as u64
 }
 
 /// A normalized batch (contract C03).
@@ -167,7 +206,8 @@ pub struct NormalizedBatch {
     pub policy_hash: [u8; 32],
     /// The class of the source (a code of the source policy; the store keeps it in the segment header).
     pub source_class: u8,
-    pub quota_token: QuotaToken,
+    /// Durable quota-reservation consumption fields verified at ordered apply (obligation `D6-18`).
+    pub consumption: QuotaConsumption,
     /// When the batch was admitted.
     pub admitted_ns: u64,
     /// The deadline of the dedup identity: seven days after admission (ruling R-7).
@@ -176,9 +216,33 @@ pub struct NormalizedBatch {
 }
 
 impl NormalizedBatch {
+    /// The canonical admitted byte size of this batch's records: the sum of `owner_key.len() + payload_len`
+    /// (`16` for metric samples, `body.len()` for non-metric bodies).
+    pub fn canonical_admitted_bytes(&self) -> u64 {
+        records_admitted_bytes(&self.records)
+    }
+
+    /// The number of distinct metric series (`owner_key`s among `Signal::Metric` records) in this batch.
+    pub fn distinct_metric_series(&self) -> u64 {
+        records_distinct_metric_series(&self.records)
+    }
+
+    /// Stateless consumption check: `admitted_bytes` must equal the batch's canonical admitted bytes,
+    /// and `new_series_count` cannot exceed the distinct metric series present in the batch.
+    pub fn check_consumption(&self) -> Result<(), InvalidReason> {
+        if self.consumption.admitted_bytes != self.canonical_admitted_bytes() {
+            return Err(InvalidReason::Batch);
+        }
+        if self.consumption.new_series_count > self.distinct_metric_series() {
+            return Err(InvalidReason::Batch);
+        }
+        Ok(())
+    }
+
     /// The shape the store requires, checked at the seam and again at apply: one to 512 records, each of a kind that
-    /// matches its payload, within the bounds, and every record's owner key hashing to the batch's route slot (a batch
-    /// with a wrong or mixed owner is refused with zero records applied: contract C03, row `C03-5`).
+    /// matches its payload, within the bounds, every record's owner key hashing to the batch's route slot (a batch
+    /// with a wrong or mixed owner is refused with zero records applied: contract C03, row `C03-5`), and stateless
+    /// consumption consistency (obligation `D6-18`).
     pub fn validate(&self) -> Result<(), Fault> {
         self.check().map_err(invalid)
     }
@@ -213,6 +277,7 @@ impl NormalizedBatch {
                 return Err(InvalidReason::Route);
             }
         }
+        self.check_consumption()?;
         Ok(())
     }
 }

@@ -60,7 +60,7 @@ use sp_sim::{Disk, DiskError};
 
 use crate::cut::{self, Built};
 use crate::deny::DenySet;
-use crate::entry::decode_batch;
+use crate::entry::{ErasureModePredicate, decode_batch};
 use crate::erase_guard::EraseGuard;
 use crate::meta::MetaStore;
 use crate::residual::{FileClass, HeldReason, ResidualFile};
@@ -94,6 +94,18 @@ pub struct ErasePredicate {
 }
 
 impl ErasePredicate {
+    /// Builds a Phase 2 [`ErasePredicate`] from an explicit deletion mode (`retire_org`,
+    /// `retire_project`, or `historical_range`). Entity-mode predicates (Phase 5, row `O110-20`)
+    /// are refused with typed non-retryable [`Cause::Unsupported`] (D112 PR-12, `D6-18`).
+    pub fn from_mode(mode: &ErasureModePredicate) -> Result<ErasePredicate, Fault> {
+        let deny = DenySet::from_phase2_mode(mode)?;
+        Ok(ErasePredicate {
+            org: mode.org(),
+            deny: Some(Arc::new(deny)),
+            expired_through_ns: None,
+        })
+    }
+
     /// Whether the record of `kind` at `time_ns` of `project` with this retention deadline is removed.
     pub fn removes(
         &self,

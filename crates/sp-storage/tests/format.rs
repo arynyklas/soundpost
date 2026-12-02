@@ -49,13 +49,13 @@ fn a_batch_round_trips_through_the_entry_codec_with_every_internal_field() {
     let b = rich_batch(&t, s);
     let bytes = encode_batch(&b);
     let back = decode_batch(&bytes).expect("a valid entry payload");
-    // the canonical hash, the policy epoch and hash, the source class, the quota token, the route slot, the admission
-    // and dedup times and every record's times and exact value bits are persisted with the batch
+    // the canonical hash, the policy epoch and hash, the source class, the consumption fields, the route slot, the
+    // admission and dedup times and every record's times and exact value bits are persisted with the batch
     assert_eq!(back, b);
     assert_eq!(back.hash, b.hash);
     assert_eq!(back.policy_epoch, 5);
     assert_eq!(back.policy_hash, [0x77; 32]);
-    assert_eq!(back.quota_token, b.quota_token);
+    assert_eq!(back.consumption, b.consumption);
     assert_eq!(back.slot, s);
     assert_eq!(back.records[0].time_ns, -5);
     assert_eq!(

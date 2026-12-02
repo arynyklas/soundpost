@@ -220,8 +220,8 @@ fn wal_records(path: &str, bytes: &[u8], needle: &[u8]) -> usize {
         );
         if header.kind == Kind::Entry {
             let payload = &bytes[at + HEADER_LEN..end];
-            // a deny fence entry (`SPDN`) carries identifiers and predicates only, no record; every other entry is a batch
-            if !payload.starts_with(b"SPDN") {
+            // a deny fence (`SPDN`) or cancel fence (`SPCF`) carries identifiers only, no record; every other entry is a batch
+            if !payload.starts_with(b"SPDN") && !payload.starts_with(b"SPCF") {
                 let batch = decode_batch(payload).unwrap_or_else(|e| {
                     panic!("canary gate: undecodable WAL entry at {at} of {path}: {e:?}")
                 });

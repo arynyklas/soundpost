@@ -23,7 +23,7 @@
 //!
 //! Time never enters it: the expiry of an old receipt is judged against the admission time the entry itself carries.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use sp_durablefs::Member;
@@ -33,7 +33,7 @@ use sp_model::{
 };
 
 use crate::deny::{self, DeletePredicate, DenySet};
-use crate::entry::decode_batch;
+use crate::entry::{self, decode_batch};
 use crate::meta::{
     self, Deny, DenyKey, OrgEpoch, OutcomeKind, ReceiptKey, Snapshot, Tombstone, TombstoneKey, Tx,
 };
@@ -81,6 +81,13 @@ pub struct Staged {
     /// commit.
     pub deny: Option<Arc<DenySet>>,
     series: Vec<(Vec<u8>, (u8, u64))>,
+    cancelled: Vec<Id>,
+}
+
+/// The series identity prefix of a metric sample index key (`org || project || kind || owner_key`),
+/// obtained by stripping the trailing 8-byte big-endian timestamp.
+fn series_prefix(sample_key: &[u8]) -> &[u8] {
+    &sample_key[..sample_key.len().saturating_sub(8)]
 }
 
 /// The tag and bits of a metric sample: its type and its exact value.
@@ -149,6 +156,8 @@ pub struct ApplyState {
     pub generation: u64,
     sealed_cut: u64,
     series: BTreeMap<Vec<u8>, (u8, u64)>,
+    known_series: BTreeMap<Vec<u8>, usize>,
+    cancelled_reservations: BTreeSet<Id>,
     deny: Arc<DenySet>,
 }
 
@@ -159,6 +168,8 @@ impl ApplyState {
             generation,
             sealed_cut: 0,
             series: BTreeMap::new(),
+            known_series: BTreeMap::new(),
+            cancelled_reservations: BTreeSet::new(),
             deny: Arc::new(DenySet::default()),
         }
     }
@@ -170,7 +181,10 @@ impl ApplyState {
 
     /// Records a sealed row's metric sample in the series state (an open loads the sealed segments with it).
     pub fn load_sample(&mut self, key: Vec<u8>, sample: (u8, u64)) {
-        self.series.insert(key, sample);
+        let prefix = series_prefix(&key).to_vec();
+        if self.series.insert(key, sample).is_none() {
+            *self.known_series.entry(prefix).or_insert(0) += 1;
+        }
     }
 
     /// Loads the fences the metadata store holds (an open does, before it replays the entries above its applied cut).
@@ -206,7 +220,15 @@ impl ApplyState {
     /// over the same series and time is decided against what is stored, not against a row that was erased.
     pub(crate) fn forget(&mut self, keys: &[Vec<u8>]) {
         for key in keys {
-            self.series.remove(key);
+            if self.series.remove(key).is_some() {
+                let prefix = series_prefix(key);
+                if let Some(count) = self.known_series.get_mut(prefix) {
+                    *count -= 1;
+                    if *count == 0 {
+                        self.known_series.remove(prefix);
+                    }
+                }
+            }
         }
     }
 
@@ -216,6 +238,8 @@ impl ApplyState {
     /// the store that an entry of the log not yet applied would have written: the whole apply fails.
     pub fn run(&self, tx: &mut Tx<'_>, entries: &[EntryRef]) -> Result<Staged, Fault> {
         let mut staged_series: BTreeMap<Vec<u8>, (u8, u64)> = BTreeMap::new();
+        let mut staged_known_series: BTreeSet<Vec<u8>> = BTreeSet::new();
+        let mut staged_cancelled: BTreeSet<Id> = BTreeSet::new();
         let mut staged_receipts: BTreeMap<ReceiptKey, meta::Receipt> = BTreeMap::new();
         let mut results = Vec::with_capacity(entries.len());
         let mut outcomes = Vec::with_capacity(entries.len());
@@ -225,6 +249,20 @@ impl ApplyState {
         let mut current = self.deny.clone();
         let mut fenced = false;
         for entry in entries {
+            if entry::is_cancel_fence(&entry.payload) {
+                let cancel = entry::decode_cancel_fence(&entry.payload)?;
+                staged_cancelled.insert(cancel.reservation);
+                let decided = meta::Outcome::new(
+                    OutcomeKind::Fenced,
+                    entry.locator.segment,
+                    entry.locator.offset,
+                    entry.locator.term,
+                    Some(fence_receipt(self.group, entry.index)),
+                )?;
+                results.push((entry.index, entry_outcome(&decided, cancel.reservation)?));
+                outcomes.push((entry.index, decided));
+                continue;
+            }
             if deny::is_fence(&entry.payload) {
                 let fence = deny::decode_fence(&entry.payload)?;
                 // a fence already in force (a retry, a periodic checkpoint, a replay of the log) writes nothing, publishes
@@ -353,10 +391,41 @@ impl ApplyState {
                         break 'entry rejected(OutcomeKind::Conflict)?;
                     }
                 }
+                // a reservation cancellation fence ordered before this batch rejects its token durably (`D6-18`)
+                if self
+                    .cancelled_reservations
+                    .contains(&batch.consumption.reservation_id)
+                    || staged_cancelled.contains(&batch.consumption.reservation_id)
+                {
+                    break 'entry rejected(OutcomeKind::Denied)?;
+                }
                 // a fence ordered before this batch denies what it covers: an ordered, durable rejection (a replay of
                 // an admitted batch was answered above, with its original receipt, until its dedup_until)
                 if current.rejects(&batch) {
                     break 'entry rejected(OutcomeKind::Denied)?;
+                }
+                // stateful consumption verification at ordered apply: unseen metric series introduced by this batch
+                // cannot exceed `consumption.new_series_count` (mismatch is applied-rejected, never WAL corruption)
+                let mut unseen_series: BTreeSet<Vec<u8>> = BTreeSet::new();
+                for record in &batch.records {
+                    if record.kind == Signal::Metric {
+                        let k = index_key(
+                            &batch.org,
+                            &batch.project,
+                            Signal::Metric,
+                            &record.owner_key,
+                            record.time_ns,
+                        );
+                        let prefix = series_prefix(&k);
+                        if !self.known_series.contains_key(prefix)
+                            && !staged_known_series.contains(prefix)
+                        {
+                            unseen_series.insert(prefix.to_vec());
+                        }
+                    }
+                }
+                if (unseen_series.len() as u64) > batch.consumption.new_series_count {
+                    break 'entry rejected(OutcomeKind::InvalidBatch)?;
                 }
                 let admitted_receipt = receipt::to_stored(&receipt::build(
                     &batch,
@@ -401,6 +470,7 @@ impl ApplyState {
                     admitted.mark_row(ordinal);
                     entry_rows.push(row_of(entry, &batch, record, ordinal));
                 }
+                staged_known_series.extend(unseen_series);
                 staged_series.extend(entry_series);
                 if entry.index > self.sealed_cut {
                     rows.extend(entry_rows);
@@ -421,6 +491,7 @@ impl ApplyState {
             receipts,
             outcomes,
             series: staged_series.into_iter().collect(),
+            cancelled: staged_cancelled.into_iter().collect(),
             admitted_ns,
             deny: fenced.then_some(current),
         })
@@ -437,10 +508,31 @@ impl ApplyState {
         M::File: Send + 'static,
     {
         let mut staged_series: BTreeMap<Vec<u8>, (u8, u64)> = BTreeMap::new();
+        let mut staged_cancelled: BTreeSet<Id> = BTreeSet::new();
         let mut results = Vec::with_capacity(entries.len());
         let mut rows = Vec::new();
         let mut admitted_ns = 0u64;
         for entry in entries {
+            if entry::is_cancel_fence(&entry.payload) {
+                let cancel = entry::decode_cancel_fence(&entry.payload)?;
+                let Some(stored) = store.outcome(&self.group, entry.index)? else {
+                    return Err(corrupt());
+                };
+                let frame = (
+                    entry.locator.segment,
+                    entry.locator.offset,
+                    entry.locator.term,
+                );
+                if (stored.segment, stored.offset, stored.term) != frame
+                    || stored.kind != OutcomeKind::Fenced
+                    || stored.receipt != Some(fence_receipt(self.group, entry.index))
+                {
+                    return Err(corrupt());
+                }
+                staged_cancelled.insert(cancel.reservation);
+                results.push((entry.index, entry_outcome(&stored, cancel.reservation)?));
+                continue;
+            }
             if deny::is_fence(&entry.payload) {
                 let fence = deny::decode_fence(&entry.payload)?;
                 let Some(stored) = store.outcome(&self.group, entry.index)? else {
@@ -593,6 +685,7 @@ impl ApplyState {
             receipts: Vec::new(),
             outcomes: Vec::new(),
             series: staged_series.into_iter().collect(),
+            cancelled: staged_cancelled.into_iter().collect(),
             admitted_ns,
             deny: None,
         })
@@ -602,7 +695,10 @@ impl ApplyState {
     /// transaction of the former committed).
     pub fn install(&mut self, staged: &Staged) {
         for (key, sample) in &staged.series {
-            self.series.insert(key.clone(), *sample);
+            self.load_sample(key.clone(), *sample);
+        }
+        for reservation in &staged.cancelled {
+            self.cancelled_reservations.insert(*reservation);
         }
         if let Some(set) = &staged.deny {
             self.deny = set.clone();

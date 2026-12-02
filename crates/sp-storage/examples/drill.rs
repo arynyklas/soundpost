@@ -49,8 +49,8 @@ mod drill {
     use sp_auth::{Permission, PolicyEpoch, Scope};
     use sp_durablefs::{DurableDisk, LinuxDisk};
     use sp_model::{
-        BatchHash, Ctx, Cursor, Id, NormalizedBatch, Outcome, Payload, QuotaToken, Receipt, Record,
-        RouteSlot, SIGNALS, Signal, Value, hash_canonical,
+        BatchHash, Ctx, Cursor, Id, NormalizedBatch, Outcome, Payload, QuotaConsumption, Receipt,
+        Record, RouteSlot, SIGNALS, Signal, Value, hash_canonical,
     };
     use sp_storage::engine::{Engine, EngineConfig, Limits, SystemClock};
     use sp_storage::receipt::ReceiptRequest;
@@ -287,6 +287,10 @@ mod drill {
                 });
             }
             let text = format!("{{\"batch\":{no}}}");
+            let consumption = QuotaConsumption::for_records(
+                Id::from_bytes([0x42; 16]).expect("nonzero reservation id"),
+                &records,
+            );
             let batch = NormalizedBatch {
                 org: org.id,
                 project: project.id,
@@ -298,7 +302,7 @@ mod drill {
                 policy_epoch: 5,
                 policy_hash: [0x77; 32],
                 source_class: 2,
-                quota_token: QuotaToken([0x42; 16]),
+                consumption,
                 admitted_ns: admitted,
                 dedup_until_ns: admitted + 7 * DAY_NS,
                 records,
