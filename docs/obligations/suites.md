@@ -57,6 +57,8 @@ Registration is bound to execution: a `sim` test runs its suite through `sp_sim:
 | repl-tick-sim | sim | sp-replica | 16 | 10000 |
 | repl-model-sim | sim | sp-replica | 8 | 10000 |
 | peer-net-sim | sim | sp-replica | 16 | 10000 |
+| snap-install-sim | sim | sp-replica | 16 | 10000 |
+| snap-install-kill | process-kill | sp-replica | — | — |
 
 | suite | test |
 |---|---|
@@ -129,3 +131,15 @@ Registration is bound to execution: a `sim` test runs its suite through `sp_sim:
 | peer-net-sim | crates/sp-replica/tests/net_sim.rs::a_stalled_group_handler_and_idle_heartbeats_do_not_block_other_groups_or_read_fence_heartbeats |
 | peer-net-sim | crates/sp-replica/tests/net_sim.rs::per_peer_flow_control_bounds_inflight_and_queued_and_merges_only_safe_contiguous_appends |
 | peer-net-sim | crates/sp-replica/tests/net_sim.rs::seeded_reconnect_backoff_is_deterministic_and_bounded |
+| snap-install-sim | crates/sp-replica/tests/snapshot_sim.rs::an_install_is_all_or_nothing_at_every_operation |
+| snap-install-sim | crates/sp-replica/tests/snapshot_sim.rs::a_snapshot_missing_any_metadata_table_is_refused |
+| snap-install-sim | crates/sp-replica/tests/snapshot_sim.rs::a_stale_or_foreign_transfer_is_dropped |
+| snap-install-sim | crates/sp-replica/tests/snapshot_sim.rs::a_snapshot_behind_the_receivers_commit_is_ignored |
+| snap-install-sim | crates/sp-replica/tests/snapshot_sim.rs::a_restore_fast_forward_installs_nothing |
+| snap-install-sim | crates/sp-replica/tests/snapshot_sim.rs::a_snapshot_not_listing_the_local_id_is_refused |
+| snap-install-sim | crates/sp-replica/tests/snapshot_sim.rs::a_crash_between_step_and_select_recovers_the_whole_old_tuple |
+| snap-install-sim | crates/sp-replica/tests/snapshot_sim.rs::a_follower_inside_the_retained_tail_is_caught_up_by_log_and_one_beyond_it_by_snapshot |
+| snap-install-sim | crates/sp-replica/tests/snapshot_sim.rs::at_most_the_bounded_number_of_snapshots_are_in_flight_per_node |
+| snap-install-sim | crates/sp-replica/tests/snapshot_sim.rs::a_snapshot_transfer_does_not_delay_heartbeats_or_ticks |
+| snap-install-sim | crates/sp-replica/tests/snapshot_sim.rs::sender_target_authorization_in_sim_refuses_unauthorized_or_incompatible_and_admits_bootstrapping_learner |
+| snap-install-kill | crates/sp-replica/tests/snapshot_kill.rs::an_install_after_a_process_kill_at_chunk_received_staged_files_synced_dirs_synced_selected_and_acked_serves_the_old_or_the_whole_new_generation |

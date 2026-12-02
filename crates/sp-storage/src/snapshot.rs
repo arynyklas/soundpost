@@ -46,10 +46,124 @@ pub const SNAPSHOT_FILE: &str = "snapshot.spsn";
 /// The format version of the snapshot file.
 pub const SNAPSHOT_VERSION: u32 = 1;
 
+/// The name of the Raft configuration state file sealed alongside a generation snapshot.
+pub const CONF_STATE_FILE: &str = "conf_state.spcs";
+
+/// The format version of `conf_state.spcs`.
+pub const CONF_STATE_VERSION: u32 = 1;
+
 const MAGIC: [u8; 4] = *b"SPSN";
+const CONF_MAGIC: [u8; 4] = *b"SPCS";
 const FIXED_LEN: usize = 96;
 /// The longest path of a segment a snapshot names.
 const MAX_PATH: usize = 4096;
+/// Maximum number of Raft member IDs per list in a serialized `SnapshotConfState`.
+const MAX_CONF_MEMBERS: usize = 4096;
+
+/// Canonical Raft membership configuration (`ConfState`) carried in snapshot transfers and sealed
+/// into `gen-<n>/conf_state.spcs` as part of the single atomic generation tuple (`D7.1-19`,
+/// `D7.1-26`). Kept independent of `raft-rs` so `sp-storage` stays free of consensus crate edges.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SnapshotConfState {
+    pub voters: Vec<u64>,
+    pub learners: Vec<u64>,
+    pub voters_outgoing: Vec<u64>,
+    pub learners_next: Vec<u64>,
+    pub auto_leave: bool,
+}
+
+impl SnapshotConfState {
+    /// Returns true iff `raft_id` appears in `voters`, `learners`, or `voters_outgoing` (matching
+    /// `raft-rs`'s `Raft::restore` local-membership guard).
+    pub fn contains_member(&self, raft_id: u64) -> bool {
+        self.voters.contains(&raft_id)
+            || self.learners.contains(&raft_id)
+            || self.voters_outgoing.contains(&raft_id)
+    }
+
+    /// Returns true iff no voting members exist in this configuration.
+    pub fn is_empty(&self) -> bool {
+        self.voters.is_empty() && self.voters_outgoing.is_empty()
+    }
+
+    /// Encodes `SnapshotConfState` canonically (`"SPCS"` v1 + trailing CRC-32C).
+    pub fn encode(&self) -> Vec<u8> {
+        let mut w = Writer::default();
+        w.raw(&CONF_MAGIC);
+        w.u32(CONF_STATE_VERSION);
+        w.u8(u8::from(self.auto_leave));
+        w.raw(&[0u8; 3]);
+        for list in [
+            &self.voters,
+            &self.learners,
+            &self.voters_outgoing,
+            &self.learners_next,
+        ] {
+            w.u32(count(list.len()));
+            for &id in list {
+                w.u64(id);
+            }
+        }
+        let crc = crc32c(&w.0);
+        w.u32(crc);
+        w.0
+    }
+
+    /// Decodes `"SPCS"` v1 with strict bounds, nonzero member IDs, reserved-zero and CRC-32C checks.
+    pub fn decode(bytes: &[u8]) -> Result<SnapshotConfState, Fault> {
+        // Header (12) + 4 counts (16) + CRC (4) = 32 bytes minimum.
+        if bytes.len() < 32 {
+            return Err(corrupt());
+        }
+        let (body, tail) = bytes.split_at(bytes.len() - 4);
+        let want_crc = u32::from_le_bytes(tail.try_into().map_err(|_| corrupt())?);
+        if crc32c(body) != want_crc {
+            return Err(corrupt());
+        }
+        let mut r = Reader::new(body);
+        if r.array::<4>()? != CONF_MAGIC || r.u32()? != CONF_STATE_VERSION {
+            return Err(corrupt());
+        }
+        let auto_leave = match r.u8()? {
+            0 => false,
+            1 => true,
+            _ => return Err(corrupt()),
+        };
+        if r.array::<3>()? != [0u8; 3] {
+            return Err(corrupt());
+        }
+        let mut read_list = || -> Result<Vec<u64>, Fault> {
+            let n = r.u32()? as usize;
+            if n > MAX_CONF_MEMBERS || n.saturating_mul(8) > r.left() {
+                return Err(corrupt());
+            }
+            let mut out = Vec::with_capacity(n);
+            let mut seen = std::collections::BTreeSet::new();
+            for _ in 0..n {
+                let id = r.u64()?;
+                if id == 0 || !seen.insert(id) {
+                    return Err(corrupt());
+                }
+                out.push(id);
+            }
+            Ok(out)
+        };
+        let voters = read_list()?;
+        let learners = read_list()?;
+        let voters_outgoing = read_list()?;
+        let learners_next = read_list()?;
+        if r.left() != 0 {
+            return Err(corrupt());
+        }
+        Ok(SnapshotConfState {
+            voters,
+            learners,
+            voters_outgoing,
+            learners_next,
+            auto_leave,
+        })
+    }
+}
 
 fn corrupt() -> Fault {
     Fault::from(Cause::Corrupt)

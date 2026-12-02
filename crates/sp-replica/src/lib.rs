@@ -26,4 +26,5 @@ pub mod node;
 pub mod ready;
 pub mod seam;
 pub mod sim_suite;
+pub mod snapshot;
 pub mod storage;

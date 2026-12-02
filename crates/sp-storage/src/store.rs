@@ -41,7 +41,7 @@ use crate::lease::FileLeases;
 use crate::meta::{self, Applied, MetaError, MetaStore, ReceiptKey, Snapshot};
 use crate::pool::Pool;
 use crate::segment::{Segment, SegmentSet};
-use crate::snapshot::{GenerationSnapshot, SNAPSHOT_FILE};
+use crate::snapshot::{CONF_STATE_FILE, GenerationSnapshot, SNAPSHOT_FILE, SnapshotConfState};
 use crate::view::{RecordSource, View};
 #[cfg(feature = "testing")]
 use crate::wal::core::WalCore;
@@ -188,6 +188,8 @@ pub struct OpenReport {
     /// The cut the WAL starts after (`0` until an erasure) and the hard state the open found.
     pub base_index: u64,
     pub hard_state: HardState,
+    /// Raft `ConfState` sealed in the live generation's `conf_state.spcs` (present after a snapshot install).
+    pub conf_state: Option<SnapshotConfState>,
 }
 
 /// The answer to a refused read or open of a file the store needs (ruling R-34): a refusal for want of a resource
@@ -632,6 +634,10 @@ where
     pub(crate) meta_generation: u64,
     /// The snapshot file of the live generation (`None` until an erasure made one).
     pub(crate) snapshot_path: Option<String>,
+    /// The Raft `ConfState` file of the live generation (`None` until a snapshot install wrote one).
+    pub(crate) conf_state_path: Option<String>,
+    /// Decoded Raft `ConfState` of the live generation, if present.
+    pub(crate) conf_state: Option<SnapshotConfState>,
     /// The retained-tail manifest file of the live generation (`None` when no WAL segments are retained).
     pub(crate) retained_path: Option<String>,
     /// Decoded canonical manifest of the read-only retained WAL segments currently pinned by the live generation.
@@ -642,7 +648,7 @@ where
     /// Where the sweep over the receipts goes on at the next cut.
     pub(crate) receipt_cursor: Option<[u8; meta::RECEIPT_KEY_LEN]>,
     /// The background verification pass that is running (see [`MetaSide::verify_step`]).
-    pass: Option<BackgroundPass>,
+    pub(crate) pass: Option<BackgroundPass>,
     /// An erasure whose generation the root published and whose read-back could not be made (the descriptor table stayed
     /// full): the files of the new generation are staged and the root names them, but the old ones are still what this
     /// object serves. The owner's background retry or the next erasure of the group finishes it first (ruling R-34);
@@ -770,6 +776,32 @@ where
         return Err(Fault::from(Cause::Corrupt));
     }
     Ok((file.path.clone(), snapshot))
+}
+
+/// Loads `gen-<n>/conf_state.spcs` from the live generation if present (`D7.1-19`, `D7.1-26`).
+fn load_conf_state<X>(
+    disk: &DomainDisk<X>,
+    generation: &Generation,
+) -> Result<Option<(String, SnapshotConfState)>, Fault>
+where
+    X: DurableDisk + Send + 'static,
+{
+    let suffix = format!("/{CONF_STATE_FILE}");
+    let mut found = generation
+        .sealed
+        .iter()
+        .filter(|file| file.path.ends_with(&suffix));
+    let Some(file) = found.next() else {
+        return Ok(None);
+    };
+    if found.next().is_some() {
+        return Err(Fault::from(Cause::Corrupt));
+    }
+    let mut loader = disk.clone();
+    let base = loader.root();
+    let bytes = read_file(&mut loader, &base.join(&file.path)).map_err(read_fault)?;
+    let cs = SnapshotConfState::decode(&bytes)?;
+    Ok(Some((file.path.clone(), cs)))
 }
 
 /// Whether a sealed file path is an adopted read-only WAL segment from a superseded WAL generation.
@@ -1028,6 +1060,10 @@ impl GroupStore {
             )?),
             _ => None,
         };
+        let conf_state = match &opened {
+            Some(opened) => load_conf_state(&disk, &opened.generation)?,
+            None => None,
+        };
         let meta_dir = meta_child(meta_generation);
         // The metadata store is derived state (rulings R-20 and R-22): an open that finds it damaged, or older than the
         // log's available base (nothing can replay what the log no longer holds), rebuilds it only from a complete
@@ -1159,6 +1195,10 @@ impl GroupStore {
             Some((path, manifest)) => (Some(path), Some(manifest)),
             None => (None, None),
         };
+        let (conf_state_path, conf_state_val) = match conf_state {
+            Some((path, cs)) => (Some(path), Some(cs)),
+            None => (None, None),
+        };
         let mut side = MetaSide {
             store: Some(store),
             root,
@@ -1173,6 +1213,8 @@ impl GroupStore {
             wal_generation,
             meta_generation,
             snapshot_path: snapshot.map(|(path, _)| path),
+            conf_state_path,
+            conf_state: conf_state_val.clone(),
             retained_path,
             retained: retained_manifest,
             applied: meta_applied,
@@ -1197,6 +1239,7 @@ impl GroupStore {
             file_generation: wal_generation,
             base_index: proven.base_index,
             hard_state: proven.hard_state,
+            conf_state: conf_state_val,
         };
 
         // entries the store applied before: apply them again, to rebuild the window, and check the store against them
@@ -2040,6 +2083,26 @@ where
     /// The last entry whose effects the metadata holds.
     pub fn applied(&self) -> u64 {
         self.applied
+    }
+
+    /// The live generation number recorded in `CURRENT`.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// The live WAL file generation number.
+    pub fn wal_generation(&self) -> u64 {
+        self.wal_generation
+    }
+
+    /// The decoded Raft `ConfState` sealed in the live generation, if present.
+    pub fn conf_state(&self) -> Option<&SnapshotConfState> {
+        self.conf_state.as_ref()
+    }
+
+    /// The relative filename of the live generation root (`root-<n>`), if open.
+    pub fn live_root_file(&self) -> Option<String> {
+        self.root.live_paths().map(|lp| lp.root)
     }
 
     /// One step of the background verification of the sealed files (rulings R-2 and R-23): when a full pass is due (at

@@ -85,6 +85,7 @@ struct Inner {
     current_term: u64,
     pending_fetches: Vec<FetchRequest>,
     prepared_snapshot: Option<Snapshot>,
+    prepared_snapshots_for: BTreeMap<u64, Snapshot>,
     pending_snapshot_requests: Vec<(u64, u64)>,
 }
 
@@ -173,6 +174,7 @@ impl ReplicaStorage {
                 current_term: 0,
                 pending_fetches: Vec::new(),
                 prepared_snapshot: None,
+                prepared_snapshots_for: BTreeMap::new(),
                 pending_snapshot_requests: Vec::new(),
             })),
         }
@@ -234,6 +236,7 @@ impl ReplicaStorage {
             generation: 1,
             pending_fetches: Vec::new(),
             prepared_snapshot: None,
+            prepared_snapshots_for: BTreeMap::new(),
             pending_snapshot_requests: Vec::new(),
         };
         for e in entries {
@@ -475,8 +478,21 @@ impl ReplicaStorage {
         self.lock().prepared_snapshot = Some(snapshot);
     }
 
+    /// Makes a per-peer prepared snapshot (carrying that target's compact transfer token)
+    /// available in memory for `Storage::snapshot(request_index, to)`.
+    pub fn prepare_snapshot_for(&self, to: u64, snapshot: Snapshot) {
+        self.lock().prepared_snapshots_for.insert(to, snapshot);
+    }
+
+    /// Clears any per-peer prepared snapshot after `report_snapshot` closes the transfer.
+    pub fn clear_prepared_snapshot_for(&self, to: u64) {
+        self.lock().prepared_snapshots_for.remove(&to);
+    }
+
     pub fn clear_prepared_snapshot(&self) {
-        self.lock().prepared_snapshot = None;
+        let mut inner = self.lock();
+        inner.prepared_snapshot = None;
+        inner.prepared_snapshots_for.clear();
     }
 
     /// Drains all pending asynchronous entry fetch requests recorded by `Storage::entries`.
@@ -572,6 +588,11 @@ impl Storage for ReplicaStorage {
 
     fn snapshot(&self, request_index: u64, to: u64) -> Result<Snapshot> {
         let mut inner = self.lock();
+        if let Some(snap) = inner.prepared_snapshots_for.get(&to)
+            && snap.get_metadata().index >= request_index
+        {
+            return Ok(snap.clone());
+        }
         if let Some(snap) = &inner.prepared_snapshot
             && snap.get_metadata().index >= request_index
         {

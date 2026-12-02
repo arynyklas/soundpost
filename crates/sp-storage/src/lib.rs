@@ -47,6 +47,8 @@ pub mod segment;
 pub mod sim_suite;
 pub mod slots;
 pub mod snapshot;
+pub mod snapshot_install;
+pub mod snapshot_send;
 pub mod store;
 pub mod view;
 pub mod wal;

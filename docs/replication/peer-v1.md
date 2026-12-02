@@ -3,7 +3,7 @@
 
 Fresh peer and replicated-entry specification, version 1, for the Rust build (decision D109: no mixed Go/Rust cluster, no wire compatibility with the Go build). Authority: design §6 and §7.1, contracts C03 and C12, decisions D110 and D112, controller rulings R-41 (PR-12), obligations `D6-17`, `D6-18`, `O110-20` and `O110-21`.
 
-This document specifies the replicated data-group entry kinds, the exact mathematical derivation of `MAX_ENTRY` and its derived Raft and transport limits (Task 2.9), and the mutual-TLS peer transport authentication, handshake, framing, and per-peer flow control contract (Task 2.12). Snapshot chunk payload schemas are completed in Task 2.13.
+This document specifies the replicated data-group entry kinds, the exact mathematical derivation of `MAX_ENTRY` and its derived Raft and transport limits (Task 2.9), the mutual-TLS peer transport authentication, handshake, framing, and per-peer flow control contract (Task 2.12), and the snapshot transfer token, chunk framing, manifest payload, sender target authorization, and atomic receiver install contract (Task 2.13).
 
 All integers are little-endian unless noted otherwise.
 
@@ -236,3 +236,92 @@ Both the simulated transport (`SimPeerNetwork`, `SimNet` adapter) and the produc
    - `MsgHeartbeat` with non-empty `context` (`ReadFenceHeartbeat`), votes, pre-votes, heartbeat responses, and `Ping` carry `Priority::Urgent`: they are never superseded by idle heartbeats and flush immediately with zero idle-batching-window delay.
 5. **Safe contiguous append merging and duplicate suppression (`I-rep-7`):** Consecutive queued `MsgAppend` frames for the same `(peer, group)` are merged only when they share `(from, to, term)`, have strictly contiguous entry indices (`next.index == prev_last.index`, `next.log_term == prev_last.term`, `next.entries[0].index == prev_last.index + 1`), keep a nondecreasing commit frontier (`max(prev.commit, next.commit)`), and fit within `max_frame_payload <= MAX_PEER_MESSAGE_LEN` and peer byte caps. Exact repeated appends are suppressed while preserving `max(commit)`.
 6. **Seeded reconnect backoff:** Disconnected outbound lanes back off exponentially with jitter drawn from a seeded `sp_sim::SimRng` (`ReconnectBackoff`), resetting on successful handshake.
+
+## 8. Snapshot Transfer Token, Chunk Framing, Authorization, and Install (`D7.1-19`, `D7.1-25`–`D7.1-28`, `C05-5`)
+
+Snapshots separate the compact Raft control-lane token from bulk sealed-segment streaming on `ChannelLane::Snapshot` so consensus heartbeats, votes, and ticks are never delayed by snapshot traffic.
+
+### 8.1 Compact Transfer Token (`SPTK`, version 1, 132 bytes)
+
+Carried inside `eraftpb::Snapshot.data` once an off-owner pinned snapshot plan is ready (`Storage::snapshot` returns `SnapshotTemporarilyUnavailable` until `Event::SnapshotPlanReady` supplies the peer's token; `Event::SnapshotStatus` calls `report_snapshot` and releases the transfer slot):
+
+```text
+Offset  Len  Field
+  0      4   magic "SPTK"
+  4      2   version (u16; must be 1)
+  6      2   reserved (u16; must be 0)
+  8     16   group (nonzero 128-bit ID)
+ 24      8   cut (u64; applied cut index covered by the snapshot)
+ 32      8   cut_term (u64; Raft term of `cut`)
+ 40      8   term (u64; sender Raft term when transfer started)
+ 48     32   digest (SHA-256 over the canonical `SPSM` v1 manifest bytes)
+ 80      8   transfer_id (u64; nonzero sender-local transfer identifier)
+ 88      4   total_chunks (u32; >= 1)
+ 92      8   total_bytes (u64)
+100      8   sender_id (u64; nonzero)
+108      8   target_id (u64; nonzero)
+116      8   target_incarnation (u64; nonzero)
+124      2   format_version (u16; must equal PEER_WIRE_VERSION_V1 = 1)
+126      2   layout_version (u16; must equal PEER_LAYOUT_VERSION_V1 = 1)
+128      4   crc32c (u32; Castagnoli RFC 3720 over bytes 0..128)
+```
+
+### 8.2 Out-of-Band Snapshot Chunk (`SPSC`, version 1)
+
+Streamed inside `FrameKind::SnapshotChunk` on `ChannelLane::Snapshot`. Every chunk binds the transfer identity `{group, cut, term, digest, id}` plus `target_incarnation` in a fixed **112-byte** header and carries its own trailing CRC-32C:
+
+```text
+Offset  Len  Field
+  0      4   magic "SPSC"
+  4      2   version (u16; must be 1)
+  6      1   kind (u8: 1=Manifest, 2=SegmentData)
+  7      1   reserved (must be 0)
+  8     16   group (nonzero 128-bit ID)
+ 24      8   cut (u64)
+ 32      8   term (u64)
+ 40     32   digest (SHA-256)
+ 72      8   transfer_id (u64; nonzero)
+ 80      8   target_incarnation (u64; nonzero)
+ 88      4   chunk_index (u32; 0..total_chunks)
+ 92      4   total_chunks (u32; 1..=65_536)
+ 96      4   segment_index (u32; must be 0 for Manifest)
+100      8   segment_offset (u64; must be 0 for Manifest)
+108      4   payload_len (u32; <= 1_048_576)
+112     ..   payload (payload_len bytes)
+ ..      4   crc32c (u32; over bytes 0..112+payload_len)
+```
+
+- Leading `kind = 1` chunks carry the serialized `SnapshotManifestPayload` (`SPSM` v1). Subsequent `kind = 2` chunks carry contiguous, non-overlapping byte slices of sealed segment `segment_index` at `segment_offset`.
+- Receivers drop any chunk with a foreign `group`, mismatched `target_incarnation`, zero `transfer_id` or `target_incarnation`, stale `term < local_term`, `cut <= local_commit`, stale `(term, transfer_id)` pair, out-of-range index, or bad CRC-32C without mutating live state. A strictly newer `(term, transfer_id)` (including a new leader in a higher term whose sender-local `transfer_id` restarts at `1`) supersedes incomplete staging cleanly.
+
+### 8.3 Snapshot Manifest Payload (`SPSM`, version 1) and Required Tables (`D7.1-26`)
+
+```text
+  0  4  magic "SPSM"   4  2  version (1)   6  2  present_tables (u16)
+  8 16  group         24 24  hard_state (term u64, vote u64, commit u64)
+ 48 ..  table blocks controlled by `present_tables` (in encoding order below;
+        each table's keys must be strictly ascending and unique):
+          bit 0 (0x0001): TABLE_APPLIED_CUT  (cut u64, cut_term u64)
+          bit 1 (0x0002): TABLE_RECEIPTS     (count u32, strictly ascending ReceiptKey + meta::Receipt)
+          bit 3 (0x0008): TABLE_DENIES       (count u32, strictly ascending DenyKey + Deny)
+          bit 2 (0x0004): TABLE_TOMBSTONES   (count u32, strictly ascending TombstoneKey + Tombstone)
+          bit 4 (0x0010): TABLE_ORG_EPOCHS   (count u32, strictly ascending Id + OrgEpoch)
+          bit 5 (0x0020): TABLE_CONF_STATE   (len u32, canonical `SPCS` v1 bytes)
+ ..  4  segment_count (u32)
+ .. ..  segments[0..segment_count] (strictly ascending unique flat `.seg` names):
+          { name_len u16, name, len u64, sha256 [32], rows u64, first_index u64, last_index u64 }
+ ..  4  crc32c (over all preceding bytes)
+```
+
+`REQUIRED_TABLES_MASK = 0x003F`. Any manifest omitting any of the six tables, containing non-ascending/duplicate keys or segment names, carrying `hard_state.commit > cut` or any record/metadata entry above `cut`, or carrying an empty/invalid `ConfState` or omitting the receiver's local Raft ID is refused (`MissingMetadataTable` / `LocalIdMissingFromConfState` / `BeyondCut` / `Corrupt`) before touching live state.
+
+### 8.4 Target Authorization, Concurrency Bound, Retained Tail, and Install Rules
+
+1. **Sender target authorization (`D7.1-27`):** Before beginning a transfer (`SnapshotTransferManager::try_begin_send` / `authorize_snapshot_target`), the sender checks the group's control membership record (`ControlMembership`) for the target Raft ID, incarnation, format version (`PEER_WIRE_VERSION_V1`), and layout version (`PEER_LAYOUT_VERSION_V1`). Any unauthorized member or version mismatch is refused with a typed error naming the refused `target_raft_id`. A `BootstrappingLearner` is authorized by its control membership record, never solely by the snapshot's `ConfState`.
+2. **Per-node concurrent snapshot cap (`D7.1-19`):** `SnapshotTransferManager` enforces a bounded number of concurrent outgoing snapshots per node (`DEFAULT_MAX_CONCURRENT_SNAPSHOTS = 2` by default) across all groups, releasing the slot on `on_report_snapshot` (finish or failure).
+3. **Retained tail vs. snapshot (`D7.1-25`):** A lagging follower whose `next_index >= first_index` (inside the retained WAL tail, PR-7) is caught up by normal `MsgAppend` entries; one behind `first_index` is caught up by a pinned snapshot.
+4. **Receiver safety checks (`D7.1-19`, `C05-5`):**
+   - Snapshots at or below the receiver's `commit` index are ignored (`ReplicaCore::ignored_snapshots`).
+   - Snapshots whose `ConfState` omits the local Raft ID are refused (`ReplicaCore::refused_snapshots`).
+   - When `raft::restore` matches `(metadata.index, metadata.term)` in the local log, `ReplicaCore` fast-forwards `commit` with zero disk snapshot installation (`ReplicaCore::restore_fast_forwards`).
+   - Otherwise, the receiver verifies every sealed segment's SHA-256 digest (R-2), builds its own local manifest, file generation, and generation root (never adopting the sender's `CURRENT` or `root-<n>`), syncs all staged files and parent directories, commits the complete tuple via one atomic `CURRENT` CAS, and certifies the Raft `Ready` only afterwards so no `MsgAppendResponse` leaves before durable selection.

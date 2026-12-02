@@ -421,6 +421,19 @@ pub struct WalReader<D: ReadableMember> {
 }
 
 impl<D: ReadableMember + Clone> WalReader<D> {
+    /// Forks an independent reader handle for off-owner snapshot derivation (its own bounded
+    /// `FileLeases`, sharing the same domain handle and retained WAL generation table).
+    pub(crate) fn fork(&self) -> Self {
+        WalReader {
+            disk: self.disk.clone(),
+            paths: self.paths.clone(),
+            unit: self.unit,
+            identity: self.identity,
+            retained: self.retained.clone(),
+            leases: FileLeases::new(MAX_OPEN_READERS),
+        }
+    }
+
     /// Registers retained read-only WAL generations from `manifest` so [`WalReader::read_frame`] resolves locators
     /// across both retained segments and the live WAL.
     pub(crate) fn with_retained(mut self, manifest: Option<&RetainedManifest>) -> Self {

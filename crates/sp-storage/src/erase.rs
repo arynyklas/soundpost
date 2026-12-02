@@ -65,7 +65,7 @@ use crate::erase_guard::EraseGuard;
 use crate::meta::MetaStore;
 use crate::residual::{FileClass, HeldReason, ResidualFile};
 use crate::segment::{self, Segment, SegmentKey, SegmentSet, day_of, encode, file_name, index_key};
-use crate::snapshot::{GenerationSnapshot, SNAPSHOT_FILE, SnapshotSegment};
+use crate::snapshot::{CONF_STATE_FILE, GenerationSnapshot, SNAPSHOT_FILE, SnapshotSegment};
 use crate::store::{
     MetaSide, Retired, SharedCrash, StoreSource, TERM, clear_child, disk_fault, meta_child,
     meta_fault, mutable_files, read_fault, root_fault, wal_child, wal_fault, wal_group_of,
@@ -600,6 +600,9 @@ where
         let mut expected: BTreeSet<String> = segments.iter().map(|s| s.path.clone()).collect();
         let snapshot_path = sealed_path(generation, SNAPSHOT_FILE);
         expected.insert(snapshot_path.clone());
+        if let Some(conf_path) = &self.conf_state_path {
+            expected.insert(conf_path.clone());
+        }
         let pending = Box::new(PendingInstall {
             generation,
             file_generation: next,
@@ -884,7 +887,7 @@ where
                     let in_live = live.sealed.contains(&path) || live.manifest.contains(&path);
                     let class = if name == MANIFEST_FILE || name == RETAINED_FILE {
                         FileClass::Manifest
-                    } else if name == SNAPSHOT_FILE {
+                    } else if name == SNAPSHOT_FILE || name == CONF_STATE_FILE {
                         FileClass::Snapshot
                     } else if name.ends_with(".seg") {
                         FileClass::Segment

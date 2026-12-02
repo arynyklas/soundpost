@@ -740,6 +740,35 @@ verifies cleanly). Any missing segment, hole, ordinal gap, mismatch or bit-rot f
 Retained segments are removed from the manifest on the first cut when no connected voter needs them, when `retain_cap`
 is exceeded, and unconditionally on erasure (because they hold payload bytes).
 
+## Snapshot transfer and atomic receiver installation (Task 2.13, rows `D7.1-19`, `D7.1-26`, `D7.1-28`, `C05-5`)
+
+### Raft `ConfState` sibling file (`gen-<n>/conf_state.spcs`, `SPCS`, version 1)
+
+`GenerationSnapshot` (`gen-<n>/snapshot.spsn`, `SPSN` v1) keeps its Task 1.8 96-byte header unchanged. When a generation is installed from a replicated snapshot, the complete Raft `ConfState` is sealed alongside it in `gen-<n>/conf_state.spcs` within the same generation root commit:
+
+```text
+  0  4  magic "SPCS"          4  4  format version (u32; 1)
+  8  1  auto_leave (0 or 1)   9  3  reserved (0, 0, 0)
+ 12 ..  four length-prefixed lists in order (voters, learners, voters_outgoing, learners_next):
+          each list is `count u32` (<= 4096) followed by `count` unique nonzero little-endian `u64` IDs
+ ..  4  CRC-32C of everything before it
+```
+
+`GroupStore::open` decodes `conf_state.spcs` when present in the live generation's sealed set (`OpenReport::conf_state`), and `MetaSide::erase` preserves `conf_state.spcs` across physical erasures (it carries only Raft node IDs and zero telemetry payloads).
+
+### Off-owner snapshot pinning and derivation (`D7.1-28`)
+
+`MetaSide::capture_snapshot_pin` briefly pins the applied cut `C <= self.applied`, an MVCC `MetaStore::snapshot()` at `C`, the live sealed segment paths covering `<= C`, any unsealed window rows `<= C`, and a `SnapshotPinGuard` tracked by `SnapshotPinTracker`. Any request for `C > self.applied` is refused (`SnapshotBuildError::BeyondCapturedCut`) with zero leaked pins. Once captured, the owner loop resumes accepting proposals, applies, cuts, and reads immediately; `CapturedCut::build_plan` reads and hashes the pinned segments, filters all metadata tables strictly to `<= C`, and produces a `PinnedSnapshotPlan` off-owner. Dropping the guard or plan (including on error or transfer cancellation) releases the pin immediately while leaving the owner's prior state untouched.
+
+### Atomic single-tuple receiver installation (`D7.1-19`, `C05-5`)
+
+`SnapshotReceiver` accepts validated `SPSC` v1 chunks (dropping foreign, stale, or mismatched-incarnation transfers) and stages the installation into a fresh receiver-local generation (`gen-<next>/`, `wal-<f>/`, `meta-<f>/`):
+
+1. Verifies `present_tables_mask == REQUIRED_TABLES_MASK` (refusing any missing table, `D7.1-26`), non-empty `ConfState` containing the receiver's local Raft ID, and the SHA-256 digest of every received sealed segment (ruling R-2).
+2. Builds the receiver's **own** sealed files, `snapshot.spsn`, `conf_state.spcs`, empty `wal-<f>/` seeded at `(cut, cut_term, hard_state)`, `meta-<f>/meta.redb` populated with the cut, receipts (with original deadlines), denies, tombstones, and org epochs, and syncs all staged files and parent directories before touching `CURRENT`. The receiver never adopts or copies the sender's `CURRENT`, manifest segments, or `root-<n>` (`C05-5`).
+3. `MetaSide::commit_snapshot_install` publishes the complete recoverable tuple `{generation, WAL base index/term, raft frontier + hard state, complete ConfState, applied cut, published view}` via a single `GenerationRoot::commit` compare-and-swap on `CURRENT` (removing all superseded sealed paths in the same manifest segment). Raft `Ready` certification (and thus `MsgAppendResponse`) is permitted only after this CAS returns.
+4. Named crash points (`SNAPSHOT_INSTALL_POINTS`, verified by `snap-install-kill` via `KillHarness` on Linux ext4): `chunk_received`, `staged`, `files_synced`, `dirs_synced`, `selected`, `acked`. A crash before `selected` recovers the whole old tuple; a crash at or after `selected` recovers the whole new tuple.
+
 ## Not yet specified
 
-The compacted page codecs belong to later tasks. Multi-voter peer transport and snapshot installation belong to Phase 2 tasks 2.12–2.13.
+The compacted page codecs belong to later tasks.

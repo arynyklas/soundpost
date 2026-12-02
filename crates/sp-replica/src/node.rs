@@ -25,7 +25,9 @@
 use core::time::Duration;
 use std::collections::{BTreeMap, VecDeque};
 
-use raft::eraftpb::{ConfChangeV2, ConfState, Entry, EntryType, HardState, Message, Snapshot};
+use raft::eraftpb::{
+    ConfChangeV2, ConfState, Entry, EntryType, HardState, Message, MessageType, Snapshot,
+};
 use raft::protocompat::PbMessageExt;
 use raft::{Config, GetEntriesContext, ReadOnlyOption, SnapshotStatus, StateRole};
 use sp_model::{Cause, Fault, Outcome, Refusal, Stage};
@@ -38,6 +40,7 @@ use crate::errors::{
 use crate::fence::{FenceToken, ProposalTracker, ReadIndexTracker};
 use crate::ready::{PendingReady, ReadyQueue};
 use crate::seam::{CallError, JointLeave, ProfileRefusal, SeamedNode, TimeoutSource};
+use crate::snapshot::conf_state_is_valid_for_local;
 use crate::storage::{ReplicaStorage, StorageAppendError};
 
 /// Product Raft tick interval: 100 ms (`plan2` Task 2.11).
@@ -177,6 +180,17 @@ pub enum Event {
     },
     /// A prepared snapshot built off the owner loop is ready to serve via `Storage::snapshot`.
     SnapshotBuilt { generation: u64, snapshot: Snapshot },
+    /// A per-peer prepared snapshot (carrying that target's compact transfer token) is ready to
+    /// serve via `Storage::snapshot(request_index, to)` (`plan2` Task 2.13).
+    SnapshotPlanReady {
+        generation: u64,
+        to: u64,
+        snapshot: Snapshot,
+    },
+    /// Compacts the in-memory `ReplicaStorage` log up to `new_first_index` (matching PR-7
+    /// retained-tail `retain_from`), so followers below `new_first_index` trigger snapshots while
+    /// followers inside `[new_first_index..]` catch up by log (`D7.1-25`).
+    CompactLog { new_first_index: u64 },
     /// Peer transport reported `peer` unreachable (e.g. full queue or closed connection).
     Unreachable { peer: u64 },
     /// Snapshot transfer outcome reported for `peer`.
@@ -263,6 +277,9 @@ pub struct ReplicaCore {
     latched: bool,
     dropped_completions: u64,
     dropped_fetches: u64,
+    ignored_snapshots: u64,
+    refused_snapshots: u64,
+    restore_fast_forwards: u64,
 }
 
 impl ReplicaCore {
@@ -326,6 +343,9 @@ impl ReplicaCore {
             latched: false,
             dropped_completions: 0,
             dropped_fetches: 0,
+            ignored_snapshots: 0,
+            refused_snapshots: 0,
+            restore_fast_forwards: 0,
         };
         let mut init_actions = Vec::new();
         core.drain_ready(&mut init_actions);
@@ -347,14 +367,68 @@ impl ReplicaCore {
                 }
                 self.drain_ready(&mut out);
             }
-            Event::Message(msg) => {
+            Event::Message(mut msg) => {
                 if self.latched {
                     return out;
                 }
                 self.sync_storage_meta();
-                // Ignore harmless peer-step rejections (e.g. StepLocalMsg, StepPeerNotFound).
-                let _ = self.node.step(msg);
-                self.drain_ready(&mut out);
+                if msg.get_msg_type() == MessageType::MsgSnapshot {
+                    let msg_term = msg.term;
+                    let cur_term = self.term();
+                    if msg_term == 0 || msg_term >= cur_term {
+                        let meta = msg.get_snapshot().get_metadata();
+                        let snap_idx = meta.index;
+                        let commit_before = self.committed_index();
+                        if snap_idx <= commit_before {
+                            // Snapshot at or below receiver commit is ignored without touching
+                            // storage (`D7.1-19`), while still stepping `raft-rs` so higher terms
+                            // transition to Follower and persist HardState BEFORE any
+                            // `MsgAppendResponse` leaves (strict PR-2, `D7.1-18`).
+                            self.ignored_snapshots = self.ignored_snapshots.saturating_add(1);
+                            if let Some(snap) = msg.snapshot.as_mut()
+                                && let Some(m) = snap.metadata.as_mut()
+                            {
+                                m.index = 0;
+                                m.conf_state = Some(ConfState::default());
+                            }
+                            let _ = self.node.step(msg);
+                            self.drain_ready(&mut out);
+                            return out;
+                        }
+                        if !conf_state_is_valid_for_local(meta.get_conf_state(), self.id) {
+                            // Snapshot with invalid ConfState or omitting local Raft ID is refused
+                            // without installing or panicking in `confchange::restore` (`D7.1-19`),
+                            // while still stepping `raft-rs` under strict PR-2.
+                            self.refused_snapshots = self.refused_snapshots.saturating_add(1);
+                            if let Some(snap) = msg.snapshot.as_mut()
+                                && let Some(m) = snap.metadata.as_mut()
+                            {
+                                m.conf_state = Some(ConfState::default());
+                            }
+                            let _ = self.node.step(msg);
+                            self.drain_ready(&mut out);
+                            return out;
+                        }
+                        let _ = self.node.step(msg);
+                        let commit_after = self.committed_index();
+                        let has_pending_snap =
+                            self.node.raw().raft.raft_log.unstable.snapshot.is_some();
+                        if !has_pending_snap && commit_after > commit_before {
+                            // `raft::restore` fast-forwarded a matching log with NO snapshot install!
+                            self.restore_fast_forwards =
+                                self.restore_fast_forwards.saturating_add(1);
+                        }
+                        self.drain_ready(&mut out);
+                    } else {
+                        // Stale-term MsgSnapshot: let raft-rs drop it cleanly.
+                        let _ = self.node.step(msg);
+                        self.drain_ready(&mut out);
+                    }
+                } else {
+                    // Ignore harmless peer-step rejections (e.g. StepLocalMsg, StepPeerNotFound).
+                    let _ = self.node.step(msg);
+                    self.drain_ready(&mut out);
+                }
             }
             Event::Propose { token, payload } => {
                 self.handle_propose(token, payload, &mut out);
@@ -407,6 +481,24 @@ impl ReplicaCore {
                 }
                 self.storage.prepare_snapshot(snapshot);
             }
+            Event::SnapshotPlanReady {
+                generation,
+                to,
+                snapshot,
+            } => {
+                if self.latched || generation != self.owner_generation {
+                    self.dropped_completions = self.dropped_completions.saturating_add(1);
+                    return out;
+                }
+                self.storage.prepare_snapshot_for(to, snapshot);
+                self.drain_ready(&mut out);
+            }
+            Event::CompactLog { new_first_index } => {
+                if self.latched {
+                    return out;
+                }
+                self.storage.compact(new_first_index);
+            }
             Event::Unreachable { peer } => {
                 if self.latched {
                     return out;
@@ -419,6 +511,7 @@ impl ReplicaCore {
                 if self.latched {
                     return out;
                 }
+                self.storage.clear_prepared_snapshot_for(peer);
                 self.sync_storage_meta();
                 let status = if ok {
                     SnapshotStatus::Finish
@@ -1105,6 +1198,26 @@ impl ReplicaCore {
         self.node.raw().raft.raft_log.committed
     }
 
+    pub fn commit_index(&self) -> u64 {
+        self.committed_index()
+    }
+
+    pub fn first_index(&self) -> u64 {
+        self.storage.first_index_now()
+    }
+
+    pub fn ignored_snapshots(&self) -> u64 {
+        self.ignored_snapshots
+    }
+
+    pub fn refused_snapshots(&self) -> u64 {
+        self.refused_snapshots
+    }
+
+    pub fn restore_fast_forwards(&self) -> u64 {
+        self.restore_fast_forwards
+    }
+
     pub fn applied_index(&self) -> u64 {
         self.applied
     }
@@ -1240,7 +1353,9 @@ fn event_byte_estimate(ev: &Event) -> usize {
     match ev {
         Event::Propose { payload, .. } => payload.len(),
         Event::Message(m) => m.entries.iter().map(|e| e.data.len()).sum::<usize>() + 64,
-        Event::SnapshotBuilt { snapshot, .. } => snapshot.data.len() + 64,
+        Event::SnapshotBuilt { snapshot, .. } | Event::SnapshotPlanReady { snapshot, .. } => {
+            snapshot.data.len() + 64
+        }
         Event::EntriesFetched { entries, .. } => {
             entries.iter().map(|e| e.data.len()).sum::<usize>() + 64
         }
