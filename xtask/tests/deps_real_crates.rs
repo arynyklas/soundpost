@@ -65,6 +65,7 @@ impl Repo {
             "sp-durablefs",
             "sp-storage",
             "sp-replica",
+            "sp-control",
         ] {
             copy_tree(
                 &root.join("crates").join(krate),

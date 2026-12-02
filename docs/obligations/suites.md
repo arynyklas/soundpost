@@ -59,6 +59,7 @@ Registration is bound to execution: a `sim` test runs its suite through `sp_sim:
 | peer-net-sim | sim | sp-replica | 16 | 10000 |
 | snap-install-sim | sim | sp-replica | 16 | 10000 |
 | snap-install-kill | process-kill | sp-replica | — | — |
+| membership-sim | sim | sp-replica | 16 | 10000 |
 
 | suite | test |
 |---|---|
@@ -143,3 +144,10 @@ Registration is bound to execution: a `sim` test runs its suite through `sp_sim:
 | snap-install-sim | crates/sp-replica/tests/snapshot_sim.rs::a_snapshot_transfer_does_not_delay_heartbeats_or_ticks |
 | snap-install-sim | crates/sp-replica/tests/snapshot_sim.rs::sender_target_authorization_in_sim_refuses_unauthorized_or_incompatible_and_admits_bootstrapping_learner |
 | snap-install-kill | crates/sp-replica/tests/snapshot_kill.rs::an_install_after_a_process_kill_at_chunk_received_staged_files_synced_dirs_synced_selected_and_acked_serves_the_old_or_the_whole_new_generation |
+| membership-sim | crates/sp-replica/tests/layout_guard.rs::a_follower_that_leads_no_group_cuts_flushes_and_compacts_without_a_leader_term_or_quorum_read |
+| membership-sim | crates/sp-replica/tests/membership_sim.rs::a_joint_change_preserves_quorum_overlap_under_leader_changes_and_partitions |
+| membership-sim | crates/sp-replica/tests/membership_sim.rs::an_orphan_joint_state_after_a_leader_change_is_left_by_the_new_leader |
+| membership-sim | crates/sp-replica/tests/membership_sim.rs::membership_changes_preserve_receipts_and_dedup |
+| membership-sim | crates/sp-replica/tests/membership_sim.rs::removing_a_voter_before_its_replacement_caught_up_is_refused |
+| membership-sim | crates/sp-replica/tests/membership_sim.rs::replace_node_rebuilds_every_group_of_a_lost_node_and_no_acked_record_is_missing |
+| membership-sim | crates/sp-replica/tests/membership_sim.rs::three_voters_of_a_slot_are_always_on_distinct_nodes_and_a_move_never_changes_the_slot_of_any_key |

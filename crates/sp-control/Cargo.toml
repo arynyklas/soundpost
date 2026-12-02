@@ -1,0 +1,12 @@
+[package]
+name = "sp-control"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+sp-model = { version = "0.0.0", path = "../sp-model" }

@@ -21,6 +21,7 @@ impl Tree {
         tree.write("crates/sp-auth/src/lib.rs", "pub fn auth() {}\n");
         tree.write("crates/sp-storage/src/lib.rs", "pub fn storage() {}\n");
         tree.write("crates/sp-replica/src/lib.rs", "pub fn replica() {}\n");
+        tree.write("crates/sp-control/src/lib.rs", "pub fn control() {}\n");
         tree
     }
 

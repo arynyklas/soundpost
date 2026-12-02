@@ -22,6 +22,7 @@
 //!    immediately, discards all held messages (sending nothing), fails all pending proposals as
 //!    `Ambiguous(Latched)`, and refuses all future work as `NotCommitted(Latched)`.
 
+use core::fmt;
 use core::time::Duration;
 use std::collections::{BTreeMap, VecDeque};
 
@@ -30,7 +31,7 @@ use raft::eraftpb::{
 };
 use raft::protocompat::PbMessageExt;
 use raft::{Config, GetEntriesContext, ReadOnlyOption, SnapshotStatus, StateRole};
-use sp_model::{Cause, Fault, Outcome, Refusal, Stage};
+use sp_model::{Cause, Fault, InvalidReason, Outcome, Refusal, Stage};
 
 use crate::errors::{
     ApplyError, CommittedPosition, PersistError, RAFT_MAX_COMMITTED_SIZE_PER_READY,
@@ -38,9 +39,13 @@ use crate::errors::{
     classify_proposal_drop,
 };
 use crate::fence::{FenceToken, ProposalTracker, ReadIndexTracker};
+use crate::identity::{
+    DiskStateKind, IdentityRefusal, MemberOpenCheck, RecoveryAction, validate_replicated_payload,
+    verify_member_open,
+};
 use crate::ready::{PendingReady, ReadyQueue};
 use crate::seam::{CallError, JointLeave, ProfileRefusal, SeamedNode, TimeoutSource};
-use crate::snapshot::conf_state_is_valid_for_local;
+use crate::snapshot::{ControlMembership, conf_state_is_valid_for_local};
 use crate::storage::{ReplicaStorage, StorageAppendError};
 
 /// Product Raft tick interval: 100 ms (`plan2` Task 2.11).
@@ -96,6 +101,7 @@ pub struct ReplicaConfig {
     pub group: u64,
     pub owner_generation: u64,
     pub applied: u64,
+    pub conf_revision: u64,
     pub max_inflight_msgs: usize,
     pub max_committed_size_per_ready: u64,
     pub max_uncommitted_size: u64,
@@ -110,6 +116,7 @@ impl ReplicaConfig {
             group,
             owner_generation: 1,
             applied: 0,
+            conf_revision: 1,
             max_inflight_msgs: DEFAULT_MAX_INFLIGHT_MSGS,
             max_committed_size_per_ready: RAFT_MAX_COMMITTED_SIZE_PER_READY,
             max_uncommitted_size: RAFT_MAX_UNCOMMITTED_SIZE,
@@ -126,6 +133,13 @@ impl ReplicaConfig {
     /// Sets the durable applied cut recovered from metadata.
     pub fn with_applied(mut self, applied: u64) -> ReplicaConfig {
         self.applied = applied;
+        self
+    }
+
+    /// Sets the durable applied configuration revision recovered atomically with `applied`
+    /// (PR-8, Task 2.14).
+    pub fn with_conf_revision(mut self, conf_revision: u64) -> ReplicaConfig {
+        self.conf_revision = conf_revision.max(1);
         self
     }
 
@@ -273,6 +287,13 @@ pub struct ReplicaCore {
     last_leader: u64,
     last_term: u64,
     last_role: StateRole,
+    /// Log horizon recorded upon becoming leader so orphan-joint recovery (R-40 / F4) retries
+    /// `leave_joint_if_stuck` across `handle_applied` even if `EnterJoint` or an earlier
+    /// uncommitted entry had not yet been applied at the instant `become_leader` ran.
+    orphan_joint_check_upto: Option<u64>,
+    /// Last transfer target tried when a leader removed itself by leaving joint consensus, so a
+    /// timed-out transfer to a partitioned voter rotates to another active voter on retry.
+    last_self_removal_target: Option<u64>,
     max_uncommitted_size: u64,
     latched: bool,
     dropped_completions: u64,
@@ -282,7 +303,92 @@ pub struct ReplicaCore {
     restore_fast_forwards: u64,
 }
 
+/// Why [`ReplicaCore::open_guarded`] refused to open a replica member (`D3-5`, D86).
+#[derive(Debug)]
+pub enum GuardedOpenError {
+    Identity(IdentityRefusal),
+    Replica(ReplicaError),
+}
+
+impl fmt::Display for GuardedOpenError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            GuardedOpenError::Identity(e) => write!(f, "{e}"),
+            GuardedOpenError::Replica(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl std::error::Error for GuardedOpenError {}
+
 impl ReplicaCore {
+    /// Opens a `ReplicaCore` only after verifying member identity, format/layout version,
+    /// incarnation, and disk state against `membership` (`D3-5`, D86). An incompatible member or
+    /// amnesiac voter (empty, shorter, or foreign state) is refused before `SeamedNode` is ever
+    /// constructed and never votes.
+    pub fn open_guarded(
+        config: ReplicaConfig,
+        storage: ReplicaStorage,
+        timeout_source: Box<dyn TimeoutSource>,
+        check: &MemberOpenCheck,
+        membership: &ControlMembership,
+    ) -> Result<(ReplicaCore, Vec<Action>), GuardedOpenError> {
+        verify_member_open(check, membership).map_err(GuardedOpenError::Identity)?;
+        if config.id != check.raft_id {
+            return Err(GuardedOpenError::Identity(IdentityRefusal::ForeignState {
+                raft_id: config.id,
+                expected_cluster: check.expected_cluster_id,
+                found_cluster: check.expected_cluster_id,
+                expected_node: check.node_id,
+                found_node: check.node_id,
+                expected_incarnation: check.incarnation,
+                found_incarnation: check.incarnation,
+                action: RecoveryAction::ReplaceNodeOrRestore,
+            }));
+        }
+        if let DiskStateKind::Valid {
+            term,
+            last_index,
+            commit_index,
+            applied_index,
+        } = check.disk_state
+        {
+            let storage_last = storage.last_index_now();
+            let hs = storage.hard_state_now();
+            if storage_last < last_index {
+                return Err(GuardedOpenError::Identity(
+                    IdentityRefusal::AmnesiacVoterShorterState {
+                        raft_id: check.raft_id,
+                        observed_last_index: storage_last,
+                        required_min_index: last_index,
+                        action: RecoveryAction::ReplaceNodeOrRestore,
+                    },
+                ));
+            }
+            if hs.term < term || hs.commit < commit_index {
+                return Err(GuardedOpenError::Identity(
+                    IdentityRefusal::AmnesiacVoterShorterState {
+                        raft_id: check.raft_id,
+                        observed_last_index: hs.commit.min(storage_last),
+                        required_min_index: commit_index.max(last_index),
+                        action: RecoveryAction::ReplaceNodeOrRestore,
+                    },
+                ));
+            }
+            if config.applied < applied_index {
+                return Err(GuardedOpenError::Identity(
+                    IdentityRefusal::AmnesiacVoterShorterState {
+                        raft_id: check.raft_id,
+                        observed_last_index: config.applied,
+                        required_min_index: applied_index,
+                        action: RecoveryAction::ReplaceNodeOrRestore,
+                    },
+                ));
+            }
+        }
+        ReplicaCore::open(config, storage, timeout_source).map_err(GuardedOpenError::Replica)
+    }
+
     /// Opens a `ReplicaCore` over recovered `storage` with an injected [`TimeoutSource`].
     /// Returns the core and any initial startup actions (such as `Action::Apply` for committed
     /// but unapplied entries that must replay before serving).
@@ -334,11 +440,13 @@ impl ReplicaCore {
             apply_dispatched_upto: config.applied,
             applied: config.applied,
             replay_target: hs.commit,
-            conf_revision: 1,
+            conf_revision: config.conf_revision.max(1),
             pending_conf_changes: BTreeMap::new(),
             last_leader: init_leader,
             last_term: init_term,
             last_role: init_role,
+            orphan_joint_check_upto: None,
+            last_self_removal_target: None,
             max_uncommitted_size: config.max_uncommitted_size,
             latched: false,
             dropped_completions: 0,
@@ -364,6 +472,32 @@ impl ReplicaCore {
                 if let Err(err) = self.node.tick() {
                     self.latch(format!("tick error: {err}"), &mut out);
                     return out;
+                }
+                // If this node is still leader after being removed from the voter set (raft-rs
+                // `post_conf_change` TODO(tbg)) and no transfer is in progress, re-issue leadership
+                // transfer to an active voter (prioritizing `recent_active` and rotating past the
+                // previous timed-out target so a partitioned voter cannot cause livelock).
+                if self.role() == StateRole::Leader
+                    && self.node.raw().raft.lead_transferee.is_none()
+                {
+                    let cs = self.storage.conf_state_now();
+                    let is_active_voter =
+                        cs.voters.contains(&self.id) || cs.voters_outgoing.contains(&self.id);
+                    if !is_active_voter
+                        && let Some(best_voter) =
+                            self.best_self_removal_target(self.last_self_removal_target)
+                    {
+                        self.last_self_removal_target = Some(best_voter);
+                        let _ = self.node.transfer_leader(best_voter);
+                    }
+                }
+                // Close any injected stuck `auto_leave` joint configuration if the leader is idle.
+                if self.role() == StateRole::Leader
+                    && self.is_in_joint()
+                    && self.storage.conf_state_now().auto_leave
+                    && !self.has_pending_conf()
+                {
+                    let _ = self.node.leave_joint_if_stuck();
                 }
                 self.drain_ready(&mut out);
             }
@@ -572,8 +706,20 @@ impl ReplicaCore {
             });
             return;
         }
-        if self.role() != StateRole::Leader {
-            // Proposals to a follower or candidate are refused locally, NEVER forwarded.
+        if validate_replicated_payload(&payload).is_err() {
+            // Node-local layout artifacts (`SPGR`, `SPMS`, `CURRENT`, `VERIFIED`) MUST NEVER be
+            // replicated through Raft (`O12-1`, `C05-5`).
+            out.push(Action::Reply {
+                token,
+                outcome: Outcome::not_committed(Cause::Invalid(InvalidReason::Batch)),
+            });
+            return;
+        }
+        let cs = self.storage.conf_state_now();
+        let is_active_voter = cs.voters.contains(&self.id) || cs.voters_outgoing.contains(&self.id);
+        if self.role() != StateRole::Leader || !is_active_voter {
+            // Proposals to a follower, candidate, or already-removed leader are refused locally,
+            // NEVER forwarded.
             out.push(Action::Reply {
                 token,
                 outcome: Outcome::not_committed(Cause::NoLeader),
@@ -638,10 +784,24 @@ impl ReplicaCore {
             });
             return;
         }
-        if self.role() != StateRole::Leader {
+        let cs = self.storage.conf_state_now();
+        let is_active_voter = cs.voters.contains(&self.id) || cs.voters_outgoing.contains(&self.id);
+        if self.role() != StateRole::Leader || !is_active_voter {
             out.push(Action::Reply {
                 token,
                 outcome: Outcome::not_committed(Cause::NoLeader),
+            });
+            return;
+        }
+        // Audit finding F5 (`SingleChangeInFlight`): raft-rs silently replaces a second conf
+        // change proposed while one is pending with an empty normal entry and returns `Ok(())`.
+        // Refuse overlapping changes cleanly before `propose_conf_change` so callers never observe
+        // a false `Committed` reply for a discarded change.
+        let is_leave_joint = change.changes.is_empty();
+        if self.has_pending_conf() || (!is_leave_joint && self.is_in_joint()) {
+            out.push(Action::Reply {
+                token,
+                outcome: Outcome::not_committed(Cause::Conflict),
             });
             return;
         }
@@ -714,6 +874,18 @@ impl ReplicaCore {
         let term = self.term();
         let leader = self.leader_id();
         let is_leader = role == StateRole::Leader;
+        if is_leader {
+            let cs = self.storage.conf_state_now();
+            let is_active_voter =
+                cs.voters.contains(&self.id) || cs.voters_outgoing.contains(&self.id);
+            if !is_active_voter {
+                out.push(Action::ReadFailed {
+                    token,
+                    fault: Fault::at(Stage::NotCommitted, Cause::NoLeader),
+                });
+                return;
+            }
+        }
         if role == StateRole::Candidate
             || role == StateRole::PreCandidate
             || (!is_leader && leader == 0)
@@ -855,6 +1027,7 @@ impl ReplicaCore {
         }
 
         // Apply any committed ConfChangeV2 entries up through `upto` at the applier.
+        let mut removed_self_as_leader = false;
         let cc_indices: Vec<u64> = self
             .pending_conf_changes
             .range((self.applied + 1)..=upto)
@@ -869,6 +1042,11 @@ impl ReplicaCore {
                 }
                 match self.node.apply_conf_change(&cc) {
                     Ok(cs) => {
+                        let still_voter =
+                            cs.voters.contains(&self.id) || cs.voters_outgoing.contains(&self.id);
+                        if self.role() == StateRole::Leader && !still_voter {
+                            removed_self_as_leader = true;
+                        }
                         self.storage.set_conf_state(cs);
                         self.conf_revision = self.conf_revision.saturating_add(1);
                     }
@@ -887,6 +1065,34 @@ impl ReplicaCore {
         }
         self.applied = upto;
         self.storage.set_applied_cut(upto);
+
+        if removed_self_as_leader && self.role() == StateRole::Leader {
+            // `raft-rs` (`post_conf_change`, TODO(tbg)) does NOT step down a leader that just
+            // removed itself when leaving a joint configuration. Proactively hand leadership via
+            // `transfer_leader` to the best reachable active voter so the new voter set takes over
+            // immediately without zombie-leader stall.
+            if let Some(best_voter) = self.best_self_removal_target(None) {
+                self.last_self_removal_target = Some(best_voter);
+                let _ = self.node.transfer_leader(best_voter);
+            }
+        }
+
+        // Complete deferred orphan-joint recovery (R-40 / F4): if `become_leader` saw an unapplied
+        // `EnterJoint` or pending-conf horizon (`applied < last_index`), retry `leave_joint_if_stuck`
+        // once entries apply, and also close any injected stuck `auto_leave` joint state.
+        if self.role() == StateRole::Leader {
+            if let Some(horizon) = self.orphan_joint_check_upto {
+                let leave_res = self.node.leave_joint_if_stuck();
+                if matches!(leave_res, Ok(JointLeave::Proposed)) || self.applied >= horizon {
+                    self.orphan_joint_check_upto = None;
+                }
+            } else if self.is_in_joint()
+                && self.storage.conf_state_now().auto_leave
+                && !self.has_pending_conf()
+            {
+                let _ = self.node.leave_joint_if_stuck();
+            }
+        }
 
         let role = self.role();
         let term = self.term();
@@ -953,6 +1159,8 @@ impl ReplicaCore {
         let role = self.role();
         let term = self.term();
         let leader = self.leader_id();
+        let became_leader =
+            role == StateRole::Leader && (role != self.last_role || term != self.last_term);
         if role != self.last_role || term != self.last_term {
             self.proposals.on_role_or_term_change(role, term);
             for (token, fault) in self.reads.on_role_or_term_change(role, term) {
@@ -965,6 +1173,60 @@ impl ReplicaCore {
         self.last_role = role;
         self.last_term = term;
         self.last_leader = leader;
+        if role != StateRole::Leader {
+            self.orphan_joint_check_upto = None;
+            self.last_self_removal_target = None;
+        } else if became_leader {
+            self.last_self_removal_target = None;
+            // Mandatory R-40 / audit finding F4 guard: every newly elected leader immediately
+            // invokes `SeamedNode::leave_joint_if_stuck`. If an `EnterJoint` or uncommitted entry
+            // has not yet applied (`applied < last_index`), record the election horizon so
+            // `handle_applied` finishes leaving the orphan joint configuration as soon as it applies.
+            match self.node.leave_joint_if_stuck() {
+                Ok(JointLeave::Proposed) => {
+                    self.orphan_joint_check_upto = None;
+                }
+                _ => {
+                    let horizon = self.last_index();
+                    if self.applied < horizon {
+                        self.orphan_joint_check_upto = Some(horizon);
+                    } else {
+                        self.orphan_joint_check_upto = None;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Picks the best remaining active voter to receive leadership when this leader removed itself
+    /// by leaving joint consensus, preferring `recent_active` (reachable) voters with highest
+    /// durable `match` index and rotating past `skip` when another active voter exists.
+    fn best_self_removal_target(&self, skip: Option<u64>) -> Option<u64> {
+        let cs = self.storage.conf_state_now();
+        let prs = self.node.raw().raft.prs();
+        let candidates: Vec<u64> = cs
+            .voters
+            .iter()
+            .copied()
+            .filter(|&v| v != self.id)
+            .collect();
+        if candidates.is_empty() {
+            return None;
+        }
+        let pick = |allow_skip: bool| {
+            candidates
+                .iter()
+                .copied()
+                .filter(|&v| allow_skip || Some(v) != skip)
+                .max_by_key(|&v| {
+                    let (active, matched) = prs
+                        .get(v)
+                        .map(|pr| (pr.recent_active, pr.matched))
+                        .unwrap_or((false, 0));
+                    (active, matched, std::cmp::Reverse(v))
+                })
+        };
+        pick(false).or_else(|| pick(true))
     }
 
     /// Global Constraint 1 + strict PR-2 Ready driver loop.
@@ -1240,6 +1502,34 @@ impl ReplicaCore {
 
     pub fn has_pending_conf(&self) -> bool {
         self.node.raw().raft.has_pending_conf()
+    }
+
+    /// True iff this node's current applied configuration is in joint consensus (`voters_outgoing`
+    /// non-empty).
+    pub fn is_in_joint(&self) -> bool {
+        !self.storage.conf_state_now().voters_outgoing.is_empty()
+    }
+
+    /// Durable `match` index reported by `raft-rs` progress tracking for `peer`, if known.
+    /// Under strict PR-2, a peer's `MsgAppendResponse` leaves only after durable persistence, so
+    /// this index reflects durable replication progress (`D7.2-9`).
+    pub fn peer_match_index(&self, peer: u64) -> Option<u64> {
+        self.node.raw().raft.prs().get(peer).map(|pr| pr.matched)
+    }
+
+    /// Directly invokes [`SeamedNode::leave_joint_if_stuck`] (R-40 / finding F4) and drains any
+    /// resulting `Ready` actions.
+    pub fn leave_joint_if_stuck(&mut self) -> Result<(JointLeave, Vec<Action>), CallError> {
+        let mut out = Vec::new();
+        if self.latched {
+            return Ok((JointLeave::NotLeader, out));
+        }
+        self.sync_storage_meta();
+        let status = self.node.leave_joint_if_stuck()?;
+        if status == JointLeave::Proposed {
+            self.drain_ready(&mut out);
+        }
+        Ok((status, out))
     }
 
     pub fn is_latched(&self) -> bool {

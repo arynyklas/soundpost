@@ -104,6 +104,7 @@ struct Inner {
     shutdown: AtomicBool,
     frames_decoded: AtomicU64,
     rejected_connections: AtomicU64,
+    expected_incarnations: StdMutex<BTreeMap<u64, u64>>,
     peer_tasks: StdMutex<BTreeMap<u64, Vec<JoinHandle<()>>>>,
     conn_tasks: StdMutex<Vec<JoinHandle<()>>>,
     accept_task: StdMutex<Option<JoinHandle<()>>>,
@@ -159,6 +160,7 @@ impl PeerTransport {
             shutdown: AtomicBool::new(false),
             frames_decoded: AtomicU64::new(0),
             rejected_connections: AtomicU64::new(0),
+            expected_incarnations: StdMutex::new(BTreeMap::new()),
             peer_tasks: StdMutex::new(BTreeMap::new()),
             conn_tasks: StdMutex::new(Vec::new()),
             accept_task: StdMutex::new(None),
@@ -175,6 +177,26 @@ impl PeerTransport {
 
     pub fn local_addr(&self) -> SocketAddr {
         self.addr
+    }
+
+    /// Registers the control-authorized durable incarnation for `node_id` (`D3-5`, Task 2.14).
+    /// Any inbound or outbound peer handshake presenting a different incarnation for `node_id` is
+    /// refused before any wire frame is decoded.
+    pub fn set_expected_incarnation(&self, node_id: u64, incarnation: u64) {
+        self.inner
+            .expected_incarnations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(node_id, incarnation);
+    }
+
+    /// Removes any expected incarnation pin for `node_id`.
+    pub fn clear_expected_incarnation(&self, node_id: u64) {
+        self.inner
+            .expected_incarnations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&node_id);
     }
 
     /// Registers an outbound peer address and starts its independent Control and Snapshot lane
@@ -496,6 +518,16 @@ async fn handle_inbound_conn(inner: Arc<Inner>, tcp: TcpStream, acceptor: TlsAcc
         inner.rejected_connections.fetch_add(1, Ordering::Release);
         return;
     }
+    let inc_mismatch = inner
+        .expected_incarnations
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&remote_hs.node_id)
+        .is_some_and(|&expected| expected != remote_hs.incarnation);
+    if inc_mismatch {
+        inner.rejected_connections.fetch_add(1, Ordering::Release);
+        return;
+    }
 
     // 4. Reply with our own 32-byte `peer-v1` handshake.
     let local_hs = Handshake {
@@ -728,6 +760,16 @@ async fn connect_and_handshake(
         || remote_hs.role != remote_id.role
         || remote_hs.lane != lane
     {
+        return Err(());
+    }
+    let inc_mismatch = inner
+        .expected_incarnations
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&remote_hs.node_id)
+        .is_some_and(|&expected| expected != remote_hs.incarnation);
+    if inc_mismatch {
+        inner.rejected_connections.fetch_add(1, Ordering::Release);
         return Err(());
     }
     Ok(stream)

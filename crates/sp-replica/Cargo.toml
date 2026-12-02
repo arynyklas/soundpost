@@ -32,3 +32,4 @@ sha2 = { version = "0.11.2", default-features = false }
 # Integration tests verify `MAX_ENTRY` alignment and single-WAL-owner integration against `sp-storage::wal::WalCore`.
 sp-storage = { version = "0.0.0", path = "../sp-storage", features = ["testing"] }
 sp-durablefs = { version = "0.0.0", path = "../sp-durablefs" }
+sp-control = { version = "0.0.0", path = "../sp-control" }

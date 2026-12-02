@@ -3,7 +3,7 @@
 
 Fresh peer and replicated-entry specification, version 1, for the Rust build (decision D109: no mixed Go/Rust cluster, no wire compatibility with the Go build). Authority: design §6 and §7.1, contracts C03 and C12, decisions D110 and D112, controller rulings R-41 (PR-12), obligations `D6-17`, `D6-18`, `O110-20` and `O110-21`.
 
-This document specifies the replicated data-group entry kinds, the exact mathematical derivation of `MAX_ENTRY` and its derived Raft and transport limits (Task 2.9), the mutual-TLS peer transport authentication, handshake, framing, and per-peer flow control contract (Task 2.12), and the snapshot transfer token, chunk framing, manifest payload, sender target authorization, and atomic receiver install contract (Task 2.13).
+This document specifies the replicated data-group entry kinds, the exact mathematical derivation of `MAX_ENTRY` and its derived Raft and transport limits (Task 2.9), the mutual-TLS peer transport authentication, handshake, framing, and per-peer flow control contract (Task 2.12), the snapshot transfer token, chunk framing, manifest payload, sender target authorization, and atomic receiver install contract (Task 2.13), and the member identity, handshake admission, joint membership, placement, and node-local layout guard rules (Task 2.14).
 
 All integers are little-endian unless noted otherwise.
 
@@ -325,3 +325,44 @@ Offset  Len  Field
    - Snapshots whose `ConfState` omits the local Raft ID are refused (`ReplicaCore::refused_snapshots`).
    - When `raft::restore` matches `(metadata.index, metadata.term)` in the local log, `ReplicaCore` fast-forwards `commit` with zero disk snapshot installation (`ReplicaCore::restore_fast_forwards`).
    - Otherwise, the receiver verifies every sealed segment's SHA-256 digest (R-2), builds its own local manifest, file generation, and generation root (never adopting the sender's `CURRENT` or `root-<n>`), syncs all staged files and parent directories, commits the complete tuple via one atomic `CURRENT` CAS, and certifies the Raft `Ready` only afterwards so no `MsgAppendResponse` leaves before durable selection.
+
+## 9. Member Identity, Handshake Admission, Joint Membership, Placement, and Layout Guard (`D3-1`, `D3-4`, `D3-5`, `D3-8`, `D7.2-9`, `D7.2-10`, `C05-14`, `O12-1`)
+
+### 9.1 Durable Member Identity (`MEMBER_ID`, `"SPID"` v1)
+
+When a node initializes its first write domain it atomically persists `<domain>/MEMBER_ID` (`crates/sp-replica/src/identity.rs`):
+
+```text
+Offset  Len   Field
+  0      4    magic "SPID"
+  4      2    record version (1)
+  6      2    format_version (u16; must equal PEER_WIRE_VERSION_V1 = 1)
+  8      2    layout_version (u16; must equal PEER_LAYOUT_VERSION_V1 = 1)
+ 10      2    storage_identity_len (u16; 1..=128)
+ 12     16    cluster_id (nonzero 128-bit ID)
+ 28      8    node_id (u64, nonzero)
+ 36      8    incarnation (u64, nonzero, strictly increasing across replacements)
+ 44     ..    storage_identity (ASCII bytes, physical disk/storage identity)
+ ..      4    crc32c (over all preceding bytes)
+```
+
+### 9.2 Open and Handshake Admission Rules (`D3-5`, D86)
+
+Every member open (`ReplicaCore::open_guarded` / `verify_member_open`), peer handshake (`verify_peer_handshake` and `PeerTransport::set_expected_incarnation`), and message gate (`IdentityGate`) enforces:
+
+1. **Format and layout compatibility:** Any `format_version != 1` or `layout_version != 1` is refused before decoding frames or opening `SeamedNode`; a refused member never votes.
+2. **No amnesia voter (`D3-5`):** A voter over an empty, shorter/truncated, or foreign state (different `cluster_id`, `node_id`, or `incarnation`, or a `ReplicaStorage` shorter than the verified disk state) is refused with a typed `IdentityRefusal` directing the operator to `replace-node or restore` (D86) and never votes. `IdentityGate` filters peer traffic fail-closed: neither refused nor unadmitted members may exchange votes.
+3. **Bootstrapping learner admission:** A newly added or replacement learner over an empty disk is admitted strictly by its `ControlMembership` record (`MemberRole::BootstrappingLearner`, never solely by a snapshot `ConfState`) and cannot vote until promoted.
+4. **Ordinary lag is not refusal:** A valid voter whose durable log lags behind the leader's commit is admitted normally.
+
+### 9.3 Joint Membership Lifecycle, Atomic Configuration Metadata, and Safe Leader Transfer (`D3-1`, `D7.2-9`, `D7.2-10`, R-40)
+
+1. **Learner-first replacement:** `MembershipController` and `ReplicaCore` enforce strictly one change in flight (`has_pending_conf` and `is_in_joint`, audit F5), add a fresh never-reused `RaftId` as a learner, require durable catch-up (`peer_match_index >= commit_index`, by log inside retained tail or snapshot beyond it) before proposing joint consensus (`AddNode(new) + RemoveNode(old)`), and refuse any voter removal before a replacement caught up (`D7.2-9`).
+2. **Orphan joint recovery (R-40 / F4):** Every leader transition in `ReplicaCore::check_state_transitions` invokes `SeamedNode::leave_joint_if_stuck` and tracks the election log horizon across `handle_applied` so an orphan joint configuration (even one whose `EnterJoint` entry was not yet applied at election time) is always closed by the new leader. If a leader removes itself upon leaving joint consensus, `ReplicaCore` refuses further client proposals, conf changes, and `ReadIndex` rounds with `NoLeader`, and proactively transfers leadership to a reachable active voter (rotating across targets on retry).
+3. **Atomic configuration metadata (`"SPAC"` v1):** `AppliedConfMeta` atomically persists `(applied_index, applied_term, conf_revision, conf_state)` with CRC-32C (`APPLIED_CONF`, write-temp + sync + rename + sync-dir) alongside the applied cut so restarts recover the exact configuration and PR-8 `conf_revision`.
+4. **Leader transfer guard (`D3-1`, R-42 `G-P2-14`):** `LeaderTransferGuard` refuses unavailable, latched, stale-contact, or lagging targets and enforces a cooldown against repeated unnecessary transfer cycles.
+5. **Placement (`sp-control::layout`, `D3-1`, `D3-4`, `D3-8`):** 64 fixed data slots plus 1 control group (`65` groups), three voters selected deterministically via rendezvous hashing requiring **3 distinct `node_id`s, 3 distinct declared `failure_domain`s, and 3 unique physical `storage_identity` values**; placement intent is stored separately from applied membership; `RaftId`s are monotonically allocated and never reused (retired IDs are rejected); slot hash identity (`RouteSlot::owner`) never changes across moves; `replace-node` rebuilds every hosted group through `ReplaceNodeScheduler` with bounded concurrent snapshot installs.
+
+### 9.4 Node-Local Layout Guard (`C05-14`, `O12-1`)
+
+Node-local generation roots, manifests, `CURRENT`, `VERIFIED`, and `MEMBER_ID` records are never replicated through Raft (`validate_replicated_payload` refuses `sp-durablefs` magic prefixes `SPGC`, `SPGR`, `SPGM`, `SPVR`, and `SPID` before proposal, distinct from valid replicated entry headers `SPBE`, `SPDN`, `SPCF`) and never adopted from peers. `LocalLayoutState::publish_cas` advances local layout by revision compare-and-swap without any leader term or quorum read, allowing a follower that leads no group to cut, flush, and compact freely.

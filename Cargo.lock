@@ -444,6 +444,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "sp-control"
+version = "0.0.0"
+dependencies = [
+ "sp-model",
+]
+
+[[package]]
 name = "sp-durablefs"
 version = "0.0.0"
 dependencies = [
@@ -471,6 +478,7 @@ dependencies = [
  "rustls-pki-types",
  "sha2",
  "slog",
+ "sp-control",
  "sp-durablefs",
  "sp-model",
  "sp-sim",

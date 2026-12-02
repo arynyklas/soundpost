@@ -21,6 +21,8 @@
 pub mod audit_storage;
 pub mod errors;
 pub mod fence;
+pub mod identity;
+pub mod membership;
 pub mod net;
 pub mod node;
 pub mod ready;
