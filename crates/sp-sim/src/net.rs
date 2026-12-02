@@ -95,6 +95,31 @@ impl SimNet {
         self.trace.event("net", format_args!("heal {from}->{to}"));
     }
 
+    /// Whether the directed link `from -> to` is currently cut.
+    pub fn is_cut(&self, from: NodeId, to: NodeId) -> bool {
+        self.cut.contains(&(from, to))
+    }
+
+    /// Cuts every link between `node` and every other node in `peers`, in both directions.
+    pub fn isolate(&mut self, node: NodeId, peers: &[NodeId]) {
+        for &peer in peers {
+            if peer != node {
+                self.cut(node, peer);
+                self.cut(peer, node);
+            }
+        }
+    }
+
+    /// Heals every link between `node` and every other node in `peers`, in both directions.
+    pub fn heal_node(&mut self, node: NodeId, peers: &[NodeId]) {
+        for &peer in peers {
+            if peer != node {
+                self.heal(node, peer);
+                self.heal(peer, node);
+            }
+        }
+    }
+
     /// Cuts every link between a node of `a` and a node of `b`, in both directions.
     pub fn partition(&mut self, a: &[NodeId], b: &[NodeId]) {
         for x in a {
@@ -190,5 +215,83 @@ impl SimNet {
     /// Messages in flight.
     pub fn in_flight(&self) -> usize {
         self.queue.len()
+    }
+
+    /// Iterates over messages currently in flight in delivery order.
+    pub fn peek_in_flight(&self) -> impl Iterator<Item = &Delivery> {
+        self.queue.values()
+    }
+
+    /// Removes and returns the earliest in-flight message matching `predicate`, recording its delivery in the trace.
+    pub fn deliver_matching<F>(&mut self, mut predicate: F) -> Option<Delivery>
+    where
+        F: FnMut(&Delivery) -> bool,
+    {
+        let key = self
+            .queue
+            .iter()
+            .find(|(_, d)| predicate(d))
+            .map(|(k, _)| *k)?;
+        let delivery = self.queue.remove(&key)?;
+        self.trace.event(
+            "net",
+            format_args!(
+                "deliver-matched {}->{} len={} hash={:016x} due={}",
+                delivery.from,
+                delivery.to,
+                delivery.payload.len(),
+                fnv1a(&delivery.payload),
+                delivery.due.as_nanos()
+            ),
+        );
+        Some(delivery)
+    }
+
+    /// Removes and drops the earliest in-flight message matching `predicate`.
+    pub fn drop_matching<F>(&mut self, mut predicate: F) -> Option<Delivery>
+    where
+        F: FnMut(&Delivery) -> bool,
+    {
+        let key = self
+            .queue
+            .iter()
+            .find(|(_, d)| predicate(d))
+            .map(|(k, _)| *k)?;
+        let delivery = self.queue.remove(&key)?;
+        self.trace.event(
+            "net",
+            format_args!(
+                "drop-matched {}->{} len={} hash={:016x}",
+                delivery.from,
+                delivery.to,
+                delivery.payload.len(),
+                fnv1a(&delivery.payload)
+            ),
+        );
+        Some(delivery)
+    }
+
+    /// Duplicates the earliest in-flight message matching `predicate`, enqueuing a second copy.
+    pub fn duplicate_matching<F>(&mut self, mut predicate: F) -> bool
+    where
+        F: FnMut(&Delivery) -> bool,
+    {
+        let Some(copy) = self.queue.values().find(|d| predicate(d)).cloned() else {
+            return false;
+        };
+        self.sequence += 1;
+        let due = copy.due;
+        self.trace.event(
+            "net",
+            format_args!(
+                "duplicate-matched {}->{} len={} hash={:016x}",
+                copy.from,
+                copy.to,
+                copy.payload.len(),
+                fnv1a(&copy.payload)
+            ),
+        );
+        self.queue.insert((due, self.sequence), copy);
+        true
     }
 }

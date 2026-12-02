@@ -49,6 +49,7 @@ Registration is bound to execution: a `sim` test runs its suite through `sp_sim:
 | erase-partial-cut-sim | sim | sp-storage | 4 | 88000 |
 | stall-sim | sim | sp-storage | 4 | 360000 |
 | erase-kill | process-kill | sp-storage | — | — |
+| cluster-sim | sim | sp-sim | 16 | 10000 |
 
 | suite | test |
 |---|---|
@@ -95,3 +96,10 @@ Registration is bound to execution: a `sim` test runs its suite through `sp_sim:
 | erase-kill | crates/sp-storage/tests/erase.rs::a_process_kill_at_each_erase_step_converges_on_rerun_and_never_serves_an_old_generation |
 | erase-partial-cut-sim | crates/sp-storage/tests/erase_sim.rs::a_crash_during_a_cut_that_seals_part_of_the_applied_entries_reopens_with_receipts_on_both_sides |
 | stall-sim | crates/sp-storage/tests/gap_stall.rs::appends_and_scans_of_other_groups_continue_while_a_cut_merge_erasure_or_pass_of_one_group_is_stalled |
+| cluster-sim | crates/sp-sim/tests/cluster.rs::a_crashed_nodes_completions_are_delivered_after_its_restart_and_identified_stale |
+| cluster-sim | crates/sp-sim/tests/cluster.rs::a_wiped_disk_comes_back_with_a_new_incarnation |
+| cluster-sim | crates/sp-sim/tests/cluster.rs::an_asymmetric_partition_cuts_one_direction_only |
+| cluster-sim | crates/sp-sim/tests/cluster.rs::a_stalled_disk_never_completes_for_the_stated_time_and_other_nodes_continue |
+| cluster-sim | crates/sp-sim/tests/cluster.rs::cluster_run_with_history_checks_durability_and_linearizability_with_per_node_outcomes |
+| cluster-sim | crates/sp-sim/tests/cluster.rs::cluster_run_with_history_detects_per_node_outcome_divergence_and_violations |
+| cluster-sim | crates/sp-sim/tests/schedule.rs::a_schedule_replay_counts_skipped_events |

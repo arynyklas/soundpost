@@ -20,22 +20,31 @@
 //! run: set `SP_SIM_SEED` and `SP_SIM_SUITE` to the values a failure printed.
 
 pub mod clock;
+pub mod cluster;
 pub mod disk;
 pub mod exec;
 mod harness;
 pub mod history;
 pub mod net;
 pub mod rng;
+pub mod schedule;
 pub mod seed;
 pub mod trace;
 
-pub use clock::{Clock, DEFAULT_WALL_BASE, Mono, SimClock, Wall};
+pub use clock::{Clock, ClockSkew, DEFAULT_WALL_BASE, Mono, NodeClock, SimClock, Wall};
+pub use cluster::{
+    Cluster, ClusterConfig, ClusterEvent, ClusterNode, ClusterSuite, NodeConfig, NodeIdentity,
+};
 pub use disk::{CrashPolicy, Disk, DiskConfig, DiskError, DiskResult, Faults, SimDisk, SimFile};
 pub use exec::{
     Completion, CompletionId, Event, Suite, TimerId, World, WorldConfig, valid_suite_name,
 };
 pub use net::{Delivery, NetConfig, NodeId, SimNet};
 pub use rng::{Rng, SimRng};
+pub use schedule::{
+    EventOutcome, ReplayReport, Schedule, ScheduleClaim, ScheduleDriver, ScheduleError,
+    ScheduleEvent, ScheduleModel,
+};
 pub use seed::Seed;
 pub use trace::Trace;
 

@@ -45,6 +45,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
+use crate::net::NodeId;
 use crate::seed::Seed;
 
 mod durable;
@@ -196,6 +197,13 @@ pub enum Event {
     Proposed { op: OpId },
     /// The durable terminal outcome of the operation (the commit evidence).
     Outcome { op: OpId, outcome: Outcome },
+    /// A specific cluster node durably applied the operation with `outcome` (per-node commit evidence).
+    /// All nodes that record a durable outcome for the same operation must agree on it.
+    NodeOutcome {
+        node: NodeId,
+        op: OpId,
+        outcome: Outcome,
+    },
     /// The system released the ACK of the operation.
     Release { op: OpId },
     /// The system sent the response of the operation.
@@ -206,10 +214,15 @@ pub enum Event {
     Crash,
     /// An individual voter or node failed or restarted while the service went on. It is no cutoff: the group may
     /// still commit what the failed node had proposed (the replicated model is Phase 2's).
-    NodeFailure { node: u32 },
+    NodeFailure { node: NodeId },
     /// A supported recovery completed: a complete post-replay serving cut. The snapshot is the whole state, and every
     /// durable `Applied` outcome recorded before this event is visible to every operation invoked after it.
     Recovery { snapshot: Snapshot },
+    /// An individual cluster node recovered and made its local `snapshot` visible. Every row and receipt in it must
+    /// have commit evidence, and every durable `NodeOutcome` previously recorded on this node must survive (unless
+    /// superseded by a newer commit, erased or expired). Unlike [`Event::Recovery`], a lagging node's local recovery
+    /// is not a cluster-wide serving cut.
+    NodeRecovery { node: NodeId, snapshot: Snapshot },
     /// Data was removed on authority (deletion or expiry).
     Authorized(Authorization),
 }
@@ -222,11 +235,13 @@ impl Event {
             | Event::NoProposal { op }
             | Event::Proposed { op }
             | Event::Outcome { op, .. }
+            | Event::NodeOutcome { op, .. }
             | Event::Release { op }
             | Event::Sent { op, .. } => Some(*op),
             Event::Crash
             | Event::NodeFailure { .. }
             | Event::Recovery { .. }
+            | Event::NodeRecovery { .. }
             | Event::Authorized(_) => None,
         }
     }
@@ -311,6 +326,11 @@ impl History {
         self.events.push(Event::Outcome { op, outcome });
     }
 
+    /// A cluster node's durable terminal outcome for `op`.
+    pub fn node_outcome(&mut self, node: NodeId, op: OpId, outcome: Outcome) {
+        self.events.push(Event::NodeOutcome { node, op, outcome });
+    }
+
     /// The system released the ACK of `op`.
     pub fn release(&mut self, op: OpId) {
         self.events.push(Event::Release { op });
@@ -327,13 +347,18 @@ impl History {
     }
 
     /// An individual voter failed or restarted; no cutoff.
-    pub fn node_failure(&mut self, node: u32) {
+    pub fn node_failure(&mut self, node: NodeId) {
         self.events.push(Event::NodeFailure { node });
     }
 
     /// A supported recovery completed and made `snapshot` visible.
     pub fn recovery(&mut self, snapshot: Snapshot) {
         self.events.push(Event::Recovery { snapshot });
+    }
+
+    /// An individual cluster node recovered and made its local `snapshot` visible.
+    pub fn node_recovery(&mut self, node: NodeId, snapshot: Snapshot) {
+        self.events.push(Event::NodeRecovery { node, snapshot });
     }
 
     /// Data was removed on authority.
@@ -416,6 +441,7 @@ impl History {
                         proposed: None,
                         no_proposal: None,
                         outcome: None,
+                        node_outcomes: BTreeMap::new(),
                         release: None,
                         sent: None,
                         deadline: epochs.iter().copied().find(|epoch| *epoch > at),
@@ -443,6 +469,7 @@ impl History {
                 Event::NoProposal { op }
                 | Event::Proposed { op }
                 | Event::Outcome { op, .. }
+                | Event::NodeOutcome { op, .. }
                 | Event::Release { op }
                 | Event::Sent { op, .. } => {
                     let Some(slot) = index.get(op) else {
@@ -461,6 +488,33 @@ impl History {
                             Some((_, first)) if first == outcome => {}
                             Some(_) => return Err(Violation::ConflictingEvidence { op: *op }),
                         },
+                        Event::NodeOutcome { node, outcome, .. } => {
+                            if let Some((_, existing)) = view.node_outcomes.get(node) {
+                                if existing != outcome {
+                                    return Err(Violation::ConflictingEvidence { op: *op });
+                                }
+                            } else {
+                                if let Some((&other_node, (_, other_outcome))) = view
+                                    .node_outcomes
+                                    .iter()
+                                    .find(|(_, (_, existing))| existing != outcome)
+                                {
+                                    return Err(Violation::NodeOutcomeDivergence {
+                                        op: *op,
+                                        node_a: other_node,
+                                        outcome_a: other_outcome.clone(),
+                                        node_b: *node,
+                                        outcome_b: outcome.clone(),
+                                    });
+                                }
+                                view.node_outcomes.insert(*node, (at, outcome.clone()));
+                            }
+                            match &view.outcome {
+                                None => view.outcome = Some((at, outcome.clone())),
+                                Some((_, first)) if first == outcome => {}
+                                Some(_) => return Err(Violation::ConflictingEvidence { op: *op }),
+                            }
+                        }
                         Event::Release { .. } => {
                             view.release.get_or_insert(at);
                         }
@@ -483,6 +537,7 @@ impl History {
                 Event::Crash
                 | Event::NodeFailure { .. }
                 | Event::Recovery { .. }
+                | Event::NodeRecovery { .. }
                 | Event::Authorized(_) => {}
             }
         }
@@ -513,6 +568,7 @@ pub(crate) struct OpView {
     pub proposed: Option<usize>,
     pub no_proposal: Option<usize>,
     pub outcome: Option<(usize, Outcome)>,
+    pub node_outcomes: BTreeMap<NodeId, (usize, Outcome)>,
     pub release: Option<usize>,
     pub sent: Option<(usize, Reply)>,
     /// The first fenced restart ([`Event::Crash`]) after the invocation: a pending operation is resolved by then.
@@ -561,6 +617,14 @@ pub enum Violation {
     /// Contradicting lifecycle evidence for one operation (no proposal and a proposal or outcome; two different
     /// outcomes; a commit on a call that is not a write).
     ConflictingEvidence { op: OpId },
+    /// Two nodes recorded different durable outcomes for the same operation (state-machine safety violation).
+    NodeOutcomeDivergence {
+        op: OpId,
+        node_a: NodeId,
+        outcome_a: Outcome,
+        node_b: NodeId,
+        outcome_b: Outcome,
+    },
     /// Proposal, outcome, release, send and observation are not in that order.
     ResponseOutOfOrder { op: OpId },
     /// A response of the operation was sent or observed and its own release is not in the log.

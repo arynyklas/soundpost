@@ -59,9 +59,15 @@ pub struct Completion<R> {
     pub result: R,
 }
 
-/// A timer set with [`World::set_timer`].
+/// A timer set with [`World::set_timer`] or [`crate::Cluster::set_timer`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct TimerId(u64);
+pub struct TimerId(pub(crate) u64);
+
+impl TimerId {
+    pub const fn raw(self) -> u64 {
+        self.0
+    }
+}
 
 /// What the executor hands to the suite.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -416,7 +422,7 @@ pub fn check_deterministic<R: Debug>(suite: &Suite<R>, seed: u64) -> Result<(), 
     Ok(())
 }
 
-fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
+pub(crate) fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
     if let Some(text) = payload.downcast_ref::<&str>() {
         (*text).to_owned()
     } else if let Some(text) = payload.downcast_ref::<String>() {
@@ -537,7 +543,7 @@ pub fn assert_campaign<R: Debug>(suite: &Suite<R>, seeds: Range<u64>) -> u64 {
 }
 
 /// The seeds of a campaign shard, `<first>..<end>` (decimal, at least one seed), as `SP_SIM_CAMPAIGN` names them.
-fn parse_shard(text: &str) -> Result<Range<u64>, String> {
+pub(crate) fn parse_shard(text: &str) -> Result<Range<u64>, String> {
     let shard = text
         .split_once("..")
         .and_then(|(first, end)| Some(first.parse::<u64>().ok()?..end.parse::<u64>().ok()?))

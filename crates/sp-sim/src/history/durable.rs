@@ -2,6 +2,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::net::NodeId;
+
 use super::{
     Authorization, BatchId, Call, Counterexample, Event, History, Key, OpId, OpView, Outcome,
     Receipt, Reply, Value, Violation, Visible,
@@ -139,6 +141,24 @@ pub fn durable_violations(history: &History) -> Vec<Violation> {
     for commit in commits.values() {
         if let Some(key) = commit.key() {
             by_key.entry(key).or_default().push(commit);
+        }
+    }
+    // Per-node durable applies: for each node and batch, the earliest log position at which that node durably applied
+    // an `Outcome::Applied` for that batch.
+    let mut per_node_applied: BTreeMap<NodeId, BTreeMap<BatchId, usize>> = BTreeMap::new();
+    for view in &views {
+        let Some(batch) = view.call.batch() else {
+            continue;
+        };
+        for (&node, (at, outcome)) in &view.node_outcomes {
+            if matches!(outcome, Outcome::Applied { .. }) {
+                let entry = per_node_applied
+                    .entry(node)
+                    .or_default()
+                    .entry(batch)
+                    .or_insert(*at);
+                *entry = (*entry).min(*at);
+            }
         }
     }
 
@@ -403,6 +423,183 @@ pub fn durable_violations(history: &History) -> Vec<Violation> {
                                 key,
                                 snapshot: s,
                             });
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Event::NodeRecovery { node, snapshot } => {
+                let s = at;
+                // Every row and receipt in a node's recovered snapshot must have commit evidence and match it.
+                for (key, row) in &snapshot.rows {
+                    match commits.get(&row.batch) {
+                        Some(commit) if commit.at < s => match &commit.call {
+                            Call::Write { key: k, value, .. }
+                                if k == key && *value == row.value => {}
+                            _ => out.push(Violation::RowCorrupt {
+                                at: s,
+                                key: *key,
+                                batch: row.batch,
+                            }),
+                        },
+                        _ => out.push(Violation::VisibleWithoutCommit {
+                            at: s,
+                            what: Visible::Row {
+                                key: *key,
+                                batch: row.batch,
+                            },
+                            by: None,
+                        }),
+                    }
+                }
+                for (batch, receipt) in &snapshot.receipts {
+                    match commits.get(batch) {
+                        Some(commit)
+                            if commit.at < s && !between(expiries.get(batch), commit.at, s) =>
+                        {
+                            if commit.receipt != *receipt {
+                                out.push(Violation::ReceiptChanged {
+                                    batch: *batch,
+                                    expected: commit.receipt,
+                                    found: *receipt,
+                                    at: s,
+                                    by: None,
+                                });
+                            }
+                        }
+                        _ => out.push(Violation::VisibleWithoutCommit {
+                            at: s,
+                            what: Visible::Receipt { batch: *batch },
+                            by: None,
+                        }),
+                    }
+                }
+                // Every durable apply recorded on this node before recovery, plus every batch whose row or receipt is
+                // present in the recovered snapshot, defines what this node has absorbed.
+                let mut reported_missing_receipts: BTreeSet<BatchId> = BTreeSet::new();
+                let mut node_known_by_key: BTreeMap<Key, Vec<&Commit>> = BTreeMap::new();
+                if let Some(batches) = per_node_applied.get(node) {
+                    for (&batch, &node_at) in batches {
+                        if node_at >= s {
+                            continue;
+                        }
+                        let Some(commit) = commits.get(&batch) else {
+                            continue;
+                        };
+                        if !between(expiries.get(&batch), commit.at, s)
+                            && !snapshot.receipts.contains_key(&batch)
+                            && reported_missing_receipts.insert(batch)
+                        {
+                            out.push(Violation::CommittedReceiptLost { batch, at: s });
+                        }
+                        if let Some(key) = commit.key() {
+                            node_known_by_key.entry(key).or_default().push(commit);
+                        }
+                    }
+                }
+                for row in snapshot.rows.values() {
+                    if let Some(commit) = commits.get(&row.batch)
+                        && commit.at < s
+                    {
+                        if !between(expiries.get(&row.batch), commit.at, s)
+                            && !snapshot.receipts.contains_key(&row.batch)
+                            && reported_missing_receipts.insert(row.batch)
+                        {
+                            out.push(Violation::CommittedReceiptLost {
+                                batch: row.batch,
+                                at: s,
+                            });
+                        }
+                        if let Some(key) = commit.key() {
+                            node_known_by_key.entry(key).or_default().push(commit);
+                        }
+                    }
+                }
+                for batch in snapshot.receipts.keys() {
+                    if let Some(commit) = commits.get(batch)
+                        && commit.at < s
+                        && let Some(key) = commit.key()
+                    {
+                        node_known_by_key.entry(key).or_default().push(commit);
+                    }
+                }
+                let mut keys: BTreeSet<Key> = node_known_by_key.keys().copied().collect();
+                keys.extend(snapshot.rows.keys().copied());
+                for key in keys {
+                    let erased = |commit: &Commit| between(erasures.get(&key), commit.at, s);
+                    let known_latest = node_known_by_key.get(&key).and_then(|list| {
+                        list.iter()
+                            .copied()
+                            .filter(|commit| !erased(commit))
+                            .max_by_key(|commit| (commit.index, commit.at))
+                    });
+                    let row = snapshot.rows.get(&key);
+                    match (known_latest, row) {
+                        (Some(kl), Some(row)) => {
+                            if let Some(rc) = commits.get(&row.batch) {
+                                if erased(rc) {
+                                    out.push(Violation::RowResurrected {
+                                        batch: row.batch,
+                                        key,
+                                        snapshot: s,
+                                    });
+                                } else if rc.index < kl.index {
+                                    if matches!(kl.call, Call::Delete { .. }) {
+                                        out.push(Violation::RowResurrected {
+                                            batch: row.batch,
+                                            key,
+                                            snapshot: s,
+                                        });
+                                    } else {
+                                        out.push(Violation::CommittedRowLost {
+                                            batch: kl.batch,
+                                            key,
+                                            snapshot: s,
+                                        });
+                                    }
+                                } else if matches!(kl.call, Call::Delete { .. })
+                                    && rc.index == kl.index
+                                {
+                                    out.push(Violation::RowResurrected {
+                                        batch: row.batch,
+                                        key,
+                                        snapshot: s,
+                                    });
+                                }
+                            }
+                        }
+                        (Some(kl), None) if matches!(kl.call, Call::Write { .. }) => {
+                            // If a newer global Delete was absorbed by this snapshot and its receipt had not expired,
+                            // its receipt would already be in `snapshot.receipts` (making `known_latest` that Delete or
+                            // newer). So a missing row is excused only when a newer global Delete committed before `s`
+                            // AND its receipt already expired before `s`.
+                            let superseded_by_expired_delete =
+                                by_key.get(&key).is_some_and(|list| {
+                                    list.iter().any(|c| {
+                                        c.at < s
+                                            && c.index > kl.index
+                                            && matches!(c.call, Call::Delete { .. })
+                                            && between(expiries.get(&c.batch), c.at, s)
+                                    })
+                                });
+                            if !superseded_by_expired_delete {
+                                out.push(Violation::CommittedRowLost {
+                                    batch: kl.batch,
+                                    key,
+                                    snapshot: s,
+                                });
+                            }
+                        }
+                        (None, Some(row)) => {
+                            if let Some(rc) = commits.get(&row.batch)
+                                && erased(rc)
+                            {
+                                out.push(Violation::RowResurrected {
+                                    batch: row.batch,
+                                    key,
+                                    snapshot: s,
+                                });
+                            }
                         }
                         _ => {}
                     }
