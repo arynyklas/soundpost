@@ -955,6 +955,7 @@ impl SimGroup {
             replayed,
             serving,
             deny: opened_deny,
+            ..
         } = GroupStore::open(domain.disk(), &store_config, crash, None)?;
         let cell = Arc::new(ViewCell::new(view.clone()));
         let core = GroupCore::with_wal_state(
@@ -1074,7 +1075,14 @@ impl SimGroup {
         let id = completion.id;
         match completion.result {
             SimEvent::Wal(result) => {
-                self.step(world, |rt, fx| rt.on_wal(fx, Completion { id, result }));
+                self.step(world, |rt, fx| {
+                    let before = rt.core().persisted();
+                    rt.on_wal(fx, Completion { id, result });
+                    let after = rt.core().persisted();
+                    if after > before && !rt.core().is_latched() {
+                        rt.on_commit_advanced(fx, 1, after);
+                    }
+                });
             }
             SimEvent::RunMeta(entries) => {
                 let result = self.meta.apply(&entries);

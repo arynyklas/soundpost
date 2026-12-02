@@ -20,6 +20,7 @@
 
 pub mod audit_storage;
 pub mod call;
+pub mod engine;
 pub mod errors;
 pub mod faultmap;
 pub mod fence;

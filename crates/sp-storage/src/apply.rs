@@ -51,6 +51,27 @@ pub struct EntryRef {
     pub payload: Arc<Vec<u8>>,
 }
 
+/// Magic prefix for a Raft `ConfChangeV2` entry stored inside the group's single WAL.
+pub const RAFT_CONF_CHANGE_MAGIC: &[u8; 4] = b"SPCC";
+
+/// Wraps raw protobuf `ConfChangeV2` bytes for storage inside the single data-group WAL.
+pub fn encode_conf_change_entry(raw_cc: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(RAFT_CONF_CHANGE_MAGIC.len() + raw_cc.len());
+    out.extend_from_slice(RAFT_CONF_CHANGE_MAGIC);
+    out.extend_from_slice(raw_cc);
+    out
+}
+
+/// Extracts raw protobuf `ConfChangeV2` bytes if `payload` carries [`RAFT_CONF_CHANGE_MAGIC`].
+pub fn decode_conf_change_entry(payload: &[u8]) -> Option<&[u8]> {
+    payload.strip_prefix(RAFT_CONF_CHANGE_MAGIC)
+}
+
+/// Whether `payload` is a Raft-internal log entry (empty leader no-op or `ConfChangeV2`).
+pub fn is_raft_internal(payload: &[u8]) -> bool {
+    payload.is_empty() || payload.starts_with(RAFT_CONF_CHANGE_MAGIC)
+}
+
 /// The outcome of applying one entry.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EntryOutcome {
@@ -58,6 +79,8 @@ pub enum EntryOutcome {
     Admitted(Receipt),
     /// An ordered durable rejection.
     Rejected(Cause),
+    /// A Raft-internal entry (leader no-op or membership change): no client receipt or rows.
+    NoOp,
 }
 
 /// What applying a cohort produced, to be installed only after its metadata transaction committed.
@@ -145,6 +168,7 @@ fn entry_outcome(stored: &meta::Outcome, batch: Id) -> Result<EntryOutcome, Faul
         OutcomeKind::InvalidRoute => EntryOutcome::Rejected(Cause::Invalid(InvalidReason::Route)),
         OutcomeKind::InvalidBatch => EntryOutcome::Rejected(Cause::Invalid(InvalidReason::Batch)),
         OutcomeKind::Denied => EntryOutcome::Rejected(Cause::Forbidden),
+        OutcomeKind::NoOp => EntryOutcome::NoOp,
     })
 }
 
@@ -249,6 +273,18 @@ impl ApplyState {
         let mut current = self.deny.clone();
         let mut fenced = false;
         for entry in entries {
+            if is_raft_internal(&entry.payload) {
+                let decided = meta::Outcome::new(
+                    OutcomeKind::NoOp,
+                    entry.locator.segment,
+                    entry.locator.offset,
+                    entry.locator.term,
+                    None,
+                )?;
+                results.push((entry.index, EntryOutcome::NoOp));
+                outcomes.push((entry.index, decided));
+                continue;
+            }
             if entry::is_cancel_fence(&entry.payload) {
                 let cancel = entry::decode_cancel_fence(&entry.payload)?;
                 staged_cancelled.insert(cancel.reservation);
@@ -513,6 +549,23 @@ impl ApplyState {
         let mut rows = Vec::new();
         let mut admitted_ns = 0u64;
         for entry in entries {
+            if is_raft_internal(&entry.payload) {
+                let Some(stored) = store.outcome(&self.group, entry.index)? else {
+                    return Err(corrupt());
+                };
+                let frame = (
+                    entry.locator.segment,
+                    entry.locator.offset,
+                    entry.locator.term,
+                );
+                if (stored.segment, stored.offset, stored.term) != frame
+                    || stored.kind != OutcomeKind::NoOp
+                {
+                    return Err(corrupt());
+                }
+                results.push((entry.index, EntryOutcome::NoOp));
+                continue;
+            }
             if entry::is_cancel_fence(&entry.payload) {
                 let cancel = entry::decode_cancel_fence(&entry.payload)?;
                 let Some(stored) = store.outcome(&self.group, entry.index)? else {
@@ -671,8 +724,8 @@ impl ApplyState {
                 | OutcomeKind::InvalidRoute
                 | OutcomeKind::InvalidBatch
                 | OutcomeKind::Denied => {}
-                // an entry that holds a batch was never a fence
-                OutcomeKind::Fenced => return Err(corrupt()),
+                // an entry that holds a batch was never a fence or Raft-internal no-op
+                OutcomeKind::Fenced | OutcomeKind::NoOp => return Err(corrupt()),
             }
             results.push((entry.index, outcome));
         }

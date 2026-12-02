@@ -12,9 +12,10 @@
 //! path; it is not part of the production API, and neither is the wait for a raw group cursor that hands it out.
 
 use core::time::Duration;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
 
-use sp_model::{Fault, Id};
+use sp_model::{Cause, Fault, Id};
 
 use crate::live::FeedWake;
 use crate::segment::SegmentSet;
@@ -94,6 +95,102 @@ impl ViewCell {
             .wait_timeout_while(guard, timeout, |view| view.cut < min)
             .unwrap_or_else(PoisonError::into_inner);
         (guard.cut >= min).then(|| guard.clone())
+    }
+}
+
+/// PR-5 applied-watermark identity of the control group's published authority view (`D4-8`).
+/// Carries no wall-clock or heartbeat contact time: freshness is strictly `(control_group, term, applied_index)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AuthorityWatermark {
+    pub control_group: Id,
+    pub term: u64,
+    pub applied_index: u64,
+}
+
+/// Immutable snapshot of the control group's applied authority view (PR-5).
+/// Published by control apply into [`AuthorityCell`] and consulted by data-group release checks
+/// in the same owner step as reply release without waiting on any disk or network I/O.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AuthorityView {
+    pub watermark: AuthorityWatermark,
+    /// Monotonic per-organization published policy epochs.
+    pub org_epochs: BTreeMap<Id, u64>,
+    /// Organizations closing or retired in control.
+    pub closing_orgs: BTreeSet<Id>,
+    /// `(org, project)` pairs closing or retired in control.
+    pub closing_projects: BTreeSet<(Id, Id)>,
+}
+
+/// Shared cell holding the control group's latest published [`AuthorityView`] (PR-5).
+///
+/// Starts empty (`None`) after a restart or snapshot install until the first control publication,
+/// refusing release checks with retryable `stale` ([`Cause::ReadBehind`]).
+#[derive(Debug, Default)]
+pub struct AuthorityCell {
+    current: Mutex<Option<Arc<AuthorityView>>>,
+}
+
+impl AuthorityCell {
+    /// Creates an unpublished cell (the required startup / post-snapshot-install state, PR-5).
+    pub fn empty() -> AuthorityCell {
+        AuthorityCell {
+            current: Mutex::new(None),
+        }
+    }
+
+    /// Creates a cell pre-seeded with `view`.
+    pub fn with_view(view: AuthorityView) -> AuthorityCell {
+        AuthorityCell {
+            current: Mutex::new(Some(Arc::new(view))),
+        }
+    }
+
+    /// Publishes an immutable [`AuthorityView`] snapshot.
+    pub fn publish(&self, view: AuthorityView) {
+        *self.current.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(view));
+    }
+
+    /// Clears the cell back to unpublished (used on restart or snapshot install).
+    pub fn clear(&self) {
+        *self.current.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
+    /// Reads the currently published authority view without touching disk.
+    pub fn current(&self) -> Option<Arc<AuthorityView>> {
+        self.current
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// PR-5 release check in the owner step: compares the cell's applied watermark against
+    /// `required_control_index`, checks closing/retired scopes, and verifies `scope_policy_epoch`.
+    /// Returns retryable `stale` ([`Cause::ReadBehind`]) when unpublished or behind the required
+    /// control index, and [`Cause::Forbidden`] when the org/project is closing or the epoch is stale.
+    pub fn check_release(
+        &self,
+        required_control_index: u64,
+        org: Id,
+        project: Id,
+        scope_policy_epoch: u64,
+    ) -> Result<(), Cause> {
+        let Some(view) = self.current() else {
+            return Err(Cause::ReadBehind);
+        };
+        if view.watermark.applied_index < required_control_index {
+            return Err(Cause::ReadBehind);
+        }
+        if view.closing_orgs.contains(&org) || view.closing_projects.contains(&(org, project)) {
+            return Err(Cause::Forbidden);
+        }
+        if view
+            .org_epochs
+            .get(&org)
+            .is_some_and(|&epoch| scope_policy_epoch < epoch)
+        {
+            return Err(Cause::Forbidden);
+        }
+        Ok(())
     }
 }
 

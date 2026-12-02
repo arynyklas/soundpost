@@ -1213,6 +1213,13 @@ fn early_ack(world: &mut World<SimEvent>) -> Result<(), String> {
             return Err("a reply was released with a WAL step".to_owned());
         }
     }
+    if core.persisted() != 1 || core.commit() != 0 || meta_requests != 0 || replies != 0 {
+        return Err(
+            "PR-6: WAL certification alone must not advance commit or start apply".to_owned(),
+        );
+    }
+    let actions = core.handle(Event::CommitAdvanced { term: 1, index: 1 }, &mut gate);
+    take(actions, &mut pending, &mut replies, &mut meta_requests);
     if core.persisted() != 1 || core.commit() != 1 || meta_requests != 1 || replies != 0 {
         return Err("the certified entry was not committed and handed to apply".to_owned());
     }

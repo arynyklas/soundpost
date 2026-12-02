@@ -90,12 +90,31 @@ impl Rig {
     }
 
     /// Completes every step of the WAL the core asked for, in order, until it asks for nothing more.
-    fn settle_wal(&mut self) {
+    fn settle_wal_only(&mut self) {
         while let Some(step) = self.wal.pop_front() {
             self.feed(Event::Wal(Completion {
                 id: step.id(),
                 result: Ok(()),
             }));
+        }
+    }
+
+    /// Completes every step of the WAL, asserts commit did not auto-advance (PR-6), and then feeds
+    /// explicit [`Event::CommitAdvanced`] up to the persisted index.
+    fn settle_wal(&mut self) {
+        let before_commit = self.core.commit();
+        self.settle_wal_only();
+        let persisted = self.core.persisted();
+        if !self.core.is_latched() && persisted > before_commit {
+            assert_eq!(
+                self.core.commit(),
+                before_commit,
+                "PR-6: WAL certification alone must not advance commit"
+            );
+            self.feed(Event::CommitAdvanced {
+                term: 1,
+                index: persisted,
+            });
         }
     }
 

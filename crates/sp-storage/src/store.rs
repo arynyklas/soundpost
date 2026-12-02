@@ -254,7 +254,7 @@ fn record_fault(e: &DiskError) -> Fault {
     })
 }
 
-pub(crate) fn root_fault(e: RootError) -> Fault {
+pub fn root_fault(e: RootError) -> Fault {
     Fault::from(match e {
         RootError::Latched
         | RootError::NeedsAcknowledgement
@@ -682,6 +682,10 @@ where
     pub serving: crate::group::DomainGate,
     /// The deny set the log holds, after the replay: the owner publishes it before the group serves.
     pub deny: Arc<DenySet>,
+    /// All surviving certified WAL entries `(index, term, locator, payload)` above `log_index.anchor().0`,
+    /// populated by [`GroupStore::open_replicated`] (including any uncommitted suffix above `hard_state.commit`)
+    /// so `ReplicaCore` and `GroupCore` recover the full Raft log and locators without double reading.
+    pub wal_entries: Vec<(u64, u64, Locator, Vec<u8>)>,
 }
 
 /// Opening a group.
@@ -954,6 +958,40 @@ impl GroupStore {
         X: DurableDisk + Send + 'static,
         X::File: Send + Sync + 'static,
     {
+        GroupStore::open_with_mode(disk, config, crash, reads, false)
+    }
+
+    /// Creates or recovers a replicated Raft group in the write domain behind `disk` (Task 2.16, `D7.1-21`).
+    ///
+    /// Unlike [`GroupStore::open`], recovery replays committed-unapplied entries strictly up to
+    /// `proven.hard_state.commit` (never applying uncommitted suffix entries above `commit`), refuses
+    /// any log where `hard_state.commit > proven.last_index` (`Cause::Corrupt`), and populates
+    /// [`Opened::wal_entries`] with every surviving certified entry so `ReplicaCore` and `GroupCore`
+    /// restore Raft state, `ConfState`, applied cut, and uncommitted suffix consistently before serving.
+    pub fn open_replicated<X>(
+        disk: DomainDisk<X>,
+        config: &StoreConfig,
+        crash: SharedCrash,
+        reads: Option<Arc<Pool>>,
+    ) -> Result<Opened<X>, Fault>
+    where
+        X: DurableDisk + Send + 'static,
+        X::File: Send + Sync + 'static,
+    {
+        GroupStore::open_with_mode(disk, config, crash, reads, true)
+    }
+
+    fn open_with_mode<X>(
+        disk: DomainDisk<X>,
+        config: &StoreConfig,
+        crash: SharedCrash,
+        reads: Option<Arc<Pool>>,
+        replicated: bool,
+    ) -> Result<Opened<X>, Fault>
+    where
+        X: DurableDisk + Send + 'static,
+        X::File: Send + Sync + 'static,
+    {
         let wal_group = wal_group_of(&config.group);
         let mut root = GenerationRoot::open_with_crash(disk.clone(), &config.domain, crash.clone())
             .map_err(root_fault)?;
@@ -1007,17 +1045,16 @@ impl GroupStore {
                 ] {
                     clear_child(&mut clearing, &child)?;
                 }
-                let proven = wal
-                    .create(
-                        0,
-                        0,
-                        HardState {
-                            term: TERM,
-                            vote: 0,
-                            commit: 0,
-                        },
-                    )
-                    .map_err(wal_fault)?;
+                let init_hs = if replicated {
+                    HardState::default()
+                } else {
+                    HardState {
+                        term: TERM,
+                        vote: 0,
+                        commit: 0,
+                    }
+                };
+                let proven = wal.create(0, 0, init_hs).map_err(wal_fault)?;
                 let index = LogIndex::empty(proven.base_index, proven.base_term);
                 (proven, index, Vec::new(), None, true, None)
             }
@@ -1173,13 +1210,22 @@ impl GroupStore {
         }
 
         let certified = proven.last_index;
-        if meta_applied > certified || sealed_cut > certified {
-            // metadata or a generation that is ahead of the certified log: refuse, never serve
+        if proven.hard_state.commit > certified {
+            // hard state names a committed entry that the WAL no longer holds: refuse, never serve (`D7.1-21`)
+            return Err(Fault::from(Cause::Corrupt));
+        }
+        let commit_target = if replicated {
+            proven.hard_state.commit
+        } else {
+            certified
+        };
+        if meta_applied > commit_target || sealed_cut > commit_target {
+            // metadata or a generation that is ahead of the committed log: refuse, never serve
             return Err(Fault::from(Cause::Corrupt));
         }
         let from = meta_applied.min(sealed_cut);
         let frames = reader
-            .entries_from_index(&log_index, from, certified)
+            .entries_from_index(&log_index, from, commit_target)
             .map_err(wal_fault)?;
         let entries: Vec<EntryRef> = frames
             .into_iter()
@@ -1190,6 +1236,16 @@ impl GroupStore {
                 payload: Arc::new(frame.payload),
             })
             .collect();
+        let wal_entries = if replicated {
+            reader
+                .entries_from_index(&log_index, available_base, certified)
+                .map_err(wal_fault)?
+                .into_iter()
+                .map(|(locator, frame)| (locator.index, locator.term, locator, frame.payload))
+                .collect()
+        } else {
+            Vec::new()
+        };
         let side_reader = wal.reader().map_err(wal_fault)?.with_retained(retained_ref);
         let (retained_path, retained_manifest) = match retained {
             Some((path, manifest)) => (Some(path), Some(manifest)),
@@ -1271,7 +1327,7 @@ impl GroupStore {
 
         let view = View {
             group: config.group,
-            cut: certified,
+            cut: commit_target,
             window,
             segments: Arc::new(SegmentSet { segments }),
             era: wal_generation,
@@ -1299,7 +1355,7 @@ impl GroupStore {
             segment_summaries,
             source,
             view,
-            applied: certified,
+            applied: commit_target,
             report,
             replayed,
             deny,
@@ -1307,6 +1363,7 @@ impl GroupStore {
                 let gate = disk.clone();
                 Arc::new(move || gate.gate_unlocked() == sp_durablefs::MemberGate::Ready)
             },
+            wal_entries,
         })
     }
 }

@@ -913,6 +913,7 @@ fn run_loop<X: DurableDisk + Send + 'static>(
                 }
             }
             LoopMsg::Wal { completion, .. } => {
+                let before = rt.core().persisted();
                 let mut fx = Effects {
                     shared: &shared,
                     slot,
@@ -920,6 +921,10 @@ fn run_loop<X: DurableDisk + Send + 'static>(
                     ix,
                 };
                 rt.on_wal(&mut fx, completion);
+                let after = rt.core().persisted();
+                if after > before && !rt.core().is_latched() {
+                    rt.on_commit_advanced(&mut fx, 1, after);
+                }
             }
             LoopMsg::Applied { id, result, .. } => {
                 let mut fx = Effects {

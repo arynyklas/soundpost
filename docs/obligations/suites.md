@@ -61,6 +61,9 @@ Registration is bound to execution: a `sim` test runs its suite through `sp_sim:
 | snap-install-kill | process-kill | sp-replica | — | — |
 | membership-sim | sim | sp-replica | 16 | 10000 |
 | call-sim | sim | sp-replica | 16 | 10000 |
+| repl-engine-sim | sim | sp-replica | 16 | 10000 |
+| repl-fault-sim | sim | sp-replica | 16 | 10000 |
+| repl-engine-kill | process-kill | sp-replica | — | — |
 
 | suite | test |
 |---|---|
@@ -161,3 +164,13 @@ Registration is bound to execution: a `sim` test runs its suite through `sp_sim:
 | call-sim | crates/sp-replica/tests/reads.rs::a_partitioned_leader_serves_no_read_index_and_acknowledges_no_lookup |
 | call-sim | crates/sp-replica/tests/reads.rs::a_read_waits_for_the_applied_cursor_then_answers_stale_never_absent |
 | call-sim | crates/sp-replica/tests/reads.rs::coalesced_read_index_never_lowers_caller_min_cursor_and_isolates_later_proposals_sim |
+| repl-engine-sim | crates/sp-replica/tests/engine_sim.rs::a_crash_between_persist_and_send_or_ack_never_loses_an_acked_entry |
+| repl-engine-sim | crates/sp-replica/tests/engine_sim.rs::a_follower_serves_a_read_after_a_read_index_fence_and_never_below_it |
+| repl-engine-sim | crates/sp-replica/tests/engine_sim.rs::a_minority_partition_stops_admission_and_a_deposed_leader_never_acknowledges |
+| repl-engine-sim | crates/sp-replica/tests/engine_sim.rs::a_retry_after_a_lost_ack_returns_the_original_receipt_from_any_voter |
+| repl-engine-sim | crates/sp-replica/tests/engine_sim.rs::a_scan_with_a_missing_group_is_a_typed_error_or_a_marked_partial_result_and_never_a_silent_miss |
+| repl-engine-sim | crates/sp-replica/tests/engine_sim.rs::single_voter_replica_path_survives_crash_at_every_operation_boundary_with_checked_histories |
+| repl-engine-sim | crates/sp-replica/tests/engine_sim.rs::three_voters_survive_a_crash_of_any_one_node_at_every_operation_boundary_with_checked_histories |
+| repl-fault-sim | crates/sp-replica/tests/engine_sim.rs::fault_injection_at_every_write_sync_apply_receipt_and_snapshot_step_never_acknowledges_before_durable_state |
+| repl-engine-kill | crates/sp-replica/tests/engine_kill.rs::a_crash_between_persist_and_send_or_ack_never_loses_an_acked_entry |
+| repl-engine-kill | crates/sp-replica/tests/engine_kill.rs::no_message_leaves_before_its_entries_are_durable |

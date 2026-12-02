@@ -32,7 +32,10 @@ pub(crate) mod recover;
 pub(crate) mod retained;
 pub(crate) mod segment;
 
-pub use self::core::{AppendError, CertifiedFrame, Input, Latch, Status, WalEvent};
+pub use self::core::{
+    Action as WalAction, AppendError, CertifiedFrame, Input, IoResult as WalIoResult, Latch,
+    Status, WalEvent,
+};
 pub use frame::{
     Frame, FrameError, HARD_STATE_LEN, HEADER_LEN, HardState, Kind, MAX_PAYLOAD, TRUNCATE_LEN,
     decode_truncate, encode_truncate,

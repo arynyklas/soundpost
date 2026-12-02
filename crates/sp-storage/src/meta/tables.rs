@@ -440,6 +440,8 @@ pub enum OutcomeKind {
     Fenced,
     /// An ordered rejection: the batch holds a record that a fence ordered before it denies.
     Denied,
+    /// A Raft-internal log entry (empty leader no-op or ConfChangeV2): advances applied cut with no rows or receipt.
+    NoOp,
 }
 
 impl OutcomeKind {
@@ -452,6 +454,7 @@ impl OutcomeKind {
             OutcomeKind::InvalidBatch => 5,
             OutcomeKind::Fenced => 6,
             OutcomeKind::Denied => 7,
+            OutcomeKind::NoOp => 8,
         }
     }
 
@@ -464,6 +467,7 @@ impl OutcomeKind {
             5 => OutcomeKind::InvalidBatch,
             6 => OutcomeKind::Fenced,
             7 => OutcomeKind::Denied,
+            8 => OutcomeKind::NoOp,
             _ => return None,
         })
     }

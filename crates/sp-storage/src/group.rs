@@ -34,10 +34,10 @@ use sp_sim::{Completion, CompletionId};
 
 use crate::apply::{EntryOutcome, EntryRef, Staged};
 use crate::cut::CutDone;
-use crate::deny::DenyEpoch;
+use crate::deny::{DenyEpoch, DenySet};
 use crate::entry::MAX_ENTRY;
 use crate::segment::{Segment, SegmentSet};
-use crate::view::{View, ViewCell};
+use crate::view::{AuthorityCell, View, ViewCell};
 use crate::wal::core::{Action as WalAction, AppendError, CoreConfig, Input, IoResult, WalCore};
 use crate::wal::{HardState, Locator, LogIndex, MAX_PAYLOAD, Proven, WalEvent, WalSegmentSummary};
 use crate::window::{Row, Window};
@@ -53,11 +53,44 @@ pub enum Milestone {
     Released,
 }
 
+/// One Raft-replicated entry handed from `ReplicaCore` to `GroupCore`'s single WAL owner (Task 2.16).
+#[derive(Clone, Debug)]
+pub struct ReplicatedEntry {
+    pub index: u64,
+    pub term: u64,
+    /// Client operation token on the leader that proposed this entry (`None` on followers or Raft no-ops).
+    pub token: Option<u64>,
+    pub payload: Vec<u8>,
+}
+
+/// An asynchronous leader release gate request emitted after `ViewPublished` in replicated mode:
+/// the driver must schedule an explicit Safe ReadIndex round bound to `(term, token, applied)` and
+/// feed [`Event::ReleaseDecision`] back while the same owner still holds `term` (`plan2` Task 2.16).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReleaseRequest {
+    pub token: u64,
+    pub term: u64,
+    pub index: u64,
+    pub applied: u64,
+}
+
 /// What a driver feeds the core.
 #[derive(Debug)]
 pub enum Event {
     /// A client operation proposes `payload` (an encoded batch); `token` names it in the replies.
     Proposed { token: u64, payload: Vec<u8> },
+    /// Replicated persistence batch from `ReplicaCore` into the single WAL owner (`WalCore`):
+    /// optionally truncates an uncommitted conflicting suffix starting at `truncate_from`, appends
+    /// `entries` once, and orders `hard_state` in the same group commit.
+    PersistReplicated {
+        ready_number: u64,
+        truncate_from: Option<u64>,
+        entries: Vec<ReplicatedEntry>,
+        hard_state: Option<HardState>,
+    },
+    /// Explicit quorum + locally-persisted commit advancement from `ReplicaCore` (PR-6: the
+    /// single-voter `certified -> commit` derivation is deleted).
+    CommitAdvanced { term: u64, index: u64 },
     /// The completion of a WAL action.
     Wal(Completion<IoResult>),
     /// The metadata transaction of cohort `id` committed: every entry up to `cut` is applied with these outcomes.
@@ -70,8 +103,16 @@ pub enum Event {
     ApplyFailed { id: CompletionId },
     /// The applied view covering every entry up to `cut` was published.
     ViewPublished { cut: u64 },
-    /// The hard state of the log changes (a term, a vote): made durable in order with the entries around it. A single
-    /// voter has no election; the owner of a later phase decides when this happens, the core only orders it.
+    /// Result of the leader's explicit Safe ReadIndex release round bound to `(term, token, applied)`.
+    /// In the same owner step as `Ok(())`, [`ReleaseGate::check`] validates domain serving, scope,
+    /// published deny epoch, and the PR-5 [`AuthorityCell`] applied watermark before releasing the reply.
+    ReleaseDecision {
+        token: u64,
+        term: u64,
+        applied: u64,
+        result: Result<(), Cause>,
+    },
+    /// The hard state of the log changes (a term, a vote): made durable in order with the entries around it.
     HardState(HardState),
 }
 
@@ -113,6 +154,8 @@ pub struct GroupCoreConfig {
 
 /// An entry the core has not finished with.
 struct Entry {
+    /// Raft term of this entry.
+    term: u64,
     /// The client operation behind it (`None` for an entry no client of this life proposed).
     token: Option<u64>,
     payload: Arc<Vec<u8>>,
@@ -120,10 +163,19 @@ struct Entry {
     result: Option<EntryOutcome>,
 }
 
-/// The term of a single voter's log: there is one voter and never an election.
+/// An applied and view-published leader entry awaiting its explicit Safe ReadIndex release decision.
+struct PendingRelease {
+    index: u64,
+    term: u64,
+    result: Option<EntryOutcome>,
+}
+
+/// The default term for legacy non-replicated `Event::Proposed` calls.
 const TERM: u64 = 1;
 
-/// The sans-IO core of a single-voter group.
+/// The sans-IO core of a group: owns the single [`WalCore`], advances commit ONLY on explicit
+/// [`Event::CommitAdvanced`] (PR-6), drives metadata apply and view publication, and enforces
+/// the owner-step release gate.
 pub struct GroupCore {
     config: GroupCoreConfig,
     wal: WalCore,
@@ -133,18 +185,23 @@ pub struct GroupCore {
     entries: BTreeMap<u64, Entry>,
     persisted: u64,
     commit: u64,
+    commit_term: u64,
     applied: u64,
     published: u64,
     meta_inflight: Option<(CompletionId, u64)>,
     meta_seq: u64,
     latched: bool,
+    async_release: bool,
+    pending_readies: VecDeque<(u64, u64)>,
+    certified_readies: VecDeque<u64>,
+    awaiting_release: BTreeMap<u64, PendingRelease>,
+    release_requests: VecDeque<ReleaseRequest>,
     trace: Vec<(u64, Milestone)>,
     dropped: u64,
 }
 
 impl GroupCore {
-    /// A core over the WAL whose proven prefix is `proven`, with every entry up to `applied` already applied (an open
-    /// replays the committed unapplied ones before it builds the core, so `applied` is the certified last index).
+    /// A core over the WAL whose proven prefix is `proven`, with every entry up to `applied` already applied.
     pub fn new(config: GroupCoreConfig, proven: &Proven, applied: u64) -> GroupCore {
         GroupCore::with_wal_state(
             config,
@@ -183,19 +240,129 @@ impl GroupCore {
             next_index: proven.last_index.saturating_add(1),
             entries: BTreeMap::new(),
             persisted: proven.last_index,
-            commit: proven.last_index,
+            commit: applied,
+            commit_term: proven.hard_state.term,
             applied,
             published: applied,
             meta_inflight: None,
             meta_seq: 1,
             latched: false,
+            async_release: false,
+            pending_readies: VecDeque::new(),
+            certified_readies: VecDeque::new(),
+            awaiting_release: BTreeMap::new(),
+            release_requests: VecDeque::new(),
             trace: Vec::new(),
             dropped: 0,
         }
     }
 
+    /// Creates a replicated [`GroupCore`] over a recovered WAL whose committed/applied cut is
+    /// `applied <= proven.last_index`, pre-loading any certified uncommitted suffix entries
+    /// `(index, term, locator, payload)` above `applied` so they can be applied cleanly once Raft
+    /// commits them, with asynchronous Safe ReadIndex release gating enabled (Task 2.16).
+    pub fn with_wal_state_replicated(
+        config: GroupCoreConfig,
+        proven: &Proven,
+        index: LogIndex,
+        summaries: Vec<WalSegmentSummary>,
+        applied: u64,
+        uncommitted: Vec<(u64, u64, Locator, Vec<u8>)>,
+    ) -> GroupCore {
+        assert!(
+            applied <= proven.last_index,
+            "recovered applied cut {applied} exceeds certified WAL last index {}",
+            proven.last_index
+        );
+        let mut entries = BTreeMap::new();
+        for (idx, term, locator, payload) in uncommitted {
+            if idx > applied {
+                entries.insert(
+                    idx,
+                    Entry {
+                        term,
+                        token: None,
+                        payload: Arc::new(payload),
+                        locator: Some(locator),
+                        result: None,
+                    },
+                );
+            }
+        }
+        GroupCore {
+            wal: WalCore::with_index(
+                CoreConfig {
+                    incarnation: config.incarnation,
+                    segment_bytes: config.segment_bytes,
+                },
+                proven,
+                index,
+                summaries,
+            ),
+            wal_group: proven.group,
+            generation: proven.generation,
+            config,
+            next_index: proven.last_index.saturating_add(1),
+            entries,
+            persisted: proven.last_index,
+            commit: applied,
+            commit_term: proven.hard_state.term,
+            applied,
+            published: applied,
+            meta_inflight: None,
+            meta_seq: 1,
+            latched: false,
+            async_release: true,
+            pending_readies: VecDeque::new(),
+            certified_readies: VecDeque::new(),
+            awaiting_release: BTreeMap::new(),
+            release_requests: VecDeque::new(),
+            trace: Vec::new(),
+            dropped: 0,
+        }
+    }
+
+    /// Enables or disables the asynchronous leader Safe ReadIndex release gate.
+    pub fn with_async_release(mut self, enabled: bool) -> GroupCore {
+        self.async_release = enabled;
+        self
+    }
+
     pub(crate) fn wal(&self) -> &WalCore {
         &self.wal
+    }
+
+    /// Canonical in-memory log index owned by this group's single WAL.
+    pub fn wal_log_index(&self) -> &LogIndex {
+        self.wal.log_index()
+    }
+
+    /// Drains `ready_number` values whose WAL persistence batch has been certified (strict PR-2).
+    pub fn take_certified_readies(&mut self) -> Vec<u64> {
+        self.certified_readies.drain(..).collect()
+    }
+
+    /// Drains asynchronous leader release requests awaiting a Safe ReadIndex round.
+    pub fn take_release_requests(&mut self) -> Vec<ReleaseRequest> {
+        self.release_requests.drain(..).collect()
+    }
+
+    /// Detaches an already-resolved client operation token from in-flight entries, pending
+    /// asynchronous release state, and queued release requests so a deposed or timed-out token
+    /// can never produce a duplicate reply.
+    pub fn cancel_token(&mut self, token: u64) {
+        for entry in self.entries.values_mut() {
+            if entry.token == Some(token) {
+                entry.token = None;
+            }
+        }
+        self.awaiting_release.remove(&token);
+        self.release_requests.retain(|req| req.token != token);
+    }
+
+    /// Certified WAL locator for `index` from this core's single [`WalCore`].
+    pub fn locator_of(&self, index: u64) -> Option<Locator> {
+        self.wal.log_index().locator_of(index)
     }
 
     pub(crate) fn reinstall_retained(&mut self, proven: &Proven, log_index: LogIndex) {
@@ -209,6 +376,15 @@ impl GroupCore {
         let mut out = Vec::new();
         match event {
             Event::Proposed { token, payload } => self.propose(token, payload, &mut out),
+            Event::PersistReplicated {
+                ready_number,
+                truncate_from,
+                entries,
+                hard_state,
+            } => {
+                self.persist_replicated(ready_number, truncate_from, entries, hard_state, &mut out)
+            }
+            Event::CommitAdvanced { term, index } => self.on_commit_advanced(term, index, &mut out),
             Event::Wal(completion) => self.on_wal(completion, &mut out),
             Event::ApplyCommitted { id, cut, results } => {
                 self.on_applied(id, cut, results, &mut out);
@@ -221,6 +397,12 @@ impl GroupCore {
                 }
             }
             Event::ViewPublished { cut } => self.on_published(cut, gate, &mut out),
+            Event::ReleaseDecision {
+                token,
+                term,
+                applied,
+                result,
+            } => self.on_release_decision(token, term, applied, result, gate, &mut out),
             Event::HardState(hard_state) => self.propose_hard_state(hard_state, &mut out),
         }
         out
@@ -259,6 +441,7 @@ impl GroupCore {
                 self.entries.insert(
                     index,
                     Entry {
+                        term: TERM,
                         token: Some(token),
                         payload: shared,
                         locator: None,
@@ -278,6 +461,91 @@ impl GroupCore {
         }
     }
 
+    fn persist_replicated(
+        &mut self,
+        ready_number: u64,
+        truncate_from: Option<u64>,
+        entries: Vec<ReplicatedEntry>,
+        hard_state: Option<HardState>,
+        out: &mut Vec<Action>,
+    ) {
+        if self.latched {
+            self.dropped += 1;
+            return;
+        }
+        let mut inputs = Vec::with_capacity(entries.len() + usize::from(hard_state.is_some()));
+        let mut staged_entries = Vec::with_capacity(entries.len());
+        for e in entries {
+            let shared = Arc::new(e.payload);
+            inputs.push(Input::Entry {
+                index: e.index,
+                term: e.term,
+                payload: shared.as_ref().clone(),
+            });
+            staged_entries.push((e.index, e.term, e.token, shared));
+        }
+        if let Some(hs) = hard_state {
+            inputs.push(Input::HardState(hs));
+        }
+        if truncate_from.is_none() && inputs.is_empty() {
+            if let Some(&(last_batch, _)) = self.pending_readies.back() {
+                self.pending_readies.push_back((last_batch, ready_number));
+            } else {
+                self.certified_readies.push_back(ready_number);
+            }
+            return;
+        }
+        let res = match truncate_from {
+            Some(from) => {
+                if from <= self.commit {
+                    self.latch(out);
+                    return;
+                }
+                self.wal.truncate_and_append(from, inputs)
+            }
+            None => self.wal.append(inputs),
+        };
+        match res {
+            Ok((batch_id, actions)) => {
+                if let Some(from) = truncate_from {
+                    let _ = self.entries.split_off(&from);
+                    self.next_index = from;
+                    self.persisted = self.persisted.min(from.saturating_sub(1));
+                }
+                for (index, term, token, payload) in staged_entries {
+                    self.next_index = index.saturating_add(1);
+                    self.entries.insert(
+                        index,
+                        Entry {
+                            term,
+                            token,
+                            payload,
+                            locator: None,
+                            result: None,
+                        },
+                    );
+                    self.mark(index, Milestone::Proposed);
+                }
+                self.pending_readies.push_back((batch_id, ready_number));
+                out.extend(actions.actions.into_iter().map(Action::Wal));
+            }
+            Err(_) => self.latch(out),
+        }
+    }
+
+    fn on_commit_advanced(&mut self, term: u64, index: u64, out: &mut Vec<Action>) {
+        if self.latched || index <= self.commit || index > self.persisted {
+            self.dropped += 1;
+            return;
+        }
+        for i in (self.commit + 1)..=index {
+            self.mark(i, Milestone::CommitAdvanced);
+        }
+        self.commit = index;
+        self.commit_term = term;
+        self.start_apply(out);
+    }
+
     fn on_wal(&mut self, completion: Completion<IoResult>, out: &mut Vec<Action>) {
         if self.latched {
             self.dropped += 1;
@@ -291,29 +559,56 @@ impl GroupCore {
                     self.latch(out);
                     return;
                 }
-                WalEvent::Certified { frames, .. } => {
+                WalEvent::Certified {
+                    through_batch,
+                    frames,
+                    ..
+                } => {
                     for frame in frames {
                         if frame.kind != crate::wal::Kind::Entry {
                             continue;
                         }
-                        if let Some(entry) = self.entries.get_mut(&frame.locator.index) {
+                        if let Some(entry) = self.entries.get_mut(&frame.locator.index)
+                            && entry.term == frame.locator.term
+                        {
                             entry.locator = Some(frame.locator);
+                            self.mark(frame.locator.index, Milestone::LocalPersisted);
                         }
-                        // the entries are certified in log order: each milestone, then the next
-                        let index = frame.locator.index;
-                        if index > self.persisted {
-                            self.persisted = index;
-                            self.mark(index, Milestone::LocalPersisted);
-                            // a single voter derives the commit from certified persistence
-                            self.commit = index;
-                            self.mark(index, Milestone::CommitAdvanced);
+                    }
+                    // PR-6: WAL certification updates local persistence ONLY; commit advances
+                    // strictly on explicit `Event::CommitAdvanced { term, index }` from ReplicaCore.
+                    // Never advance `persisted` past an entry whose replacement (e.g. conflicting
+                    // truncation) is still in flight without a term-matched locator.
+                    let wal_last = self.wal.certified_last_index();
+                    let first_uncertified = self
+                        .entries
+                        .iter()
+                        .find_map(|(&idx, e)| e.locator.is_none().then_some(idx));
+                    self.persisted = match first_uncertified {
+                        Some(u) => wal_last.min(u.saturating_sub(1)),
+                        None => wal_last,
+                    };
+                    while let Some(&(batch_id, ready_number)) = self.pending_readies.front() {
+                        if batch_id <= through_batch {
+                            self.pending_readies.pop_front();
+                            self.certified_readies.push_back(ready_number);
+                        } else {
+                            break;
                         }
                     }
                 }
-                WalEvent::Refused => self.refuse_uncertified(out),
+                WalEvent::Refused => {
+                    if !self.pending_readies.is_empty() {
+                        // In replicated mode `ReplicaCore` already called `advance_append_async`
+                        // and cannot roll back an in-flight Ready; latch fail-closed so the
+                        // driver delivers `PersistError::Latched` instead of stalling forever.
+                        self.latch(out);
+                        return;
+                    }
+                    self.refuse_uncertified(out);
+                }
             }
         }
-        self.start_apply(out);
     }
 
     /// The WAL gave back every batch it had not certified (a segment could not be created for want of a resource,
@@ -351,7 +646,7 @@ impl GroupCore {
             };
             cohort.push(EntryRef {
                 index,
-                term: TERM,
+                term: entry.term,
                 locator,
                 payload: entry.payload.clone(),
             });
@@ -416,18 +711,71 @@ impl GroupCore {
                 continue;
             };
             let Some(token) = entry.token else { continue };
+            if self.async_release {
+                self.awaiting_release.insert(
+                    token,
+                    PendingRelease {
+                        index,
+                        term: entry.term,
+                        result: entry.result,
+                    },
+                );
+                self.release_requests.push_back(ReleaseRequest {
+                    token,
+                    term: entry.term,
+                    index,
+                    applied: cut,
+                });
+                continue;
+            }
             // the release check and the handoff of the reply are one step
             let outcome = match (gate.check(token), entry.result) {
                 (Ok(()), Some(EntryOutcome::Admitted(receipt))) => Outcome::Applied(receipt),
                 (Ok(()), Some(EntryOutcome::Rejected(cause))) => Outcome::applied_rejected(cause),
-                // a result the apply did not record cannot be released
-                (Ok(()), None) => Outcome::ambiguous(Cause::Untyped),
-                // committed and applied, but the scope may not have it any more: the caller learns nothing it may not
+                // a result the apply did not record (or a Raft internal no-op) cannot be released as an admission
+                (Ok(()), Some(EntryOutcome::NoOp) | None) => Outcome::ambiguous(Cause::Untyped),
+                // committed and applied, but the scope/authority may not have it any more
                 (Err(cause), _) => Outcome::ambiguous(cause),
             };
             self.mark(index, Milestone::Released);
             out.push(Action::Reply { token, outcome });
         }
+    }
+
+    fn on_release_decision(
+        &mut self,
+        token: u64,
+        term: u64,
+        applied: u64,
+        result: Result<(), Cause>,
+        gate: &mut dyn ReleaseGate,
+        out: &mut Vec<Action>,
+    ) {
+        if self.latched {
+            self.dropped += 1;
+            return;
+        }
+        let Some(pending) = self.awaiting_release.remove(&token) else {
+            self.dropped += 1;
+            return;
+        };
+        let outcome = match result {
+            Ok(()) if pending.term == term && applied >= pending.index => {
+                // Same owner step: domain serving, scope, published deny epoch, and PR-5 authority watermark.
+                match (gate.check(token), pending.result) {
+                    (Ok(()), Some(EntryOutcome::Admitted(receipt))) => Outcome::Applied(receipt),
+                    (Ok(()), Some(EntryOutcome::Rejected(cause))) => {
+                        Outcome::applied_rejected(cause)
+                    }
+                    (Ok(()), Some(EntryOutcome::NoOp) | None) => Outcome::ambiguous(Cause::Untyped),
+                    (Err(cause), _) => Outcome::ambiguous(cause),
+                }
+            }
+            Ok(()) => Outcome::ambiguous(Cause::NoLeader),
+            Err(cause) => Outcome::ambiguous(cause),
+        };
+        self.mark(pending.index, Milestone::Released);
+        out.push(Action::Reply { token, outcome });
     }
 
     /// The group latched: nothing is proposed, applied or released any more. Every operation that has not been answered
@@ -438,6 +786,9 @@ impl GroupCore {
         }
         self.latched = true;
         self.meta_inflight = None;
+        self.pending_readies.clear();
+        self.certified_readies.clear();
+        self.release_requests.clear();
         for (_, entry) in std::mem::take(&mut self.entries) {
             if let Some(token) = entry.token {
                 out.push(Action::Reply {
@@ -445,6 +796,12 @@ impl GroupCore {
                     outcome: Outcome::ambiguous(Cause::Latched),
                 });
             }
+        }
+        for (token, _) in std::mem::take(&mut self.awaiting_release) {
+            out.push(Action::Reply {
+                token,
+                outcome: Outcome::ambiguous(Cause::Latched),
+            });
         }
     }
 
@@ -466,7 +823,7 @@ impl GroupCore {
         self.persisted
     }
 
-    /// The commit index (a single voter: what is certified is committed).
+    /// The commit index (advanced explicitly by `Event::CommitAdvanced`).
     pub fn commit(&self) -> u64 {
         self.commit
     }
@@ -502,10 +859,18 @@ impl GroupCore {
         }
     }
 
+    /// The last committed term fed via [`Event::CommitAdvanced`].
+    pub fn commit_term(&self) -> u64 {
+        self.commit_term
+    }
+
     /// Whether nothing is in flight: every entry proposed is released, no cohort is being applied and the WAL has
     /// nothing queued or being written.
     pub fn is_idle(&self) -> bool {
-        self.entries.is_empty() && self.meta_inflight.is_none() && self.wal.is_idle()
+        self.entries.is_empty()
+            && self.awaiting_release.is_empty()
+            && self.meta_inflight.is_none()
+            && self.wal.is_idle()
     }
 
     /// The client operation behind the entry `index`, while the entry is not released yet.
@@ -580,12 +945,15 @@ impl CutSchedule {
 /// step that releases a reply, as the WAL's final certification gate is read before it reports certified state.
 pub type DomainGate = Arc<dyn Fn() -> bool + Send + Sync>;
 
-/// The release check of the owner step: the domain, the scope of the operation and the published deny epoch.
+/// The release check of the owner step: the domain, the PR-5 authority cell, the scope of the
+/// operation, and the published deny epoch.
 struct RtGate<'a> {
     ops: &'a BTreeMap<u64, OpMeta>,
+    op_watermarks: &'a BTreeMap<u64, u64>,
     fences: &'a BTreeSet<u64>,
     deny: &'a DenyEpoch,
     serving: &'a DomainGate,
+    authority: Option<&'a AuthorityCell>,
 }
 
 impl ReleaseGate for RtGate<'_> {
@@ -601,6 +969,10 @@ impl ReleaseGate for RtGate<'_> {
         let Some(op) = self.ops.get(&token) else {
             return Err(Cause::Untyped);
         };
+        if let Some(cell) = self.authority {
+            let required = self.op_watermarks.get(&token).copied().unwrap_or(0);
+            cell.check_release(required, op.org, op.project, op.scope.policy_epoch().get())?;
+        }
         let scope = &op.scope;
         if scope.org() != op.org
             || scope.principal() != op.source
@@ -623,12 +995,16 @@ pub struct GroupRt {
     window: Window,
     segments: Arc<SegmentSet>,
     ops: BTreeMap<u64, OpMeta>,
+    /// Required PR-5 control-group applied watermark per client token (default 0).
+    op_watermarks: BTreeMap<u64, u64>,
     /// The operations that are deny fences.
     fences: BTreeSet<u64>,
     /// The rows of applied cohorts whose view is not published yet, by the cut of the cohort.
     stash: BTreeMap<u64, Vec<Row>>,
     deny: Arc<DenyEpoch>,
     serving: DomainGate,
+    /// Optional PR-5 control-group applied authority cell checked in the release step.
+    authority: Option<Arc<AuthorityCell>>,
     schedule: CutSchedule,
     cut_inflight: bool,
     cut_limit: u64,
@@ -658,10 +1034,12 @@ impl GroupRt {
             window,
             segments,
             ops: BTreeMap::new(),
+            op_watermarks: BTreeMap::new(),
             fences: BTreeSet::new(),
             stash: BTreeMap::new(),
             deny,
             serving,
+            authority: None,
             schedule,
             cut_inflight: false,
             cut_limit: 0,
@@ -670,15 +1048,142 @@ impl GroupRt {
         }
     }
 
+    /// Attaches a PR-5 [`AuthorityCell`] consulted in the same owner step as reply release.
+    pub fn set_authority(&mut self, cell: Option<Arc<AuthorityCell>>) {
+        self.authority = cell;
+    }
+
+    /// Registers client operation metadata for a Raft-replicated proposal token (`required_control_index`
+    /// is checked against the PR-5 [`AuthorityCell`] on release).
+    pub fn register_op(&mut self, token: u64, meta: OpMeta, required_control_index: u64) {
+        self.ops.insert(token, meta);
+        if required_control_index > 0 {
+            self.op_watermarks.insert(token, required_control_index);
+        }
+    }
+
+    /// Registers a deny-fence proposal token.
+    pub fn register_fence(&mut self, token: u64) {
+        self.fences.insert(token);
+    }
+
+    /// Removes registered metadata for a proposal token that failed before commit/release.
+    pub fn unregister_op(&mut self, token: u64) {
+        self.ops.remove(&token);
+        self.op_watermarks.remove(&token);
+        self.fences.remove(&token);
+    }
+
+    /// Cancels an already-resolved proposal token across both `GroupCore` and `GroupRt` metadata
+    /// so it can never produce a duplicate reply after step-down or deadline expiry.
+    pub fn cancel_op(&mut self, token: u64) {
+        self.core.cancel_token(token);
+        self.unregister_op(token);
+    }
+
+    /// Persists a Raft `Ready` batch into `GroupCore`'s single WAL owner (`WalCore`), writing each
+    /// entry payload once and tracking `ready_number` for strict PR-2 certification.
+    pub fn persist_replicated(
+        &mut self,
+        d: &mut dyn Dispatch,
+        ready_number: u64,
+        truncate_from: Option<u64>,
+        entries: Vec<ReplicatedEntry>,
+        hard_state: Option<HardState>,
+    ) {
+        let mut gate = RtGate {
+            ops: &self.ops,
+            op_watermarks: &self.op_watermarks,
+            fences: &self.fences,
+            deny: &self.deny,
+            serving: &self.serving,
+            authority: self.authority.as_deref(),
+        };
+        let actions = self.core.handle(
+            Event::PersistReplicated {
+                ready_number,
+                truncate_from,
+                entries,
+                hard_state,
+            },
+            &mut gate,
+        );
+        self.run(d, actions);
+    }
+
+    /// Advances the group's commit index explicitly (PR-6: called after quorum + local certification).
+    pub fn on_commit_advanced(&mut self, d: &mut dyn Dispatch, term: u64, index: u64) {
+        let mut gate = RtGate {
+            ops: &self.ops,
+            op_watermarks: &self.op_watermarks,
+            fences: &self.fences,
+            deny: &self.deny,
+            serving: &self.serving,
+            authority: self.authority.as_deref(),
+        };
+        let actions = self
+            .core
+            .handle(Event::CommitAdvanced { term, index }, &mut gate);
+        self.run(d, actions);
+    }
+
+    /// Delivers the outcome of the leader's explicit Safe ReadIndex release round in the same owner
+    /// step as checking scope, published deny epoch, domain latch, and PR-5 authority watermark.
+    pub fn on_release_decision(
+        &mut self,
+        d: &mut dyn Dispatch,
+        token: u64,
+        term: u64,
+        applied: u64,
+        result: Result<(), Cause>,
+    ) {
+        let mut gate = RtGate {
+            ops: &self.ops,
+            op_watermarks: &self.op_watermarks,
+            fences: &self.fences,
+            deny: &self.deny,
+            serving: &self.serving,
+            authority: self.authority.as_deref(),
+        };
+        let actions = self.core.handle(
+            Event::ReleaseDecision {
+                token,
+                term,
+                applied,
+                result,
+            },
+            &mut gate,
+        );
+        self.run(d, actions);
+    }
+
+    /// Drains certified Raft `ready_number`s from `GroupCore`'s single WAL owner.
+    pub fn take_certified_readies(&mut self) -> Vec<u64> {
+        self.core.take_certified_readies()
+    }
+
+    /// Drains pending asynchronous Safe ReadIndex release requests emitted after `ViewPublished`.
+    pub fn take_release_requests(&mut self) -> Vec<ReleaseRequest> {
+        self.core.take_release_requests()
+    }
+
+    /// Latches the group from an external fatal failure (e.g. Raft core latch or corrupt snapshot).
+    pub fn fail_closed(&mut self, d: &mut dyn Dispatch) {
+        let actions = self.core.fail_closed();
+        self.run(d, actions);
+    }
+
     /// The hard state of the log changes (a term, a vote): the owner orders it with the entries around it. A single
     /// voter never does this by itself; the multi-voter phase will, and the log of a group must carry it across an
     /// erasure (the next WAL's frontier is seeded with the hard state the old one certified).
     pub fn propose_hard_state(&mut self, d: &mut dyn Dispatch, hard_state: HardState) {
         let mut gate = RtGate {
             ops: &self.ops,
+            op_watermarks: &self.op_watermarks,
             fences: &self.fences,
             deny: &self.deny,
             serving: &self.serving,
+            authority: self.authority.as_deref(),
         };
         let actions = self.core.handle(Event::HardState(hard_state), &mut gate);
         self.run(d, actions);
@@ -702,15 +1207,18 @@ impl GroupRt {
         // (non-retryable TooLarge; D6-18). A latched group still reports Latched via GroupCore.
         if !self.core.is_latched() && payload.len() > MAX_ENTRY {
             self.ops.remove(&token);
+            self.op_watermarks.remove(&token);
             self.fences.remove(&token);
             d.reply(token, Outcome::not_committed(Cause::TooLarge));
             return;
         }
         let mut gate = RtGate {
             ops: &self.ops,
+            op_watermarks: &self.op_watermarks,
             fences: &self.fences,
             deny: &self.deny,
             serving: &self.serving,
+            authority: self.authority.as_deref(),
         };
         let actions = self
             .core
@@ -723,9 +1231,11 @@ impl GroupRt {
         let before = self.core.persisted();
         let mut gate = RtGate {
             ops: &self.ops,
+            op_watermarks: &self.op_watermarks,
             fences: &self.fences,
             deny: &self.deny,
             serving: &self.serving,
+            authority: self.authority.as_deref(),
         };
         let actions = self.core.handle(Event::Wal(completion), &mut gate);
         if self.core.persisted() > before {
@@ -761,9 +1271,11 @@ impl GroupRt {
         };
         let mut gate = RtGate {
             ops: &self.ops,
+            op_watermarks: &self.op_watermarks,
             fences: &self.fences,
             deny: &self.deny,
             serving: &self.serving,
+            authority: self.authority.as_deref(),
         };
         let actions = self.core.handle(event, &mut gate);
         self.run(d, actions);
@@ -864,15 +1376,18 @@ impl GroupRt {
                     d.point("view_published");
                     let mut gate = RtGate {
                         ops: &self.ops,
+                        op_watermarks: &self.op_watermarks,
                         fences: &self.fences,
                         deny: &self.deny,
                         serving: &self.serving,
+                        authority: self.authority.as_deref(),
                     };
                     queue.extend(self.core.handle(Event::ViewPublished { cut }, &mut gate));
                     self.maybe_cut(d);
                 }
                 Action::Reply { token, outcome } => {
                     self.ops.remove(&token);
+                    self.op_watermarks.remove(&token);
                     self.fences.remove(&token);
                     d.reply(token, outcome);
                 }
@@ -899,11 +1414,52 @@ impl GroupRt {
             && self.fences.is_empty()
     }
 
-    /// Installs what an erasure made: a core over the new WAL (every entry up to its base applied and published), an
-    /// empty window, the segments of the new generation and its era; the new view is published. Only on a quiet owner.
+    /// Like [`GroupRt::new`], constructing and seeding a fresh [`DenyEpoch`] from the deny set
+    /// recovered at open so external crates never call `DenyEpoch::publish` directly.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_seeded(
+        core: GroupCore,
+        cell: Arc<ViewCell>,
+        window: Window,
+        segments: Arc<SegmentSet>,
+        initial_deny: Arc<DenySet>,
+        serving: DomainGate,
+        schedule: CutSchedule,
+    ) -> (GroupRt, Arc<DenyEpoch>) {
+        let deny = Arc::new(DenyEpoch::new());
+        deny.publish(initial_deny);
+        let rt = GroupRt::new(
+            core,
+            cell,
+            window,
+            segments,
+            deny.clone(),
+            serving,
+            schedule,
+        );
+        (rt, deny)
+    }
+
+    /// Installs what an erasure or snapshot install made, publishing the snapshot's [`DenySet`]
+    /// in the same owner step.
+    pub fn reinstall_with_deny(
+        &mut self,
+        proven: &Proven,
+        segments: Arc<SegmentSet>,
+        era: u64,
+        deny_set: Arc<DenySet>,
+    ) {
+        self.deny.publish(deny_set);
+        self.reinstall(proven, segments, era);
+    }
+
+    /// Installs what an erasure or snapshot install made: a core over the new WAL (every entry up
+    /// to its base applied and published), an empty window, the segments of the new generation and
+    /// its era; the new view is published.
     pub fn reinstall(&mut self, proven: &Proven, segments: Arc<SegmentSet>, era: u64) {
         let cut = proven.last_index;
-        self.core = GroupCore::new(self.core.config, proven, cut);
+        let async_release = self.core.async_release;
+        self.core = GroupCore::new(self.core.config, proven, cut).with_async_release(async_release);
         self.window = Window::empty();
         self.segments = segments;
         self.era = era;
