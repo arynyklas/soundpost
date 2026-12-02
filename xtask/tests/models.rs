@@ -1,6 +1,6 @@
 //! Black-box tests of the generalized TLA+ model runner (`cargo xtask models check` / `export`) and the
-//! Phase 2 model matrices (`ThreeVoter`, `SnapshotInstall`) and version-2 schedule contracts
-//! (Tasks 2.3 and 2.4; obligations `I-rmodel-1`, `I-rmodel-3`).
+//! Phase 2 model matrices (`ThreeVoter`, `SnapshotInstall`, `Membership`) and version-2 schedule contracts
+//! (Tasks 2.3, 2.4 and 2.5; obligations `I-rmodel-1`, `I-rmodel-3`).
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -26,6 +26,7 @@ exit "$(cat "$0.d/$dir-$cfg.code")"
 const WAL_TRACE: &str = "Error: The behavior up to this point is:\nState 1: <Initial predicate>\n/\\ sched = <<>>\nState 2: <Propose line 1, col 1 to line 2, col 2 of module WalApplyAck>\n/\\ sched = <<[ev |-> \"propose\", batch |-> b1]>>\n7 states generated, 4 distinct states found, 1 states left on queue.\n";
 const REPLICA_TRACE: &str = "Error: The behavior up to this point is:\nState 1: <Initial predicate>\n/\\ sched = <<>>\nState 2: <Timeout line 1, col 1 to line 2, col 2 of module ThreeVoter>\n/\\ sched = <<[ev |-> \"tick\", node |-> v1]>>\n7 states generated, 4 distinct states found, 1 states left on queue.\n";
 const SNAPSHOT_TRACE: &str = "Error: The behavior up to this point is:\nState 1: <Initial predicate>\n/\\ sched = <<>>\nState 2: <LeaderCommitEntry line 1, col 1 to line 2, col 2 of module SnapshotInstall>\n/\\ sched = <<[ev |-> \"commit_entry\", idx |-> 1, term |-> 1]>>\n7 states generated, 4 distinct states found, 1 states left on queue.\n";
+const MEMBERSHIP_TRACE: &str = "Error: The behavior up to this point is:\nState 1: <Initial predicate>\n/\\ sched = <<>>\nState 2: <ProposeRemoveBeforePromote line 1, col 1 to line 2, col 2 of module Membership>\n/\\ sched = <<[ev |-> \"propose_remove\", old_id |-> 2]>>\n7 states generated, 4 distinct states found, 1 states left on queue.\n";
 const PASSED: &str = "Model checking completed. No error has been found.\n3000000 states generated, 2000000 distinct states found, 0 states left on queue.\nThe depth of the complete state graph search is 22.\n";
 
 const WAL_MATRIX: [(&str, &str); 19] = [
@@ -240,6 +241,54 @@ const SNAPSHOT_MATRIX: [(&str, &str); 18] = [
 
 const SNAPSHOT_REQUIRED_SCHEDULES: [&str; 2] = ["InstallInPlace", "AckBeforeInstall"];
 
+const MEMBERSHIP_MATRIX: [(&str, &str); 18] = [
+    ("correct", "pass"),
+    ("PromoteBeforeCatchUp", "violates NoRemoveBeforeCaughtUp"),
+    ("RemoveBeforePromote", "violates NoRemoveBeforeCaughtUp"),
+    ("TwoChangesInFlight", "violates SingleChangeInFlight"),
+    ("SkipJointForTwoChanges", "violates JointQuorumOverlap"),
+    ("PlaceTwoVotersOnOneNode", "violates DistinctNodePlacement"),
+    ("RehashOnMove", "violates SlotIdentityFixed"),
+    ("AdmitOldFormatMember", "violates RefusedMemberNeverVotes"),
+    ("ReplicateLayout", "violates LocalLayoutNeverReplicated"),
+    ("VoteWithEmptyState", "violates NoAmnesiaVoter"),
+    (
+        "reach_replace_node_end_to_end",
+        "reaches Unreachable_ReplaceNodeEndToEnd",
+    ),
+    (
+        "reach_orphan_joint_left",
+        "reaches Unreachable_OrphanJointLeft",
+    ),
+    ("reach_refused_member", "reaches Unreachable_RefusedMember"),
+    (
+        "reach_bootstrapping_learner_admitted",
+        "reaches Unreachable_BootstrappingLearnerAdmitted",
+    ),
+    (
+        "reach_lagging_member_not_refused",
+        "reaches Unreachable_LaggingMemberNotRefused",
+    ),
+    (
+        "reach_local_layout_publish_by_follower",
+        "reaches Unreachable_LocalLayoutPublishByFollower",
+    ),
+    (
+        "reach_change_survives_leader_change",
+        "reaches Unreachable_ChangeSurvivesLeaderChange",
+    ),
+    (
+        "reach_amnesia_voter_refused",
+        "reaches Unreachable_AmnesiaVoterRefused",
+    ),
+];
+
+const MEMBERSHIP_REQUIRED_SCHEDULES: [&str; 3] = [
+    "PromoteBeforeCatchUp",
+    "RemoveBeforePromote",
+    "SkipJointForTwoChanges",
+];
+
 fn repo() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -278,7 +327,7 @@ impl Fixture {
         );
         f.write(
             "docs/obligations/README.md",
-            "# Obligations\n\nLanded tasks: 0.10, 2.3, 2.4\nCurrent phase: 2\n",
+            "# Obligations\n\nLanded tasks: 0.10, 2.3, 2.4, 2.5\nCurrent phase: 2\n",
         );
         f.write(
             "docs/support/rust-toolchain.md",
@@ -330,6 +379,7 @@ impl Fixture {
             ("wal", WAL_MATRIX.as_slice(), WAL_TRACE),
             ("replica", REPLICA_MATRIX.as_slice(), REPLICA_TRACE),
             ("snapshot", SNAPSHOT_MATRIX.as_slice(), SNAPSHOT_TRACE),
+            ("membership", MEMBERSHIP_MATRIX.as_slice(), MEMBERSHIP_TRACE),
         ] {
             for &(name, expect) in matrix {
                 let (out, code) = if expect == "pass" {
@@ -386,6 +436,10 @@ impl Fixture {
             let (ok, text) = self.run(&["export", &format!("snapshot/{name}")]);
             assert!(ok, "export snapshot {name}: {text}");
         }
+        for name in MEMBERSHIP_REQUIRED_SCHEDULES {
+            let (ok, text) = self.run(&["export", &format!("membership/{name}")]);
+            assert!(ok, "export membership {name}: {text}");
+        }
     }
 }
 
@@ -408,7 +462,7 @@ fn phase2_runner_checks_both_models_and_records_per_model_results() {
     let calls = fs::read_to_string(f.dir.join("tools/jdk/bin/java.d/calls")).expect("calls");
     assert_eq!(
         calls.lines().count(),
-        WAL_MATRIX.len() + REPLICA_MATRIX.len() + SNAPSHOT_MATRIX.len(),
+        WAL_MATRIX.len() + REPLICA_MATRIX.len() + SNAPSHOT_MATRIX.len() + MEMBERSHIP_MATRIX.len(),
         "every configuration of all active models must run: {calls}"
     );
     // Recording schedules and Phase 0 counterexamples always run with one worker; passing `correct` runs use `--workers`.
@@ -423,6 +477,9 @@ fn phase2_runner_checks_both_models_and_records_per_model_results() {
             || SNAPSHOT_REQUIRED_SCHEDULES
                 .iter()
                 .any(|s| target == format!("snapshot/{s}"))
+            || MEMBERSHIP_REQUIRED_SCHEDULES
+                .iter()
+                .any(|s| target == format!("membership/{s}"))
         {
             assert_eq!(workers, "1", "recording config {target} must use 1 worker");
         }
@@ -434,6 +491,7 @@ fn phase2_runner_checks_both_models_and_records_per_model_results() {
     assert!(result.contains("\"id\": \"wal\""), "{result}");
     assert!(result.contains("\"id\": \"replica\""), "{result}");
     assert!(result.contains("\"id\": \"snapshot\""), "{result}");
+    assert!(result.contains("\"id\": \"membership\""), "{result}");
     assert!(
         result.contains("\"spec\": \"models/wal/WalApplyAck.tla\""),
         "{result}"
@@ -444,6 +502,10 @@ fn phase2_runner_checks_both_models_and_records_per_model_results() {
     );
     assert!(
         result.contains("\"spec\": \"models/replica/SnapshotInstall.tla\""),
+        "{result}"
+    );
+    assert!(
+        result.contains("\"spec\": \"models/replica/Membership.tla\""),
         "{result}"
     );
     assert!(
@@ -462,6 +524,32 @@ fn phase2_runner_checks_both_models_and_records_per_model_results() {
             .is_file(),
         "snapshot outputs live under target/models/snapshot/<cfg>.out.txt"
     );
+    assert!(
+        f.dir
+            .join("target/models/membership/correct.out.txt")
+            .is_file(),
+        "membership outputs live under target/models/membership/<cfg>.out.txt"
+    );
+
+    // `--model membership` runs only membership and marks the top-level result partial (complete: false).
+    let _ = fs::remove_file(f.dir.join("tools/jdk/bin/java.d/calls"));
+    let (ok, text) = f.run(&["check", "--model", "membership"]);
+    assert!(ok, "--model membership failed: {text}");
+    let calls = fs::read_to_string(f.dir.join("tools/jdk/bin/java.d/calls")).expect("calls");
+    assert_eq!(calls.lines().count(), MEMBERSHIP_MATRIX.len(), "{calls}");
+    assert!(
+        calls.lines().all(|l| l.starts_with("membership/")),
+        "{calls}"
+    );
+    let partial = fs::read_to_string(f.dir.join("target/models/result.json")).expect("result");
+    assert!(partial.contains("\"complete\": false"), "{partial}");
+
+    // `--only membership/<cfg>` runs a single configuration.
+    let _ = fs::remove_file(f.dir.join("tools/jdk/bin/java.d/calls"));
+    let (ok, text) = f.run(&["check", "--only", "membership/SkipJointForTwoChanges"]);
+    assert!(ok, "--only membership failed: {text}");
+    let calls = fs::read_to_string(f.dir.join("tools/jdk/bin/java.d/calls")).expect("calls");
+    assert_eq!(calls.trim(), "membership/SkipJointForTwoChanges 1");
 
     // `--model snapshot` runs only snapshot and marks the top-level result partial (complete: false).
     let _ = fs::remove_file(f.dir.join("tools/jdk/bin/java.d/calls"));
@@ -1165,6 +1253,307 @@ fn committed_snapshot_schedules_and_cited_obligations_are_valid() {
                         .iter()
                         .any(|(_, exp)| exp == &format!("reaches {name}")),
                     "cited snapshot witness {name} must be in SNAPSHOT_MATRIX"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn membership_matrix_refuses_missing_extra_reexpecting_or_shrunk_correct_config() {
+    let f = Fixture::new("mem-matrix");
+    f.export_required_schedules();
+
+    // Missing mutant is refused.
+    let mut_path = f
+        .dir
+        .join("models/replica/membership/SkipJointForTwoChanges.cfg");
+    let mut_orig = fs::read_to_string(&mut_path).expect("SkipJointForTwoChanges.cfg");
+    fs::remove_file(&mut_path).expect("remove");
+    let (ok, text) = f.run(&["check", "--model", "membership"]);
+    assert!(!ok, "missing membership mutant must fail");
+    assert!(
+        text.contains(
+            "required configuration models/replica/membership/SkipJointForTwoChanges.cfg is missing"
+        ),
+        "{text}"
+    );
+    fs::write(&mut_path, &mut_orig).expect("restore");
+
+    // Missing witness is refused.
+    let wit_path = f
+        .dir
+        .join("models/replica/membership/reach_orphan_joint_left.cfg");
+    let wit_orig = fs::read_to_string(&wit_path).expect("witness");
+    fs::remove_file(&wit_path).expect("remove");
+    let (ok, text) = f.run(&["check", "--model", "membership"]);
+    assert!(!ok, "missing membership witness must fail");
+    assert!(text.contains("is missing"), "{text}");
+    fs::write(&wit_path, &wit_orig).expect("restore");
+
+    // Extra unpinned configuration is refused.
+    let extra_path = f.dir.join("models/replica/membership/ExtraMutant.cfg");
+    fs::write(&extra_path, &mut_orig).expect("extra");
+    let (ok, text) = f.run(&["check", "--model", "membership"]);
+    assert!(!ok, "extra membership config must fail");
+    assert!(text.contains("is not in the matrix"), "{text}");
+    fs::remove_file(&extra_path).expect("remove");
+
+    // Re-expecting a mutant is refused.
+    fs::write(
+        &mut_path,
+        mut_orig.replace("violates JointQuorumOverlap", "violates NoAmnesiaVoter"),
+    )
+    .expect("edit");
+    let (ok, text) = f.run(&["check", "--model", "membership"]);
+    assert!(!ok, "changed membership expectation must fail");
+    assert!(
+        text.contains("must expect") || text.contains("only the invariant"),
+        "{text}"
+    );
+    fs::write(&mut_path, &mut_orig).expect("restore");
+
+    // Forbidden directive and shrunk bounds or dropped invariant on `correct.cfg` are refused.
+    let correct_path = f.dir.join("models/replica/membership/correct.cfg");
+    let correct_orig = fs::read_to_string(&correct_path).expect("correct.cfg");
+    for (label, mutated, needle) in [
+        (
+            "forbidden constraint",
+            format!("{correct_orig}CONSTRAINT Quiescent\n"),
+            "is not allowed",
+        ),
+        (
+            "three nodes",
+            correct_orig.replace("Nodes = {n1, n2, n3, n4}", "Nodes = {n1, n2, n3}"),
+            "Nodes must name at least 4 nodes",
+        ),
+        (
+            "identical slots",
+            correct_orig.replace("OtherSlot = s1", "OtherSlot = s0"),
+            "two distinct slots",
+        ),
+        (
+            "identical keys",
+            correct_orig.replace("Key2 = k2", "Key2 = k1"),
+            "two distinct keys",
+        ),
+        (
+            "shrunk MaxTerms",
+            correct_orig.replace("MaxTerms = 2", "MaxTerms = 1"),
+            "MaxTerms must be at least",
+        ),
+        (
+            "shrunk MaxLog",
+            correct_orig.replace("MaxLog = 3", "MaxLog = 2"),
+            "MaxLog must be at least",
+        ),
+        (
+            "shrunk MaxChanges",
+            correct_orig.replace("MaxChanges = 1", "MaxChanges = 0"),
+            "MaxChanges must be at least",
+        ),
+        (
+            "shrunk MaxWipes",
+            correct_orig.replace("MaxWipes = 1", "MaxWipes = 0"),
+            "MaxWipes must be at least",
+        ),
+        (
+            "shrunk MaxFaults",
+            correct_orig.replace("MaxFaults = 2", "MaxFaults = 1"),
+            "MaxFaults must be at least",
+        ),
+        (
+            "dropped invariant",
+            correct_orig.replace("    OrphanJointIsLeft\n", ""),
+            "must check invariant OrphanJointIsLeft",
+        ),
+    ] {
+        assert_ne!(mutated, correct_orig, "{label}: mutation did not apply");
+        fs::write(&correct_path, &mutated).expect("write mutated correct");
+        let (ok, text) = f.run(&["check", "--model", "membership"]);
+        assert!(!ok, "{label} must fail");
+        assert!(
+            text.contains(needle),
+            "{label}: expected `{needle}`, got {text}"
+        );
+    }
+    fs::write(&correct_path, &correct_orig).expect("restore correct");
+
+    // Exhaustive `correct` searching fewer than the minimum distinct states floor is refused.
+    f.set_tlc(
+        "membership",
+        "correct",
+        "Model checking completed. No error has been found.\n500 states generated, 200 distinct states found, 0 states left on queue.\nThe depth of the complete state graph search is 5.\n",
+        0,
+    );
+    let (ok, text) = f.run(&[
+        "check",
+        "--model",
+        "membership",
+        "--only",
+        "membership/correct",
+    ]);
+    assert!(!ok, "below minimum distinct states must fail");
+    assert!(text.contains("fewer than"), "{text}");
+}
+
+#[test]
+fn membership_schedule_vocabulary_accepts_all_exogenous_events_and_rejects_invalid_ones() {
+    let f = Fixture::new("mem-vocab");
+    let full_sched = "<<\
+        [ev |-> \"add_learner\", inc |-> 1, node |-> n4, raft_id |-> 4, replace |-> 3],\
+        [ev |-> \"handshake\", format |-> \"v1\", raft_id |-> 4],\
+        [ev |-> \"install_snapshot\", cut |-> 0, raft_id |-> 4],\
+        [ev |-> \"propose_data\", term |-> 1],\
+        [ev |-> \"replicate\", idx |-> 1, raft_id |-> 2],\
+        [ev |-> \"propose_joint\", new_id |-> 4, old_id |-> 3],\
+        [ev |-> \"propose_remove\", old_id |-> 3],\
+        [ev |-> \"propose_leave\", term |-> 1],\
+        [ev |-> \"step_down\", leader |-> 1, term |-> 1],\
+        [ev |-> \"elect\", leader |-> 2, term |-> 2],\
+        [ev |-> \"wipe_voter\", raft_id |-> 3],\
+        [ev |-> \"lag_voter\", raft_id |-> 2],\
+        [ev |-> \"bad_format\", raft_id |-> 3],\
+        [ev |-> \"local_layout\", node |-> n2, rev |-> 2]>>";
+    let trace = format!(
+        "Error: Invariant JointQuorumOverlap is violated.\nError: The behavior up to this point is:\nState 1: <Initial predicate>\n/\\ sched = <<>>\nState 2: <Step>\n/\\ sched = {full_sched}\n20 states generated, 10 distinct states found, 2 states left on queue.\n"
+    );
+    f.write(
+        "target/models/membership/SkipJointForTwoChanges.out.txt",
+        &trace,
+    );
+    let out_path = f.dir.join("out.json");
+    let (ok, text) = f.run(&[
+        "export",
+        "membership/SkipJointForTwoChanges",
+        "--out",
+        out_path.to_str().expect("utf8 path"),
+    ]);
+    assert!(ok, "export of all 14 membership events failed: {text}");
+    let json = fs::read_to_string(&out_path).expect("exported json");
+    assert!(json.contains("\"version\": 2"), "{json}");
+    assert!(
+        json.contains("\"model\": \"models/replica/Membership.tla\""),
+        "{json}"
+    );
+    assert!(
+        json.contains("\"violates\": \"JointQuorumOverlap\""),
+        "{json}"
+    );
+    for ev in [
+        "add_learner",
+        "bad_format",
+        "elect",
+        "handshake",
+        "install_snapshot",
+        "lag_voter",
+        "local_layout",
+        "propose_data",
+        "propose_joint",
+        "propose_leave",
+        "propose_remove",
+        "replicate",
+        "step_down",
+        "wipe_voter",
+    ] {
+        assert!(
+            json.contains(&format!("\"ev\": \"{ev}\"")),
+            "missing exported membership event {ev}: {json}"
+        );
+    }
+
+    for (label, bad_sched) in [
+        (
+            "internal event commit_log",
+            "<<[ev |-> \"commit_log\", idx |-> 1]>>",
+        ),
+        (
+            "missing field on add_learner",
+            "<<[ev |-> \"add_learner\", inc |-> 1, node |-> n4, raft_id |-> 4]>>",
+        ),
+        (
+            "extra field on wipe_voter",
+            "<<[ev |-> \"wipe_voter\", raft_id |-> 3, node |-> n3]>>",
+        ),
+        (
+            "unknown format on handshake",
+            "<<[ev |-> \"handshake\", format |-> \"v99\", raft_id |-> 4]>>",
+        ),
+        (
+            "non-numeric term on elect",
+            "<<[ev |-> \"elect\", leader |-> 2, term |-> \"two\"]>>",
+        ),
+        ("empty schedule", "<<>>"),
+    ] {
+        let bad_trace = format!(
+            "Error: Invariant JointQuorumOverlap is violated.\nError: The behavior up to this point is:\nState 1: <Initial predicate>\n/\\ sched = <<>>\nState 2: <Step>\n/\\ sched = {bad_sched}\n10 states generated, 5 distinct states found, 1 states left on queue.\n"
+        );
+        f.write(
+            "target/models/membership/SkipJointForTwoChanges.out.txt",
+            &bad_trace,
+        );
+        let (ok, text) = f.run(&[
+            "export",
+            "membership/SkipJointForTwoChanges",
+            "--out",
+            out_path.to_str().expect("utf8 path"),
+        ]);
+        assert!(!ok, "{label} must be refused, got: {text}");
+    }
+}
+
+#[test]
+fn committed_membership_schedules_and_cited_obligations_are_valid() {
+    let root = repo();
+    let spec =
+        fs::read_to_string(root.join("models/replica/Membership.tla")).expect("Membership.tla");
+    let correct = fs::read_to_string(root.join("models/replica/membership/correct.cfg"))
+        .expect("membership correct.cfg");
+
+    for &(name, expect) in &MEMBERSHIP_MATRIX {
+        if !MEMBERSHIP_REQUIRED_SCHEDULES.contains(&name) {
+            continue;
+        }
+        let inv = expect
+            .strip_prefix("violates ")
+            .expect("required membership schedule must be a mutant");
+        let path = root.join(format!("models/schedules/membership/{name}.json"));
+        let text = fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("missing required schedule {}: {e}", path.display()));
+        assert!(text.contains("\"version\": 2"), "{name}: {text}");
+        assert!(
+            text.contains("\"model\": \"models/replica/Membership.tla\""),
+            "{name}: {text}"
+        );
+        assert!(text.contains(&format!("\"name\": \"{name}\"")), "{name}");
+        assert!(text.contains(&format!("\"config\": \"{name}\"")), "{name}");
+        assert!(text.contains(&format!("\"violates\": \"{inv}\"")), "{name}");
+        assert!(
+            !text.contains('\r'),
+            "{} must use LF line endings",
+            path.display()
+        );
+    }
+
+    let lines: Vec<&str> = spec.lines().collect();
+    for (i, line) in lines.iter().enumerate() {
+        if let Some(ids) = line.trim().strip_prefix("\\* obligation:")
+            && let Some(def) = lines.get(i + 1)
+            && let Some((name, _)) = def.split_once("==")
+        {
+            let name = name.trim();
+            if ids.contains("I-rmodel-6") {
+                assert!(
+                    correct.lines().any(|l| l.trim() == name),
+                    "membership correct.cfg must check cited invariant {name}"
+                );
+            }
+            if name.starts_with("Unreachable_") {
+                assert!(
+                    MEMBERSHIP_MATRIX
+                        .iter()
+                        .any(|(_, exp)| exp == &format!("reaches {name}")),
+                    "cited membership witness {name} must be in MEMBERSHIP_MATRIX"
                 );
             }
         }

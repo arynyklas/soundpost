@@ -107,14 +107,16 @@ On a lab VM (no network, nothing is installed; [docs/support/rust-toolchain.md](
 cargo xtask models check [--build-digest <64 lowercase hex>]   # every active model's whole pinned matrix
 cargo xtask models check --model replica                       # one model (a partial run, no gate evidence)
 cargo xtask models check --model snapshot                      # one model (a partial run, no gate evidence)
+cargo xtask models check --model membership                    # one model (a partial run, no gate evidence)
 cargo xtask models check --mutants                             # the mutants and witnesses only (a partial run)
-cargo xtask models check --only early_ack,replica/AckBeforeApply,snapshot/InstallInPlace
+cargo xtask models check --only early_ack,replica/AckBeforeApply,snapshot/InstallInPlace,membership/SkipJointForTwoChanges
 cargo xtask models export early_ack                            # models/schedules/early_ack.json
 cargo xtask models export replica/AckBeforeApply               # models/schedules/replica/AckBeforeApply.json
 cargo xtask models export snapshot/InstallInPlace              # models/schedules/snapshot/InstallInPlace.json
+cargo xtask models export membership/SkipJointForTwoChanges    # models/schedules/membership/SkipJointForTwoChanges.json
 ```
 
-`check` parses every `.cfg` by TLC's own grammar (keywords with their arguments, comments and layout aside), so an indented, same-line or continued keyword is seen and refused like any other; it runs TLC once per configuration (always with one worker for every `Record = TRUE` configuration and every Phase 0 counterexample, whatever `--workers` says, because only the one-worker breadth-first search returns the same shortest counterexample run to run and committed schedules are compared with it; `correct` and non-recording Phase 2 counterexamples use the workers asked for, all cores by default), judges each run (a pass needs exit status 0, terminal statistics and, for `correct`, at least a million distinct states; a violation needs TLC's violation status, a counterexample of at least two states and, where the schedule is recorded, a `sched` that reads back; any other error line is a failure), and writes `target/models/result.json` (broken down per model in `"models": [...]` with bounds, states, depth, time and exit status of every configuration, the sha256 of each specification, of each configuration, of each TLC output and of the jar, the build digest, whether the run is complete) and the full output of every run as `target/models/<config>.out.txt` (for `wal`), `target/models/replica/<config>.out.txt` (for `replica`) or `target/models/snapshot/<config>.out.txt` (for `snapshot`). It exits non-zero when an expectation is not met, when any active model's matrix is not the pinned one, when a required schedule (`early_ack`, `tail_as_torn`, `reach_live_certify_then_damage` for `wal`; `FollowerAcksBeforePersist`, `LeaderCountsOwnBeforePersist`, `AckBeforeApply`, `ReadIndexWithoutQuorum`, `TruncateCommitted` for `replica`; `InstallInPlace`, `AckBeforeInstall` for `snapshot`) is missing or no longer the counterexample of its configuration, or when the tools are not the pinned ones. The gate's `model` runner treats the record as an index only: it needs a complete record bound to the gate's build digest, made of the files as they are now (exactly the pinned matrix), and it derives every verdict again from the recorded outputs (sha256 checked) and exit statuses with the same judgement, never from a recorded `ok`; the required schedules must be the recorded counterexamples; the invariant must be in `correct`'s list (a cited `Unreachable_*` property is credited by the `reach_*` configuration that violated it).
+`check` parses every `.cfg` by TLC's own grammar (keywords with their arguments, comments and layout aside), so an indented, same-line or continued keyword is seen and refused like any other; it runs TLC once per configuration (always with one worker for every `Record = TRUE` configuration and every Phase 0 counterexample, whatever `--workers` says, because only the one-worker breadth-first search returns the same shortest counterexample run to run and committed schedules are compared with it; `correct` and non-recording Phase 2 counterexamples use the workers asked for, all cores by default), judges each run (a pass needs exit status 0, terminal statistics and, for `correct`, at least a million distinct states; a violation needs TLC's violation status, a counterexample of at least two states and, where the schedule is recorded, a `sched` that reads back; any other error line is a failure), and writes `target/models/result.json` (broken down per model in `"models": [...]` with bounds, states, depth, time and exit status of every configuration, the sha256 of each specification, of each configuration, of each TLC output and of the jar, the build digest, whether the run is complete) and the full output of every run as `target/models/<config>.out.txt` (for `wal`), `target/models/replica/<config>.out.txt` (for `replica`), `target/models/snapshot/<config>.out.txt` (for `snapshot`) or `target/models/membership/<config>.out.txt` (for `membership`). It exits non-zero when an expectation is not met, when any active model's matrix is not the pinned one, when a required schedule (`early_ack`, `tail_as_torn`, `reach_live_certify_then_damage` for `wal`; `FollowerAcksBeforePersist`, `LeaderCountsOwnBeforePersist`, `AckBeforeApply`, `ReadIndexWithoutQuorum`, `TruncateCommitted` for `replica`; `InstallInPlace`, `AckBeforeInstall` for `snapshot`; `PromoteBeforeCatchUp`, `RemoveBeforePromote`, `SkipJointForTwoChanges` for `membership`) is missing or no longer the counterexample of its configuration, or when the tools are not the pinned ones. The gate's `model` runner treats the record as an index only: it needs a complete record bound to the gate's build digest, made of the files as they are now (exactly the pinned matrix), and it derives every verdict again from the recorded outputs (sha256 checked) and exit statuses with the same judgement, never from a recorded `ok`; the required schedules must be the recorded counterexamples; the invariant must be in `correct`'s list (a cited `Unreachable_*` property is credited by the `reach_*` configuration that violated it).
 
 ## `replica/ThreeVoter.tla`: three-voter commit, durable apply, ACK and read (Task 2.3)
 
@@ -320,9 +322,101 @@ Recorded by `cargo xtask models check --model snapshot --workers 14` on a lab bu
 | `reach_stale_transfer_rejected` | `Unreachable_StaleTransferRejected` violated | 171 | 122 | 7 | 1.0 s (14) |
 | `reach_wiped_rejoin_new_incarnation` | `Unreachable_WipedRejoinNewIncarnation` violated | 562 | 226 | 15 | 1.0 s (14) |
 
-## Schedules (`schedules/<name>.json`, `schedules/replica/<name>.json`, `schedules/snapshot/<name>.json`)
+## `replica/Membership.tla`: membership, layout guard and identity (Task 2.5)
 
-A counterexample of a mutant, reduced to the events the outside world decides. `sp-sim` drives them against the real cores (Task 1.4 `WalCore` replays `tail_as_torn.json`; Task 1.6 `GroupCore` replays `early_ack.json`; Tasks 2.10/2.11 replay `schedules/replica/*.json`; Task 2.13 replays `schedules/snapshot/*.json`): the cores' own steps (commit advance, publish, release check, restore validation, root CAS) are derived by the core and are not in the file.
+One Raft group's configuration changes through the log (joint consensus, learners, leave, replace-node), placement intent versus actual membership over a set of physical nodes (`Nodes = {n1, n2, n3, n4}`) and fixed slots (`Slots = {s0, s1}` plus the control group), never-reused Raft IDs per durable `(node ID, member incarnation)`, bootstrapping learner admission via the control membership record (not snapshot `ConfState`), node-local layout (never replicated; published locally via revision compare-and-swap without leader term or quorum read, `O12-1`, `C05-5`), and member handshake (declared format/layout version and incarnation; ordinary lag is not refusal).
+
+**Amendments bound here (Task 2.5):**
+- Every voter is a durable `(node ID, member incarnation)` bound to a monotonically allocated, never-reused Raft ID (`nextRaftId`); replacing a node in-place or moving to another node allocates a fresh Raft ID and incarnation, so old and new incarnations of one node always differ.
+- A bootstrapping learner (empty disk, absent from `snapConfState`) is admitted by the control membership record (`ctrlLearners`), never by the snapshot's `ConfState`.
+- Ordinary lag (`diskState = "lagging"`, valid format and incarnation) is admitted at handshake and never refused.
+- `OrphanJointIsLeft` states the liveness-free safety check that after a leader change in a joint configuration the new leader/controller is unblocked to propose `leave_joint` (`I-rmodel-6`), paired with the recovery witness `Unreachable_OrphanJointLeft` (`I-rmodel-7`) showing a leader stepping down in joint state and a higher-term leader proposing, committing and applying `leave_joint`.
+- Placement intent (`placementIntent`) is distinct from actual applied Raft membership (`cOld`, `cNew`, `slotPlacement`).
+
+**Milestones:** `ControlAddLearner` (allocates fresh Raft ID + incarnation, records in `ctrlLearners`, updates `placementIntent`) → `HandshakeMember` (refuses old format/layout or wiped old incarnation; admits bootstrapping learner via `ctrlLearners` and ordinarily lagging voters) → `InstallSnapshotToLearner` / `ReplicateToMember` (catch-up until `durIdx[r] >= commitIdx` and `diskState = "valid"`) → `ProposeEnterJoint` → `CommitLog` (active quorum of `cOld`) → `ApplyLog` (enters joint `(cOld, cNew)`) → `ProposeLeaveJoint` (by original leader or by a higher-term leader after `StepDown` + `ElectLeader`) → `CommitLog` (joint quorum: majority of `cOld` AND majority of `cNew`) → `ApplyLog` (transitions to `cNew`, updates `slotPlacement`, preserves `keySlot`). `LocalLayoutPublish` updates any node's local layout revision independently without leader term or quorum read.
+
+**Faults:** `StepDown` + `ElectLeader` (genuine Raft up-to-date log check `\A v \in Q : durIdx[cand] >= durIdx[v]` and uncommitted tail truncation), `WipeVoterDisk` (creates amnesia hazard under old incarnation), `LagVoter` (ordinary lag), `BadFormatPeer` (incompatible format/layout version).
+
+**Not modelled** (stated, not withheld silently): chunk-level snapshot staging/crash recovery (Task 2.4 `SnapshotInstall.tla`); message-level Raft Ready persistence and ReadIndex (Task 2.3 `ThreeVoter.tla`); all 64 slots simultaneously (modeled via two distinct slots `s0`, `s1`, accepted keys `k1`, `k2`, and `ctrlPlacement`); rendezvous failure-domain topology hashing (Task 2.14); multi-slot reservation/barrier sagas and erasure across voters (Tasks 2.6–2.7). Exhaustive numbers below hold within the recorded bounds only.
+
+### Invariants (`Membership.tla`)
+
+Each safety invariant cites `I-rmodel-6` and is checked by `correct`; `ScheduleExogenousOnly` cites `I-rmodel-7` and is also checked by `correct`.
+
+| invariant | row | discharges | statement |
+|---|---|---|---|
+| `JointQuorumOverlap` | I-rmodel-6 | | every decision in a transition requires majorities of both `C_old` and `C_new` and intersects every majority of either side |
+| `NoRemoveBeforeCaughtUp` | I-rmodel-6 | `D7.2-9` | no learner is promoted before its durable match reaches `commitIdx` at proposal and no voter is removed without a caught-up replacement |
+| `SingleChangeInFlight` | I-rmodel-6 | | at most one configuration change is uncommitted/unapplied in the log and no non-leave change is proposed while joint |
+| `DistinctNodePlacement` | I-rmodel-6 | `D3-1` | all three voters of `cOld`, `cNew`, every proposed conf entry, every slot and control sit on distinct physical nodes |
+| `SlotIdentityFixed` | I-rmodel-6 | `D3-4` | every accepted key keeps its original slot hash identity across all replica moves and membership transitions |
+| `RefusedMemberNeverVotes` | I-rmodel-6 | `D3-5` | an incompatible-format or refused member is never admitted and never votes; ordinary lag is never refused |
+| `LocalLayoutNeverReplicated` | I-rmodel-6 | `C05-5`, `O12-1` | every node owns its own local layout published locally; no Raft entry or peer transfer ever carries or adopts a layout |
+| `NoAmnesiaVoter` | I-rmodel-6 | `D3-5` | a wiped or foreign-state voter under an old incarnation is never admitted and never votes; Raft IDs are never reused across `(node, inc)` |
+| `OrphanJointIsLeft` | I-rmodel-6 | | liveness-free safety check: any leader in a committed joint state (including after step-down/failover) holds `cNew` and is unblocked to propose `leave_joint` |
+| `ChangeSurvivesLeaderChange` | I-rmodel-6 | | every committed configuration change stays at its exact index, term, kind and target set across all leader changes |
+| `ScheduleExogenousOnly` | I-rmodel-7 | | `sched` records version-2 exogenous membership events only (empty when `Record = FALSE`) |
+
+### Configurations (`models/replica/membership/*.cfg`)
+
+Pinned in `xtask/src/models.rs` (`MEMBERSHIP_REQUIRED`): 1 passing `correct` configuration, 9 single-fault mutants and 8 reachability witnesses. The three mutants marked with `*` set `Record = TRUE` and have committed version-2 schedules in `models/schedules/membership/`.
+
+| configuration | wrong transition | must violate |
+|---|---|---|
+| `correct` | none | nothing (all 11 cited invariants + `TypeOK` hold) |
+| `PromoteBeforeCatchUp` `*` | leader promotes a learner before its durable match reaches `commitIdx` / valid disk state | `NoRemoveBeforeCaughtUp` |
+| `RemoveBeforePromote` `*` | leader removes a voter before a replacement learner caught up and was promoted | `NoRemoveBeforeCaughtUp` |
+| `TwoChangesInFlight` | leader proposes a second configuration change while an earlier change is still in flight | `SingleChangeInFlight` |
+| `SkipJointForTwoChanges` `*` | leader directly swaps `-oldV +newR` without joint consensus, allowing a `C_new` quorum disjoint from `C_old` | `JointQuorumOverlap` |
+| `PlaceTwoVotersOnOneNode` | control places a replacement voter on a physical node already hosting a kept voter | `DistinctNodePlacement` |
+| `RehashOnMove` | moving a replica rehashes an accepted key to another slot | `SlotIdentityFixed` |
+| `AdmitOldFormatMember` | handshake admits a member presenting an incompatible/old format or layout version | `RefusedMemberNeverVotes` |
+| `ReplicateLayout` | leader embeds its node-local layout in a Raft log entry and replicates it to peers | `LocalLayoutNeverReplicated` |
+| `VoteWithEmptyState` | handshake admits a wiped voter over an empty disk under its old incarnation | `NoAmnesiaVoter` |
+
+**Reachability witnesses (`I-rmodel-7`):** each runs on the unmutated model and expects its `Unreachable_*` action property to be violated:
+
+| configuration | step reached |
+|---|---|
+| `reach_replace_node_end_to_end` | wiped voter is replaced end-to-end by a new incarnation with a fresh Raft ID through joint enter and leave |
+| `reach_orphan_joint_left` | leader steps down in committed joint state; higher-term leader proposes, commits and applies `leave_joint` |
+| `reach_refused_member` | member with incompatible format/layout version is refused at handshake |
+| `reach_bootstrapping_learner_admitted` | bootstrapping learner (empty disk, absent from `snapConfState`) is admitted via control membership record |
+| `reach_lagging_member_not_refused` | ordinarily lagging voter completes handshake as admitted without refusal |
+| `reach_local_layout_publish_by_follower` | non-leader node publishes a new node-local layout revision without leader term or quorum |
+| `reach_change_survives_leader_change` | leader failover occurs with a committed configuration change retained intact by the new leader |
+| `reach_amnesia_voter_refused` | wiped voter attempting handshake under its old incarnation is refused |
+
+### Bounds and results (`Membership.tla`)
+
+Recorded by `cargo xtask models check --model membership --workers 14` on a lab build VM (16 cores, TLC 2.19 on Temurin 21.0.13.1, tools jar v1.7.4), model files of the commit that last changed them.
+
+`correct`: `Nodes = {n1, n2, n3, n4}`, `InitNode1 = n1`, `InitNode2 = n2`, `InitNode3 = n3`, `PrimarySlot = s0`, `OtherSlot = s1`, `Key1 = k1`, `Key2 = k2`, `MaxTerms = 2`, `MaxLog = 3`, `MaxData = 1`, `MaxChanges = 1`, `MaxWipes = 1`, `MaxLags = 1`, `MaxBadFormat = 1`, `MaxLocalPublishes = 1`, `MaxStepDowns = 1`, `MaxFaults = 2` (exhaustively interleaving all pairwise combinations of disk wipe, ordinary lag, incompatible-format handshake and leader step-down alongside replace-node/move, joint enter/leave, leader failover and node-local layout publication). Mutants and witnesses use the least bounds that reach their target transition.
+
+| configuration | verdict | states generated | distinct states | depth | time (workers) |
+|---|---|---|---|---|---|
+| `correct` | no violation | 41,946,859 | 9,768,360 | 27 | 74.2 s (14) |
+| `AdmitOldFormatMember` | `RefusedMemberNeverVotes` violated | 55 | 47 | 7 | 0.9 s (14) |
+| `PlaceTwoVotersOnOneNode` | `DistinctNodePlacement` violated | 146 | 117 | 8 | 0.9 s (14) |
+| `PromoteBeforeCatchUp` | `NoRemoveBeforeCaughtUp` violated | 31 | 31 | 4 | 0.9 s (1) |
+| `RehashOnMove` | `SlotIdentityFixed` violated | 1,154 | 565 | 14 | 1.1 s (14) |
+| `RemoveBeforePromote` | `NoRemoveBeforeCaughtUp` violated | 2 | 2 | 2 | 0.9 s (1) |
+| `ReplicateLayout` | `LocalLayoutNeverReplicated` violated | 2 | 2 | 2 | 0.9 s (14) |
+| `SkipJointForTwoChanges` | `JointQuorumOverlap` violated | 713,290 | 346,948 | 12 | 10.9 s (1) |
+| `TwoChangesInFlight` | `SingleChangeInFlight` violated | 93 | 77 | 7 | 0.9 s (14) |
+| `VoteWithEmptyState` | `NoAmnesiaVoter` violated | 55 | 39 | 8 | 0.9 s (14) |
+| `reach_amnesia_voter_refused` | `Unreachable_AmnesiaVoterRefused` violated | 5 | 5 | 3 | 0.9 s (14) |
+| `reach_bootstrapping_learner_admitted` | `Unreachable_BootstrappingLearnerAdmitted` violated | 13 | 13 | 3 | 0.9 s (14) |
+| `reach_change_survives_leader_change` | `Unreachable_ChangeSurvivesLeaderChange` violated | 1,266 | 635 | 10 | 1.1 s (14) |
+| `reach_lagging_member_not_refused` | `Unreachable_LaggingMemberNotRefused` violated | 5 | 5 | 3 | 0.9 s (14) |
+| `reach_local_layout_publish_by_follower` | `Unreachable_LocalLayoutPublishByFollower` violated | 3 | 3 | 2 | 0.9 s (14) |
+| `reach_orphan_joint_left` | `Unreachable_OrphanJointLeft` violated | 9,815 | 3,513 | 14 | 1.7 s (14) |
+| `reach_refused_member` | `Unreachable_RefusedMember` violated | 5 | 5 | 3 | 0.9 s (14) |
+| `reach_replace_node_end_to_end` | `Unreachable_ReplaceNodeEndToEnd` violated | 4,548 | 1,734 | 14 | 1.4 s (14) |
+
+## Schedules (`schedules/<name>.json`, `schedules/replica/<name>.json`, `schedules/snapshot/<name>.json`, `schedules/membership/<name>.json`)
+
+A counterexample of a mutant, reduced to the events the outside world decides. `sp-sim` drives them against the real cores (Task 1.4 `WalCore` replays `tail_as_torn.json`; Task 1.6 `GroupCore` replays `early_ack.json`; Tasks 2.10/2.11 replay `schedules/replica/*.json`; Task 2.13 replays `schedules/snapshot/*.json`; Task 2.14 replays `schedules/membership/*.json`): the cores' own steps (commit advance, publish, release check, restore validation, root CAS, membership apply) are derived by the core and are not in the file.
 
 ### Version 1 (`schedules/<name>.json`, `WalApplyAck.tla`)
 
@@ -428,6 +522,39 @@ The two committed fixtures (`InstallInPlace.json` and `AckBeforeInstall.json`) a
 | `wipe_disk` | `node` | `node`'s disk is completely wiped |
 | `rejoin` | `inc`, `node` | wiped `node` attempts to rejoin under incarnation `inc` |
 
+### Version 2 (`schedules/membership/<name>.json`, `Membership.tla`)
+
+```
+{
+  "version": 2,
+  "name": "SkipJointForTwoChanges",
+  "model": "models/replica/Membership.tla",
+  "config": "SkipJointForTwoChanges",
+  "violates": "JointQuorumOverlap",
+  "constants": {"Nodes": ["n1", "n2", "n3", "n4"], "PrimarySlot": "s0", "OtherSlot": "s1", "MaxTerms": 1, "MaxLog": 2, "MaxChanges": 1},
+  "events": [ {"ev": "add_learner", "inc": 1, "node": "n4", "raft_id": 4, "replace": 1}, ... ]
+}
+```
+
+The three committed fixtures (`PromoteBeforeCatchUp.json`, `RemoveBeforePromote.json`, `SkipJointForTwoChanges.json`) are replayed by Task 2.14 (`a_joint_change_preserves_quorum_overlap_under_leader_changes_and_partitions`) against the real membership controller under `sp-sim`, counting skipped events and asserting catch-up before promotion/removal and joint-consensus quorum overlap.
+
+| event | fields | meaning |
+|---|---|---|
+| `add_learner` | `inc`, `node`, `raft_id`, `replace` | control allocates fresh `(node, inc) -> raft_id` as a bootstrapping learner replacing voter `replace` |
+| `handshake` | `format`, `raft_id` | member `raft_id` performs handshake declaring format/layout version `format` (`v1` or `old`) |
+| `install_snapshot` | `cut`, `raft_id` | bootstrapping learner `raft_id` installs snapshot up to `cut` |
+| `propose_data` | `term` | leader proposes a normal data entry in `term` |
+| `replicate` | `idx`, `raft_id` | leader replicates log entry `idx` to admitted member `raft_id` |
+| `propose_joint` | `new_id`, `old_id` | leader proposes joint transition (or direct swap in mutant) replacing `old_id` with `new_id` |
+| `propose_remove` | `old_id` | leader proposes removing voter `old_id` without a caught-up replacement (mutant) |
+| `propose_leave` | `term` | leader/controller proposes leaving joint consensus in `term` |
+| `step_down` | `leader`, `term` | `leader` steps down in `term` |
+| `elect` | `leader`, `term` | `leader` wins election in `term` |
+| `wipe_voter` | `raft_id` | voter `raft_id`'s disk is wiped |
+| `lag_voter` | `raft_id` | voter `raft_id` experiences ordinary lag |
+| `bad_format` | `raft_id` | member `raft_id` presents incompatible format/layout version `old` |
+| `local_layout` | `node`, `rev` | `node` publishes node-local layout revision `rev` via local CAS |
+
 ## Adding a model
 
-`xtask/src/models.rs` drives a pinned list of models (`MODELS`: currently `wal` for `models/wal/WalApplyAck.tla`, `replica` for `models/replica/ThreeVoter.tla` and `snapshot` for `models/replica/SnapshotInstall.tla`). Each additional Phase 2 model (Tasks 2.5 to 2.7: membership, composed barriers, erasure across voters) adds its directory, cites an obligation row above every invariant (`\* obligation: <ID>`), states the expectation of each configuration in the first comment lines of its `.cfg`, appends its `ModelSpec` and pinned matrix to `MODELS` in `xtask/src/models.rs`, and records its bounds and TLC figures here.
+`xtask/src/models.rs` drives a pinned list of models (`MODELS`: currently `wal` for `models/wal/WalApplyAck.tla`, `replica` for `models/replica/ThreeVoter.tla`, `snapshot` for `models/replica/SnapshotInstall.tla` and `membership` for `models/replica/Membership.tla`). Each additional Phase 2 model (Tasks 2.6 and 2.7: composed barriers, erasure across voters) adds its directory, cites an obligation row above every invariant (`\* obligation: <ID>`), states the expectation of each configuration in the first comment lines of its `.cfg`, appends its `ModelSpec` and pinned matrix to `MODELS` in `xtask/src/models.rs`, and records its bounds and TLC figures here.

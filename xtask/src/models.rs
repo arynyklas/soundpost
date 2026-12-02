@@ -499,8 +499,128 @@ pub const SNAPSHOT_MODEL: ModelSpec = ModelSpec {
     check_correct: snapshot_check_correct,
 };
 
+/// The constants of `Membership` that each enable one negative mutation (Task 2.5).
+const MEMBERSHIP_MUTATIONS: [&str; 9] = [
+    "PromoteBeforeCatchUp",
+    "RemoveBeforePromote",
+    "TwoChangesInFlight",
+    "SkipJointForTwoChanges",
+    "PlaceTwoVotersOnOneNode",
+    "RehashOnMove",
+    "AdmitOldFormatMember",
+    "ReplicateLayout",
+    "VoteWithEmptyState",
+];
+const MEMBERSHIP_SWITCHES: [&str; 1] = ["Record"];
+const MEMBERSHIP_REQUIRED: [(&str, &str); 18] = [
+    ("correct", "pass"),
+    ("PromoteBeforeCatchUp", "violates NoRemoveBeforeCaughtUp"),
+    ("RemoveBeforePromote", "violates NoRemoveBeforeCaughtUp"),
+    ("TwoChangesInFlight", "violates SingleChangeInFlight"),
+    ("SkipJointForTwoChanges", "violates JointQuorumOverlap"),
+    ("PlaceTwoVotersOnOneNode", "violates DistinctNodePlacement"),
+    ("RehashOnMove", "violates SlotIdentityFixed"),
+    ("AdmitOldFormatMember", "violates RefusedMemberNeverVotes"),
+    ("ReplicateLayout", "violates LocalLayoutNeverReplicated"),
+    ("VoteWithEmptyState", "violates NoAmnesiaVoter"),
+    (
+        "reach_replace_node_end_to_end",
+        "reaches Unreachable_ReplaceNodeEndToEnd",
+    ),
+    (
+        "reach_orphan_joint_left",
+        "reaches Unreachable_OrphanJointLeft",
+    ),
+    ("reach_refused_member", "reaches Unreachable_RefusedMember"),
+    (
+        "reach_bootstrapping_learner_admitted",
+        "reaches Unreachable_BootstrappingLearnerAdmitted",
+    ),
+    (
+        "reach_lagging_member_not_refused",
+        "reaches Unreachable_LaggingMemberNotRefused",
+    ),
+    (
+        "reach_local_layout_publish_by_follower",
+        "reaches Unreachable_LocalLayoutPublishByFollower",
+    ),
+    (
+        "reach_change_survives_leader_change",
+        "reaches Unreachable_ChangeSurvivesLeaderChange",
+    ),
+    (
+        "reach_amnesia_voter_refused",
+        "reaches Unreachable_AmnesiaVoterRefused",
+    ),
+];
+const MEMBERSHIP_REQUIRED_SCHEDULES: [&str; 3] = [
+    "PromoteBeforeCatchUp",
+    "RemoveBeforePromote",
+    "SkipJointForTwoChanges",
+];
+const MEMBERSHIP_CORRECT_INVARIANTS: [&str; 12] = [
+    "TypeOK",
+    "JointQuorumOverlap",
+    "NoRemoveBeforeCaughtUp",
+    "SingleChangeInFlight",
+    "DistinctNodePlacement",
+    "SlotIdentityFixed",
+    "RefusedMemberNeverVotes",
+    "LocalLayoutNeverReplicated",
+    "NoAmnesiaVoter",
+    "OrphanJointIsLeft",
+    "ChangeSurvivesLeaderChange",
+    "ScheduleExogenousOnly",
+];
+const MEMBERSHIP_CORRECT_MIN_DISTINCT: u64 = 1_000_000;
+/// The exogenous events of a version-2 membership schedule (`plan2#task-2.5`) and the exact fields of each (`ev` aside).
+const MEMBERSHIP_EVENTS: [(&str, &[&str]); 14] = [
+    ("add_learner", &["inc", "node", "raft_id", "replace"]),
+    ("bad_format", &["raft_id"]),
+    ("elect", &["leader", "term"]),
+    ("handshake", &["format", "raft_id"]),
+    ("install_snapshot", &["cut", "raft_id"]),
+    ("lag_voter", &["raft_id"]),
+    ("local_layout", &["node", "rev"]),
+    ("propose_data", &["term"]),
+    ("propose_joint", &["new_id", "old_id"]),
+    ("propose_leave", &["term"]),
+    ("propose_remove", &["old_id"]),
+    ("replicate", &["idx", "raft_id"]),
+    ("step_down", &["leader", "term"]),
+    ("wipe_voter", &["raft_id"]),
+];
+
+pub const MEMBERSHIP_MODEL: ModelSpec = ModelSpec {
+    id: "membership",
+    spec: "models/replica/Membership.tla",
+    config_dir: "models/replica/membership",
+    schedule_dir: "models/schedules/membership",
+    out_dir: "target/models/membership",
+    schedule_version: 2,
+    min_phase: 2,
+    owning_task: "2.5",
+    symmetry: None,
+    symmetry_on_all: false,
+    record_all_mutants: false,
+    single_worker_all_counterexamples: false,
+    mutations: &MEMBERSHIP_MUTATIONS,
+    switches: &MEMBERSHIP_SWITCHES,
+    required: &MEMBERSHIP_REQUIRED,
+    required_schedules: &MEMBERSHIP_REQUIRED_SCHEDULES,
+    correct_invariants: &MEMBERSHIP_CORRECT_INVARIANTS,
+    correct_min_distinct: MEMBERSHIP_CORRECT_MIN_DISTINCT,
+    events: &MEMBERSHIP_EVENTS,
+    check_correct: membership_check_correct,
+};
+
 /// Every model `xtask models` and the phase gate know. Adding a Phase 2 model appends one entry here.
-pub const MODELS: [&ModelSpec; 3] = [&WAL_MODEL, &REPLICA_MODEL, &SNAPSHOT_MODEL];
+pub const MODELS: [&ModelSpec; 4] = [
+    &WAL_MODEL,
+    &REPLICA_MODEL,
+    &SNAPSHOT_MODEL,
+    &MEMBERSHIP_MODEL,
+];
 
 // ---------------------------------------------------------------------------------------------------------------
 // Values: what TLC prints for `sched` (records, sequences, sets, strings, numbers, model values) and JSON
@@ -1211,6 +1331,42 @@ fn snapshot_check_correct(config: &Config, at: &str) -> Result<(), String> {
         ("MaxDrops", 1),
         ("MaxDups", 1),
         ("MaxStaleInjects", 1),
+        ("MaxFaults", 2),
+    ] {
+        at_least_const(config, at, name, least)?;
+    }
+    Ok(())
+}
+
+/// What `Membership` `correct` must keep: four distinct nodes, two distinct slots and keys, the recorded bounds and
+/// every pinned invariant.
+fn membership_check_correct(config: &Config, at: &str) -> Result<(), String> {
+    let nodes = config.constant("Nodes").map_or(0, |n| n.split(',').count());
+    if nodes < 4 {
+        return Err(format!("{at}: Nodes must name at least 4 nodes"));
+    }
+    let primary = config.constant("PrimarySlot");
+    let other = config.constant("OtherSlot");
+    if primary.is_none_or(str::is_empty) || other.is_none_or(str::is_empty) || primary == other {
+        return Err(format!(
+            "{at}: PrimarySlot and OtherSlot must name two distinct slots"
+        ));
+    }
+    let k1 = config.constant("Key1");
+    let k2 = config.constant("Key2");
+    if k1.is_none_or(str::is_empty) || k2.is_none_or(str::is_empty) || k1 == k2 {
+        return Err(format!("{at}: Key1 and Key2 must name two distinct keys"));
+    }
+    for (name, least) in [
+        ("MaxTerms", 2),
+        ("MaxLog", 3),
+        ("MaxData", 1),
+        ("MaxChanges", 1),
+        ("MaxWipes", 1),
+        ("MaxLags", 1),
+        ("MaxBadFormat", 1),
+        ("MaxLocalPublishes", 1),
+        ("MaxStepDowns", 1),
         ("MaxFaults", 2),
     ] {
         at_least_const(config, at, name, least)?;
@@ -2171,6 +2327,15 @@ fn check_event_for(model: &ModelSpec, event: &Value, at: &str) -> Result<(), Str
                 },
                 _ => number(event, field),
             }
+        } else if model.id == "membership" {
+            match *field {
+                "node" => word(event, field),
+                "format" => matches!(
+                    event.get("format").and_then(Value::as_str),
+                    Some("v1" | "old")
+                ),
+                _ => number(event, field),
+            }
         } else {
             match *field {
                 "ok" => flag(event, field),
@@ -2246,6 +2411,25 @@ pub fn validate_schedule(source: &str) -> Result<Schedule, String> {
         if !constants_ok {
             return Err(
                 "`constants` must be {GroupId, ForeignGroup, MaxIdx, MaxTerms, NumChunks}"
+                    .to_owned(),
+            );
+        }
+    } else if model.id == "membership" {
+        let constants_ok = doc.get("constants").is_some_and(|c| {
+            c.keys().len() == 6
+                && matches!(
+                    c.get("Nodes"),
+                    Some(Value::Seq(n)) if n.len() >= 4 && n.iter().all(|x| x.as_str().is_some())
+                )
+                && word(c, "PrimarySlot")
+                && word(c, "OtherSlot")
+                && number(c, "MaxTerms")
+                && number(c, "MaxLog")
+                && number(c, "MaxChanges")
+        });
+        if !constants_ok {
+            return Err(
+                "`constants` must be {Nodes, PrimarySlot, OtherSlot, MaxTerms, MaxLog, MaxChanges}"
                     .to_owned(),
             );
         }
@@ -2380,6 +2564,15 @@ pub fn schedule_from_trace_for(
             ("MaxIdx", number_of("MaxIdx")?),
             ("MaxTerms", number_of("MaxTerms")?),
             ("NumChunks", number_of("NumChunks")?),
+        ])
+    } else if model.id == "membership" {
+        rec(vec![
+            ("Nodes", Value::Seq(set_constant(config, "Nodes"))),
+            ("PrimarySlot", word_of("PrimarySlot")?),
+            ("OtherSlot", word_of("OtherSlot")?),
+            ("MaxTerms", number_of("MaxTerms")?),
+            ("MaxLog", number_of("MaxLog")?),
+            ("MaxChanges", number_of("MaxChanges")?),
         ])
     } else {
         rec(vec![
