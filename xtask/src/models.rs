@@ -760,13 +760,152 @@ pub const COMPOSED_MODEL: ModelSpec = ModelSpec {
     check_correct: composed_check_correct,
 };
 
+/// The constants of `ErasureVoters` that each enable one negative mutation (Task 2.7).
+const ERASURE_MUTATIONS: [&str; 9] = [
+    "SwitchIgnoresSuffix",
+    "SwitchWithoutWaiting",
+    "AckBeforeReclaim",
+    "InstallStaleSnapshotNoWithdraw",
+    "AckSurvivesDiskReplacement",
+    "SnapshotBuiltUnfiltered",
+    "ReceiptBeforeAllAcks",
+    "ReceiptWithoutReadPoint",
+    "LogicalDenyWaitsForPhysical",
+];
+const ERASURE_SWITCHES: [&str; 1] = ["Record"];
+const ERASURE_REQUIRED: [(&str, &str); 17] = [
+    ("correct", "pass"),
+    (
+        "SwitchIgnoresSuffix",
+        "violates SwitchOnlyWithProvenFreeSuffix",
+    ),
+    (
+        "SwitchWithoutWaiting",
+        "violates ErasureNeverTruncatesCommitted",
+    ),
+    ("AckBeforeReclaim", "violates AckedVoterHoldsNoMatchingByte"),
+    (
+        "InstallStaleSnapshotNoWithdraw",
+        "violates InstallWithdrawsAck",
+    ),
+    (
+        "AckSurvivesDiskReplacement",
+        "violates ReplacedDiskInheritsNothing",
+    ),
+    (
+        "SnapshotBuiltUnfiltered",
+        "violates NoReintroductionAfterAck",
+    ),
+    ("ReceiptBeforeAllAcks", "violates ReceiptWaitsForEveryVoter"),
+    ("ReceiptWithoutReadPoint", "violates ReceiptStatesReadPoint"),
+    (
+        "LogicalDenyWaitsForPhysical",
+        "violates LogicalDenyNeverWaits",
+    ),
+    (
+        "reach_deferred_switch_then_complete",
+        "reaches Unreachable_DeferredSwitchThenComplete",
+    ),
+    (
+        "reach_stale_snapshot_refused",
+        "reaches Unreachable_StaleSnapshotRefused",
+    ),
+    (
+        "reach_down_voter_returns_and_completes",
+        "reaches Unreachable_DownVoterReturnsAndCompletes",
+    ),
+    (
+        "reach_install_withdraws_ack",
+        "reaches Unreachable_InstallWithdrawsAck",
+    ),
+    (
+        "reach_retired_offline_disk_held_until_confirmed",
+        "reaches Unreachable_RetiredOfflineDiskHeldUntilConfirmed",
+    ),
+    (
+        "reach_control_scrub_after_install",
+        "reaches Unreachable_ControlScrubAfterInstall",
+    ),
+    (
+        "reach_pinned_reader_delays_reclaim_then_acks",
+        "reaches Unreachable_PinnedReaderDelaysReclaimThenAcks",
+    ),
+];
+const ERASURE_REQUIRED_SCHEDULES: [&str; 2] =
+    ["SwitchIgnoresSuffix", "InstallStaleSnapshotNoWithdraw"];
+const ERASURE_CORRECT_INVARIANTS: [&str; 14] = [
+    "TypeOK",
+    "AckedVoterHoldsNoMatchingByte",
+    "SwitchOnlyWithProvenFreeSuffix",
+    "NoReintroductionAfterAck",
+    "InstallWithdrawsAck",
+    "ReplacedDiskInheritsNothing",
+    "AckIsAboutOwnFilesOfThatIncarnation",
+    "ReceiptWaitsForEveryVoter",
+    "ReceiptStatesReadPoint",
+    "LogicalDenyNeverWaits",
+    "ErasureNeverTruncatesCommitted",
+    "FilteredSnapshotKeepsReceiptsAndRetainedRows",
+    "ControlScrubAfterInstall",
+    "ScheduleExogenousOnly",
+];
+const ERASURE_CORRECT_MIN_DISTINCT: u64 = 1_000_000;
+/// The exogenous events of a version-2 erasure schedule (`plan2#task-2.7`) and the exact fields of each (`ev` aside).
+const ERASURE_EVENTS: [(&str, &[&str]); 21] = [
+    ("append_entry", &["idx", "kind", "mode"]),
+    ("apply", &["idx", "voter"]),
+    ("build_snap", &["cut", "deny_epoch", "id", "voter"]),
+    ("close_reader", &["voter"]),
+    ("confirm_disk_gone", &["inc", "voter"]),
+    ("ctrl_install_snap", &[]),
+    ("ctrl_scrub_gen", &["gen"]),
+    ("discard_stale_snap", &["voter"]),
+    ("hold_erase", &["voter"]),
+    ("install_snap", &["cut", "id", "voter"]),
+    ("issue_receipt", &["read_point"]),
+    ("open_reader", &["voter"]),
+    ("reclaim", &["gen", "voter"]),
+    ("refuse_snap", &["id", "voter"]),
+    ("replace_disk", &["new_inc", "old_inc", "voter"]),
+    ("replicate", &["idx", "voter"]),
+    ("stage_stale_snap", &["id", "voter"]),
+    ("switch_gen", &["cut", "gen", "voter"]),
+    ("voter_ack", &["cut", "gen", "inc", "voter"]),
+    ("voter_down", &["voter"]),
+    ("voter_up", &["voter"]),
+];
+
+pub const ERASURE_MODEL: ModelSpec = ModelSpec {
+    id: "erasure",
+    spec: "models/erasure/ErasureVoters.tla",
+    config_dir: "models/erasure",
+    schedule_dir: "models/schedules/erasure",
+    out_dir: "target/models/erasure",
+    schedule_version: 2,
+    min_phase: 2,
+    owning_task: "2.7",
+    symmetry: Some("FullSymmetry"),
+    symmetry_on_all: true,
+    record_all_mutants: false,
+    single_worker_all_counterexamples: false,
+    mutations: &ERASURE_MUTATIONS,
+    switches: &ERASURE_SWITCHES,
+    required: &ERASURE_REQUIRED,
+    required_schedules: &ERASURE_REQUIRED_SCHEDULES,
+    correct_invariants: &ERASURE_CORRECT_INVARIANTS,
+    correct_min_distinct: ERASURE_CORRECT_MIN_DISTINCT,
+    events: &ERASURE_EVENTS,
+    check_correct: erasure_check_correct,
+};
+
 /// Every model `xtask models` and the phase gate know. Adding a Phase 2 model appends one entry here.
-pub const MODELS: [&ModelSpec; 5] = [
+pub const MODELS: [&ModelSpec; 6] = [
     &WAL_MODEL,
     &REPLICA_MODEL,
     &SNAPSHOT_MODEL,
     &MEMBERSHIP_MODEL,
     &COMPOSED_MODEL,
+    &ERASURE_MODEL,
 ];
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1547,6 +1686,40 @@ fn composed_check_correct(config: &Config, at: &str) -> Result<(), String> {
         ("MaxDupEffects", 1),
         ("MaxSnapshots", 1),
         ("MaxJoins", 1),
+        ("MaxFaults", 1),
+    ] {
+        at_least_const(config, at, name, least)?;
+    }
+    Ok(())
+}
+
+/// What `ErasureVoters` `correct` must keep: three voters, all three Phase 2 erasure modes, the recorded bounds and
+/// every pinned invariant.
+fn erasure_check_correct(config: &Config, at: &str) -> Result<(), String> {
+    let voters = config
+        .constant("Voters")
+        .map_or(0, |v| v.split(',').count());
+    if voters != 3 {
+        return Err(format!("{at}: Voters must name 3 voters"));
+    }
+    let modes = set_constant(config, "EraseModes");
+    for required_mode in ["retire_org", "retire_project", "historical_range"] {
+        if !modes.iter().any(|m| m.as_str() == Some(required_mode)) {
+            return Err(format!(
+                "{at}: EraseModes must include {required_mode} (all three Phase 2 modes)"
+            ));
+        }
+    }
+    for (name, least) in [
+        ("MaxLog", 3),
+        ("MaxGens", 2),
+        ("MaxSnaps", 1),
+        ("MaxInstalls", 1),
+        ("MaxDowns", 1),
+        ("MaxReplacements", 1),
+        ("MaxReaders", 1),
+        ("MaxCtrlInstalls", 1),
+        ("MaxStaleStages", 1),
         ("MaxFaults", 1),
     ] {
         at_least_const(config, at, name, least)?;
@@ -2537,6 +2710,19 @@ fn check_event_for(model: &ModelSpec, event: &Value, at: &str) -> Result<(), Str
                 (_, "res" | "slot") => word(event, field),
                 _ => number(event, field),
             }
+        } else if model.id == "erasure" {
+            match (kind, *field) {
+                ("append_entry", "kind") => matches!(
+                    event.get("kind").and_then(Value::as_str),
+                    Some("match_data" | "keep_data" | "deny_fence")
+                ),
+                ("append_entry", "mode") => matches!(
+                    event.get("mode").and_then(Value::as_str),
+                    Some("none" | "retire_org" | "retire_project" | "historical_range")
+                ),
+                (_, "voter") => word(event, field),
+                _ => number(event, field),
+            }
         } else {
             match *field {
                 "ok" => flag(event, field),
@@ -2650,6 +2836,31 @@ pub fn validate_schedule(source: &str) -> Result<Schedule, String> {
         if !constants_ok {
             return Err(
                 "`constants` must be {Slot1, Slot2, ResIds, QuotaCap, MaxLog, MaxSagas}".to_owned(),
+            );
+        }
+    } else if model.id == "erasure" {
+        let constants_ok = doc.get("constants").is_some_and(|c| {
+            c.keys().len() == 6
+                && matches!(
+                    c.get("Voters"),
+                    Some(Value::Seq(v)) if v.len() == 3 && v.iter().all(|x| x.as_str().is_some())
+                )
+                && matches!(
+                    c.get("EraseModes"),
+                    Some(Value::Seq(m)) if !m.is_empty() && m.iter().all(|x| matches!(
+                        x.as_str(),
+                        Some("retire_org" | "retire_project" | "historical_range")
+                    ))
+                )
+                && number(c, "MaxLog")
+                && number(c, "MaxGens")
+                && number(c, "MaxSnaps")
+                && number(c, "MaxInstalls")
+        });
+        if !constants_ok {
+            return Err(
+                "`constants` must be {Voters, EraseModes, MaxLog, MaxGens, MaxSnaps, MaxInstalls}"
+                    .to_owned(),
             );
         }
     } else {
@@ -2801,6 +3012,15 @@ pub fn schedule_from_trace_for(
             ("QuotaCap", number_of("QuotaCap")?),
             ("MaxLog", number_of("MaxLog")?),
             ("MaxSagas", number_of("MaxSagas")?),
+        ])
+    } else if model.id == "erasure" {
+        rec(vec![
+            ("Voters", Value::Seq(set_constant(config, "Voters"))),
+            ("EraseModes", Value::Seq(set_constant(config, "EraseModes"))),
+            ("MaxLog", number_of("MaxLog")?),
+            ("MaxGens", number_of("MaxGens")?),
+            ("MaxSnaps", number_of("MaxSnaps")?),
+            ("MaxInstalls", number_of("MaxInstalls")?),
         ])
     } else {
         rec(vec![

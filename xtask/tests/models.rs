@@ -1,6 +1,6 @@
 //! Black-box tests of the generalized TLA+ model runner (`cargo xtask models check` / `export`) and the
-//! Phase 2 model matrices (`ThreeVoter`, `SnapshotInstall`, `Membership`, `TwoSlotControl`) and version-2
-//! schedule contracts (Tasks 2.3, 2.4, 2.5 and 2.6; obligations `I-rmodel-1`, `I-rmodel-3`).
+//! Phase 2 model matrices (`ThreeVoter`, `SnapshotInstall`, `Membership`, `TwoSlotControl`, `ErasureVoters`)
+//! and version-2 schedule contracts (Tasks 2.3, 2.4, 2.5, 2.6 and 2.7; obligations `I-rmodel-1`, `I-rmodel-3`).
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -28,6 +28,7 @@ const REPLICA_TRACE: &str = "Error: The behavior up to this point is:\nState 1: 
 const SNAPSHOT_TRACE: &str = "Error: The behavior up to this point is:\nState 1: <Initial predicate>\n/\\ sched = <<>>\nState 2: <LeaderCommitEntry line 1, col 1 to line 2, col 2 of module SnapshotInstall>\n/\\ sched = <<[ev |-> \"commit_entry\", idx |-> 1, term |-> 1]>>\n7 states generated, 4 distinct states found, 1 states left on queue.\n";
 const MEMBERSHIP_TRACE: &str = "Error: The behavior up to this point is:\nState 1: <Initial predicate>\n/\\ sched = <<>>\nState 2: <ProposeRemoveBeforePromote line 1, col 1 to line 2, col 2 of module Membership>\n/\\ sched = <<[ev |-> \"propose_remove\", old_id |-> 2]>>\n7 states generated, 4 distinct states found, 1 states left on queue.\n";
 const COMPOSED_TRACE: &str = "Error: The behavior up to this point is:\nState 1: <Initial predicate>\n/\\ sched = <<>>\nState 2: <ControlReserve line 1, col 1 to line 2, col 2 of module TwoSlotControl>\n/\\ sched = <<[ev |-> \"reserve\", epoch |-> 1, res |-> r1, slot |-> s0]>>\n7 states generated, 4 distinct states found, 1 states left on queue.\n";
+const ERASURE_TRACE: &str = "Error: The behavior up to this point is:\nState 1: <Initial predicate>\n/\\ sched = <<>>\nState 2: <CommitDenyFence line 1, col 1 to line 2, col 2 of module ErasureVoters>\n/\\ sched = <<[ev |-> \"append_entry\", idx |-> 2, kind |-> \"deny_fence\", mode |-> retire_org]>>\n7 states generated, 4 distinct states found, 1 states left on queue.\n";
 const PASSED: &str = "Model checking completed. No error has been found.\n3000000 states generated, 2000000 distinct states found, 0 states left on queue.\nThe depth of the complete state graph search is 22.\n";
 
 const WAL_MATRIX: [(&str, &str); 19] = [
@@ -356,6 +357,68 @@ const COMPOSED_REQUIRED_SCHEDULES: [&str; 3] = [
     "ReadyBeforeBarrier",
 ];
 
+const ERASURE_MATRIX: [(&str, &str); 17] = [
+    ("correct", "pass"),
+    (
+        "SwitchIgnoresSuffix",
+        "violates SwitchOnlyWithProvenFreeSuffix",
+    ),
+    (
+        "SwitchWithoutWaiting",
+        "violates ErasureNeverTruncatesCommitted",
+    ),
+    ("AckBeforeReclaim", "violates AckedVoterHoldsNoMatchingByte"),
+    (
+        "InstallStaleSnapshotNoWithdraw",
+        "violates InstallWithdrawsAck",
+    ),
+    (
+        "AckSurvivesDiskReplacement",
+        "violates ReplacedDiskInheritsNothing",
+    ),
+    (
+        "SnapshotBuiltUnfiltered",
+        "violates NoReintroductionAfterAck",
+    ),
+    ("ReceiptBeforeAllAcks", "violates ReceiptWaitsForEveryVoter"),
+    ("ReceiptWithoutReadPoint", "violates ReceiptStatesReadPoint"),
+    (
+        "LogicalDenyWaitsForPhysical",
+        "violates LogicalDenyNeverWaits",
+    ),
+    (
+        "reach_deferred_switch_then_complete",
+        "reaches Unreachable_DeferredSwitchThenComplete",
+    ),
+    (
+        "reach_stale_snapshot_refused",
+        "reaches Unreachable_StaleSnapshotRefused",
+    ),
+    (
+        "reach_down_voter_returns_and_completes",
+        "reaches Unreachable_DownVoterReturnsAndCompletes",
+    ),
+    (
+        "reach_install_withdraws_ack",
+        "reaches Unreachable_InstallWithdrawsAck",
+    ),
+    (
+        "reach_retired_offline_disk_held_until_confirmed",
+        "reaches Unreachable_RetiredOfflineDiskHeldUntilConfirmed",
+    ),
+    (
+        "reach_control_scrub_after_install",
+        "reaches Unreachable_ControlScrubAfterInstall",
+    ),
+    (
+        "reach_pinned_reader_delays_reclaim_then_acks",
+        "reaches Unreachable_PinnedReaderDelaysReclaimThenAcks",
+    ),
+];
+
+const ERASURE_REQUIRED_SCHEDULES: [&str; 2] =
+    ["SwitchIgnoresSuffix", "InstallStaleSnapshotNoWithdraw"];
+
 fn repo() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -396,9 +459,13 @@ impl Fixture {
             &repo().join("models/composed"),
             &f.dir.join("models/composed"),
         );
+        copy_dir(
+            &repo().join("models/erasure"),
+            &f.dir.join("models/erasure"),
+        );
         f.write(
             "docs/obligations/README.md",
-            "# Obligations\n\nLanded tasks: 0.10, 2.3, 2.4, 2.5, 2.6\nCurrent phase: 2\n",
+            "# Obligations\n\nLanded tasks: 0.10, 2.3, 2.4, 2.5, 2.6, 2.7\nCurrent phase: 2\n",
         );
         f.write(
             "docs/support/rust-toolchain.md",
@@ -452,6 +519,7 @@ impl Fixture {
             ("snapshot", SNAPSHOT_MATRIX.as_slice(), SNAPSHOT_TRACE),
             ("membership", MEMBERSHIP_MATRIX.as_slice(), MEMBERSHIP_TRACE),
             ("composed", COMPOSED_MATRIX.as_slice(), COMPOSED_TRACE),
+            ("erasure", ERASURE_MATRIX.as_slice(), ERASURE_TRACE),
         ] {
             for &(name, expect) in matrix {
                 let (out, code) = if expect == "pass" {
@@ -516,6 +584,10 @@ impl Fixture {
             let (ok, text) = self.run(&["export", &format!("composed/{name}")]);
             assert!(ok, "export composed {name}: {text}");
         }
+        for name in ERASURE_REQUIRED_SCHEDULES {
+            let (ok, text) = self.run(&["export", &format!("erasure/{name}")]);
+            assert!(ok, "export erasure {name}: {text}");
+        }
     }
 }
 
@@ -542,7 +614,8 @@ fn phase2_runner_checks_both_models_and_records_per_model_results() {
             + REPLICA_MATRIX.len()
             + SNAPSHOT_MATRIX.len()
             + MEMBERSHIP_MATRIX.len()
-            + COMPOSED_MATRIX.len(),
+            + COMPOSED_MATRIX.len()
+            + ERASURE_MATRIX.len(),
         "every configuration of all active models must run: {calls}"
     );
     // Recording schedules and Phase 0 counterexamples always run with one worker; passing `correct` runs use `--workers`.
@@ -563,6 +636,9 @@ fn phase2_runner_checks_both_models_and_records_per_model_results() {
             || COMPOSED_REQUIRED_SCHEDULES
                 .iter()
                 .any(|s| target == format!("composed/{s}"))
+            || ERASURE_REQUIRED_SCHEDULES
+                .iter()
+                .any(|s| target == format!("erasure/{s}"))
         {
             assert_eq!(workers, "1", "recording config {target} must use 1 worker");
         }
@@ -576,6 +652,7 @@ fn phase2_runner_checks_both_models_and_records_per_model_results() {
     assert!(result.contains("\"id\": \"snapshot\""), "{result}");
     assert!(result.contains("\"id\": \"membership\""), "{result}");
     assert!(result.contains("\"id\": \"composed\""), "{result}");
+    assert!(result.contains("\"id\": \"erasure\""), "{result}");
     assert!(
         result.contains("\"spec\": \"models/wal/WalApplyAck.tla\""),
         "{result}"
@@ -594,6 +671,10 @@ fn phase2_runner_checks_both_models_and_records_per_model_results() {
     );
     assert!(
         result.contains("\"spec\": \"models/composed/TwoSlotControl.tla\""),
+        "{result}"
+    );
+    assert!(
+        result.contains("\"spec\": \"models/erasure/ErasureVoters.tla\""),
         "{result}"
     );
     assert!(
@@ -624,6 +705,29 @@ fn phase2_runner_checks_both_models_and_records_per_model_results() {
             .is_file(),
         "composed outputs live under target/models/composed/<cfg>.out.txt"
     );
+    assert!(
+        f.dir
+            .join("target/models/erasure/correct.out.txt")
+            .is_file(),
+        "erasure outputs live under target/models/erasure/<cfg>.out.txt"
+    );
+
+    // `--model erasure` runs only erasure and marks the top-level result partial (complete: false).
+    let _ = fs::remove_file(f.dir.join("tools/jdk/bin/java.d/calls"));
+    let (ok, text) = f.run(&["check", "--model", "erasure"]);
+    assert!(ok, "--model erasure failed: {text}");
+    let calls = fs::read_to_string(f.dir.join("tools/jdk/bin/java.d/calls")).expect("calls");
+    assert_eq!(calls.lines().count(), ERASURE_MATRIX.len(), "{calls}");
+    assert!(calls.lines().all(|l| l.starts_with("erasure/")), "{calls}");
+    let partial = fs::read_to_string(f.dir.join("target/models/result.json")).expect("result");
+    assert!(partial.contains("\"complete\": false"), "{partial}");
+
+    // `--only erasure/<cfg>` runs a single configuration.
+    let _ = fs::remove_file(f.dir.join("tools/jdk/bin/java.d/calls"));
+    let (ok, text) = f.run(&["check", "--only", "erasure/SwitchIgnoresSuffix"]);
+    assert!(ok, "--only erasure failed: {text}");
+    let calls = fs::read_to_string(f.dir.join("tools/jdk/bin/java.d/calls")).expect("calls");
+    assert_eq!(calls.trim(), "erasure/SwitchIgnoresSuffix 1");
 
     // `--model composed` runs only composed and marks the top-level result partial (complete: false).
     let _ = fs::remove_file(f.dir.join("tools/jdk/bin/java.d/calls"));
@@ -1973,4 +2077,451 @@ fn committed_composed_schedules_and_cited_obligations_are_valid() {
             }
         }
     }
+}
+
+#[test]
+fn erasure_matrix_refuses_missing_extra_reexpecting_or_shrunk_correct_config() {
+    let f = Fixture::new("erase-matrix");
+    f.export_required_schedules();
+
+    // Missing mutant is refused.
+    let mut_path = f.dir.join("models/erasure/SwitchIgnoresSuffix.cfg");
+    let mut_orig = fs::read_to_string(&mut_path).expect("SwitchIgnoresSuffix.cfg");
+    fs::remove_file(&mut_path).expect("remove");
+    let (ok, text) = f.run(&["check", "--model", "erasure"]);
+    assert!(!ok, "missing erasure mutant must fail");
+    assert!(
+        text.contains("required configuration models/erasure/SwitchIgnoresSuffix.cfg is missing"),
+        "{text}"
+    );
+    fs::write(&mut_path, &mut_orig).expect("restore");
+
+    // Missing witness is refused.
+    let wit_path = f
+        .dir
+        .join("models/erasure/reach_deferred_switch_then_complete.cfg");
+    let wit_orig = fs::read_to_string(&wit_path).expect("witness");
+    fs::remove_file(&wit_path).expect("remove");
+    let (ok, text) = f.run(&["check", "--model", "erasure"]);
+    assert!(!ok, "missing erasure witness must fail");
+    assert!(text.contains("is missing"), "{text}");
+    fs::write(&wit_path, &wit_orig).expect("restore");
+
+    // Extra unpinned configuration is refused.
+    let extra_path = f.dir.join("models/erasure/ExtraMutant.cfg");
+    fs::write(&extra_path, &mut_orig).expect("extra");
+    let (ok, text) = f.run(&["check", "--model", "erasure"]);
+    assert!(!ok, "extra erasure config must fail");
+    assert!(text.contains("is not in the matrix"), "{text}");
+    fs::remove_file(&extra_path).expect("remove");
+
+    // Re-expecting a mutant is refused.
+    fs::write(
+        &mut_path,
+        mut_orig.replace(
+            "violates SwitchOnlyWithProvenFreeSuffix",
+            "violates LogicalDenyNeverWaits",
+        ),
+    )
+    .expect("edit");
+    let (ok, text) = f.run(&["check", "--model", "erasure"]);
+    assert!(!ok, "changed erasure expectation must fail");
+    assert!(
+        text.contains("must expect") || text.contains("only the invariant"),
+        "{text}"
+    );
+    fs::write(&mut_path, &mut_orig).expect("restore");
+
+    // Forbidden directive, missing erasure mode, shrunk bounds or dropped invariant on `correct.cfg` are refused.
+    let correct_path = f.dir.join("models/erasure/correct.cfg");
+    let correct_orig = fs::read_to_string(&correct_path).expect("correct.cfg");
+    for (label, mutated, needle) in [
+        (
+            "forbidden constraint",
+            format!("{correct_orig}CONSTRAINT Quiescent\n"),
+            "is not allowed",
+        ),
+        (
+            "two voters",
+            correct_orig.replace("Voters = {v1, v2, v3}", "Voters = {v1, v2}"),
+            "Voters must name 3 voters",
+        ),
+        (
+            "missing erasure mode",
+            correct_orig.replace(
+                "EraseModes = {retire_org, retire_project, historical_range}",
+                "EraseModes = {retire_org, retire_project}",
+            ),
+            "EraseModes must include historical_range",
+        ),
+        (
+            "shrunk MaxLog",
+            correct_orig.replace("MaxLog = 3", "MaxLog = 2"),
+            "MaxLog must be at least",
+        ),
+        (
+            "shrunk MaxGens",
+            correct_orig.replace("MaxGens = 2", "MaxGens = 1"),
+            "MaxGens must be at least",
+        ),
+        (
+            "shrunk MaxSnaps",
+            correct_orig.replace("MaxSnaps = 1", "MaxSnaps = 0"),
+            "MaxSnaps must be at least",
+        ),
+        (
+            "shrunk MaxFaults",
+            correct_orig.replace("MaxFaults = 1", "MaxFaults = 0"),
+            "MaxFaults must be at least",
+        ),
+        (
+            "dropped invariant",
+            correct_orig.replace("    ControlScrubAfterInstall\n", ""),
+            "must check invariant ControlScrubAfterInstall",
+        ),
+    ] {
+        assert_ne!(mutated, correct_orig, "{label}: mutation did not apply");
+        fs::write(&correct_path, &mutated).expect("write mutated correct");
+        let (ok, text) = f.run(&["check", "--model", "erasure"]);
+        assert!(!ok, "{label} must fail");
+        assert!(
+            text.contains(needle),
+            "{label}: expected `{needle}`, got {text}"
+        );
+    }
+    fs::write(&correct_path, &correct_orig).expect("restore correct");
+
+    // Exhaustive `correct` searching fewer than the minimum distinct states floor is refused.
+    f.set_tlc(
+        "erasure",
+        "correct",
+        "Model checking completed. No error has been found.\n500 states generated, 200 distinct states found, 0 states left on queue.\nThe depth of the complete state graph search is 5.\n",
+        0,
+    );
+    let (ok, text) = f.run(&["check", "--model", "erasure", "--only", "erasure/correct"]);
+    assert!(!ok, "below minimum distinct states must fail");
+    assert!(text.contains("fewer than"), "{text}");
+}
+
+#[test]
+fn erasure_schedule_vocabulary_accepts_all_exogenous_events_and_rejects_invalid_ones() {
+    let f = Fixture::new("erase-vocab");
+    let full_sched = "<<\
+        [ev |-> \"append_entry\", idx |-> 2, kind |-> \"deny_fence\", mode |-> retire_org],\
+        [ev |-> \"append_entry\", idx |-> 3, kind |-> \"match_data\", mode |-> \"none\"],\
+        [ev |-> \"replicate\", idx |-> 3, voter |-> v1],\
+        [ev |-> \"apply\", idx |-> 2, voter |-> v1],\
+        [ev |-> \"hold_erase\", voter |-> v1],\
+        [ev |-> \"switch_gen\", cut |-> 2, gen |-> 1, voter |-> v1],\
+        [ev |-> \"open_reader\", voter |-> v1],\
+        [ev |-> \"close_reader\", voter |-> v1],\
+        [ev |-> \"reclaim\", gen |-> 1, voter |-> v1],\
+        [ev |-> \"voter_ack\", cut |-> 2, gen |-> 1, inc |-> 1, voter |-> v1],\
+        [ev |-> \"build_snap\", cut |-> 1, deny_epoch |-> 0, id |-> 1, voter |-> v2],\
+        [ev |-> \"refuse_snap\", id |-> 1, voter |-> v1],\
+        [ev |-> \"stage_stale_snap\", id |-> 1, voter |-> v1],\
+        [ev |-> \"discard_stale_snap\", voter |-> v1],\
+        [ev |-> \"install_snap\", cut |-> 1, id |-> 1, voter |-> v1],\
+        [ev |-> \"voter_down\", voter |-> v3],\
+        [ev |-> \"voter_up\", voter |-> v3],\
+        [ev |-> \"replace_disk\", new_inc |-> 2, old_inc |-> 1, voter |-> v3],\
+        [ev |-> \"confirm_disk_gone\", inc |-> 1, voter |-> v3],\
+        [ev |-> \"ctrl_install_snap\"],\
+        [ev |-> \"ctrl_scrub_gen\", gen |-> 1],\
+        [ev |-> \"issue_receipt\", read_point |-> 3]>>";
+    let trace = format!(
+        "Error: Invariant SwitchOnlyWithProvenFreeSuffix is violated.\nError: The behavior up to this point is:\nState 1: <Initial predicate>\n/\\ sched = <<>>\nState 2: <Step>\n/\\ sched = {full_sched}\n20 states generated, 10 distinct states found, 2 states left on queue.\n"
+    );
+    f.write("target/models/erasure/SwitchIgnoresSuffix.out.txt", &trace);
+    let out_path = f.dir.join("out.json");
+    let (ok, text) = f.run(&[
+        "export",
+        "erasure/SwitchIgnoresSuffix",
+        "--out",
+        out_path.to_str().expect("utf8 path"),
+    ]);
+    assert!(ok, "export of all 21 erasure events failed: {text}");
+    let json = fs::read_to_string(&out_path).expect("exported json");
+    assert!(json.contains("\"version\": 2"), "{json}");
+    assert!(
+        json.contains("\"model\": \"models/erasure/ErasureVoters.tla\""),
+        "{json}"
+    );
+    assert!(
+        json.contains("\"violates\": \"SwitchOnlyWithProvenFreeSuffix\""),
+        "{json}"
+    );
+    for ev in [
+        "append_entry",
+        "apply",
+        "build_snap",
+        "close_reader",
+        "confirm_disk_gone",
+        "ctrl_install_snap",
+        "ctrl_scrub_gen",
+        "discard_stale_snap",
+        "hold_erase",
+        "install_snap",
+        "issue_receipt",
+        "open_reader",
+        "reclaim",
+        "refuse_snap",
+        "replace_disk",
+        "replicate",
+        "stage_stale_snap",
+        "switch_gen",
+        "voter_ack",
+        "voter_down",
+        "voter_up",
+    ] {
+        assert!(
+            json.contains(&format!("\"ev\": \"{ev}\"")),
+            "missing exported erasure event {ev}: {json}"
+        );
+    }
+
+    for (label, bad_sched) in [
+        (
+            "internal event revalidate_ack",
+            "<<[ev |-> \"revalidate_ack\", voter |-> v1]>>",
+        ),
+        (
+            "missing field on switch_gen",
+            "<<[ev |-> \"switch_gen\", cut |-> 2, voter |-> v1]>>",
+        ),
+        (
+            "extra field on ctrl_install_snap",
+            "<<[ev |-> \"ctrl_install_snap\", gen |-> 1]>>",
+        ),
+        (
+            "unknown kind on append_entry",
+            "<<[ev |-> \"append_entry\", idx |-> 2, kind |-> \"entity_delete\", mode |-> \"none\"]>>",
+        ),
+        (
+            "entity mode rejected on append_entry",
+            "<<[ev |-> \"append_entry\", idx |-> 2, kind |-> \"deny_fence\", mode |-> \"entity\"]>>",
+        ),
+        ("empty schedule", "<<>>"),
+    ] {
+        let bad_trace = format!(
+            "Error: Invariant SwitchOnlyWithProvenFreeSuffix is violated.\nError: The behavior up to this point is:\nState 1: <Initial predicate>\n/\\ sched = <<>>\nState 2: <Step>\n/\\ sched = {bad_sched}\n10 states generated, 5 distinct states found, 1 states left on queue.\n"
+        );
+        f.write(
+            "target/models/erasure/SwitchIgnoresSuffix.out.txt",
+            &bad_trace,
+        );
+        let (ok, text) = f.run(&[
+            "export",
+            "erasure/SwitchIgnoresSuffix",
+            "--out",
+            out_path.to_str().expect("utf8 path"),
+        ]);
+        assert!(!ok, "{label} must be refused, got: {text}");
+    }
+}
+
+#[test]
+fn committed_erasure_schedules_and_cited_obligations_are_valid() {
+    let root = repo();
+    let spec = fs::read_to_string(root.join("models/erasure/ErasureVoters.tla"))
+        .expect("ErasureVoters.tla");
+    let correct =
+        fs::read_to_string(root.join("models/erasure/correct.cfg")).expect("erasure correct.cfg");
+
+    for &(name, expect) in &ERASURE_MATRIX {
+        if !ERASURE_REQUIRED_SCHEDULES.contains(&name) {
+            continue;
+        }
+        let inv = expect
+            .strip_prefix("violates ")
+            .expect("required erasure schedule must be a mutant");
+        let path = root.join(format!("models/schedules/erasure/{name}.json"));
+        let text = fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("missing required schedule {}: {e}", path.display()));
+        assert!(text.contains("\"version\": 2"), "{name}: {text}");
+        assert!(
+            text.contains("\"model\": \"models/erasure/ErasureVoters.tla\""),
+            "{name}: {text}"
+        );
+        assert!(text.contains(&format!("\"name\": \"{name}\"")), "{name}");
+        assert!(text.contains(&format!("\"config\": \"{name}\"")), "{name}");
+        assert!(text.contains(&format!("\"violates\": \"{inv}\"")), "{name}");
+        assert!(
+            !text.contains('\r'),
+            "{} must use LF line endings",
+            path.display()
+        );
+    }
+
+    let lines: Vec<&str> = spec.lines().collect();
+    for (i, line) in lines.iter().enumerate() {
+        if let Some(ids) = line.trim().strip_prefix("\\* obligation:")
+            && let Some(def) = lines.get(i + 1)
+            && let Some((name, _)) = def.split_once("==")
+        {
+            let name = name.trim();
+            if ids.contains("I-rmodel-10") {
+                assert!(
+                    correct.lines().any(|l| l.trim() == name),
+                    "erasure correct.cfg must check cited invariant {name}"
+                );
+            }
+            if name.starts_with("Unreachable_") {
+                assert!(
+                    ERASURE_MATRIX
+                        .iter()
+                        .any(|(_, exp)| exp == &format!("reaches {name}")),
+                    "cited erasure witness {name} must be in ERASURE_MATRIX"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn six_model_result_record_is_judged_by_obligations_runner_for_all_models() {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let f = Fixture::new("six-models-gate");
+    f.export_required_schedules();
+
+    // Build a self-contained obligation ledger in the fixture covering every TLA+ model citation across
+    // all six models (`wal`, `replica`, `snapshot`, `membership`, `composed`, `erasure`), then run the
+    // real `obligations run --phase 2` gate against the six-model `target/models/result.json`.
+    f.write(
+        "docs/spec.md",
+        "# Spec\n## 1. Models\nModels verify replication and erasure.\n",
+    );
+    f.write(
+        "docs/obligations/README.md",
+        "# Obligations\n\nLanded tasks: 0.10, 2.3, 2.4, 2.5, 2.6, 2.7\nCurrent phase: 2\n\n| alias | path |\n|---|---|\n| `spec` | `docs/spec.md` |\n",
+    );
+    f.write(
+        "docs/obligations/discrepancies.md",
+        "| ID | observation | spec text | ruling | obligation | regression test |\n|---|---|---|---|---|---|\n",
+    );
+    f.write(
+        "docs/obligations/suites.md",
+        "| suite | evidence kind | owning crate | seeds |\n|---|---|---|---|\n\n| suite | test |\n|---|---|\n",
+    );
+    let hdr = "| ID | source | statement | evidence kind | owning task | tests |\n|---|---|---|---|---|---|\n";
+    for (file, id) in [
+        ("requirements", "R01-1"),
+        ("design", "D6-1"),
+        ("contracts", "C01-1"),
+        ("protocol", "P-ingest-1"),
+    ] {
+        f.write(
+            &format!("docs/obligations/{file}.md"),
+            &format!("{hdr}| {id} | spec#§1 | stub | inventory | P5 | — |\n"),
+        );
+    }
+    f.write(
+        "docs/obligations/decisions.md",
+        &format!("{hdr}| O1-1 | decision:D1 | stub | inventory | P5 | — |\n"),
+    );
+
+    let specs = [
+        ("models/wal/WalApplyAck.tla", "0.10"),
+        ("models/replica/ThreeVoter.tla", "2.3"),
+        ("models/replica/SnapshotInstall.tla", "2.4"),
+        ("models/replica/Membership.tla", "2.5"),
+        ("models/composed/TwoSlotControl.tla", "2.6"),
+        ("models/erasure/ErasureVoters.tla", "2.7"),
+    ];
+    let mut rows: BTreeMap<String, (&str, BTreeSet<String>)> = BTreeMap::new();
+    for (rel, owner) in specs {
+        let text = fs::read_to_string(f.dir.join(rel)).expect("read tla");
+        let lines: Vec<&str> = text.lines().collect();
+        for (i, line) in lines.iter().enumerate() {
+            if let Some(ids) = line.trim().strip_prefix("\\* obligation:")
+                && let Some(def) = lines.get(i + 1)
+                && let Some((name, _)) = def.split_once("==")
+            {
+                let test_key = format!("{rel}::{}", name.trim());
+                for id in ids.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    rows.entry(id.to_owned())
+                        .or_insert_with(|| (owner, BTreeSet::new()))
+                        .1
+                        .insert(test_key.clone());
+                }
+            }
+        }
+    }
+    let mut infra = hdr.to_owned();
+    for (id, (owner, tests)) in &rows {
+        let joined: Vec<&str> = tests.iter().map(String::as_str).collect();
+        infra.push_str(&format!(
+            "| {id} | spec#§1 | model row {id} | model | {owner} | {} |\n",
+            joined.join(", ")
+        ));
+    }
+    f.write("docs/obligations/infrastructure.md", &infra);
+
+    // Produce complete six-model `target/models/result.json` bound to the fixture's current source digest.
+    let (ok, text) = f.run(&["check", "--workers", "4"]);
+    assert!(ok, "six-model check failed: {text}");
+
+    let run_gate = || {
+        let out = Command::new(env!("CARGO_BIN_EXE_xtask"))
+            .args(["obligations", "run", "--phase", "2", "--root"])
+            .arg(&f.dir)
+            .env_remove("SP_BUILD_DIGEST")
+            .output()
+            .expect("run obligations gate");
+        let combined = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        (out.status.success(), combined)
+    };
+
+    let (ok, text) = run_gate();
+    assert!(ok, "six-model obligations gate must pass: {text}");
+    let gate_json =
+        fs::read_to_string(f.dir.join("target/obligations-phase-2.json")).expect("gate json");
+    for (rel, _) in specs {
+        assert!(
+            gate_json.contains(rel),
+            "gate json missing model {rel}: {gate_json}"
+        );
+    }
+    assert!(
+        gate_json.contains("models/erasure/ErasureVoters.tla::AckedVoterHoldsNoMatchingByte"),
+        "{gate_json}"
+    );
+    assert!(
+        gate_json.contains(
+            "models/erasure/ErasureVoters.tla::Unreachable_RetiredOfflineDiskHeldUntilConfirmed"
+        ),
+        "{gate_json}"
+    );
+    assert!(!gate_json.contains("\"result\": \"fail\""), "{gate_json}");
+    assert!(
+        !gate_json.contains("\"result\": \"not run\""),
+        "{gate_json}"
+    );
+
+    // Tampering with an erasure output file invalidates the six-model evidence and fails the gate.
+    let erase_out = f.dir.join("target/models/erasure/correct.out.txt");
+    let orig_out = fs::read_to_string(&erase_out).expect("erasure correct out");
+    fs::write(&erase_out, format!("{orig_out}\ntampered\n")).expect("tamper");
+    let (ok, text) = run_gate();
+    assert!(!ok, "tampered erasure output must fail the gate");
+    assert!(
+        text.contains("changed since the model run"),
+        "expected tamper failure, got: {text}"
+    );
+    fs::write(&erase_out, &orig_out).expect("restore");
+
+    // Partial `--model erasure` run marks `complete: false` and is refused by the gate.
+    let (ok, text) = f.run(&["check", "--model", "erasure"]);
+    assert!(ok, "partial erasure check failed: {text}");
+    let (ok, text) = run_gate();
+    assert!(!ok, "partial model result must be refused by the gate");
+    assert!(
+        text.contains("partial run"),
+        "expected partial run refusal, got: {text}"
+    );
 }

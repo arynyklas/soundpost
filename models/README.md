@@ -109,16 +109,18 @@ cargo xtask models check --model replica                       # one model (a pa
 cargo xtask models check --model snapshot                      # one model (a partial run, no gate evidence)
 cargo xtask models check --model membership                    # one model (a partial run, no gate evidence)
 cargo xtask models check --model composed                      # one model (a partial run, no gate evidence)
+cargo xtask models check --model erasure                       # one model (a partial run, no gate evidence)
 cargo xtask models check --mutants                             # the mutants and witnesses only (a partial run)
-cargo xtask models check --only early_ack,replica/AckBeforeApply,snapshot/InstallInPlace,membership/SkipJointForTwoChanges,composed/EvidenceFromAppliedState
+cargo xtask models check --only early_ack,replica/AckBeforeApply,snapshot/InstallInPlace,membership/SkipJointForTwoChanges,composed/EvidenceFromAppliedState,erasure/SwitchIgnoresSuffix
 cargo xtask models export early_ack                            # models/schedules/early_ack.json
 cargo xtask models export replica/AckBeforeApply               # models/schedules/replica/AckBeforeApply.json
 cargo xtask models export snapshot/InstallInPlace              # models/schedules/snapshot/InstallInPlace.json
 cargo xtask models export membership/SkipJointForTwoChanges    # models/schedules/membership/SkipJointForTwoChanges.json
 cargo xtask models export composed/EvidenceFromAppliedState    # models/schedules/composed/EvidenceFromAppliedState.json
+cargo xtask models export erasure/SwitchIgnoresSuffix          # models/schedules/erasure/SwitchIgnoresSuffix.json
 ```
 
-`check` parses every `.cfg` by TLC's own grammar (keywords with their arguments, comments and layout aside), so an indented, same-line or continued keyword is seen and refused like any other; it runs TLC once per configuration (always with one worker for every `Record = TRUE` configuration and every Phase 0 counterexample, whatever `--workers` says, because only the one-worker breadth-first search returns the same shortest counterexample run to run and committed schedules are compared with it; `correct` and non-recording Phase 2 counterexamples use the workers asked for, all cores by default), judges each run (a pass needs exit status 0, terminal statistics and, for `correct`, at least a million distinct states; a violation needs TLC's violation status, a counterexample of at least two states and, where the schedule is recorded, a `sched` that reads back; any other error line is a failure), and writes `target/models/result.json` (broken down per model in `"models": [...]` with bounds, states, depth, time and exit status of every configuration, the sha256 of each specification, of each configuration, of each TLC output and of the jar, the build digest, whether the run is complete) and the full output of every run as `target/models/<config>.out.txt` (for `wal`), `target/models/replica/<config>.out.txt` (for `replica`), `target/models/snapshot/<config>.out.txt` (for `snapshot`), `target/models/membership/<config>.out.txt` (for `membership`) or `target/models/composed/<config>.out.txt` (for `composed`). It exits non-zero when an expectation is not met, when any active model's matrix is not the pinned one, when a required schedule (`early_ack`, `tail_as_torn`, `reach_live_certify_then_damage` for `wal`; `FollowerAcksBeforePersist`, `LeaderCountsOwnBeforePersist`, `AckBeforeApply`, `ReadIndexWithoutQuorum`, `TruncateCommitted` for `replica`; `InstallInPlace`, `AckBeforeInstall` for `snapshot`; `PromoteBeforeCatchUp`, `RemoveBeforePromote`, `SkipJointForTwoChanges` for `membership`; `EvidenceFromAppliedState`, `ReleaseWithoutFence`, `ReadyBeforeBarrier` for `composed`) is missing or no longer the counterexample of its configuration, or when the tools are not the pinned ones. The gate's `model` runner treats the record as an index only: it needs a complete record bound to the gate's build digest, made of the files as they are now (exactly the pinned matrix), and it derives every verdict again from the recorded outputs (sha256 checked) and exit statuses with the same judgement, never from a recorded `ok`; the required schedules must be the recorded counterexamples; the invariant must be in `correct`'s list (a cited `Unreachable_*` property is credited by the `reach_*` configuration that violated it).
+`check` parses every `.cfg` by TLC's own grammar (keywords with their arguments, comments and layout aside), so an indented, same-line or continued keyword is seen and refused like any other; it runs TLC once per configuration (always with one worker for every `Record = TRUE` configuration and every Phase 0 counterexample, whatever `--workers` says, because only the one-worker breadth-first search returns the same shortest counterexample run to run and committed schedules are compared with it; `correct` and non-recording Phase 2 counterexamples use the workers asked for, all cores by default), judges each run (a pass needs exit status 0, terminal statistics and, for `correct`, at least a million distinct states; a violation needs TLC's violation status, a counterexample of at least two states and, where the schedule is recorded, a `sched` that reads back; any other error line is a failure), and writes `target/models/result.json` (broken down per model in `"models": [...]` with bounds, states, depth, time and exit status of every configuration, the sha256 of each specification, of each configuration, of each TLC output and of the jar, the build digest, whether the run is complete) and the full output of every run as `target/models/<config>.out.txt` (for `wal`), `target/models/replica/<config>.out.txt` (for `replica`), `target/models/snapshot/<config>.out.txt` (for `snapshot`), `target/models/membership/<config>.out.txt` (for `membership`), `target/models/composed/<config>.out.txt` (for `composed`) or `target/models/erasure/<config>.out.txt` (for `erasure`). It exits non-zero when an expectation is not met, when any active model's matrix is not the pinned one, when a required schedule (`early_ack`, `tail_as_torn`, `reach_live_certify_then_damage` for `wal`; `FollowerAcksBeforePersist`, `LeaderCountsOwnBeforePersist`, `AckBeforeApply`, `ReadIndexWithoutQuorum`, `TruncateCommitted` for `replica`; `InstallInPlace`, `AckBeforeInstall` for `snapshot`; `PromoteBeforeCatchUp`, `RemoveBeforePromote`, `SkipJointForTwoChanges` for `membership`; `EvidenceFromAppliedState`, `ReleaseWithoutFence`, `ReadyBeforeBarrier` for `composed`; `SwitchIgnoresSuffix`, `InstallStaleSnapshotNoWithdraw` for `erasure`) is missing or no longer the counterexample of its configuration, or when the tools are not the pinned ones. The gate's `model` runner treats the record as an index only: it needs a complete record bound to the gate's build digest, made of the files as they are now (exactly the pinned matrix), and it derives every verdict again from the recorded outputs (sha256 checked) and exit statuses with the same judgement, never from a recorded `ok`; the required schedules must be the recorded counterexamples; the invariant must be in `correct`'s list (a cited `Unreachable_*` property is credited by the `reach_*` configuration that violated it).
 
 ## `replica/ThreeVoter.tla`: three-voter commit, durable apply, ACK and read (Task 2.3)
 
@@ -520,9 +522,92 @@ Recorded by `cargo xtask models check --model composed --workers 14` on a lab bu
 | `reach_snapshot_covered_batch_prevents_refund` | `Unreachable_SnapshotCoveredBatchPreventsRefund` violated | 469 | 297 | 12 | 1.0 s (14) |
 | `reach_source_policy_change_fenced` | `Unreachable_SourcePolicyChangeFenced` violated | 19,578 | 7,973 | 14 | 1.5 s (14) |
 
-## Schedules (`schedules/<name>.json`, `schedules/replica/<name>.json`, `schedules/snapshot/<name>.json`, `schedules/membership/<name>.json`, `schedules/composed/<name>.json`)
+## `erasure/ErasureVoters.tla`: erasure across voters (Task 2.7)
 
-A counterexample of a mutant, reduced to the events the outside world decides. `sp-sim` drives them against the real cores (Task 1.4 `WalCore` replays `tail_as_torn.json`; Task 1.6 `GroupCore` replays `early_ack.json`; Tasks 2.10/2.11 replay `schedules/replica/*.json`; Task 2.13 replays `schedules/snapshot/*.json`; Task 2.14 replays `schedules/membership/*.json`; Task 2.18 replays `schedules/composed/*.json`): the cores' own steps (commit advance, publish, release check, restore validation, root CAS, membership apply, reservation release, barrier recording, saga completion) are derived by the core and are not in the file.
+One three-voter data group (`Voters = {v1, v2, v3}`) and the control domain executing per-voter physical erasure for the three Phase 2 modes (`retire_org`, `retire_project`, `historical_range`; D112 PR-12; entity mode is Phase 5, `O110-20`), keyed by `(opId, covEpoch)`. Written before code and paired with its prose specification [`docs/replication/erasure-across-voters.md`](../docs/replication/erasure-across-voters.md).
+
+**Per-voter protocol (D112).** Initial state holds pre-existing committed, replicated and applied matching data at log index 1 on all three voters. Committing a `deny_fence` entry `f` begins the erasure era, captures `covSet` over all current voter incarnations, and hides matching rows immediately at ordered apply on each voter (`LogicalDenyNeverWaits`). Delayed pre-fence matching entries committing after `f` are rejected at ordered apply (no row materialized), yet their WAL payload bytes remain inside the physical erasure proof. Each voter erases its own files: picks local cut `c = vApplied[v] >= f`, seals a filtered snapshot preserving historical receipts and retained rows, carries suffix `(c, vLast[v]]` into `vGen[v] + 1` **only** when every suffix entry is proven free by its pinned header (otherwise deferring `erase_pending -> erase_held` without blocking admission or truncating committed entries), waits for pinned readers to close, reclaims superseded generation files and any staged stale snapshot directory, and emits an ack bound to `(incarnation, generation, cut, installCnt, opId, covEpoch)`. Pre-erasure snapshots arriving after `f` are refused; installing any snapshot withdraws any standing ack and increments `installCnt`; a delayed pre-fence matching entry landing in WAL or a staged stale snapshot invalidates the standing ack. Disk replacement allocates a fresh incarnation that inherits nothing while keeping the retired offline disk in `covSet` until proven gone or acked. Control domain installs during an erasure era require rebuilding a filtered control generation (`ControlScrubAfterInstall`). Receipt issuance re-validates every current voter's ack against its current `(incarnation, generation, cut, installCnt)`, checks every retired disk and control scrub status, and states its read point.
+
+**Not modelled** (stated, not withheld silently): Raft elections and quorum consensus internals (proved by Task 2.3 `ThreeVoter.tla`); byte-level snapshot chunking and disk sector checksums (Tasks 0.10 and 2.4); entity-mode deletion of replay/profile/artifact roots (Phase 5, `O110-20`); full legal-hold lifecycle commands (Phase 5; Phase 2 fail-closed gate tested in Task 2.21, `O110-22`); freed filesystem blocks and pre-deletion backups (`O42-1`, `O110-11`). Exhaustive numbers below hold within the recorded bounds only.
+
+### Invariants (`ErasureVoters.tla`)
+
+Each safety invariant cites `I-rmodel-10` and is checked by `correct`; `ScheduleExogenousOnly` cites `I-rmodel-11` and is also checked by `correct`.
+
+| invariant | row | discharges | statement |
+|---|---|---|---|
+| `AckedVoterHoldsNoMatchingByte` | I-rmodel-10 | `O110-8`, `O44-1` | no voter with a standing ack holds matching bytes in live WAL, live snapshot/sealed segments, superseded files or staged snapshot dirs |
+| `SwitchOnlyWithProvenFreeSuffix` | I-rmodel-10 | `O110-21` | no voter switches generation carrying an unproven or matching suffix entry |
+| `NoReintroductionAfterAck` | I-rmodel-10 | `O110-19`, `O35-1` | no post-erasure snapshot carries matching bytes and no snapshot reintroduces matching bytes onto an acked voter incarnation |
+| `InstallWithdrawsAck` | I-rmodel-10 | `O35-1` | every snapshot install withdraws any standing ack; every standing ack matches the voter's current `installCnt` and `gen` |
+| `ReplacedDiskInheritsNothing` | I-rmodel-10 | `O43-1` | a replaced disk incarnation (`inc > 1`) inherits no prior ack and can hold an ack only after reclaiming its own files in its own incarnation |
+| `AckIsAboutOwnFilesOfThatIncarnation` | I-rmodel-10 | `O43-1` | every standing ack binds `(voter, inc, gen, cut, installCnt, opId, covEpoch)` to that voter incarnation's own reclaimed generation |
+| `ReceiptWaitsForEveryVoter` | I-rmodel-10 | `O44-1`, `O74-1` | no receipt is issued until every current voter has a re-validated ack and every retired disk in `covSet` is proven gone or acked |
+| `ReceiptStatesReadPoint` | I-rmodel-10 | `O44-1`, `O74-1` | every issued receipt states `readPoint >= denyFenceIdx`, `opId` and `covEpoch` |
+| `LogicalDenyNeverWaits` | I-rmodel-10 | `D12-3` | once a voter applies `deny_fence`, no matching row remains logically visible regardless of physical erasure progress |
+| `ErasureNeverTruncatesCommitted` | I-rmodel-10 | | no erasure generation switch ever drops or truncates committed suffix entries |
+| `FilteredSnapshotKeepsReceiptsAndRetainedRows` | I-rmodel-10 | `D12-6` | filtered snapshots and post-switch cuts preserve every historical receipt (including erased rows) and every retained non-matching row |
+| `ControlScrubAfterInstall` | I-rmodel-10 | `O41-1` | after a control-domain snapshot install in an erasure era, control is not clean and no receipt issues until a filtered control generation is rebuilt |
+| `ScheduleExogenousOnly` | I-rmodel-11 | | `sched` records version-2 exogenous erasure events only (empty when `Record = FALSE`) |
+
+### Configurations (`models/erasure/*.cfg`)
+
+Pinned in `xtask/src/models.rs` (`ERASURE_REQUIRED`): 1 passing `correct` configuration, 9 single-fault mutants and 7 reachability witnesses. The two mutants marked with `*` set `Record = TRUE` and have committed version-2 schedules in `models/schedules/erasure/`.
+
+| configuration | wrong transition | must violate |
+|---|---|---|
+| `correct` | none | nothing (all 13 cited invariants + `TypeOK` hold) |
+| `SwitchIgnoresSuffix` `*` | voter carries an unproven matching suffix across the generation switch into the new WAL | `SwitchOnlyWithProvenFreeSuffix` |
+| `SwitchWithoutWaiting` | voter drops/truncates committed suffix entries instead of deferring when a matching entry sits in the suffix | `ErasureNeverTruncatesCommitted` |
+| `AckBeforeReclaim` | voter emits its erasure ack after switching while superseded generation files still hold matching bytes | `AckedVoterHoldsNoMatchingByte` |
+| `InstallStaleSnapshotNoWithdraw` `*` | voter installs a stale pre-erasure snapshot without withdrawing its standing ack | `InstallWithdrawsAck` |
+| `AckSurvivesDiskReplacement` | replaced disk incarnation inherits the old disk's erasure ack | `ReplacedDiskInheritsNothing` |
+| `SnapshotBuiltUnfiltered` | post-erasure snapshot is built without filtering out matching bytes | `NoReintroductionAfterAck` |
+| `ReceiptBeforeAllAcks` | receipt is issued with a quorum of 2 voters, skipping the 3rd voter or unconfirmed retired disk | `ReceiptWaitsForEveryVoter` |
+| `ReceiptWithoutReadPoint` | receipt is issued omitting its read point | `ReceiptStatesReadPoint` |
+| `LogicalDenyWaitsForPhysical` | logical deny leaves matching rows visible until physical reclamation completes | `LogicalDenyNeverWaits` |
+
+**Reachability witnesses (`I-rmodel-11`):** each runs on the unmutated model and expects its `Unreachable_*` action property to be violated:
+
+| configuration | step reached |
+|---|---|
+| `reach_deferred_switch_then_complete` | switch deferred to `erase_held` due to a matching suffix entry, then completed once apply advances past it |
+| `reach_stale_snapshot_refused` | in-flight pre-erasure snapshot arriving after `deny_fence` is refused without installing |
+| `reach_down_voter_returns_and_completes` | voter down during erasure restarts, completes local erasure and ack, and receipt is issued |
+| `reach_install_withdraws_ack` | installing a newer filtered snapshot on an acked voter withdraws its standing ack |
+| `reach_retired_offline_disk_held_until_confirmed` | offline voter's replaced disk stays in `covSet` blocking receipt until proven gone, then receipt issues |
+| `reach_control_scrub_after_install` | control domain installs a snapshot in an erasure era, rebuilds a filtered generation, and receipt issues |
+| `reach_pinned_reader_delays_reclaim_then_acks` | pinned reader holds superseded generation open across switch, closes, and voter reclaims and acks |
+
+### Bounds and results (`ErasureVoters.tla`)
+
+Recorded by `cargo xtask models check --model erasure --workers 14` on a lab build VM (16 cores, TLC 2.19 on Temurin 21.0.13.1, tools jar v1.7.4), model files of the commit that last changed them.
+
+`correct`: `Voters = {v1, v2, v3}`, `EraseModes = {retire_org, retire_project, historical_range}` (symmetry-reduced via `FullSymmetry` over `Permutations(Voters) × Permutations(EraseModes)`), `MaxLog = 3` (index 1 initial matching data plus up to two committed entries covering pre/post-fence retained rows, deny fence and delayed pre-fence matching proposals), `MaxGens = 2`, `MaxSnaps = 1`, `MaxInstalls = 1`, `MaxDowns = 1`, `MaxReplacements = 1`, `MaxReaders = 1`, `MaxCtrlInstalls = 1`, `MaxStaleStages = 1`, `MaxFaults = 1` (bounding `downs + readersOpened + ctrlInstalls + staleStages`, with disk replacement following an offline voter so all 7 witness scenarios interleave exhaustively within the 16-core budget). Mutants and witnesses use the least bounds that reach their target transition.
+
+| configuration | verdict | states generated | distinct states | depth | time (workers) |
+|---|---|---|---|---|---|
+| `correct` | no violation | 65,714,665 | 12,625,946 | 49 | 261.9 s (14) |
+| `AckBeforeReclaim` | `AckedVoterHoldsNoMatchingByte` violated | 155 | 80 | 12 | 1.0 s (14) |
+| `AckSurvivesDiskReplacement` | `ReplacedDiskInheritsNothing` violated | 1,652 | 558 | 12 | 1.1 s (14) |
+| `InstallStaleSnapshotNoWithdraw` | `InstallWithdrawsAck` violated | 4,905 | 4,742 | 9 | 1.2 s (1) |
+| `LogicalDenyWaitsForPhysical` | `LogicalDenyNeverWaits` violated | 11 | 7 | 5 | 0.9 s (14) |
+| `ReceiptBeforeAllAcks` | `ReceiptWaitsForEveryVoter` violated | 344 | 119 | 19 | 1.1 s (14) |
+| `ReceiptWithoutReadPoint` | `ReceiptStatesReadPoint` violated | 339 | 114 | 19 | 1.0 s (14) |
+| `SnapshotBuiltUnfiltered` | `NoReintroductionAfterAck` violated | 156 | 78 | 9 | 1.0 s (14) |
+| `SwitchIgnoresSuffix` | `SwitchOnlyWithProvenFreeSuffix` violated | 168 | 127 | 6 | 1.0 s (1) |
+| `SwitchWithoutWaiting` | `ErasureNeverTruncatesCommitted` violated | 389 | 196 | 8 | 1.1 s (14) |
+| `reach_control_scrub_after_install` | `Unreachable_ControlScrubAfterInstall` violated | 1,240 | 341 | 21 | 1.1 s (14) |
+| `reach_deferred_switch_then_complete` | `Unreachable_DeferredSwitchThenComplete` violated | 1,829 | 652 | 12 | 1.2 s (14) |
+| `reach_down_voter_returns_and_completes` | `Unreachable_DownVoterReturnsAndCompletes` violated | 2,291 | 637 | 21 | 1.2 s (14) |
+| `reach_install_withdraws_ack` | `Unreachable_InstallWithdrawsAck` violated | 26,497 | 7,364 | 13 | 1.5 s (14) |
+| `reach_pinned_reader_delays_reclaim_then_acks` | `Unreachable_PinnedReaderDelaysReclaimThenAcks` violated | 582 | 197 | 11 | 1.1 s (14) |
+| `reach_retired_offline_disk_held_until_confirmed` | `Unreachable_RetiredOfflineDiskHeldUntilConfirmed` violated | 10,899 | 3,009 | 28 | 1.6 s (14) |
+| `reach_stale_snapshot_refused` | `Unreachable_StaleSnapshotRefused` violated | 247 | 99 | 9 | 1.0 s (14) |
+
+## Schedules (`schedules/<name>.json`, `schedules/replica/<name>.json`, `schedules/snapshot/<name>.json`, `schedules/membership/<name>.json`, `schedules/composed/<name>.json`, `schedules/erasure/<name>.json`)
+
+A counterexample of a mutant, reduced to the events the outside world decides. `sp-sim` drives them against the real cores (Task 1.4 `WalCore` replays `tail_as_torn.json`; Task 1.6 `GroupCore` replays `early_ack.json`; Tasks 2.10/2.11 replay `schedules/replica/*.json`; Task 2.13 replays `schedules/snapshot/*.json`; Task 2.14 replays `schedules/membership/*.json`; Task 2.18 replays `schedules/composed/*.json`; Task 2.21 replays `schedules/erasure/*.json`): the cores' own steps (commit advance, publish, release check, restore validation, root CAS, membership apply, reservation release, barrier recording, saga completion, erasure ack re-validation) are derived by the core and are not in the file.
 
 ### Version 1 (`schedules/<name>.json`, `WalApplyAck.tla`)
 
@@ -699,6 +784,46 @@ The three committed fixtures (`EvidenceFromAppliedState.json`, `ReleaseWithoutFe
 | `join_start` | `mode`, `slot` | late replica starts joining `slot` by `log` or `snapshot` |
 | `join_ready` | `slot` | joining replica transitions to `ready` on `slot` |
 
+### Version 2 (`schedules/erasure/<name>.json`, `ErasureVoters.tla`)
+
+```
+{
+  "version": 2,
+  "name": "SwitchIgnoresSuffix",
+  "model": "models/erasure/ErasureVoters.tla",
+  "config": "SwitchIgnoresSuffix",
+  "violates": "SwitchOnlyWithProvenFreeSuffix",
+  "constants": {"Voters": ["v1", "v2", "v3"], "EraseModes": ["retire_org"], "MaxLog": 3, "MaxGens": 1, "MaxSnaps": 0, "MaxInstalls": 0},
+  "events": [ {"ev": "append_entry", "idx": 2, "kind": "deny_fence", "mode": "retire_org"}, ... ]
+}
+```
+
+The two committed fixtures (`SwitchIgnoresSuffix.json` and `InstallStaleSnapshotNoWithdraw.json`) are replayed by Task 2.21 against the real multi-voter erasure protocol under `sp-sim`, counting skipped events and asserting header-proven suffix switching and snapshot-install acknowledgement withdrawal.
+
+| event | fields | meaning |
+|---|---|---|
+| `append_entry` | `idx`, `kind`, `mode` | committed log entry appended at `idx` (`kind`: `match_data`, `keep_data`, `deny_fence`; `mode`: `none`, `retire_org`, `retire_project`, `historical_range`) |
+| `replicate` | `idx`, `voter` | `voter` replicates committed entries up to `idx` into its live WAL |
+| `apply` | `idx`, `voter` | `voter` durably applies entry `idx` in order |
+| `hold_erase` | `voter` | deferred erasure switch transitions `erase_pending -> erase_held` on `voter` due to an unproven/matching suffix |
+| `switch_gen` | `cut`, `gen`, `voter` | `voter` seals a filtered snapshot at `cut` and switches to generation `gen` |
+| `reclaim` | `gen`, `voter` | `voter` reclaims superseded generation files (after pinned readers close) |
+| `voter_ack` | `cut`, `gen`, `inc`, `voter` | `voter` emits its own-files erasure ack for `(inc, gen, cut)` |
+| `open_reader` | `voter` | pinned reader opens on `voter` (blocking reclamation of superseded files) |
+| `close_reader` | `voter` | pinned reader closes on `voter` |
+| `build_snap` | `cut`, `deny_epoch`, `id`, `voter` | `voter` builds snapshot `id` at `cut` in `deny_epoch` |
+| `refuse_snap` | `id`, `voter` | `voter` refuses stale pre-erasure snapshot `id` |
+| `stage_stale_snap` | `id`, `voter` | stale snapshot `id` directory staged on `voter`'s disk (invalidating any standing ack) |
+| `discard_stale_snap` | `voter` | `voter` discards an uncommitted staged stale snapshot directory |
+| `install_snap` | `cut`, `id`, `voter` | `voter` installs snapshot `id` at `cut` |
+| `voter_down` | `voter` | `voter` crashes / goes offline |
+| `voter_up` | `voter` | offline `voter` restarts from durable state |
+| `replace_disk` | `new_inc`, `old_inc`, `voter` | offline `voter`'s disk `old_inc` is replaced by fresh empty incarnation `new_inc` |
+| `confirm_disk_gone` | `inc`, `voter` | retired offline disk `(voter, inc)` is proven destroyed/gone |
+| `ctrl_install_snap` | | control domain installs a snapshot during an erasure era |
+| `ctrl_scrub_gen` | `gen` | control domain rebuilds filtered generation `gen` |
+| `issue_receipt` | `read_point` | erasure receipt issued at `read_point` |
+
 ## Adding a model
 
-`xtask/src/models.rs` drives a pinned list of models (`MODELS`: currently `wal` for `models/wal/WalApplyAck.tla`, `replica` for `models/replica/ThreeVoter.tla`, `snapshot` for `models/replica/SnapshotInstall.tla`, `membership` for `models/replica/Membership.tla` and `composed` for `models/composed/TwoSlotControl.tla`). The remaining Phase 2 model (Task 2.7: erasure across voters) adds its directory, cites an obligation row above every invariant (`\* obligation: <ID>`), states the expectation of each configuration in the first comment lines of its `.cfg`, appends its `ModelSpec` and pinned matrix to `MODELS` in `xtask/src/models.rs`, and records its bounds and TLC figures here.
+`xtask/src/models.rs` drives a pinned list of all six models (`MODELS`: `wal` for `models/wal/WalApplyAck.tla`, `replica` for `models/replica/ThreeVoter.tla`, `snapshot` for `models/replica/SnapshotInstall.tla`, `membership` for `models/replica/Membership.tla`, `composed` for `models/composed/TwoSlotControl.tla` and `erasure` for `models/erasure/ErasureVoters.tla`). A future phase model adds its directory, cites an obligation row above every invariant (`\* obligation: <ID>`), states the expectation of each configuration in the first comment lines of its `.cfg`, appends its `ModelSpec` and pinned matrix to `MODELS` in `xtask/src/models.rs`, and records its bounds and TLC figures here.
