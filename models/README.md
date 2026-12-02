@@ -106,13 +106,15 @@ On a lab VM (no network, nothing is installed; [docs/support/rust-toolchain.md](
 ```
 cargo xtask models check [--build-digest <64 lowercase hex>]   # every active model's whole pinned matrix
 cargo xtask models check --model replica                       # one model (a partial run, no gate evidence)
+cargo xtask models check --model snapshot                      # one model (a partial run, no gate evidence)
 cargo xtask models check --mutants                             # the mutants and witnesses only (a partial run)
-cargo xtask models check --only early_ack,replica/AckBeforeApply
+cargo xtask models check --only early_ack,replica/AckBeforeApply,snapshot/InstallInPlace
 cargo xtask models export early_ack                            # models/schedules/early_ack.json
 cargo xtask models export replica/AckBeforeApply               # models/schedules/replica/AckBeforeApply.json
+cargo xtask models export snapshot/InstallInPlace              # models/schedules/snapshot/InstallInPlace.json
 ```
 
-`check` parses every `.cfg` by TLC's own grammar (keywords with their arguments, comments and layout aside), so an indented, same-line or continued keyword is seen and refused like any other; it runs TLC once per configuration (always with one worker for every `Record = TRUE` configuration and every Phase 0 counterexample, whatever `--workers` says, because only the one-worker breadth-first search returns the same shortest counterexample run to run and committed schedules are compared with it; `correct` and non-recording Phase 2 counterexamples use the workers asked for, all cores by default), judges each run (a pass needs exit status 0, terminal statistics and, for `correct`, at least a million distinct states; a violation needs TLC's violation status, a counterexample of at least two states and, where the schedule is recorded, a `sched` that reads back; any other error line is a failure), and writes `target/models/result.json` (broken down per model in `"models": [...]` with bounds, states, depth, time and exit status of every configuration, the sha256 of each specification, of each configuration, of each TLC output and of the jar, the build digest, whether the run is complete) and the full output of every run as `target/models/<config>.out.txt` (for `wal`) or `target/models/replica/<config>.out.txt` (for `replica`). It exits non-zero when an expectation is not met, when any active model's matrix is not the pinned one, when a required schedule (`early_ack`, `tail_as_torn`, `reach_live_certify_then_damage` for `wal`; `FollowerAcksBeforePersist`, `LeaderCountsOwnBeforePersist`, `AckBeforeApply`, `ReadIndexWithoutQuorum`, `TruncateCommitted` for `replica`) is missing or no longer the counterexample of its configuration, or when the tools are not the pinned ones. The gate's `model` runner treats the record as an index only: it needs a complete record bound to the gate's build digest, made of the files as they are now (exactly the pinned matrix), and it derives every verdict again from the recorded outputs (sha256 checked) and exit statuses with the same judgement, never from a recorded `ok`; the required schedules must be the recorded counterexamples; the invariant must be in `correct`'s list (a cited `Unreachable_*` property is credited by the `reach_*` configuration that violated it).
+`check` parses every `.cfg` by TLC's own grammar (keywords with their arguments, comments and layout aside), so an indented, same-line or continued keyword is seen and refused like any other; it runs TLC once per configuration (always with one worker for every `Record = TRUE` configuration and every Phase 0 counterexample, whatever `--workers` says, because only the one-worker breadth-first search returns the same shortest counterexample run to run and committed schedules are compared with it; `correct` and non-recording Phase 2 counterexamples use the workers asked for, all cores by default), judges each run (a pass needs exit status 0, terminal statistics and, for `correct`, at least a million distinct states; a violation needs TLC's violation status, a counterexample of at least two states and, where the schedule is recorded, a `sched` that reads back; any other error line is a failure), and writes `target/models/result.json` (broken down per model in `"models": [...]` with bounds, states, depth, time and exit status of every configuration, the sha256 of each specification, of each configuration, of each TLC output and of the jar, the build digest, whether the run is complete) and the full output of every run as `target/models/<config>.out.txt` (for `wal`), `target/models/replica/<config>.out.txt` (for `replica`) or `target/models/snapshot/<config>.out.txt` (for `snapshot`). It exits non-zero when an expectation is not met, when any active model's matrix is not the pinned one, when a required schedule (`early_ack`, `tail_as_torn`, `reach_live_certify_then_damage` for `wal`; `FollowerAcksBeforePersist`, `LeaderCountsOwnBeforePersist`, `AckBeforeApply`, `ReadIndexWithoutQuorum`, `TruncateCommitted` for `replica`; `InstallInPlace`, `AckBeforeInstall` for `snapshot`) is missing or no longer the counterexample of its configuration, or when the tools are not the pinned ones. The gate's `model` runner treats the record as an index only: it needs a complete record bound to the gate's build digest, made of the files as they are now (exactly the pinned matrix), and it derives every verdict again from the recorded outputs (sha256 checked) and exit statuses with the same judgement, never from a recorded `ok`; the required schedules must be the recorded counterexamples; the invariant must be in `correct`'s list (a cited `Unreachable_*` property is credited by the `reach_*` configuration that violated it).
 
 ## `replica/ThreeVoter.tla`: three-voter commit, durable apply, ACK and read (Task 2.3)
 
@@ -230,9 +232,97 @@ Recorded by `cargo xtask models check --workers 14` on a lab build VM (16 cores,
 | `reach_retry_answered_from_receipt` | `Unreachable_RetryAnsweredFromReceipt` violated | 867 | 366 | 18 | 1.2 s (14) |
 | `reach_view_published_after_apply` | `Unreachable_ViewPublishedAfterApply` violated | 385 | 212 | 18 | 1.2 s (14) |
 
-## Schedules (`schedules/<name>.json` and `schedules/replica/<name>.json`)
+## `replica/SnapshotInstall.tla`: snapshot install and rejoin (Task 2.4)
 
-A counterexample of a mutant, reduced to the events the outside world decides. `sp-sim` drives them against the real cores (Task 1.4 `WalCore` replays `tail_as_torn.json`; Task 1.6 `GroupCore` replays `early_ack.json`; Tasks 2.10/2.11 replay `schedules/replica/*.json`): the cores' own steps (commit advance, publish, release check) are derived by the core and are not in the file.
+One leader, one lagging or wiped follower, and chunked out-of-band snapshot transfers over a network that reorders, drops, duplicates and injects stale, foreign or missing-local-ID transfers, with follower crashes at every step, disk wipes and new-incarnation rejoins.
+
+**Single recoverable tuple (Task 2.4 & Task 2.13 amendment).** An install commits one recoverable tuple `{gen, walBaseIdx, walBaseTerm, raftTerm, raftCommit, confState, appliedCut, pubView, dataDigest, receipts, tombstones, denySet, layout, complete}` via a single `CURRENT` root compare-and-swap after staging into a new directory and syncing files and parent directories. The transfer is authenticated, fully staged and verified outside the owner loop; offering the snapshot to Raft `restore` and committing the root CAS happen atomically inside the owner loop (`SelectRoot`), preventing TOCTOU races against concurrent `AppendEntries`. Raft `restore` fast-forwards a durably matching WAL with no generation install, ignores snapshots at or below `fCommit`, and refuses any `ConfState` missing the local Raft ID without selecting files. Assertions compare generation, configuration, tombstone, deny, receipt and identity digests, never raw root equality.
+
+**Milestones:** `LeaderCommitEntry` → `LeaderCut` (seals generation and optionally advances `lBase` beyond the PR-7 retained tail) → `StartTransfer` (pins verified sealed set + metadata tables + `ConfState` under transfer identity `{group, cut, term, digest, id}`, emits `1..NumChunks` chunks) → `DeliverChunk` (rejects stale/foreign chunks; stages valid chunks into a fresh directory) → `VerifyStaged` → `SyncStagedFiles` → `SyncStagedDirs` → `SelectRoot` (owner-loop `restore` checks + single root CAS) → `SyncRootDir` → `SendSnapAck` → `DeliverSnapAck` (leader ignores phantom acks from replaced incarnations) → `DeliverAppend` / `ApplyFollowerEntry` (suffix catch-up to leader state).
+
+**Faults:** `CrashFollower` at any step (following SimDisk rules: unsynced `CURRENT` either reverts to the previous synced generation and its WAL or survives; dirty in-place or unsynced staged files leave `complete = FALSE` on crash and `fTornInstall = TRUE` on `RestartFollower`), `WipeDisk` (records wiped incarnation; `AttemptOldIdentityRejoin` is refused while `RejoinNewIncarnation` allocates a new incarnation and never-reused Raft ID), `DropChunk`, `DuplicateChunk`, `InjectStale` (`foreign_group`, `stale_term`, `missing_local_id`), and `LeaderStepTerm` (organic stale-term transfers).
+
+**Not modelled** (stated, not withheld silently): multi-voter elections and quorum consensus (Task 2.3 `ThreeVoter.tla`); joint-consensus membership transitions and placement across 64 slots (Task 2.5); byte-level chunk checksums and per-node concurrent-snapshot byte/count flow-control budgets (tested in Task 2.12/2.13); erasure-era snapshot filtering (Task 2.7); more than one concurrent lagging follower. Exhaustive numbers below hold within the recorded bounds only.
+
+### Invariants (`SnapshotInstall.tla`)
+
+Each safety invariant cites `I-rmodel-4` and is checked by `correct`; `ScheduleExogenousOnly` cites `I-rmodel-5` and is also checked by `correct`. `RejoinReachesLeaderState` states the safety equality once the suffix is applied (`plan2#task-2.4` Interfaces) and is paired with the reachability witness `Unreachable_RejoinReachesLeaderState` (`plan2#task-2.4` Amendments).
+
+| invariant | row | discharges | statement |
+|---|---|---|---|
+| `InstallIsAllOrNothing` | I-rmodel-4 | `D7.1-19` | every serving generation holds a complete, mutually consistent recoverable tuple and never tears across crashes |
+| `ReceiverAcksOnlyAfterDurableInstall` | I-rmodel-4 | `D7.1-12` | no `SnapAck` is emitted before staged files, directories and `CURRENT` parent dir are durably synced (or a valid `restore` fast-forward) |
+| `NeverInstallBehindCommit` | I-rmodel-4 | | no snapshot at or below the receiver's pre-install durable commit is ever installed |
+| `InstalledStateEqualsLeaderStateAtCut` | I-rmodel-4 | | an installed generation's `walBaseTerm`, `dataDigest`, `receipts`, `tombstones`, `denySet` and `confState` equal the leader's canonical state digests at `appliedCut` |
+| `InstallPreservesReceiptsAndDedup` | I-rmodel-4 | `D7.2-10` | an installed generation preserves every receipt and dedup entry up to `appliedCut` |
+| `ConfigTravelsWithSnapshot` | I-rmodel-4 | | every installed generation carries a non-empty `confState` containing both the leader and the receiver's local Raft ID |
+| `LocalLayoutNeverAdopted` | I-rmodel-4 | `C05-5` | the receiver always builds its own local layout and never adopts the sender's layout |
+| `StaleTransferRejected` | I-rmodel-4 | | no stale or foreign transfer (`group`, `term`, `id`, `targetInc`) is ever accepted into staging or installed |
+| `RejoinReachesLeaderState` | I-rmodel-4 | | once a follower (including a rejoined wiped incarnation) applies the suffix up to `lApplied`, all state digests equal the leader's |
+| `NoPhantomAckFromReplacedIncarnation` | I-rmodel-4 | | the leader never accepts a `SnapAck` from a replaced incarnation and never advances `lMatchIdx` for an empty freshly rejoined disk |
+| `NoAmnesiaVoter` | I-rmodel-4 | `D3-5` | a wiped empty disk never boots active or participates as a voter under its old incarnation |
+| `ScheduleExogenousOnly` | I-rmodel-5 | | `sched` records version-2 exogenous snapshot events only (empty when `Record = FALSE`) |
+
+### Configurations (`models/replica/snapshot/*.cfg`)
+
+Pinned in `xtask/src/models.rs` (`SNAPSHOT_REQUIRED`): 1 passing `correct` configuration, 9 single-fault mutants and 8 reachability witnesses. The two mutants marked with `*` set `Record = TRUE` and have committed version-2 schedules in `models/schedules/snapshot/`.
+
+| configuration | wrong transition | must violate |
+|---|---|---|
+| `correct` | none | nothing (all 12 cited invariants + `TypeOK` hold) |
+| `InstallInPlace` `*` | receiver overwrites live generation in place while receiving chunks; crash + restart tears it | `InstallIsAllOrNothing` |
+| `SelectBeforeSync` | receiver swaps `CURRENT` before syncing staged files and dirs; crash + restart leaves torn root | `InstallIsAllOrNothing` |
+| `AckBeforeInstall` `*` | receiver sends `SnapAck` before durable root CAS and parent dir sync | `ReceiverAcksOnlyAfterDurableInstall` |
+| `InstallOlderSnapshot` | receiver installs a snapshot with `cut <= fCommit` | `NeverInstallBehindCommit` |
+| `AdoptSenderLayout` | receiver copies the sender's local layout token (`C05-5`) | `LocalLayoutNeverAdopted` |
+| `AcceptStaleTransfer` | receiver accepts a stale/foreign transfer chunk into staging | `StaleTransferRejected` |
+| `DropReceipts` | snapshot drops receipts/dedup metadata table during install (`D7.2-10`) | `InstallPreservesReceiptsAndDedup` |
+| `RejoinWithOldIdentityEmpty` | wiped empty disk boots active under its old voter incarnation (`D3-5`) | `NoAmnesiaVoter` |
+| `SnapshotWithoutConfig` | snapshot omits `ConfState` and receiver installs without config validation | `ConfigTravelsWithSnapshot` |
+
+**Reachability witnesses (`I-rmodel-5`):** each runs on the unmutated model and expects its `Unreachable_*` action property to be violated:
+
+| configuration | step reached |
+|---|---|
+| `reach_install_after_cut` | follower durably installs and acks a snapshot after a cut removed its `next_index` |
+| `reach_stale_transfer_rejected` | receiver rejects a stale or foreign transfer chunk |
+| `reach_crash_after_select_before_ack` | follower crashes after atomic root CAS selection and before sending `SnapAck` |
+| `reach_wiped_rejoin_new_incarnation` | wiped follower rejoins under a new incarnation and installs a snapshot |
+| `reach_rejoin_reaches_leader_state` | wiped node rejoins as new incarnation, installs snapshot at `cut`, applies suffix and matches leader state digests |
+| `reach_restore_fast_forward` | raft `restore` fast-forwards a matching durable WAL with no generation install |
+| `reach_confstate_missing_local_id_refused` | raft `restore` refuses a `ConfState` without the receiver's local Raft ID without selecting files |
+| `reach_phantom_ack_ignored` | leader ignores a delayed `SnapAck` from a replaced incarnation |
+
+### Bounds and results (`SnapshotInstall.tla`)
+
+Recorded by `cargo xtask models check --model snapshot --workers 14` on a lab build VM (16 cores, TLC 2.19 on Temurin 21.0.13.1, tools jar v1.7.4), model files of the commit that last changed them.
+
+`correct`: `GroupId = g1`, `ForeignGroup = g2`, `MaxIdx = 2`, `MaxTerms = 2`, `NumChunks = 2`, `MaxTransfers = 2`, `MaxCrashes = 1`, `MaxWipes = 1`, `MaxDrops = 1`, `MaxDups = 1`, `MaxStaleInjects = 1`, `MaxFaults = 2` (exhaustively interleaving all pairwise combinations of crash, wipe+rejoin, drop, duplicate and stale/foreign/missing-local-ID injection alongside cuts, chunk reordering, appends and restore fast-forward). Mutants and witnesses use the least bounds that reach their target transition.
+
+| configuration | verdict | states generated | distinct states | depth | time (workers) |
+|---|---|---|---|---|---|
+| `correct` | no violation | 74,830,910 | 15,302,555 | 38 | 107.2 s (14) |
+| `AcceptStaleTransfer` | `StaleTransferRejected` violated | 164 | 124 | 7 | 1.0 s (14) |
+| `AckBeforeInstall` | `ReceiverAcksOnlyAfterDurableInstall` violated | 34 | 32 | 6 | 0.9 s (1) |
+| `AdoptSenderLayout` | `LocalLayoutNeverAdopted` violated | 209 | 109 | 13 | 1.0 s (14) |
+| `DropReceipts` | `InstallPreservesReceiptsAndDedup` violated | 209 | 109 | 13 | 1.0 s (14) |
+| `InstallInPlace` | `InstallIsAllOrNothing` violated | 226 | 178 | 7 | 1.0 s (1) |
+| `InstallOlderSnapshot` | `NeverInstallBehindCommit` violated | 239 | 124 | 14 | 0.9 s (14) |
+| `RejoinWithOldIdentityEmpty` | `NoAmnesiaVoter` violated | 143 | 94 | 8 | 0.9 s (14) |
+| `SelectBeforeSync` | `InstallIsAllOrNothing` violated | 1,029 | 492 | 15 | 1.1 s (14) |
+| `SnapshotWithoutConfig` | `ConfigTravelsWithSnapshot` violated | 209 | 109 | 13 | 1.0 s (14) |
+| `reach_confstate_missing_local_id_refused` | `Unreachable_ConfStateMissingLocalIdRefused` violated | 1,308 | 560 | 12 | 1.1 s (14) |
+| `reach_crash_after_select_before_ack` | `Unreachable_CrashAfterSelectBeforeAck` violated | 639 | 309 | 14 | 1.0 s (14) |
+| `reach_install_after_cut` | `Unreachable_InstallAfterCut` violated | 297 | 148 | 15 | 1.0 s (14) |
+| `reach_phantom_ack_ignored` | `Unreachable_PhantomAckIgnored` violated | 591 | 241 | 15 | 1.0 s (14) |
+| `reach_rejoin_reaches_leader_state` | `Unreachable_RejoinReachesLeaderState` violated | 4,328 | 1,511 | 20 | 1.3 s (14) |
+| `reach_restore_fast_forward` | `Unreachable_RestoreFastForward` violated | 226 | 118 | 13 | 1.0 s (14) |
+| `reach_stale_transfer_rejected` | `Unreachable_StaleTransferRejected` violated | 171 | 122 | 7 | 1.0 s (14) |
+| `reach_wiped_rejoin_new_incarnation` | `Unreachable_WipedRejoinNewIncarnation` violated | 562 | 226 | 15 | 1.0 s (14) |
+
+## Schedules (`schedules/<name>.json`, `schedules/replica/<name>.json`, `schedules/snapshot/<name>.json`)
+
+A counterexample of a mutant, reduced to the events the outside world decides. `sp-sim` drives them against the real cores (Task 1.4 `WalCore` replays `tail_as_torn.json`; Task 1.6 `GroupCore` replays `early_ack.json`; Tasks 2.10/2.11 replay `schedules/replica/*.json`; Task 2.13 replays `schedules/snapshot/*.json`): the cores' own steps (commit advance, publish, release check, restore validation, root CAS) are derived by the core and are not in the file.
 
 ### Version 1 (`schedules/<name>.json`, `WalApplyAck.tla`)
 
@@ -303,6 +393,41 @@ The five committed fixtures (`FollowerAcksBeforePersist.json`, `LeaderCountsOwnB
 
 Fields are exactly those listed and typed by the schema version; `xtask` validates every fixture on export and in its tests (`validate_schedule`, `xtask/tests/models.rs`).
 
+### Version 2 (`schedules/snapshot/<name>.json`, `SnapshotInstall.tla`)
+
+```
+{
+  "version": 2,
+  "name": "InstallInPlace",
+  "model": "models/replica/SnapshotInstall.tla",
+  "config": "InstallInPlace",
+  "violates": "InstallIsAllOrNothing",
+  "constants": {"GroupId": "g1", "ForeignGroup": "g2", "MaxIdx": 1, "MaxTerms": 1, "NumChunks": 2},
+  "events": [ {"ev": "commit_entry", "idx": 1, "term": 1}, ... ]
+}
+```
+
+The two committed fixtures (`InstallInPlace.json` and `AckBeforeInstall.json`) are replayed by Task 2.13 (`an_install_is_all_or_nothing_at_every_operation`) against the real snapshot installer under `sp-sim`, counting skipped events and asserting all-or-nothing crash recovery and no ACK before durable root selection.
+
+| event | fields | meaning |
+|---|---|---|
+| `commit_entry` | `idx`, `term` | leader commits and applies entry `idx` in `term` |
+| `leader_cut` | `cut`, `retain_tail` | leader seals a generation at `cut`, keeping (`true`) or dropping (`false`) WAL segments before `cut + 1` |
+| `leader_term` | `term` | leader advances to term `term` |
+| `deliver_chunk` | `chunk`, `cut`, `group`, `id`, `term` | network delivers snapshot chunk `chunk` of transfer `(group, cut, term, id)` to the follower |
+| `drop_chunk` | `chunk`, `id` | network drops chunk `chunk` of transfer `id` |
+| `duplicate_chunk` | `chunk`, `id` | network duplicates chunk `chunk` of transfer `id` |
+| `inject_stale` | `kind` | exogenous stale/foreign/bad-config transfer arrives (`foreign_group`, `stale_term`, `missing_local_id`) |
+| `deliver_append` | `idx`, `term` | network delivers an `AppendEntries` for `idx` in `term` to the follower |
+| `deliver_ack` | `cut`, `id`, `inc` | network delivers a `SnapAck` for `(cut, id)` from incarnation `inc` to the leader |
+| `stage_files_sync` | `gen`, `ok` | disk sync of staged snapshot files for generation `gen` completes |
+| `stage_dirs_sync` | `gen`, `ok` | disk sync of staged directories for generation `gen` completes |
+| `root_dir_sync` | `gen`, `ok` | disk sync of `CURRENT`'s parent directory for generation `gen` completes |
+| `crash` | `node`, `survive` | power loss / process death on `node`; `survive` lists `{"kept": "synced" | "unsynced", "sector": {"file": "current" | "staged" | "live_gen", "n": <gen>}}` |
+| `restart` | `node` | `node` restarts from its durable generation root and WAL |
+| `wipe_disk` | `node` | `node`'s disk is completely wiped |
+| `rejoin` | `inc`, `node` | wiped `node` attempts to rejoin under incarnation `inc` |
+
 ## Adding a model
 
-`xtask/src/models.rs` drives a pinned list of models (`MODELS`: currently `wal` for `models/wal/WalApplyAck.tla` and `replica` for `models/replica/ThreeVoter.tla`). Each additional Phase 2 model (Tasks 2.4 to 2.7: snapshot install, membership, composed barriers, erasure across voters) adds its directory, cites an obligation row above every invariant (`\* obligation: <ID>`), states the expectation of each configuration in the first comment lines of its `.cfg`, appends its `ModelSpec` and pinned matrix to `MODELS` in `xtask/src/models.rs`, and records its bounds and TLC figures here.
+`xtask/src/models.rs` drives a pinned list of models (`MODELS`: currently `wal` for `models/wal/WalApplyAck.tla`, `replica` for `models/replica/ThreeVoter.tla` and `snapshot` for `models/replica/SnapshotInstall.tla`). Each additional Phase 2 model (Tasks 2.5 to 2.7: membership, composed barriers, erasure across voters) adds its directory, cites an obligation row above every invariant (`\* obligation: <ID>`), states the expectation of each configuration in the first comment lines of its `.cfg`, appends its `ModelSpec` and pinned matrix to `MODELS` in `xtask/src/models.rs`, and records its bounds and TLC figures here.

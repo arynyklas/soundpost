@@ -1,5 +1,6 @@
 //! Black-box tests of the generalized TLA+ model runner (`cargo xtask models check` / `export`) and the
-//! `ThreeVoter` matrix and version-2 schedule contract (Task 2.3; obligations `I-rmodel-1`, `I-rmodel-3`).
+//! Phase 2 model matrices (`ThreeVoter`, `SnapshotInstall`) and version-2 schedule contracts
+//! (Tasks 2.3 and 2.4; obligations `I-rmodel-1`, `I-rmodel-3`).
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -24,6 +25,7 @@ exit "$(cat "$0.d/$dir-$cfg.code")"
 
 const WAL_TRACE: &str = "Error: The behavior up to this point is:\nState 1: <Initial predicate>\n/\\ sched = <<>>\nState 2: <Propose line 1, col 1 to line 2, col 2 of module WalApplyAck>\n/\\ sched = <<[ev |-> \"propose\", batch |-> b1]>>\n7 states generated, 4 distinct states found, 1 states left on queue.\n";
 const REPLICA_TRACE: &str = "Error: The behavior up to this point is:\nState 1: <Initial predicate>\n/\\ sched = <<>>\nState 2: <Timeout line 1, col 1 to line 2, col 2 of module ThreeVoter>\n/\\ sched = <<[ev |-> \"tick\", node |-> v1]>>\n7 states generated, 4 distinct states found, 1 states left on queue.\n";
+const SNAPSHOT_TRACE: &str = "Error: The behavior up to this point is:\nState 1: <Initial predicate>\n/\\ sched = <<>>\nState 2: <LeaderCommitEntry line 1, col 1 to line 2, col 2 of module SnapshotInstall>\n/\\ sched = <<[ev |-> \"commit_entry\", idx |-> 1, term |-> 1]>>\n7 states generated, 4 distinct states found, 1 states left on queue.\n";
 const PASSED: &str = "Model checking completed. No error has been found.\n3000000 states generated, 2000000 distinct states found, 0 states left on queue.\nThe depth of the complete state graph search is 22.\n";
 
 const WAL_MATRIX: [(&str, &str); 19] = [
@@ -185,6 +187,59 @@ const REPLICA_REQUIRED_SCHEDULES: [&str; 5] = [
     "TruncateCommitted",
 ];
 
+const SNAPSHOT_MATRIX: [(&str, &str); 18] = [
+    ("correct", "pass"),
+    ("InstallInPlace", "violates InstallIsAllOrNothing"),
+    ("SelectBeforeSync", "violates InstallIsAllOrNothing"),
+    (
+        "AckBeforeInstall",
+        "violates ReceiverAcksOnlyAfterDurableInstall",
+    ),
+    ("InstallOlderSnapshot", "violates NeverInstallBehindCommit"),
+    ("AdoptSenderLayout", "violates LocalLayoutNeverAdopted"),
+    ("AcceptStaleTransfer", "violates StaleTransferRejected"),
+    ("DropReceipts", "violates InstallPreservesReceiptsAndDedup"),
+    ("RejoinWithOldIdentityEmpty", "violates NoAmnesiaVoter"),
+    (
+        "SnapshotWithoutConfig",
+        "violates ConfigTravelsWithSnapshot",
+    ),
+    (
+        "reach_install_after_cut",
+        "reaches Unreachable_InstallAfterCut",
+    ),
+    (
+        "reach_stale_transfer_rejected",
+        "reaches Unreachable_StaleTransferRejected",
+    ),
+    (
+        "reach_crash_after_select_before_ack",
+        "reaches Unreachable_CrashAfterSelectBeforeAck",
+    ),
+    (
+        "reach_wiped_rejoin_new_incarnation",
+        "reaches Unreachable_WipedRejoinNewIncarnation",
+    ),
+    (
+        "reach_rejoin_reaches_leader_state",
+        "reaches Unreachable_RejoinReachesLeaderState",
+    ),
+    (
+        "reach_restore_fast_forward",
+        "reaches Unreachable_RestoreFastForward",
+    ),
+    (
+        "reach_confstate_missing_local_id_refused",
+        "reaches Unreachable_ConfStateMissingLocalIdRefused",
+    ),
+    (
+        "reach_phantom_ack_ignored",
+        "reaches Unreachable_PhantomAckIgnored",
+    ),
+];
+
+const SNAPSHOT_REQUIRED_SCHEDULES: [&str; 2] = ["InstallInPlace", "AckBeforeInstall"];
+
 fn repo() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -223,7 +278,7 @@ impl Fixture {
         );
         f.write(
             "docs/obligations/README.md",
-            "# Obligations\n\nLanded tasks: 0.10, 2.3\nCurrent phase: 2\n",
+            "# Obligations\n\nLanded tasks: 0.10, 2.3, 2.4\nCurrent phase: 2\n",
         );
         f.write(
             "docs/support/rust-toolchain.md",
@@ -274,6 +329,7 @@ impl Fixture {
         for (model_dir, matrix, trace) in [
             ("wal", WAL_MATRIX.as_slice(), WAL_TRACE),
             ("replica", REPLICA_MATRIX.as_slice(), REPLICA_TRACE),
+            ("snapshot", SNAPSHOT_MATRIX.as_slice(), SNAPSHOT_TRACE),
         ] {
             for &(name, expect) in matrix {
                 let (out, code) = if expect == "pass" {
@@ -326,6 +382,10 @@ impl Fixture {
             let (ok, text) = self.run(&["export", &format!("replica/{name}")]);
             assert!(ok, "export replica {name}: {text}");
         }
+        for name in SNAPSHOT_REQUIRED_SCHEDULES {
+            let (ok, text) = self.run(&["export", &format!("snapshot/{name}")]);
+            assert!(ok, "export snapshot {name}: {text}");
+        }
     }
 }
 
@@ -348,8 +408,8 @@ fn phase2_runner_checks_both_models_and_records_per_model_results() {
     let calls = fs::read_to_string(f.dir.join("tools/jdk/bin/java.d/calls")).expect("calls");
     assert_eq!(
         calls.lines().count(),
-        WAL_MATRIX.len() + REPLICA_MATRIX.len(),
-        "every configuration of both models must run: {calls}"
+        WAL_MATRIX.len() + REPLICA_MATRIX.len() + SNAPSHOT_MATRIX.len(),
+        "every configuration of all active models must run: {calls}"
     );
     // Recording schedules and Phase 0 counterexamples always run with one worker; passing `correct` runs use `--workers`.
     for line in calls.lines() {
@@ -360,6 +420,9 @@ fn phase2_runner_checks_both_models_and_records_per_model_results() {
             || REPLICA_REQUIRED_SCHEDULES
                 .iter()
                 .any(|s| target == format!("replica/{s}"))
+            || SNAPSHOT_REQUIRED_SCHEDULES
+                .iter()
+                .any(|s| target == format!("snapshot/{s}"))
         {
             assert_eq!(workers, "1", "recording config {target} must use 1 worker");
         }
@@ -370,12 +433,17 @@ fn phase2_runner_checks_both_models_and_records_per_model_results() {
     assert!(result.contains("\"ok\": true"), "{result}");
     assert!(result.contains("\"id\": \"wal\""), "{result}");
     assert!(result.contains("\"id\": \"replica\""), "{result}");
+    assert!(result.contains("\"id\": \"snapshot\""), "{result}");
     assert!(
         result.contains("\"spec\": \"models/wal/WalApplyAck.tla\""),
         "{result}"
     );
     assert!(
         result.contains("\"spec\": \"models/replica/ThreeVoter.tla\""),
+        "{result}"
+    );
+    assert!(
+        result.contains("\"spec\": \"models/replica/SnapshotInstall.tla\""),
         "{result}"
     );
     assert!(
@@ -388,6 +456,29 @@ fn phase2_runner_checks_both_models_and_records_per_model_results() {
             .is_file(),
         "replica outputs live under target/models/replica/<cfg>.out.txt"
     );
+    assert!(
+        f.dir
+            .join("target/models/snapshot/correct.out.txt")
+            .is_file(),
+        "snapshot outputs live under target/models/snapshot/<cfg>.out.txt"
+    );
+
+    // `--model snapshot` runs only snapshot and marks the top-level result partial (complete: false).
+    let _ = fs::remove_file(f.dir.join("tools/jdk/bin/java.d/calls"));
+    let (ok, text) = f.run(&["check", "--model", "snapshot"]);
+    assert!(ok, "--model snapshot failed: {text}");
+    let calls = fs::read_to_string(f.dir.join("tools/jdk/bin/java.d/calls")).expect("calls");
+    assert_eq!(calls.lines().count(), SNAPSHOT_MATRIX.len(), "{calls}");
+    assert!(calls.lines().all(|l| l.starts_with("snapshot/")), "{calls}");
+    let partial = fs::read_to_string(f.dir.join("target/models/result.json")).expect("result");
+    assert!(partial.contains("\"complete\": false"), "{partial}");
+
+    // `--only snapshot/<cfg>` runs a single configuration.
+    let _ = fs::remove_file(f.dir.join("tools/jdk/bin/java.d/calls"));
+    let (ok, text) = f.run(&["check", "--only", "snapshot/InstallInPlace"]);
+    assert!(ok, "--only snapshot failed: {text}");
+    let calls = fs::read_to_string(f.dir.join("tools/jdk/bin/java.d/calls")).expect("calls");
+    assert_eq!(calls.trim(), "snapshot/InstallInPlace 1");
 
     // `--model replica` runs only replica and marks the top-level result partial (complete: false).
     let _ = fs::remove_file(f.dir.join("tools/jdk/bin/java.d/calls"));
@@ -775,6 +866,305 @@ fn committed_replica_schedules_validate_and_match_strict_pr2() {
                         .iter()
                         .any(|(_, exp)| exp == &format!("reaches {name}")),
                     "cited witness {name} must be in REPLICA_MATRIX"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn snapshot_matrix_refuses_missing_extra_reexpecting_or_shrunk_correct_config() {
+    let f = Fixture::new("snap-matrix");
+    f.export_required_schedules();
+
+    // Missing mutant is refused.
+    let mut_path = f.dir.join("models/replica/snapshot/InstallInPlace.cfg");
+    let mut_orig = fs::read_to_string(&mut_path).expect("InstallInPlace.cfg");
+    fs::remove_file(&mut_path).expect("remove");
+    let (ok, text) = f.run(&["check", "--model", "snapshot"]);
+    assert!(!ok, "missing snapshot mutant must fail");
+    assert!(
+        text.contains(
+            "required configuration models/replica/snapshot/InstallInPlace.cfg is missing"
+        ),
+        "{text}"
+    );
+    fs::write(&mut_path, &mut_orig).expect("restore");
+
+    // Missing witness is refused.
+    let wit_path = f
+        .dir
+        .join("models/replica/snapshot/reach_install_after_cut.cfg");
+    let wit_orig = fs::read_to_string(&wit_path).expect("witness");
+    fs::remove_file(&wit_path).expect("remove");
+    let (ok, text) = f.run(&["check", "--model", "snapshot"]);
+    assert!(!ok, "missing snapshot witness must fail");
+    assert!(text.contains("is missing"), "{text}");
+    fs::write(&wit_path, &wit_orig).expect("restore");
+
+    // Extra unpinned configuration is refused.
+    let extra_path = f.dir.join("models/replica/snapshot/ExtraMutant.cfg");
+    fs::write(&extra_path, &mut_orig).expect("extra");
+    let (ok, text) = f.run(&["check", "--model", "snapshot"]);
+    assert!(!ok, "extra snapshot config must fail");
+    assert!(text.contains("is not in the matrix"), "{text}");
+    fs::remove_file(&extra_path).expect("remove");
+
+    // Re-expecting a mutant is refused.
+    fs::write(
+        &mut_path,
+        mut_orig.replace("violates InstallIsAllOrNothing", "violates NoAmnesiaVoter"),
+    )
+    .expect("edit");
+    let (ok, text) = f.run(&["check", "--model", "snapshot"]);
+    assert!(!ok, "changed snapshot expectation must fail");
+    assert!(
+        text.contains("must expect") || text.contains("only the invariant"),
+        "{text}"
+    );
+    fs::write(&mut_path, &mut_orig).expect("restore");
+
+    // Forbidden directive and shrunk bounds or dropped invariant on `correct.cfg` are refused.
+    let correct_path = f.dir.join("models/replica/snapshot/correct.cfg");
+    let correct_orig = fs::read_to_string(&correct_path).expect("correct.cfg");
+    for (label, mutated, needle) in [
+        (
+            "forbidden constraint",
+            format!("{correct_orig}CONSTRAINT Quiescent\n"),
+            "is not allowed",
+        ),
+        (
+            "identical GroupId and ForeignGroup",
+            correct_orig.replace("ForeignGroup = g2", "ForeignGroup = g1"),
+            "two distinct groups",
+        ),
+        (
+            "shrunk MaxIdx",
+            correct_orig.replace("MaxIdx = 2", "MaxIdx = 1"),
+            "MaxIdx must be at least",
+        ),
+        (
+            "shrunk MaxTerms",
+            correct_orig.replace("MaxTerms = 2", "MaxTerms = 1"),
+            "MaxTerms must be at least",
+        ),
+        (
+            "shrunk NumChunks",
+            correct_orig.replace("NumChunks = 2", "NumChunks = 1"),
+            "NumChunks must be at least",
+        ),
+        (
+            "shrunk MaxTransfers",
+            correct_orig.replace("MaxTransfers = 2", "MaxTransfers = 1"),
+            "MaxTransfers must be at least",
+        ),
+        (
+            "shrunk MaxCrashes",
+            correct_orig.replace("MaxCrashes = 1", "MaxCrashes = 0"),
+            "MaxCrashes must be at least",
+        ),
+        (
+            "shrunk MaxWipes",
+            correct_orig.replace("MaxWipes = 1", "MaxWipes = 0"),
+            "MaxWipes must be at least",
+        ),
+        (
+            "shrunk MaxFaults",
+            correct_orig.replace("MaxFaults = 2", "MaxFaults = 1"),
+            "MaxFaults must be at least",
+        ),
+        (
+            "dropped invariant",
+            correct_orig.replace("    NoAmnesiaVoter\n", ""),
+            "must check invariant NoAmnesiaVoter",
+        ),
+    ] {
+        assert_ne!(mutated, correct_orig, "{label}: mutation did not apply");
+        fs::write(&correct_path, &mutated).expect("write mutated correct");
+        let (ok, text) = f.run(&["check", "--model", "snapshot"]);
+        assert!(!ok, "{label} must fail");
+        assert!(
+            text.contains(needle),
+            "{label}: expected `{needle}`, got {text}"
+        );
+    }
+    fs::write(&correct_path, &correct_orig).expect("restore correct");
+
+    // Exhaustive `correct` searching fewer than the minimum distinct states floor is refused.
+    f.set_tlc(
+        "snapshot",
+        "correct",
+        "Model checking completed. No error has been found.\n500 states generated, 200 distinct states found, 0 states left on queue.\nThe depth of the complete state graph search is 5.\n",
+        0,
+    );
+    let (ok, text) = f.run(&["check", "--model", "snapshot", "--only", "snapshot/correct"]);
+    assert!(!ok, "below minimum distinct states must fail");
+    assert!(text.contains("fewer than"), "{text}");
+}
+
+#[test]
+fn snapshot_schedule_vocabulary_accepts_all_exogenous_events_and_rejects_invalid_ones() {
+    let f = Fixture::new("snap-vocab");
+    let full_sched = "<<\
+        [ev |-> \"commit_entry\", idx |-> 1, term |-> 1],\
+        [ev |-> \"leader_cut\", cut |-> 1, retain_tail |-> FALSE],\
+        [ev |-> \"leader_term\", term |-> 2],\
+        [ev |-> \"deliver_chunk\", chunk |-> 1, cut |-> 1, group |-> g1, id |-> 1, term |-> 1],\
+        [ev |-> \"drop_chunk\", chunk |-> 2, id |-> 1],\
+        [ev |-> \"duplicate_chunk\", chunk |-> 1, id |-> 1],\
+        [ev |-> \"inject_stale\", kind |-> \"foreign_group\"],\
+        [ev |-> \"deliver_append\", idx |-> 2, term |-> 2],\
+        [ev |-> \"deliver_ack\", cut |-> 1, id |-> 1, inc |-> 1],\
+        [ev |-> \"stage_files_sync\", gen |-> 1, ok |-> TRUE],\
+        [ev |-> \"stage_dirs_sync\", gen |-> 1, ok |-> TRUE],\
+        [ev |-> \"root_dir_sync\", gen |-> 1, ok |-> TRUE],\
+        [ev |-> \"crash\", node |-> \"follower\", survive |-> {[sector |-> [file |-> \"current\", n |-> 1], kept |-> \"synced\"], [sector |-> [file |-> \"staged\", n |-> 1], kept |-> \"unsynced\"], [sector |-> [file |-> \"live_gen\", n |-> 0], kept |-> \"unsynced\"]}],\
+        [ev |-> \"restart\", node |-> \"follower\"],\
+        [ev |-> \"wipe_disk\", node |-> \"follower\"],\
+        [ev |-> \"rejoin\", inc |-> 2, node |-> \"follower\"]>>";
+    let trace = format!(
+        "Error: Invariant InstallIsAllOrNothing is violated.\nError: The behavior up to this point is:\nState 1: <Initial predicate>\n/\\ sched = <<>>\nState 2: <Step>\n/\\ sched = {full_sched}\n20 states generated, 10 distinct states found, 2 states left on queue.\n"
+    );
+    f.write("target/models/snapshot/InstallInPlace.out.txt", &trace);
+    let out_path = f.dir.join("out.json");
+    let (ok, text) = f.run(&[
+        "export",
+        "snapshot/InstallInPlace",
+        "--out",
+        out_path.to_str().expect("utf8 path"),
+    ]);
+    assert!(ok, "export of all 16 snapshot events failed: {text}");
+    let json = fs::read_to_string(&out_path).expect("exported json");
+    assert!(json.contains("\"version\": 2"), "{json}");
+    assert!(
+        json.contains("\"model\": \"models/replica/SnapshotInstall.tla\""),
+        "{json}"
+    );
+    assert!(
+        json.contains("\"violates\": \"InstallIsAllOrNothing\""),
+        "{json}"
+    );
+    for ev in [
+        "commit_entry",
+        "leader_cut",
+        "leader_term",
+        "deliver_chunk",
+        "drop_chunk",
+        "duplicate_chunk",
+        "inject_stale",
+        "deliver_append",
+        "deliver_ack",
+        "stage_files_sync",
+        "stage_dirs_sync",
+        "root_dir_sync",
+        "crash",
+        "restart",
+        "wipe_disk",
+        "rejoin",
+    ] {
+        assert!(
+            json.contains(&format!("\"ev\": \"{ev}\"")),
+            "missing exported snapshot event {ev}: {json}"
+        );
+    }
+
+    for (label, bad_sched) in [
+        (
+            "internal event select_root",
+            "<<[ev |-> \"select_root\", gen |-> 1]>>",
+        ),
+        (
+            "missing field on leader_cut",
+            "<<[ev |-> \"leader_cut\", cut |-> 1]>>",
+        ),
+        (
+            "extra field on restart",
+            "<<[ev |-> \"restart\", node |-> \"follower\", gen |-> 1]>>",
+        ),
+        (
+            "malformed bool on leader_cut",
+            "<<[ev |-> \"leader_cut\", cut |-> 1, retain_tail |-> 1]>>",
+        ),
+        (
+            "unknown inject_stale kind",
+            "<<[ev |-> \"inject_stale\", kind |-> \"bogus\"]>>",
+        ),
+        (
+            "bad survivor kept on crash",
+            "<<[ev |-> \"crash\", node |-> \"follower\", survive |-> {[sector |-> [file |-> \"current\", n |-> 1], kept |-> \"maybe\"]}]>>",
+        ),
+        (
+            "bad survivor file on crash",
+            "<<[ev |-> \"crash\", node |-> \"follower\", survive |-> {[sector |-> [file |-> \"wal\", n |-> 1], kept |-> \"synced\"]}]>>",
+        ),
+        ("empty schedule", "<<>>"),
+    ] {
+        let bad_trace = format!(
+            "Error: Invariant InstallIsAllOrNothing is violated.\nError: The behavior up to this point is:\nState 1: <Initial predicate>\n/\\ sched = <<>>\nState 2: <Step>\n/\\ sched = {bad_sched}\n10 states generated, 5 distinct states found, 1 states left on queue.\n"
+        );
+        f.write("target/models/snapshot/InstallInPlace.out.txt", &bad_trace);
+        let (ok, text) = f.run(&[
+            "export",
+            "snapshot/InstallInPlace",
+            "--out",
+            out_path.to_str().expect("utf8 path"),
+        ]);
+        assert!(!ok, "{label} must be refused, got: {text}");
+    }
+}
+
+#[test]
+fn committed_snapshot_schedules_and_cited_obligations_are_valid() {
+    let root = repo();
+    let spec = fs::read_to_string(root.join("models/replica/SnapshotInstall.tla"))
+        .expect("SnapshotInstall.tla");
+    let correct = fs::read_to_string(root.join("models/replica/snapshot/correct.cfg"))
+        .expect("snapshot correct.cfg");
+
+    for &(name, expect) in &SNAPSHOT_MATRIX {
+        if !SNAPSHOT_REQUIRED_SCHEDULES.contains(&name) {
+            continue;
+        }
+        let inv = expect
+            .strip_prefix("violates ")
+            .expect("required snapshot schedule must be a mutant");
+        let path = root.join(format!("models/schedules/snapshot/{name}.json"));
+        let text = fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("missing required schedule {}: {e}", path.display()));
+        assert!(text.contains("\"version\": 2"), "{name}: {text}");
+        assert!(
+            text.contains("\"model\": \"models/replica/SnapshotInstall.tla\""),
+            "{name}: {text}"
+        );
+        assert!(text.contains(&format!("\"name\": \"{name}\"")), "{name}");
+        assert!(text.contains(&format!("\"config\": \"{name}\"")), "{name}");
+        assert!(text.contains(&format!("\"violates\": \"{inv}\"")), "{name}");
+        assert!(
+            !text.contains('\r'),
+            "{} must use LF line endings",
+            path.display()
+        );
+    }
+
+    let lines: Vec<&str> = spec.lines().collect();
+    for (i, line) in lines.iter().enumerate() {
+        if let Some(ids) = line.trim().strip_prefix("\\* obligation:")
+            && let Some(def) = lines.get(i + 1)
+            && let Some((name, _)) = def.split_once("==")
+        {
+            let name = name.trim();
+            if ids.contains("I-rmodel-4") {
+                assert!(
+                    correct.lines().any(|l| l.trim() == name),
+                    "snapshot correct.cfg must check cited invariant {name}"
+                );
+            }
+            if name.starts_with("Unreachable_") {
+                assert!(
+                    SNAPSHOT_MATRIX
+                        .iter()
+                        .any(|(_, exp)| exp == &format!("reaches {name}")),
+                    "cited snapshot witness {name} must be in SNAPSHOT_MATRIX"
                 );
             }
         }

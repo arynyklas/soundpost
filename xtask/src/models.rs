@@ -376,8 +376,131 @@ pub const REPLICA_MODEL: ModelSpec = ModelSpec {
     check_correct: replica_check_correct,
 };
 
+/// The constants of `SnapshotInstall` that each enable one negative mutation (Task 2.4).
+const SNAPSHOT_MUTATIONS: [&str; 9] = [
+    "InstallInPlace",
+    "SelectBeforeSync",
+    "AckBeforeInstall",
+    "InstallOlderSnapshot",
+    "AdoptSenderLayout",
+    "AcceptStaleTransfer",
+    "DropReceipts",
+    "RejoinWithOldIdentityEmpty",
+    "SnapshotWithoutConfig",
+];
+const SNAPSHOT_SWITCHES: [&str; 1] = ["Record"];
+const SNAPSHOT_REQUIRED: [(&str, &str); 18] = [
+    ("correct", "pass"),
+    ("InstallInPlace", "violates InstallIsAllOrNothing"),
+    ("SelectBeforeSync", "violates InstallIsAllOrNothing"),
+    (
+        "AckBeforeInstall",
+        "violates ReceiverAcksOnlyAfterDurableInstall",
+    ),
+    ("InstallOlderSnapshot", "violates NeverInstallBehindCommit"),
+    ("AdoptSenderLayout", "violates LocalLayoutNeverAdopted"),
+    ("AcceptStaleTransfer", "violates StaleTransferRejected"),
+    ("DropReceipts", "violates InstallPreservesReceiptsAndDedup"),
+    ("RejoinWithOldIdentityEmpty", "violates NoAmnesiaVoter"),
+    (
+        "SnapshotWithoutConfig",
+        "violates ConfigTravelsWithSnapshot",
+    ),
+    (
+        "reach_install_after_cut",
+        "reaches Unreachable_InstallAfterCut",
+    ),
+    (
+        "reach_stale_transfer_rejected",
+        "reaches Unreachable_StaleTransferRejected",
+    ),
+    (
+        "reach_crash_after_select_before_ack",
+        "reaches Unreachable_CrashAfterSelectBeforeAck",
+    ),
+    (
+        "reach_wiped_rejoin_new_incarnation",
+        "reaches Unreachable_WipedRejoinNewIncarnation",
+    ),
+    (
+        "reach_rejoin_reaches_leader_state",
+        "reaches Unreachable_RejoinReachesLeaderState",
+    ),
+    (
+        "reach_restore_fast_forward",
+        "reaches Unreachable_RestoreFastForward",
+    ),
+    (
+        "reach_confstate_missing_local_id_refused",
+        "reaches Unreachable_ConfStateMissingLocalIdRefused",
+    ),
+    (
+        "reach_phantom_ack_ignored",
+        "reaches Unreachable_PhantomAckIgnored",
+    ),
+];
+const SNAPSHOT_REQUIRED_SCHEDULES: [&str; 2] = ["InstallInPlace", "AckBeforeInstall"];
+const SNAPSHOT_CORRECT_INVARIANTS: [&str; 13] = [
+    "TypeOK",
+    "InstallIsAllOrNothing",
+    "ReceiverAcksOnlyAfterDurableInstall",
+    "NeverInstallBehindCommit",
+    "InstalledStateEqualsLeaderStateAtCut",
+    "InstallPreservesReceiptsAndDedup",
+    "ConfigTravelsWithSnapshot",
+    "LocalLayoutNeverAdopted",
+    "StaleTransferRejected",
+    "RejoinReachesLeaderState",
+    "NoPhantomAckFromReplacedIncarnation",
+    "NoAmnesiaVoter",
+    "ScheduleExogenousOnly",
+];
+const SNAPSHOT_CORRECT_MIN_DISTINCT: u64 = 1_000_000;
+/// The exogenous events of a version-2 snapshot schedule (`plan2#task-2.4`) and the exact fields of each (`ev` aside).
+const SNAPSHOT_EVENTS: [(&str, &[&str]); 16] = [
+    ("commit_entry", &["idx", "term"]),
+    ("leader_cut", &["cut", "retain_tail"]),
+    ("leader_term", &["term"]),
+    ("deliver_chunk", &["chunk", "cut", "group", "id", "term"]),
+    ("drop_chunk", &["chunk", "id"]),
+    ("duplicate_chunk", &["chunk", "id"]),
+    ("inject_stale", &["kind"]),
+    ("deliver_append", &["idx", "term"]),
+    ("deliver_ack", &["cut", "id", "inc"]),
+    ("stage_files_sync", &["gen", "ok"]),
+    ("stage_dirs_sync", &["gen", "ok"]),
+    ("root_dir_sync", &["gen", "ok"]),
+    ("crash", &["node", "survive"]),
+    ("restart", &["node"]),
+    ("wipe_disk", &["node"]),
+    ("rejoin", &["inc", "node"]),
+];
+
+pub const SNAPSHOT_MODEL: ModelSpec = ModelSpec {
+    id: "snapshot",
+    spec: "models/replica/SnapshotInstall.tla",
+    config_dir: "models/replica/snapshot",
+    schedule_dir: "models/schedules/snapshot",
+    out_dir: "target/models/snapshot",
+    schedule_version: 2,
+    min_phase: 2,
+    owning_task: "2.4",
+    symmetry: None,
+    symmetry_on_all: false,
+    record_all_mutants: false,
+    single_worker_all_counterexamples: false,
+    mutations: &SNAPSHOT_MUTATIONS,
+    switches: &SNAPSHOT_SWITCHES,
+    required: &SNAPSHOT_REQUIRED,
+    required_schedules: &SNAPSHOT_REQUIRED_SCHEDULES,
+    correct_invariants: &SNAPSHOT_CORRECT_INVARIANTS,
+    correct_min_distinct: SNAPSHOT_CORRECT_MIN_DISTINCT,
+    events: &SNAPSHOT_EVENTS,
+    check_correct: snapshot_check_correct,
+};
+
 /// Every model `xtask models` and the phase gate know. Adding a Phase 2 model appends one entry here.
-pub const MODELS: [&ModelSpec; 2] = [&WAL_MODEL, &REPLICA_MODEL];
+pub const MODELS: [&ModelSpec; 3] = [&WAL_MODEL, &REPLICA_MODEL, &SNAPSHOT_MODEL];
 
 // ---------------------------------------------------------------------------------------------------------------
 // Values: what TLC prints for `sched` (records, sequences, sets, strings, numbers, model values) and JSON
@@ -1069,6 +1192,32 @@ fn replica_check_correct(config: &Config, at: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// What `SnapshotInstall` `correct` must keep: group identities, the recorded bounds and every pinned invariant.
+fn snapshot_check_correct(config: &Config, at: &str) -> Result<(), String> {
+    let group = config.constant("GroupId");
+    let foreign = config.constant("ForeignGroup");
+    if group.is_none_or(str::is_empty) || foreign.is_none_or(str::is_empty) || group == foreign {
+        return Err(format!(
+            "{at}: GroupId and ForeignGroup must name two distinct groups"
+        ));
+    }
+    for (name, least) in [
+        ("MaxIdx", 2),
+        ("MaxTerms", 2),
+        ("NumChunks", 2),
+        ("MaxTransfers", 2),
+        ("MaxCrashes", 1),
+        ("MaxWipes", 1),
+        ("MaxDrops", 1),
+        ("MaxDups", 1),
+        ("MaxStaleInjects", 1),
+        ("MaxFaults", 2),
+    ] {
+        at_least_const(config, at, name, least)?;
+    }
+    Ok(())
+}
+
 /// A configuration is coherent: the graph is the specification's (`SPECIFICATION Spec` and nothing that cuts or
 /// reshapes it), it lists defined invariants or properties, switches are TRUE or FALSE, `correct`-style
 /// configurations enable no mutation, a mutant enables exactly one (and records the schedule when required),
@@ -1460,7 +1609,9 @@ fn run_tlc(
     config: &Config,
     workers: &str,
 ) -> Result<Run, String> {
-    let dir = root.join(model.config_dir);
+    let cfg_dir = root.join(model.config_dir);
+    let spec_path = root.join(model.spec);
+    let spec_dir = spec_path.parent().unwrap_or(root);
     let metadir = root
         .join(RESULT_DIR)
         .join("states")
@@ -1474,13 +1625,13 @@ fn run_tlc(
         .ok_or("the specification has no file name")?;
     let started = Instant::now();
     let output = Command::new(&tools.java)
-        .current_dir(&dir)
+        .current_dir(spec_dir)
         .arg("-XX:+UseParallelGC")
         .arg("-cp")
         .arg(&tools.jar)
         .arg("tlc2.TLC")
         .arg("-config")
-        .arg(dir.join(format!("{}.cfg", config.name)))
+        .arg(cfg_dir.join(format!("{}.cfg", config.name)))
         .arg("-metadir")
         .arg(&metadir)
         .args(["-workers", workers])
@@ -1938,7 +2089,7 @@ fn survivor_v1_ok(survivor: &Value) -> bool {
         }
 }
 
-/// A version-2 survivor of a crash: `{kept: "synced"|"unsynced", sector: {file: "wal"|"hard_state", n: >=0}}`.
+/// A version-2 survivor of a `ThreeVoter` crash: `{kept: "synced"|"unsynced", sector: {file: "wal"|"hard_state", n: >=0}}`.
 fn survivor_v2_ok(survivor: &Value) -> bool {
     let Some(sector) = survivor.get("sector") else {
         return false;
@@ -1952,6 +2103,24 @@ fn survivor_v2_ok(survivor: &Value) -> bool {
         && matches!(
             sector.get("file").and_then(Value::as_str),
             Some("wal" | "hard_state")
+        )
+        && number(sector, "n")
+}
+
+/// A version-2 survivor of a `SnapshotInstall` crash: `{kept: "synced"|"unsynced", sector: {file: "current"|"staged"|"live_gen", n: >=0}}`.
+fn survivor_snapshot_ok(survivor: &Value) -> bool {
+    let Some(sector) = survivor.get("sector") else {
+        return false;
+    };
+    survivor.keys().len() == 2
+        && matches!(
+            survivor.get("kept").and_then(Value::as_str),
+            Some("synced" | "unsynced")
+        )
+        && sector.keys().len() == 2
+        && matches!(
+            sector.get("file").and_then(Value::as_str),
+            Some("current" | "staged" | "live_gen")
         )
         && number(sector, "n")
 }
@@ -1984,6 +2153,20 @@ fn check_event_for(model: &ModelSpec, event: &Value, at: &str) -> Result<(), Str
                 ),
                 "survive" => match event.get(field) {
                     Some(Value::Seq(items)) => items.iter().all(survivor_v1_ok),
+                    _ => false,
+                },
+                _ => number(event, field),
+            }
+        } else if model.id == "snapshot" {
+            match *field {
+                "ok" | "retain_tail" => flag(event, field),
+                "node" | "group" => word(event, field),
+                "kind" => matches!(
+                    event.get("kind").and_then(Value::as_str),
+                    Some("foreign_group" | "stale_term" | "missing_local_id")
+                ),
+                "survive" => match event.get(field) {
+                    Some(Value::Seq(items)) => items.iter().all(survivor_snapshot_ok),
                     _ => false,
                 },
                 _ => number(event, field),
@@ -2050,6 +2233,21 @@ pub fn validate_schedule(source: &str) -> Result<Schedule, String> {
         });
         if !constants_ok {
             return Err("`constants` must be {Batches, MaxIdx, SegSize}".to_owned());
+        }
+    } else if model.id == "snapshot" {
+        let constants_ok = doc.get("constants").is_some_and(|c| {
+            c.keys().len() == 5
+                && word(c, "GroupId")
+                && word(c, "ForeignGroup")
+                && number(c, "MaxIdx")
+                && number(c, "MaxTerms")
+                && number(c, "NumChunks")
+        });
+        if !constants_ok {
+            return Err(
+                "`constants` must be {GroupId, ForeignGroup, MaxIdx, MaxTerms, NumChunks}"
+                    .to_owned(),
+            );
         }
     } else {
         let constants_ok = doc.get("constants").is_some_and(|c| {
@@ -2162,11 +2360,26 @@ pub fn schedule_from_trace_for(
             .map(Value::Int)
             .ok_or_else(|| format!("{} has no number {name}", config.name))
     };
+    let word_of = |name: &str| {
+        config
+            .constant(name)
+            .filter(|v| !v.is_empty())
+            .map(text)
+            .ok_or_else(|| format!("{} has no constant {name}", config.name))
+    };
     let constants = if model.schedule_version == 1 {
         rec(vec![
             ("Batches", Value::Seq(set_constant(config, "Batches"))),
             ("MaxIdx", number_of("MaxIdx")?),
             ("SegSize", number_of("SegSize")?),
+        ])
+    } else if model.id == "snapshot" {
+        rec(vec![
+            ("GroupId", word_of("GroupId")?),
+            ("ForeignGroup", word_of("ForeignGroup")?),
+            ("MaxIdx", number_of("MaxIdx")?),
+            ("MaxTerms", number_of("MaxTerms")?),
+            ("NumChunks", number_of("NumChunks")?),
         ])
     } else {
         rec(vec![
