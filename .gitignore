@@ -6,6 +6,11 @@
 *.pem
 *.p12
 *.pfx
+# Vendored upstream crates carry `.cargo-checksum.json` over all unpacked files (e.g. GPG public keys/test fixtures).
+!vendor-rust/**/*.key
+!vendor-rust/**/*.pem
+!vendor-rust/**/*.p12
+!vendor-rust/**/*.pfx
 customer-private/
 
 # Runtime data, capture artifacts and temporary build output

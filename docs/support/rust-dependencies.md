@@ -123,21 +123,53 @@ Everything `cargo tree -p sp-replica` compiles for them is in the table: `raft` 
 | `thiserror` | 1.0.69 | MIT OR Apache-2.0 | locked | `raft::Error` | owner decision D112, Task 2.1 |
 | `thiserror-impl` | 1.0.69 | MIT OR Apache-2.0 | locked | `#[derive(Error)]` of `thiserror` (proc macro) | owner decision D112, Task 2.1 |
 
+### Locked at Task 2.12 (D111)
+
+Peer transport mTLS shell (`crates/sp-replica/src/net/{tls,conn,server}.rs`, host-side files exempt from `lint-seams`, while `net/{wire,flow,x509}.rs` stay strict sans-IO). Per owner-delegated decision D111, TLS uses `rustls` 0.23.47 with `default-features = false`, `ring` and `std` (TLS 1.3 mutual TLS; `ring` 0.17.14 builds statically for `x86_64-unknown-linux-musl` with `CC_x86_64_unknown_linux_musl=cc`), bridged to `tokio` 1.54.1 via `tokio-rustls` 0.26.6 and `rustls-pki-types` 1.16.0. Neither `x509-parser` nor `rcgen` was adopted: peer SAN/CN extraction uses an owned, zero-unsafe, fuzzed DER X.509 reader (`crates/sp-replica/src/net/x509.rs`), and test PKI generation uses an owned deterministic Ed25519 X.509 v3 builder on `ring` so `Cargo.lock` stays completely free of `rand` (row `I-rep-3`). Vendored on the egress VM (`cargo vendor --manifest-path Cargo.toml --sync fuzz/Cargo.toml vendor-rust`); licenses read from each vendored crate's own `Cargo.toml` and license files.
+
+| Crate | Version | License | Status | Purpose | Approver |
+|---|---|---|---|---|---|
+| `cc` | 1.12.0 | MIT OR Apache-2.0 | locked | build-time C/asm compiler for `ring` | controller under owner delegation (D111), 2026-12-02, Task 2.12 |
+| `find-msvc-tools` | 0.1.16 | MIT OR Apache-2.0 | locked | MSVC tool discovery under `cc` (inert on Linux) | controller under owner delegation (D111), 2026-12-02, Task 2.12 |
+| `getrandom` | 0.2.17 | MIT OR Apache-2.0 | locked | OS CSPRNG under `ring` (host TLS shell only; forbidden in sans-IO cores by `lint-seams`) | controller under owner delegation (D111), 2026-12-02, Task 2.12 |
+| `mio` | 1.2.5 | MIT | locked | non-blocking I/O reactor under `tokio` | controller under owner delegation (D111), 2026-12-02, Task 2.12 |
+| `once_cell` | 1.21.4 | MIT OR Apache-2.0 | locked | one-time initialization under `rustls` | controller under owner delegation (D111), 2026-12-02, Task 2.12 |
+| `pin-project-lite` | 0.2.18 | Apache-2.0 OR MIT | locked | pin projection under `tokio` | controller under owner delegation (D111), 2026-12-02, Task 2.12 |
+| `ring` | 0.17.14 | Apache-2.0 AND ISC | locked | D111 crypto provider for `rustls` (and deterministic Ed25519 test-PKI signing without `rand`) | controller under owner delegation (D111), 2026-12-02, Task 2.12 |
+| `rustls` | 0.23.47 | Apache-2.0 OR ISC OR MIT | locked | TLS 1.3 mutual-TLS peer transport (`default-features = false`, `ring`, `std`) | controller under owner delegation (D111), 2026-12-02, Task 2.12 |
+| `rustls-pki-types` | 1.16.0 | MIT OR Apache-2.0 | locked | X.509 certificate and private key types for `rustls` | controller under owner delegation (D111), 2026-12-02, Task 2.12 |
+| `rustls-webpki` | 0.103.17 | ISC | locked | X.509 certificate chain and validity verifier under `rustls` | controller under owner delegation (D111), 2026-12-02, Task 2.12 |
+| `shlex` | 2.0.1 | MIT OR Apache-2.0 | locked | shell-word splitting under `cc` | controller under owner delegation (D111), 2026-12-02, Task 2.12 |
+| `socket2` | 0.6.5 | MIT OR Apache-2.0 | locked | socket options under `tokio` | controller under owner delegation (D111), 2026-12-02, Task 2.12 |
+| `subtle` | 2.6.1 | BSD-3-Clause | locked | constant-time primitives under `rustls` | controller under owner delegation (D111), 2026-12-02, Task 2.12 |
+| `tokio` | 1.54.1 | MIT | locked | async runtime for the host-side peer transport shell (`rt-multi-thread`, `net`, `io-util`, `sync`, `time`, `macros`) | controller under owner delegation (D111), 2026-12-02, Task 2.12 |
+| `tokio-macros` | 2.7.2 | MIT | locked | async macros under `tokio` | controller under owner delegation (D111), 2026-12-02, Task 2.12 |
+| `tokio-rustls` | 0.26.6 | MIT OR Apache-2.0 | locked | async TLS stream adapter between `tokio` and `rustls` | controller under owner delegation (D111), 2026-12-02, Task 2.12 |
+| `untrusted` | 0.9.0 | ISC | locked | zero-copy slice reader under `ring` and `rustls-webpki` | controller under owner delegation (D111), 2026-12-02, Task 2.12 |
+| `wasi` | 0.11.1+wasi-snapshot-preview1 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | locked | WASI bindings under `getrandom` (not compiled on Linux) | controller under owner delegation (D111), 2026-12-02, Task 2.12 |
+| `windows-sys` | 0.52.0 | MIT OR Apache-2.0 | locked | Windows bindings under `mio`, `socket2`, `tokio` (not compiled on Linux) | controller under owner delegation (D111), 2026-12-02, Task 2.12 |
+| `windows-targets` | 0.52.6 | MIT OR Apache-2.0 | locked | Windows import library selector under `windows-sys` 0.52.0 (not compiled on Linux) | controller under owner delegation (D111), 2026-12-02, Task 2.12 |
+| `windows_aarch64_gnullvm` | 0.52.6 | MIT OR Apache-2.0 | locked | Windows target bindings under `windows-targets` (not compiled on Linux) | controller under owner delegation (D111), 2026-12-02, Task 2.12 |
+| `windows_aarch64_msvc` | 0.52.6 | MIT OR Apache-2.0 | locked | Windows target bindings under `windows-targets` (not compiled on Linux) | controller under owner delegation (D111), 2026-12-02, Task 2.12 |
+| `windows_i686_gnu` | 0.52.6 | MIT OR Apache-2.0 | locked | Windows target bindings under `windows-targets` (not compiled on Linux) | controller under owner delegation (D111), 2026-12-02, Task 2.12 |
+| `windows_i686_gnullvm` | 0.52.6 | MIT OR Apache-2.0 | locked | Windows target bindings under `windows-targets` (not compiled on Linux) | controller under owner delegation (D111), 2026-12-02, Task 2.12 |
+| `windows_i686_msvc` | 0.52.6 | MIT OR Apache-2.0 | locked | Windows target bindings under `windows-targets` (not compiled on Linux) | controller under owner delegation (D111), 2026-12-02, Task 2.12 |
+| `windows_x86_64_gnu` | 0.52.6 | MIT OR Apache-2.0 | locked | Windows target bindings under `windows-targets` (not compiled on Linux) | controller under owner delegation (D111), 2026-12-02, Task 2.12 |
+| `windows_x86_64_gnullvm` | 0.52.6 | MIT OR Apache-2.0 | locked | Windows target bindings under `windows-targets` (not compiled on Linux) | controller under owner delegation (D111), 2026-12-02, Task 2.12 |
+| `windows_x86_64_msvc` | 0.52.6 | MIT OR Apache-2.0 | locked | Windows target bindings under `windows-targets` (not compiled on Linux) | controller under owner delegation (D111), 2026-12-02, Task 2.12 |
+| `zeroize` | 1.9.2 | Apache-2.0 OR MIT | locked | secret-memory zeroing under `rustls` | controller under owner delegation (D111), 2026-12-02, Task 2.12 |
+
 ### Candidates (proposed, not in `Cargo.lock`)
 
 The plan's candidate table, resolved on a lab VM with internet access at the versions below (latest stable; `rustls` 0.24-dev and `libc` 1.0-alpha excluded), license read from each crate's own manifest and license files. A candidate becomes `locked` only in the task that first uses it, with `cargo deny`, the license texts and the feature rule rerun then. Transitive packages get their own rows then; the notes record what the probe found.
 
 | Crate | Version | License | Status | Purpose | Approver |
 |---|---|---|---|---|---|
-| `tokio` | 1.54.1 | MIT | candidate, not locked | async runtime, network shell only | candidate, not approved |
 | `hyper` | 1.13.0 | MIT | candidate, not locked | HTTP | candidate, not approved |
 | `hyper-util` | 0.1.21 | MIT | candidate, not locked | HTTP client for providers | candidate, not approved |
 | `axum` | 0.8.9 | MIT | candidate, not locked | HTTP routing | candidate, not approved |
 | `tower` | 0.5.3 | MIT | candidate, not locked | service layers | candidate, not approved |
-| `rustls` | 0.23.46 | Apache-2.0 OR ISC OR MIT | candidate, not locked | TLS; the provider is D111 (below) | candidate, not approved |
-| `rustls-pki-types` | 1.16.0 | MIT OR Apache-2.0 | candidate, not locked | certificate and key types, and PEM parsing (`pem` module): replaces `rustls-pemfile` | candidate, not approved |
 | `rustls-pemfile` | 2.2.0 | Apache-2.0 OR ISC OR MIT | candidate, not locked | do not adopt: RUSTSEC-2025-0134, unmaintained; `rustls-pki-types` parses PEM | candidate, not approved |
-| `ring` | 0.17.14 | Apache-2.0 AND ISC | candidate, not locked | rustls crypto provider option A (D111) | candidate, not approved |
 | `aws-lc-rs` | 1.19.0 | ISC AND (Apache-2.0 OR ISC) | candidate, not locked | rustls crypto provider option B (D111); `aws-lc-sys` 0.47.0 carries the C library | candidate, not approved |
 | `serde_json` | 1.0.154 | MIT OR Apache-2.0 | candidate, not locked | JSON; canonical JSON is owned code in `sp-model` | candidate, not approved |
 | `crc32c` | 0.6.9 | MIT OR Apache-2.0 | candidate, not locked | WAL and segment frame checksums | candidate, not approved |

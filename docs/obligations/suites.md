@@ -56,6 +56,7 @@ Registration is bound to execution: a `sim` test runs its suite through `sp_sim:
 | repl-elect-sim | sim | sp-replica | 16 | 10000 |
 | repl-tick-sim | sim | sp-replica | 16 | 10000 |
 | repl-model-sim | sim | sp-replica | 8 | 10000 |
+| peer-net-sim | sim | sp-replica | 16 | 10000 |
 
 | suite | test |
 |---|---|
@@ -123,3 +124,8 @@ Registration is bound to execution: a `sim` test runs its suite through `sp_sim:
 | repl-tick-sim | crates/sp-replica/tests/tick.rs::a_stalled_leader_disk_migrates_leadership_without_acking_while_an_unaffected_group_keeps_its_leader |
 | repl-model-sim | crates/sp-replica/tests/schedules.rs::replays_follower_acks_before_persist_and_leader_counts_own_before_persist_schedules |
 | repl-model-sim | crates/sp-replica/tests/schedules.rs::replays_all_three_voter_model_schedules_counting_skipped_events_and_asserting_boundaries |
+| peer-net-sim | crates/sp-replica/tests/net_sim.rs::a_full_peer_queue_reports_unreachable_and_never_grows_past_its_bound |
+| peer-net-sim | crates/sp-replica/tests/net_sim.rs::snapshot_chunks_do_not_delay_heartbeats |
+| peer-net-sim | crates/sp-replica/tests/net_sim.rs::a_stalled_group_handler_and_idle_heartbeats_do_not_block_other_groups_or_read_fence_heartbeats |
+| peer-net-sim | crates/sp-replica/tests/net_sim.rs::per_peer_flow_control_bounds_inflight_and_queued_and_merges_only_safe_contiguous_appends |
+| peer-net-sim | crates/sp-replica/tests/net_sim.rs::seeded_reconnect_backoff_is_deterministic_and_bounded |

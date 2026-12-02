@@ -22,6 +22,7 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4"
 sp-durablefs = { version = "0.0.0", path = "../crates/sp-durablefs", features = ["testing"] }
 sp-model = { version = "0.0.0", path = "../crates/sp-model" }
+sp-replica = { version = "0.0.0", path = "../crates/sp-replica" }
 sp-sim = { version = "0.0.0", path = "../crates/sp-sim" }
 sp-storage = { version = "0.0.0", path = "../crates/sp-storage", features = ["testing"] }
 
@@ -63,6 +64,20 @@ bench = false
 [[bin]]
 name = "wal_recover"
 path = "fuzz_targets/wal_recover.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "peer_wire"
+path = "fuzz_targets/peer_wire.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "peer_x509"
+path = "fuzz_targets/peer_x509.rs"
 test = false
 doc = false
 bench = false

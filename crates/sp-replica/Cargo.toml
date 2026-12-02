@@ -18,6 +18,13 @@ sp-model = { version = "0.0.0", path = "../sp-model" }
 raft = { version = "0.7.0", path = "../../third_party/raft-rs/raft", default-features = false, features = ["prost-codec"] }
 # The logger `RawNode` requires; the audited node is built with a discarding drain.
 slog = "2"
+# Async runtime for the host-side peer transport shell (`src/net/{conn,server}.rs`; sans-IO core stays exempt).
+tokio = { version = "1.54.1", default-features = false, features = ["rt-multi-thread", "net", "io-util", "sync", "time", "macros"] }
+# Mutual-TLS 1.3 peer transport using the D111-selected `ring` crypto provider.
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std"] }
+tokio-rustls = { version = "0.26.4", default-features = false }
+rustls-pki-types = { version = "1.16.0", features = ["std"] }
+ring = "0.17.14"
 
 [dev-dependencies]
 # The audit hashes the vendored tree against upstream (`tests/audit_lock.rs`).

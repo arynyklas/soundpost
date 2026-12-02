@@ -36,7 +36,10 @@ const CORES: [(&str, &[&str]); 5] = [
     ("sp-model", &[]),
     ("sp-auth", &[]),
     ("sp-storage", &["engine.rs", "pool.rs"]),
-    ("sp-replica", &[]),
+    (
+        "sp-replica",
+        &["net/tls.rs", "net/conn.rs", "net/server.rs"],
+    ),
 ];
 
 const USAGE: &str = "usage: cargo xtask lint-seams [--root DIR]";

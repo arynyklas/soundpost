@@ -3,7 +3,7 @@
 
 Fresh peer and replicated-entry specification, version 1, for the Rust build (decision D109: no mixed Go/Rust cluster, no wire compatibility with the Go build). Authority: design §6 and §7.1, contracts C03 and C12, decisions D110 and D112, controller rulings R-41 (PR-12), obligations `D6-17`, `D6-18`, `O110-20` and `O110-21`.
 
-This document specifies the replicated data-group entry kinds, the exact mathematical derivation of `MAX_ENTRY` and its derived Raft and transport limits (Task 2.9). The peer transport handshake, mTLS authentication, framing and flow control sections are completed in Task 2.12, and snapshot transfer chunks in Task 2.13.
+This document specifies the replicated data-group entry kinds, the exact mathematical derivation of `MAX_ENTRY` and its derived Raft and transport limits (Task 2.9), and the mutual-TLS peer transport authentication, handshake, framing, and per-peer flow control contract (Task 2.12). Snapshot chunk payload schemas are completed in Task 2.13.
 
 All integers are little-endian unless noted otherwise.
 
@@ -152,3 +152,87 @@ Rounding `MAX_BATCH_ENTRY_LEN` up to a 4 KiB page boundary yields `MAX_ENTRY` wi
 1. **Before `propose`:** `Engine::append`, `GroupRt::propose_entry`, and the Raft proposal adapter check `encoded_batch_len(batch) <= MAX_ENTRY` (and `payload.len() <= MAX_ENTRY` / `check_entry_bound`) **before** allocating, encoding, or writing to the WAL. An oversized command is refused immediately as `Outcome::NotCommitted(Cause::TooLarge)` (non-retryable).
 2. **Before decode:** All entry decoders (`decode_entry`, `decode_batch`, `decode_cancel_fence`, `decode_fence`, `decode_probe`) check `len <= MAX_ENTRY` before decoding, and the peer transport (Task 2.12) checks `frame.length <= MAX_PEER_MESSAGE_LEN` (`check_peer_message_bound`) before allocating any buffer or decoding any message.
 3. **Never split:** One-slot atomic admission is never split across multiple entries (`D6-17`).
+
+## 4. Mutual-TLS 1.3 Authentication and Role-Bound Endpoints (`D3-3`)
+
+Internal peer RPC runs exclusively over **TLS 1.3 mutual TLS** (`rustls` with the D111-selected `ring` crypto provider; no TLS 1.2 fallback, no unauthenticated plaintext mode).
+
+### 4.1 Certificate Identity Format (SPIFFE SAN URI)
+
+Every server node presents an X.509 v3 leaf certificate issued by the installation CA carrying:
+
+- `basicConstraints`: `CA=false` (critical), `keyUsage`: `digitalSignature` (critical), `extKeyUsage`: `serverAuth` and `clientAuth`;
+- `subjectAltName`: **exactly one** Soundpost SPIFFE URI of the canonical form:
+  ```text
+  spiffe://soundpost.internal/inst/<installation>/role/<role>/node/<node_id>
+  ```
+  where:
+  - `<installation>` is 1..=64 ASCII alphanumeric / `-` / `_` characters identifying the installation;
+  - `<role>` is one of `peer`, `ingest`, `query`, `control`, `agent`;
+  - `<node_id>` is a canonical nonzero decimal `u64` (no leading zeros).
+
+Zero or multiple `spiffe://soundpost.internal/` SAN URIs are rejected fail-closed (`MissingIdentitySan` / `AmbiguousIdentitySan`). Extraction uses an owned, zero-unsafe, fuzzed strict-DER X.509 reader (`crates/sp-replica/src/net/x509.rs`) enforcing canonical DER lengths and zero trailing bytes.
+
+### 4.2 Pre-Frame Verification Invariant
+
+Verification runs **inside the TLS 1.3 handshake** (`PeerClientVerifier` / `PeerServerVerifier`) before any application byte or wire frame is read or decoded:
+
+1. `rustls-webpki` + `ring` verifies the certificate chain against the installation CA root store, signature validity, and `notBefore`..`notAfter` validity window (rejecting foreign CAs and expired certificates).
+2. `x509::extract_peer_identity` extracts `(installation, role, node_id)` directly from the verified leaf certificate — never from sender-supplied handshake or message fields.
+3. The verifier rejects any connection whose `installation` differs from this installation, whose `role` differs from the endpoint's bound expected role (a `peer` certificate is refused on any non-peer endpoint and the reverse), or whose `node_id` is absent from the authorized membership set.
+
+## 5. Handshake v1 (`SPPH`, 32 bytes)
+
+Immediately after mTLS completes, the initiator sends a fixed **32-byte** handshake record and the acceptor replies with its own 32-byte handshake record:
+
+```text
+Offset  Len  Field
+  0      4   magic "SPPH"
+  4      2   format_version (u16; must be 1)
+  6      2   layout_version (u16; must be 1)
+  8      8   node_id (u64, nonzero; MUST equal verified certificate node_id)
+ 16      8   incarnation (u64, nonzero)
+ 24      1   role (u8: 1=Peer, 2=Ingest, 3=Query, 4=Control, 5=Agent; MUST equal verified certificate role)
+ 25      1   lane (u8: 0=Control, 1=Snapshot)
+ 26      2   reserved (u16; must be 0)
+ 28      4   crc32c (u32, Castagnoli RFC 3720 over bytes 0..28)
+```
+
+Refusal rules (all enforced before any wire frame is decoded):
+
+- Any length other than 32 bytes, bad magic, CRC-32C mismatch, nonzero reserved bytes, unknown role or lane, or zero `node_id`/`incarnation` closes the connection immediately.
+- Any `format_version != 1` (`UnsupportedFormatVersion`) or `layout_version != 1` (`UnsupportedLayoutVersion`) is refused immediately.
+- Any disagreement between `(handshake.node_id, handshake.role)` and the verified TLS certificate's `(cert.node_id, cert.role)` is refused immediately (`IdentityMismatch`).
+
+## 6. Wire Frame v1 (32-byte Header + Payload)
+
+Every message after the handshake travels as a length-delimited, CRC-32C-verified frame:
+
+```text
+Offset  Len  Field
+  0      2   version (u16; must be 1)
+  2      1   kind (u8: 1=Raft, 2=SnapshotChunk, 3=LeaderCall, 4=LeaderReply, 5=Ping)
+  3      1   flags (u8: bit 0 = FLAG_URGENT; bits 1..8 must be 0)
+  4     16   group (u128; 64-bit group IDs zero-extended in low 8 bytes)
+ 20      4   length (u32; must be <= MAX_PEER_MESSAGE_LEN = 6,326,272)
+ 24      4   crc32c (u32; over header[0..24] || 0u32 || header[28..32] || payload)
+ 28      4   reserved (u32; must be 0)
+ 32     ..   payload (length bytes)
+```
+
+- Receivers read and validate the 32-byte header via `decode_frame_header` **before** allocating any payload buffer. Any `length > MAX_PEER_MESSAGE_LEN`, unsupported version, unknown kind, undefined flag bit, or nonzero reserved field closes the connection with zero payload allocation and zero decoded frames.
+- For `FrameKind::Raft`, `decode_raft_message` additionally checks `payload.len() <= MAX_PEER_MESSAGE_LEN` before protobuf decoding and verifies every `Entry.data.len() <= MAX_ENTRY` (`4,214,784` bytes).
+- Every wire decoder (`decode_handshake`, `decode_frame_header`, `decode_frame`, `decode_raft_message`, `extract_peer_identity`) returns typed `Err` on malformed input and never panics (covered by `fuzz/fuzz_targets/{peer_wire,peer_x509}.rs`).
+
+## 7. Two-Lane Flow Control, Priority Scheduling, and Isolation (`I-rep-4`, `I-rep-6`, `I-rep-7`)
+
+Both the simulated transport (`SimPeerNetwork`, `SimNet` adapter) and the production tokio shell (`PeerTransport`) implement `trait PeerNet` over the same sans-IO `PeerScheduler` and `InboundDispatcher` (`crates/sp-replica/src/net/flow.rs`):
+
+1. **Two independent mTLS lanes per peer (`I-rep-4`):** `ChannelLane::Control` carries `Raft`, `LeaderCall`, `LeaderReply`, and `Ping`; `ChannelLane::Snapshot` carries `SnapshotChunk` on its own TCP+mTLS stream with a dedicated sub-quota (`max_snapshot_queued_bytes`, `max_snapshot_queued_msgs`) strictly below the peer's total cap so snapshot saturation never blocks or evicts heartbeats or votes.
+2. **Per-peer bounded flow control (`I-rep-4`, `I-rep-7`):** Every peer tracks `queued_bytes`, `queued_msgs`, `inflight_bytes`, and `inflight_msgs` across all groups, enforcing `queued + inflight <= max_total`. Overflow immediately returns `SendStatus::Unreachable(QueueFull)` and emits a `NetNotice::Unreachable` to `ReplicaCore` without growing past its bound. `shutdown()` marks the scheduler closed and wakes all blocked `send_or_wait` waiters so close never hangs.
+3. **Per-group isolation (`I-rep-6`):** Outbound scheduling uses per-group fair round-robin queues with per-group caps (`max_group_queued_bytes`, `max_group_queued_msgs`), and inbound delivery dispatches non-blockingly into per-group bounded mailboxes (`InboundDispatcher`). A stalled receiving handler or noisy append stream on one group delays or drops only that group's frames — never other groups' heartbeats or votes on the same peer connection.
+4. **Heartbeat supersession and read-fence priority (`I-rep-6`):**
+   - `MsgHeartbeat` with empty `context` (`IdleHeartbeat`) supersedes any older queued idle heartbeat for the same `(peer, group)` in-place without growing the queue.
+   - `MsgHeartbeat` with non-empty `context` (`ReadFenceHeartbeat`), votes, pre-votes, heartbeat responses, and `Ping` carry `Priority::Urgent`: they are never superseded by idle heartbeats and flush immediately with zero idle-batching-window delay.
+5. **Safe contiguous append merging and duplicate suppression (`I-rep-7`):** Consecutive queued `MsgAppend` frames for the same `(peer, group)` are merged only when they share `(from, to, term)`, have strictly contiguous entry indices (`next.index == prev_last.index`, `next.log_term == prev_last.term`, `next.entries[0].index == prev_last.index + 1`), keep a nondecreasing commit frontier (`max(prev.commit, next.commit)`), and fit within `max_frame_payload <= MAX_PEER_MESSAGE_LEN` and peer byte caps. Exact repeated appends are suppressed while preserving `max(commit)`.
+6. **Seeded reconnect backoff:** Disconnected outbound lanes back off exponentially with jitter drawn from a seeded `sp_sim::SimRng` (`ReconnectBackoff`), resetting on successful handshake.

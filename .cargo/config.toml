@@ -8,3 +8,8 @@ replace-with = "vendored-sources"
 
 [source.vendored-sources]
 directory = "vendor-rust"
+
+# D111 (`ring` 0.17.14): compile C/asm objects for static `x86_64-unknown-linux-musl` builds using
+# the host `cc` unless the caller explicitly sets `CC_x86_64_unknown_linux_musl`.
+[env]
+CC_x86_64_unknown_linux_musl = "cc"
