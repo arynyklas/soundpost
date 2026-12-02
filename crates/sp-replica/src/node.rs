@@ -758,7 +758,7 @@ impl ReplicaCore {
             Err(_) => {
                 out.push(Action::Reply {
                     token,
-                    outcome: Outcome::not_committed(Cause::NoLeader),
+                    outcome: Outcome::not_committed(Cause::Untyped),
                 });
             }
         }
@@ -832,21 +832,26 @@ impl ReplicaCore {
             }
             Err(CallError::Raft(raft::Error::ProposalDropped)) => {
                 let raft = &self.node.raw().raft;
-                let cause = classify_proposal_drop(
+                let reason = crate::faultmap::classify_proposal_drop_reason(
                     raft.state,
                     raft.lead_transferee,
                     raft.uncommitted_size() as u64,
                     self.max_uncommitted_size,
+                    raft.has_pending_conf(),
+                );
+                let mapped = crate::faultmap::map_fault(
+                    crate::faultmap::CallStage::BeforeSend,
+                    crate::faultmap::FaultTrigger::ProposalDropped(reason),
                 );
                 out.push(Action::Reply {
                     token,
-                    outcome: Outcome::not_committed(cause),
+                    outcome: mapped.to_outcome(),
                 });
             }
             Err(_) => {
                 out.push(Action::Reply {
                     token,
-                    outcome: Outcome::not_committed(Cause::NoLeader),
+                    outcome: Outcome::not_committed(Cause::Untyped),
                 });
             }
         }
@@ -906,12 +911,12 @@ impl ReplicaCore {
             return;
         }
         self.sync_storage_meta();
-        let ctx = self.reads.begin(token, term, is_leader);
+        let ctx = self.reads.begin_for_node(token, self.id, term, is_leader);
         if self.node.read_index(ctx).is_err() {
             self.reads.cancel(token);
             out.push(Action::ReadFailed {
                 token,
-                fault: Fault::at(Stage::NotCommitted, Cause::NoLeader),
+                fault: Fault::at(Stage::NotCommitted, Cause::Untyped),
             });
             return;
         }
@@ -958,9 +963,10 @@ impl ReplicaCore {
                 let role = self.role();
                 let term = self.term();
                 for rs in batch.read_states {
-                    if let Some((token, index, rterm)) = self.reads.on_read_state(
+                    if let Some((token, index, rterm)) = self.reads.on_read_state_checked(
                         &rs.request_ctx,
                         rs.index,
+                        self.id,
                         role,
                         term,
                         self.applied,
@@ -1067,6 +1073,9 @@ impl ReplicaCore {
         self.storage.set_applied_cut(upto);
 
         if removed_self_as_leader && self.role() == StateRole::Leader {
+            for (token, fault) in self.reads.invalidate_leader_reads() {
+                out.push(Action::ReadFailed { token, fault });
+            }
             // `raft-rs` (`post_conf_change`, TODO(tbg)) does NOT step down a leader that just
             // removed itself when leaving a joint configuration. Proactively hand leadership via
             // `transfer_leader` to the best reachable active voter so the new voter set takes over
@@ -1392,9 +1401,10 @@ impl ReplicaCore {
                 let role = self.role();
                 let term = self.term();
                 for rs in read_states {
-                    if let Some((token, index, rterm)) = self.reads.on_read_state(
+                    if let Some((token, index, rterm)) = self.reads.on_read_state_checked(
                         &rs.request_ctx,
                         rs.index,
+                        self.id,
                         role,
                         term,
                         self.applied,
@@ -1484,6 +1494,12 @@ impl ReplicaCore {
         self.applied
     }
 
+    /// Returns the quorum-confirmed commit index for a pending `ReadIndex` token if quorum
+    /// confirmation arrived and the round is waiting for local durable apply (`D7.2-4`).
+    pub fn confirmed_read_index(&self, token: u64) -> Option<u64> {
+        self.reads.confirmed_index(token)
+    }
+
     pub fn persisted_index(&self) -> u64 {
         self.node.raw().raft.raft_log.persisted
     }
@@ -1542,9 +1558,12 @@ impl ReplicaCore {
         !self.latched && self.applied >= self.replay_target
     }
 
-    /// Current leadership [`FenceToken`] if this node is the live leader, `None` otherwise.
+    /// Current leadership [`FenceToken`] if this node is the live active-voter leader, `None`
+    /// otherwise.
     pub fn fence_token(&self) -> Option<FenceToken> {
-        if self.is_serving() && self.role() == StateRole::Leader {
+        let cs = self.storage.conf_state_now();
+        let is_active_voter = cs.voters.contains(&self.id) || cs.voters_outgoing.contains(&self.id);
+        if self.is_serving() && self.role() == StateRole::Leader && is_active_voter {
             Some(FenceToken {
                 group: self.group,
                 term: self.term(),

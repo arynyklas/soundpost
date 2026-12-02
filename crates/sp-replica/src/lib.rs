@@ -19,12 +19,15 @@
 //! Every module in this crate is sans-IO (`cargo xtask lint-seams`).
 
 pub mod audit_storage;
+pub mod call;
 pub mod errors;
+pub mod faultmap;
 pub mod fence;
 pub mod identity;
 pub mod membership;
 pub mod net;
 pub mod node;
+pub mod reads;
 pub mod ready;
 pub mod seam;
 pub mod sim_suite;

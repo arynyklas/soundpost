@@ -60,6 +60,7 @@ Registration is bound to execution: a `sim` test runs its suite through `sp_sim:
 | snap-install-sim | sim | sp-replica | 16 | 10000 |
 | snap-install-kill | process-kill | sp-replica | — | — |
 | membership-sim | sim | sp-replica | 16 | 10000 |
+| call-sim | sim | sp-replica | 16 | 10000 |
 
 | suite | test |
 |---|---|
@@ -151,3 +152,12 @@ Registration is bound to execution: a `sim` test runs its suite through `sp_sim:
 | membership-sim | crates/sp-replica/tests/membership_sim.rs::removing_a_voter_before_its_replacement_caught_up_is_refused |
 | membership-sim | crates/sp-replica/tests/membership_sim.rs::replace_node_rebuilds_every_group_of_a_lost_node_and_no_acked_record_is_missing |
 | membership-sim | crates/sp-replica/tests/membership_sim.rs::three_voters_of_a_slot_are_always_on_distinct_nodes_and_a_move_never_changes_the_slot_of_any_key |
+| call-sim | crates/sp-replica/tests/calls.rs::a_connection_dropped_after_the_leader_applied_then_retried_counts_once |
+| call-sim | crates/sp-replica/tests/calls.rs::a_deposed_or_partitioned_leader_acknowledges_no_cached_receipt_or_lookup |
+| call-sim | crates/sp-replica/tests/calls.rs::a_follower_forwards_an_append_and_the_leader_acknowledges_only_after_quorum_fsync_and_apply |
+| call-sim | crates/sp-replica/tests/calls.rs::leader_refusal_is_preserved_and_follower_never_runs_local_fallback_after_ambiguous_failure_sim |
+| call-sim | crates/sp-replica/tests/fence.rs::a_fence_token_dies_with_its_term_or_with_a_membership_change |
+| call-sim | crates/sp-replica/tests/reads.rs::a_non_voter_node_answers_unsupported_naming_the_slot |
+| call-sim | crates/sp-replica/tests/reads.rs::a_partitioned_leader_serves_no_read_index_and_acknowledges_no_lookup |
+| call-sim | crates/sp-replica/tests/reads.rs::a_read_waits_for_the_applied_cursor_then_answers_stale_never_absent |
+| call-sim | crates/sp-replica/tests/reads.rs::coalesced_read_index_never_lowers_caller_min_cursor_and_isolates_later_proposals_sim |

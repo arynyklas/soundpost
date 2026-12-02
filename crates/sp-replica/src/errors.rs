@@ -7,7 +7,7 @@
 use core::fmt;
 
 use raft::StateRole;
-use sp_model::{Cause, Fault, MAX_BATCH_BYTES, MAX_RECORDS, Refusal, Stage};
+use sp_model::{Cause, Fault, MAX_BATCH_BYTES, MAX_RECORDS, Stage};
 
 use crate::seam::SeamError;
 
@@ -124,21 +124,26 @@ impl From<SeamError> for ReplicaError {
 }
 
 /// Classifies `raft::Error::ProposalDropped` from node state at the moment of the drop
-/// (`docs/support/raft-audit.md`, finding F7).
+/// (`docs/support/raft-audit.md`, finding F7; `O104-3`).
+///
+/// Delegates to [`crate::faultmap::classify_proposal_drop_reason`] so unclassified drops map to
+/// non-retryable [`Cause::Untyped`] rather than retryable [`Cause::NoLeader`].
 pub fn classify_proposal_drop(
     role: StateRole,
     lead_transferee: Option<u64>,
     uncommitted_size: u64,
     max_uncommitted_size: u64,
 ) -> Cause {
-    if role != StateRole::Leader {
-        return Cause::NoLeader;
-    }
-    if lead_transferee.is_some() {
-        return Cause::NoLeader;
-    }
-    if uncommitted_size >= max_uncommitted_size && max_uncommitted_size > 0 {
-        return Cause::RetryableRefusal(Refusal::Overloaded);
-    }
-    Cause::NoLeader
+    let reason = crate::faultmap::classify_proposal_drop_reason(
+        role,
+        lead_transferee,
+        uncommitted_size,
+        max_uncommitted_size,
+        false,
+    );
+    crate::faultmap::map_fault(
+        crate::faultmap::CallStage::BeforeSend,
+        crate::faultmap::FaultTrigger::ProposalDropped(reason),
+    )
+    .cause
 }

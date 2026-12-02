@@ -18,9 +18,9 @@ pub mod wire;
 pub mod x509;
 
 pub use flow::{
-    FlowConfig, InFlightToken, InboundDispatcher, InboundDropReason, InboundFrame, NetNotice,
-    OutboundFrame, OutboundMeta, PeerNet, PeerScheduler, PeerStats, Priority, ReconnectBackoff,
-    SendStatus, SimPeerHandle, SimPeerNetwork, UnreachableReason,
+    AuthenticatedPeer, FlowConfig, InFlightToken, InboundDispatcher, InboundDropReason,
+    InboundFrame, NetNotice, OutboundFrame, OutboundMeta, PeerNet, PeerScheduler, PeerStats,
+    Priority, ReconnectBackoff, SendStatus, SimPeerHandle, SimPeerNetwork, UnreachableReason,
 };
 pub use server::{PeerTransport, PeerTransportConfig, TransportError};
 pub use tls::{PeerTlsPolicy, TlsConfigError, TlsMaterial};

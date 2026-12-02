@@ -34,8 +34,8 @@ use tokio_rustls::client::TlsStream;
 
 use crate::net::conn::{connect_mtls, read_frame_bounded, read_handshake, write_handshake};
 use crate::net::flow::{
-    FlowConfig, InboundDispatcher, InboundFrame, NetNotice, OutboundFrame, PeerNet, PeerScheduler,
-    PeerStats, ReconnectBackoff, SendStatus, UnreachableReason,
+    AuthenticatedPeer, FlowConfig, InboundDispatcher, InboundFrame, NetNotice, OutboundFrame,
+    PeerNet, PeerScheduler, PeerStats, ReconnectBackoff, SendStatus, UnreachableReason,
 };
 use crate::net::tls::{
     PeerTlsPolicy, TlsConfigError, TlsMaterial, build_client_config, build_server_config,
@@ -357,6 +357,67 @@ impl PeerTransport {
         }
     }
 
+    /// Waits for the next inbound frame addressed to `group` together with the certificate-bound
+    /// [`AuthenticatedPeer`] verified during the mTLS 1.3 handshake (`D3-7`).
+    pub async fn recv_group_authenticated(
+        &self,
+        group: u128,
+    ) -> Option<(InboundFrame, AuthenticatedPeer)> {
+        loop {
+            let notified_in = self.inner.inbound_notify.notified();
+            let notified_shut = self.inner.shutdown_notify.notified();
+            tokio::pin!(notified_in);
+            tokio::pin!(notified_shut);
+            notified_in.as_mut().enable();
+            notified_shut.as_mut().enable();
+            if let Some(pair) = self
+                .inner
+                .inbound
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .recv_group_authenticated(group)
+            {
+                return Some(pair);
+            }
+            if self.inner.is_shutdown() {
+                return None;
+            }
+            tokio::select! {
+                _ = &mut notified_shut => return None,
+                _ = &mut notified_in => continue,
+            }
+        }
+    }
+
+    /// Waits for the next inbound frame across all groups together with its certificate-bound
+    /// [`AuthenticatedPeer`] (`D3-7`).
+    pub async fn recv_authenticated(&self) -> Option<(InboundFrame, AuthenticatedPeer)> {
+        loop {
+            let notified_in = self.inner.inbound_notify.notified();
+            let notified_shut = self.inner.shutdown_notify.notified();
+            tokio::pin!(notified_in);
+            tokio::pin!(notified_shut);
+            notified_in.as_mut().enable();
+            notified_shut.as_mut().enable();
+            if let Some(pair) = self
+                .inner
+                .inbound
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .recv_any_authenticated()
+            {
+                return Some(pair);
+            }
+            if self.inner.is_shutdown() {
+                return None;
+            }
+            tokio::select! {
+                _ = &mut notified_shut => return None,
+                _ = &mut notified_in => continue,
+            }
+        }
+    }
+
     /// Non-blocking receive across all groups.
     pub fn try_recv(&self) -> Option<InboundFrame> {
         self.inner
@@ -559,6 +620,12 @@ async fn handle_inbound_conn(inner: Arc<Inner>, tcp: TcpStream, acceptor: TlsAcc
             break;
         };
         inner.frames_decoded.fetch_add(1, Ordering::Release);
+        let auth_peer = AuthenticatedPeer {
+            installation: cert_identity.installation.clone(),
+            node_id: cert_identity.node_id,
+            incarnation: remote_hs.incarnation,
+            role: cert_identity.role,
+        };
         let inbound = InboundFrame {
             from: cert_identity.node_id,
             group: frame.header.group,
@@ -568,7 +635,7 @@ async fn handle_inbound_conn(inner: Arc<Inner>, tcp: TcpStream, acceptor: TlsAcc
         };
         {
             let mut disp = inner.inbound.lock().unwrap_or_else(|e| e.into_inner());
-            let _ = disp.deliver(inbound);
+            let _ = disp.deliver_authenticated(inbound, auth_peer);
         }
         inner.inbound_notify.notify_waiters();
     }

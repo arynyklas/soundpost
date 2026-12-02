@@ -10,8 +10,9 @@ use raft::eraftpb::{Message, MessageType};
 use sp_sim::{Clock, Mono, NetConfig, Rng, Seed, SimClock, SimNet, SimRng, Trace};
 
 use crate::net::wire::{
-    ChannelLane, FLAG_URGENT, FrameKind, MAX_PEER_MESSAGE_LEN, WireError, check_peer_message_bound,
-    crc32c, decode_frame, decode_raft_message, encode_frame, encode_raft_message,
+    ChannelLane, FLAG_URGENT, FrameKind, MAX_PEER_MESSAGE_LEN, PeerRole, WireError,
+    check_peer_message_bound, crc32c, decode_frame, decode_raft_message, encode_frame,
+    encode_raft_message,
 };
 
 /// Scheduling priority tier inside [`PeerScheduler`].
@@ -175,6 +176,16 @@ impl OutboundFrame {
             _ => ChannelLane::Control,
         }
     }
+}
+
+/// Peer identity authenticated from the mTLS leaf certificate and verified `peer-v1` handshake
+/// (`D3-3`, `D3-7`). Never populated from untrusted request payload fields.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct AuthenticatedPeer {
+    pub installation: String,
+    pub node_id: u64,
+    pub incarnation: u64,
+    pub role: PeerRole,
 }
 
 /// An authenticated inbound frame delivered by the peer transport.
@@ -1117,7 +1128,7 @@ impl fmt::Display for InboundDropReason {
 #[derive(Debug)]
 pub struct InboundDispatcher {
     per_group_cap: usize,
-    groups: BTreeMap<u128, VecDeque<InboundFrame>>,
+    groups: BTreeMap<u128, VecDeque<(InboundFrame, Option<AuthenticatedPeer>)>>,
     rr_cursor: Option<u128>,
     dropped: BTreeMap<u128, u64>,
 }
@@ -1134,17 +1145,50 @@ impl InboundDispatcher {
 
     /// Delivers `frame` into its group's bounded mailbox without blocking any other group.
     pub fn deliver(&mut self, frame: InboundFrame) -> Result<(), InboundDropReason> {
+        self.deliver_inner(frame, None)
+    }
+
+    /// Delivers `frame` bound to its mTLS-verified [`AuthenticatedPeer`] (`D3-7`).
+    pub fn deliver_authenticated(
+        &mut self,
+        frame: InboundFrame,
+        peer: AuthenticatedPeer,
+    ) -> Result<(), InboundDropReason> {
+        self.deliver_inner(frame, Some(peer))
+    }
+
+    fn deliver_inner(
+        &mut self,
+        frame: InboundFrame,
+        peer: Option<AuthenticatedPeer>,
+    ) -> Result<(), InboundDropReason> {
         let q = self.groups.entry(frame.group).or_default();
         if q.len() >= self.per_group_cap {
             *self.dropped.entry(frame.group).or_insert(0) += 1;
             return Err(InboundDropReason::GroupMailboxFull);
         }
-        q.push_back(frame);
+        q.push_back((frame, peer));
         Ok(())
     }
 
     /// Receives the next frame for `group`.
     pub fn recv_group(&mut self, group: u128) -> Option<InboundFrame> {
+        self.recv_group_with_peer(group).map(|(f, _)| f)
+    }
+
+    /// Receives the next frame for `group` together with its certificate-bound [`AuthenticatedPeer`].
+    pub fn recv_group_authenticated(
+        &mut self,
+        group: u128,
+    ) -> Option<(InboundFrame, AuthenticatedPeer)> {
+        let (frame, peer) = self.recv_group_with_peer(group)?;
+        peer.map(|p| (frame, p))
+    }
+
+    fn recv_group_with_peer(
+        &mut self,
+        group: u128,
+    ) -> Option<(InboundFrame, Option<AuthenticatedPeer>)> {
         let q = self.groups.get_mut(&group)?;
         let item = q.pop_front()?;
         if q.is_empty() {
@@ -1155,6 +1199,17 @@ impl InboundDispatcher {
 
     /// Receives the next frame across all ready groups in fair round-robin order.
     pub fn recv_any(&mut self) -> Option<InboundFrame> {
+        self.recv_any_with_peer().map(|(f, _)| f)
+    }
+
+    /// Receives the next frame across all ready groups together with its certificate-bound
+    /// [`AuthenticatedPeer`].
+    pub fn recv_any_authenticated(&mut self) -> Option<(InboundFrame, AuthenticatedPeer)> {
+        let (frame, peer) = self.recv_any_with_peer()?;
+        peer.map(|p| (frame, p))
+    }
+
+    fn recv_any_with_peer(&mut self) -> Option<(InboundFrame, Option<AuthenticatedPeer>)> {
         if self.groups.is_empty() {
             return None;
         }
@@ -1165,7 +1220,7 @@ impl InboundDispatcher {
         };
         let group = keys[start];
         self.rr_cursor = Some(group);
-        self.recv_group(group)
+        self.recv_group_with_peer(group)
     }
 
     pub fn group_len(&self, group: u128) -> usize {
