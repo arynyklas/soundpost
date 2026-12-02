@@ -528,3 +528,58 @@ fn over_two_hundred_cuts_the_manifest_stays_bounded_and_every_cut_and_merge_is_w
     );
     engine.close().expect("close");
 }
+
+/// The report of a retained-tail cut of `new` commands after `before` prior commands and a first retained-tail cut.
+fn second_retained_cut(before: u64, new: u64) -> sp_storage::cut::CutReport {
+    use sp_storage::wal::RetainPolicy;
+
+    let rig = Rig::new(250 + before);
+    let t = Tenant::new();
+    let s = slot(27);
+    let mut cfg = limits();
+    cfg.segment_bytes = 64 * 1024;
+    let engine = rig.open(&[27], cfg, 1);
+    commands(&engine, &t, s, 0, before);
+    let policy = RetainPolicy {
+        slowest_voter_match: Some(before.saturating_sub(50)),
+        max_segments: 8,
+        max_bytes: 64 << 20,
+    };
+    let first = engine
+        .cut_retained_now(&ctx(), s, policy)
+        .expect("first retained cut")
+        .expect("something to seal");
+    assert_eq!(first.cut, before);
+    assert!(first.retained_segments > 0);
+
+    commands(&engine, &t, s, before, new);
+    let second = engine
+        .cut_retained_now(&ctx(), s, policy)
+        .expect("second retained cut")
+        .expect("something to seal");
+    engine.close().expect("close");
+    second
+}
+
+// obligation: D7.1-24
+#[test]
+fn bytes_per_cut_stay_proportional_to_new_commands_with_a_retained_tail() {
+    let small = second_retained_cut(100, 10);
+    let large = second_retained_cut(4_000, 10);
+    eprintln!(
+        "bytes of a retained-tail cut of 10 new commands: after 100 commands {} ({} retained), after 4,000 commands {} ({} retained)",
+        small.bytes_written, small.retained_segments, large.bytes_written, large.retained_segments,
+    );
+    let (lo, hi) = (
+        small.bytes_written.min(large.bytes_written) as f64,
+        small.bytes_written.max(large.bytes_written) as f64,
+    );
+    assert!(lo > 0.0, "a cut writes something");
+    assert!(
+        hi / lo < 1.25,
+        "the bytes of a retained-tail cut grew with history: {} versus {} (ratio {:.3})",
+        small.bytes_written,
+        large.bytes_written,
+        hi / lo
+    );
+}

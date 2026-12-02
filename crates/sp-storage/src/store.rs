@@ -43,9 +43,12 @@ use crate::pool::Pool;
 use crate::segment::{Segment, SegmentSet};
 use crate::snapshot::{GenerationSnapshot, SNAPSHOT_FILE};
 use crate::view::{RecordSource, View};
+#[cfg(feature = "testing")]
+use crate::wal::core::WalCore;
 use crate::wal::{
-    CreateError, GroupConfig, GroupError, HARD_STATE_LEN, HEADER_LEN, HardState, Locator,
-    OpenError, Proven, ReadError, WalIo, WalReader,
+    AppendError, CreateError, Frame, GroupConfig, GroupError, HARD_STATE_LEN, HEADER_LEN,
+    HardState, Locator, LogIndex, OpenError, Proven, RETAINED_FILE, ReadError, RetainPolicy,
+    RetainedManifest, RetainedSegmentMeta, WalIo, WalReader, WalSegmentSummary,
 };
 use crate::window::{Row, Window};
 
@@ -97,15 +100,25 @@ fn generation_child(base: &str, generation: u64) -> String {
     }
 }
 
-/// The file generation the mutable files of a root name: the directory of the WAL says which (`None`: not a name this
-/// build writes).
-fn file_generation_of(mutable: &[MutableFile]) -> Option<u64> {
-    let directory = mutable.first()?.name.strip_suffix("/frontier")?;
-    if directory == WAL_CHILD {
-        return Some(FIRST_FILE_GENERATION);
+/// The `(wal_generation, meta_generation)` pair named by a root's mutable files (`None`: not a name this build
+/// writes). Erasures advance both together; PR-7 retained-tail cuts advance only `wal_generation`.
+fn file_generations_of(mutable: &[MutableFile]) -> Option<(u64, u64)> {
+    if mutable.len() != 2 {
+        return None;
     }
-    let generation: u64 = directory.strip_prefix("wal-")?.parse().ok()?;
-    (generation > FIRST_FILE_GENERATION && wal_child(generation) == directory).then_some(generation)
+    let parse_dir = |name: &str, base: &str, suffix: &str| -> Option<u64> {
+        let directory = name.strip_suffix(suffix)?;
+        if directory == base {
+            return Some(FIRST_FILE_GENERATION);
+        }
+        let prefix = format!("{base}-");
+        let generation: u64 = directory.strip_prefix(&prefix)?.parse().ok()?;
+        (generation > FIRST_FILE_GENERATION && generation_child(base, generation) == directory)
+            .then_some(generation)
+    };
+    let wal_gen = parse_dir(&mutable[0].name, WAL_CHILD, "/frontier")?;
+    let meta_gen = parse_dir(&mutable[1].name, META_CHILD, "/meta.redb")?;
+    Some((wal_gen, meta_gen))
 }
 
 /// The term of a single voter's log.
@@ -207,7 +220,7 @@ pub(crate) fn write_fault(e: DiskError) -> Fault {
     }
 }
 
-pub(crate) fn wal_fault(e: GroupError) -> Fault {
+pub fn wal_fault(e: GroupError) -> Fault {
     match e {
         GroupError::Read(ReadError::Io(e)) | GroupError::Open(OpenError::Io(e)) => read_fault(e),
         GroupError::Disk(e) | GroupError::Create(CreateError::Io(e))
@@ -222,7 +235,9 @@ pub(crate) fn wal_fault(e: GroupError) -> Fault {
             | GroupError::Revoked => Cause::Latched,
             GroupError::HandlesBusy => Cause::RetryableRefusal(Refusal::Overloaded),
             GroupError::Retired => Cause::ReadBehind,
-            GroupError::Open(_) | GroupError::Read(_) => Cause::Corrupt,
+            GroupError::Open(_)
+            | GroupError::Read(_)
+            | GroupError::Append(AppendError::TruncatesCommitted { .. }) => Cause::Corrupt,
             _ => Cause::Untyped,
         }),
     }
@@ -565,12 +580,21 @@ where
     }
 }
 
-/// The identities of the mutable files a generation root records for file generation `file_generation`.
+/// The identities of the mutable files a generation root records when WAL and metadata share `file_generation`.
 pub(crate) fn mutable_files(group: &Id, file_generation: u64) -> Vec<MutableFile> {
+    mutable_files_pair(group, file_generation, file_generation)
+}
+
+/// The identities of the mutable files a generation root records for `(wal_generation, meta_generation)`.
+pub(crate) fn mutable_files_pair(
+    group: &Id,
+    wal_generation: u64,
+    meta_generation: u64,
+) -> Vec<MutableFile> {
     let incarnation = u128::from_be_bytes(*group.as_bytes());
     [
-        format!("{}/frontier", wal_child(file_generation)),
-        format!("{}/meta.redb", meta_child(file_generation)),
+        format!("{}/frontier", wal_child(wal_generation)),
+        format!("{}/meta.redb", meta_child(meta_generation)),
     ]
     .into_iter()
     .map(|name| MutableFile {
@@ -602,10 +626,16 @@ where
     pub(crate) unsealed: Vec<Row>,
     /// The generation of the root that is live.
     pub(crate) generation: u64,
-    /// The file generation of the WAL and the metadata database that are live.
-    pub(crate) file_generation: u64,
+    /// The file generation of the live WAL (`1` until an erasure or retained-tail cut rotates it).
+    pub(crate) wal_generation: u64,
+    /// The file generation of the live metadata database (`1` until an erasure replaces it).
+    pub(crate) meta_generation: u64,
     /// The snapshot file of the live generation (`None` until an erasure made one).
     pub(crate) snapshot_path: Option<String>,
+    /// The retained-tail manifest file of the live generation (`None` when no WAL segments are retained).
+    pub(crate) retained_path: Option<String>,
+    /// Decoded canonical manifest of the read-only retained WAL segments currently pinned by the live generation.
+    pub(crate) retained: Option<RetainedManifest>,
     pub(crate) applied: u64,
     /// The highest admission time of the batches applied: the log's own clock.
     pub(crate) admitted_high: u64,
@@ -628,6 +658,10 @@ where
     pub wal: WalIo<DomainDisk<X>, SharedCrash>,
     pub meta: MetaSide<X>,
     pub proven: Proven,
+    /// Canonical in-memory log index covering retained read-only WAL segments and the live WAL.
+    pub log_index: LogIndex,
+    /// Per-segment certified summaries of the live WAL generation (used by PR-7 cuts without rescanning).
+    pub segment_summaries: Vec<WalSegmentSummary>,
     /// Reads the records behind the rows of a view (a handle of its own).
     pub source: Arc<StoreSource<X>>,
     /// The view the open rebuilt: the sealed segments and the window above them, at the certified commit point.
@@ -703,12 +737,13 @@ fn rebuild_source(
 }
 
 /// The snapshot file of the live generation, decoded and checked against the WAL it starts: the one snapshot among the
-/// sealed files, of this group and this file generation, naming the WAL's base. Returns its path with it.
+/// sealed files, of this group and `meta_generation`, naming the cut it started from. Returns its path with it.
 fn load_snapshot<X>(
     disk: &DomainDisk<X>,
     generation: &Generation,
     group: &Id,
-    file_generation: u64,
+    wal_generation: u64,
+    meta_generation: u64,
     proven: &Proven,
 ) -> Result<(String, GenerationSnapshot), Fault>
 where
@@ -726,14 +761,78 @@ where
     let base = loader.root();
     let bytes = read_file(&mut loader, &base.join(&file.path)).map_err(read_fault)?;
     let snapshot = GenerationSnapshot::decode(&bytes)?;
-    if snapshot.group != *group
-        || snapshot.file_generation != file_generation
-        || snapshot.base_index != proven.base_index
-        || snapshot.base_term != proven.base_term
-    {
+    let base_ok = if wal_generation == meta_generation {
+        snapshot.base_index == proven.base_index && snapshot.base_term == proven.base_term
+    } else {
+        snapshot.base_index <= proven.base_index
+    };
+    if snapshot.group != *group || snapshot.file_generation != meta_generation || !base_ok {
         return Err(Fault::from(Cause::Corrupt));
     }
     Ok((file.path.clone(), snapshot))
+}
+
+/// Whether a sealed file path is an adopted read-only WAL segment from a superseded WAL generation.
+pub(crate) fn is_retained_wal_segment(path: &str) -> bool {
+    let Some((dir, file)) = path.split_once('/') else {
+        return false;
+    };
+    (dir == WAL_CHILD || dir.starts_with("wal-"))
+        && crate::wal::segment::parse_segment_name(file).is_some()
+}
+
+/// Loads and cross-checks the retained-tail provenance file (`gen-<n>/retained.sprt`) against the live generation's
+/// sealed-file set: every listed retained WAL segment must match its pinned `(len, sha256)` in `generation.sealed` and
+/// no orphan adopted WAL segment may appear outside the manifest.
+fn load_retained<X>(
+    disk: &DomainDisk<X>,
+    generation: &Generation,
+    group: &Id,
+    wal_generation: u64,
+) -> Result<Option<(String, RetainedManifest)>, Fault>
+where
+    X: DurableDisk + Send + 'static,
+{
+    let suffix = format!("/{RETAINED_FILE}");
+    let mut found = generation
+        .sealed
+        .iter()
+        .filter(|file| file.path.ends_with(&suffix));
+    let first = found.next();
+    if found.next().is_some() {
+        return Err(Fault::from(Cause::Corrupt));
+    }
+    let adopted: std::collections::BTreeMap<&str, (u64, [u8; 32])> = generation
+        .sealed
+        .iter()
+        .filter(|file| is_retained_wal_segment(&file.path))
+        .map(|file| (file.path.as_str(), (file.len, file.digest)))
+        .collect();
+    let Some(file) = first else {
+        if !adopted.is_empty() {
+            return Err(Fault::from(Cause::Corrupt));
+        }
+        return Ok(None);
+    };
+    let mut loader = disk.clone();
+    let base = loader.root();
+    let bytes = read_file(&mut loader, &base.join(&file.path)).map_err(read_fault)?;
+    let manifest = RetainedManifest::decode(&bytes)?;
+    if manifest.group != *group || manifest.live_wal_generation != wal_generation {
+        return Err(Fault::from(Cause::Corrupt));
+    }
+    if manifest.segments.len() != adopted.len() {
+        return Err(Fault::from(Cause::Corrupt));
+    }
+    for seg in &manifest.segments {
+        let Some(&(sealed_len, sealed_digest)) = adopted.get(seg.path.as_str()) else {
+            return Err(Fault::from(Cause::Corrupt));
+        };
+        if sealed_len != seg.certified_len || sealed_digest != seg.sha256 {
+            return Err(Fault::from(Cause::Corrupt));
+        }
+    }
+    Ok(Some((file.path.clone(), manifest)))
 }
 
 /// Whether a sealed file is a segment (the files of a generation are segments and, after an erasure, one snapshot).
@@ -834,38 +933,39 @@ impl GroupStore {
         if marked && current.is_none() {
             return Err(Fault::from(Cause::Corrupt));
         }
-        // The file generation of the WAL and the metadata database: the first, or the one the mutable files of the live
-        // root name. A root of another format, of another group or naming files this build does not write is refused.
-        let file_generation = match &current {
-            None => FIRST_FILE_GENERATION,
-            Some(opened) => match file_generation_of(&opened.generation.mutable) {
-                Some(generation)
-                    if opened.generation.mutable == mutable_files(&config.group, generation) =>
+        // The file generations of the WAL and the metadata database: the first, or the ones the mutable files of the
+        // live root name. A root of another format, of another group or naming files this build does not write is
+        // refused.
+        let (wal_generation, meta_generation) = match &current {
+            None => (FIRST_FILE_GENERATION, FIRST_FILE_GENERATION),
+            Some(opened) => match file_generations_of(&opened.generation.mutable) {
+                Some((w, m))
+                    if opened.generation.mutable == mutable_files_pair(&config.group, w, m) =>
                 {
-                    generation
+                    (w, m)
                 }
                 _ => return Err(Fault::from(Cause::Corrupt)),
             },
         };
         // with the mark, the log's frontier a completed creation made is there (the metadata database is derived state
         // and is handled with the rebuild rules below)
-        if marked && !member_present(&disk, &wal_child(file_generation), "frontier")? {
+        if marked && !member_present(&disk, &wal_child(wal_generation), "frontier")? {
             return Err(Fault::from(Cause::Corrupt));
         }
         let wal_config = GroupConfig {
             group: wal_group,
-            generation: file_generation,
+            generation: wal_generation,
             incarnation: config.incarnation,
             segment_bytes: config.segment_bytes,
         };
         let mut wal = WalIo::open_with_crash(
             disk.clone(),
-            &wal_child(file_generation),
+            &wal_child(wal_generation),
             wal_config,
             crash.clone(),
         )
         .map_err(wal_fault)?;
-        let (proven, created, opened) = match current {
+        let (proven, log_index, segment_summaries, retained, created, opened) = match current {
             None => {
                 // A domain that never finished its creation holds nothing anyone was told about: start again.
                 let mut clearing = disk.clone();
@@ -886,49 +986,73 @@ impl GroupStore {
                         },
                     )
                     .map_err(wal_fault)?;
-                (proven, true, None)
+                let index = LogIndex::empty(proven.base_index, proven.base_term);
+                (proven, index, Vec::new(), None, true, None)
             }
             Some(opened) => {
-                let recovered = wal.recover().map_err(wal_fault)?;
-                (recovered.proven, false, Some(opened))
+                let retained =
+                    load_retained(&disk, &opened.generation, &config.group, wal_generation)?;
+                let recovered = if let Some((_, manifest)) = &retained {
+                    let (live_base_index, live_base_term) = wal.peek_base().map_err(wal_fault)?;
+                    let retained_index = manifest.replay_segments(
+                        &mut disk.clone(),
+                        wal_group,
+                        live_base_index,
+                        live_base_term,
+                    )?;
+                    wal.recover_with_retained(Some(&retained_index))
+                        .map_err(wal_fault)?
+                } else {
+                    wal.recover().map_err(wal_fault)?
+                };
+                (
+                    recovered.proven,
+                    recovered.index,
+                    recovered.segment_summaries,
+                    retained,
+                    false,
+                    Some(opened),
+                )
             }
         };
-        // After an erasure the WAL starts after a cut and the files start from a snapshot: it must be there, be this
-        // group's and this generation's, and name the cut the WAL starts after. An open that finds otherwise refuses.
+        // After an erasure the metadata database and files start from a snapshot: it must be there, be this group's
+        // and this metadata generation's, and match the cut it started from. An open that finds otherwise refuses.
         let snapshot = match &opened {
-            Some(opened) if file_generation > FIRST_FILE_GENERATION => Some(load_snapshot(
+            Some(opened) if meta_generation > FIRST_FILE_GENERATION => Some(load_snapshot(
                 &disk,
                 &opened.generation,
                 &config.group,
-                file_generation,
+                wal_generation,
+                meta_generation,
                 &proven,
             )?),
             _ => None,
         };
-        let meta_dir = meta_child(file_generation);
+        let meta_dir = meta_child(meta_generation);
         // The metadata store is derived state (rulings R-20 and R-22): an open that finds it damaged, or older than the
-        // WAL's base (nothing can replay what the WAL no longer holds), rebuilds it only from a complete authoritative
-        // source: the whole WAL while it starts at index 0, replayed from its first entry (apply makes it identical), else
-        // the snapshot of the live generation plus the certified WAL suffix. [`rebuild_source`] refuses (`corrupt`)
-        // before anything is deleted when neither is complete.
+        // log's available base (nothing can replay what the log no longer holds), rebuilds it only from a complete
+        // authoritative source: the whole log while it starts at index 1 (`anchor == 0`), else the snapshot of the live
+        // generation plus the certified WAL suffix. [`rebuild_source`] refuses (`corrupt`) before anything is deleted
+        // when neither is complete.
         // Missing metadata is damage: with the creation mark it is rebuilt when the source is complete (checked before
         // anything is created) and refused otherwise.
+        let available_base = log_index.anchor().0;
         if marked && !member_present(&disk, &meta_dir, "meta.redb")? {
             rebuild_source(
-                proven.base_index,
+                available_base,
                 snapshot.as_ref().map(|(_, snapshot)| snapshot),
             )?;
         }
         let first = probe_meta(&disk, &crash, &config.group, &meta_dir);
         let rebuild = opened.is_some()
             && match &first {
-                Ok((_, _, applied)) => proven.base_index > 0 && *applied < proven.base_index,
+                Ok((_, _, applied)) => available_base > 0 && *applied < available_base,
                 Err(failure) => failure.damaged(),
             };
         let (store, meta_snapshot, meta_applied, meta_rebuilt, meta_from_snapshot) = if rebuild {
             drop(first);
             let source = rebuild_source(
-                proven.base_index,
+                available_base,
                 snapshot.as_ref().map(|(_, snapshot)| snapshot),
             )?;
             clear_child(&mut disk.clone(), &meta_dir)?;
@@ -946,7 +1070,8 @@ impl GroupStore {
             let (store, snapshot, applied) = first.map_err(MetaFailure::fault)?;
             (store, snapshot, applied, false, false)
         };
-        let reader = wal.reader().map_err(wal_fault)?;
+        let retained_ref = retained.as_ref().map(|(_, m)| m);
+        let reader = wal.reader().map_err(wal_fault)?.with_retained(retained_ref);
 
         // the generation: created now, or the live one
         let (generation, sealed_cut, sealed_files, verification) = match &opened {
@@ -957,7 +1082,7 @@ impl GroupStore {
                     &Publication {
                         cut: 0,
                         deny_generation: 0,
-                        mutable: mutable_files(&config.group, file_generation),
+                        mutable: mutable_files_pair(&config.group, wal_generation, meta_generation),
                         remove: Vec::new(),
                     },
                 )
@@ -977,7 +1102,7 @@ impl GroupStore {
             ),
         };
 
-        let mut apply = ApplyState::new(config.group, file_generation);
+        let mut apply = ApplyState::new(config.group, wal_generation);
         apply.set_sealed_cut(sealed_cut);
         // the fences the metadata store holds; the entries above its applied cut that the open replays add theirs
         let (mut denies, mut tombstones, mut epochs) = (Vec::new(), Vec::new(), Vec::new());
@@ -1013,7 +1138,9 @@ impl GroupStore {
             return Err(Fault::from(Cause::Corrupt));
         }
         let from = meta_applied.min(sealed_cut);
-        let frames = reader.entries(from, certified).map_err(wal_fault)?;
+        let frames = reader
+            .entries_from_index(&log_index, from, certified)
+            .map_err(wal_fault)?;
         let entries: Vec<EntryRef> = frames
             .into_iter()
             .map(|(locator, frame)| EntryRef {
@@ -1023,10 +1150,15 @@ impl GroupStore {
                 payload: Arc::new(frame.payload),
             })
             .collect();
+        let side_reader = wal.reader().map_err(wal_fault)?.with_retained(retained_ref);
+        let (retained_path, retained_manifest) = match retained {
+            Some((path, manifest)) => (Some(path), Some(manifest)),
+            None => (None, None),
+        };
         let mut side = MetaSide {
             store: Some(store),
             root,
-            reader: wal.reader().map_err(wal_fault)?,
+            reader: side_reader,
             disk: disk.clone(),
             apply,
             group: config.group,
@@ -1034,8 +1166,11 @@ impl GroupStore {
             crash: crash.clone(),
             unsealed: Vec::new(),
             generation,
-            file_generation,
+            wal_generation,
+            meta_generation,
             snapshot_path: snapshot.map(|(path, _)| path),
+            retained_path,
+            retained: retained_manifest,
             applied: meta_applied,
             admitted_high: 0,
             receipt_cursor: None,
@@ -1055,7 +1190,7 @@ impl GroupStore {
             verification,
             meta_rebuilt,
             meta_from_snapshot,
-            file_generation,
+            file_generation: wal_generation,
             base_index: proven.base_index,
             hard_state: proven.hard_state,
         };
@@ -1092,13 +1227,13 @@ impl GroupStore {
             cut: certified,
             window,
             segments: Arc::new(SegmentSet { segments }),
-            era: file_generation,
+            era: wal_generation,
         };
         let source = Arc::new(StoreSource::new(
             reader,
             disk.clone(),
             base,
-            file_generation,
+            wal_generation,
             reads,
         ));
         // the fences the log holds (those of the metadata store and of the entries the open replayed): the owner publishes
@@ -1113,6 +1248,8 @@ impl GroupStore {
             wal,
             meta: side,
             proven,
+            log_index,
+            segment_summaries,
             source,
             view,
             applied: certified,
@@ -1132,6 +1269,26 @@ impl GroupStore {
 pub(crate) enum CutResult {
     Done(Option<CutDone>),
     StagedMismatch(Fault),
+}
+
+/// What a WAL-rotating PR-7 retained-tail cut hands back to the owner loop for atomic installation.
+pub(crate) struct RetainedCutDone<X: DurableDisk + Send + 'static>
+where
+    X::File: Send + Sync + 'static,
+{
+    pub(crate) done: CutDone,
+    pub(crate) proven: Proven,
+    pub(crate) clamped_index: LogIndex,
+    pub(crate) retired: Retired<X>,
+}
+
+struct StagedRetained<X: DurableDisk + Send + 'static>
+where
+    X::File: Send + Sync + 'static,
+{
+    retained: Option<RetainedManifest>,
+    wal: WalIo<DomainDisk<X>, SharedCrash>,
+    proven: Proven,
 }
 
 impl<X: DurableDisk + Send + 'static> MetaSide<X>
@@ -1158,7 +1315,7 @@ where
         self.ensure_store()?;
         let apply = &self.apply;
         let group = self.group;
-        let file_generation = self.file_generation;
+        let file_generation = self.wal_generation;
         let store = self
             .store
             .as_mut()
@@ -1298,7 +1455,7 @@ where
         let publication = Publication {
             cut: limit,
             deny_generation: 0,
-            mutable: mutable_files(&self.group, self.file_generation),
+            mutable: mutable_files_pair(&self.group, self.wal_generation, self.meta_generation),
             remove: Vec::new(),
         };
         let committed = match self
@@ -1355,11 +1512,504 @@ where
             forced_merges,
             merge_error,
             record_error,
+            retain_from: self.retained.as_ref().map(|r| r.retain_from),
+            retained_segments: self.retained.as_ref().map_or(0, |r| r.segments.len()),
+            wal_generation: self.wal_generation,
         };
         Ok(CutResult::Done(Some(CutDone {
             report,
             segments: built.into_iter().map(|b| b.segment).collect(),
         })))
+    }
+
+    /// Reads and verifies any WAL frame (from the live WAL or any retained read-only WAL generation) by its locator.
+    pub fn read_wal_frame(&self, at: &Locator) -> Result<Frame, Fault> {
+        self.reader.read_frame(at).map_err(wal_fault)
+    }
+
+    /// The canonical manifest of retained read-only WAL segments pinned by the live generation, if any.
+    pub fn retained_manifest(&self) -> Option<&RetainedManifest> {
+        self.retained.as_ref()
+    }
+
+    /// Performs a WAL-rotating PR-7 retained-tail cut: seals window rows up to `limit`, adopts newly retained read-only
+    /// WAL segments from the superseded WAL generation (without rewriting any frame or rehashing already-retained
+    /// segments), stages `retained.sprt`, creates the new empty live WAL seeded at `(live_last_index, live_last_term,
+    /// hard_state)`, and atomically publishes the new generation.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn cut_retained_inner(
+        &mut self,
+        limit: u64,
+        wal: &mut WalIo<DomainDisk<X>, SharedCrash>,
+        source: &StoreSource<X>,
+        policy: RetainPolicy,
+        log_index: &LogIndex,
+        live_summaries: &[WalSegmentSummary],
+        live_unit: u32,
+        hard_state: HardState,
+        live_last_index: u64,
+    ) -> Result<Option<RetainedCutDone<X>>, Fault> {
+        self.ensure_store()?;
+        let prev_sealed = self.apply.sealed_cut();
+        if limit <= prev_sealed {
+            return Ok(None);
+        }
+        if limit > live_last_index {
+            return Err(Fault::from(Cause::Corrupt));
+        }
+        let live_last_term = log_index
+            .term_at(live_last_index)
+            .ok_or_else(|| Fault::from(Cause::Corrupt))?;
+        let split = self.unsealed.partition_point(|row| row.index <= limit);
+        let rows: Vec<Row> = self.unsealed[..split].to_vec();
+
+        // Forced manifest merges before staging so the root stays within capacity (ruling R-24).
+        let before_pre_merges = Disk::bytes_submitted(&self.disk);
+        let mut forced_merges = 0u32;
+        while self.root.manifest_segments() > MAX_MANIFEST_SEGMENTS / 2 {
+            match self.root.merge_next(Some(self.generation), true) {
+                Ok(Some(merged)) => {
+                    self.generation = merged.generation;
+                    forced_merges += 1;
+                }
+                Ok(None) => break,
+                Err(e) => return Err(root_fault(e)),
+            }
+        }
+        let pre_merge_bytes = Disk::bytes_submitted(&self.disk) - before_pre_merges;
+
+        let next_wal_gen = self.wal_generation + 1;
+        let next_wal_dir = wal_child(next_wal_gen);
+        self.discard_unpublished()?;
+        clear_child(&mut self.disk.clone(), &next_wal_dir)?;
+
+        let generation = self
+            .root
+            .next_generation()
+            .map_err(|e| self.map_root_fault(e))?;
+        let before = Disk::bytes_submitted(&self.disk);
+
+        // 1. Build new sealed data segments from window rows in (prev_sealed, limit].
+        let (mut frames_read, mut bytes_read) = (0u64, 0u64);
+        let reader = &self.reader;
+        let built = cut::build(generation, &rows, &mut |locator| {
+            let frame = reader.read_frame(locator).map_err(wal_fault)?;
+            frames_read += 1;
+            bytes_read += frame.payload.len() as u64;
+            decode_batch(&frame.payload)
+        })?;
+
+        // 2. Select retained WAL segments from existing retained + superseded live WAL generation.
+        enum Candidate<'a> {
+            Existing(RetainedSegmentMeta),
+            New(&'a WalSegmentSummary, String),
+        }
+        impl Candidate<'_> {
+            fn predecessor_index(&self) -> u64 {
+                match self {
+                    Candidate::Existing(m) => m.predecessor_index,
+                    Candidate::New(s, _) => s.predecessor_index,
+                }
+            }
+            fn certified_len(&self) -> u64 {
+                match self {
+                    Candidate::Existing(m) => m.certified_len,
+                    Candidate::New(s, _) => s.certified_len,
+                }
+            }
+            fn min_trunc(&self) -> u64 {
+                let truncs = match self {
+                    Candidate::Existing(m) => &m.truncations,
+                    Candidate::New(s, _) => &s.truncations,
+                };
+                truncs.iter().copied().min().unwrap_or(u64::MAX)
+            }
+            fn path(&self) -> &str {
+                match self {
+                    Candidate::Existing(m) => &m.path,
+                    Candidate::New(_, p) => p,
+                }
+            }
+        }
+
+        let old_wal_dir = wal_child(self.wal_generation);
+        let mut candidates: Vec<Candidate<'_>> = Vec::new();
+        if let Some(existing) = &self.retained {
+            for seg in &existing.segments {
+                candidates.push(Candidate::Existing(seg.clone()));
+            }
+        }
+        for summary in live_summaries {
+            if summary.has_frames && summary.certified_len > 0 {
+                let path = format!("{old_wal_dir}/seg-{:020}", summary.segment);
+                candidates.push(Candidate::New(summary, path));
+            }
+        }
+
+        let desired = policy
+            .desired_retain_from(limit)
+            .max(log_index.first_index());
+        let keep_start = if desired > live_last_index || candidates.is_empty() {
+            candidates.len()
+        } else {
+            // Compute which suffix starts are self-contained for truncation replay:
+            // every Truncate{from} in candidates[k..] needs term(from - 1), so predecessor_index < min_trunc_from[k].
+            let n = candidates.len();
+            let mut valid_start = vec![false; n];
+            let mut suffix_min_trunc = u64::MAX;
+            for k in (0..n).rev() {
+                suffix_min_trunc = suffix_min_trunc.min(candidates[k].min_trunc());
+                valid_start[k] = candidates[k].predecessor_index() < suffix_min_trunc;
+            }
+            // Largest valid start covering `desired` (`predecessor_index < desired`).
+            let mut start = (0..n)
+                .rev()
+                .find(|&k| valid_start[k] && candidates[k].predecessor_index() < desired)
+                .unwrap_or(0);
+
+            // Enforce `max_segments` and `max_bytes` caps by dropping oldest segments without ever dropping
+            // uncommitted entries above `limit`.
+            let total_bytes_from = |from_k: usize| -> u64 {
+                candidates[from_k..]
+                    .iter()
+                    .fold(0u64, |acc, c| acc.saturating_add(c.certified_len()))
+            };
+            while start < n
+                && ((n - start) > policy.max_segments || total_bytes_from(start) > policy.max_bytes)
+            {
+                let next_valid = ((start + 1)..n)
+                    .find(|&k2| valid_start[k2] && candidates[k2].predecessor_index() <= limit);
+                if let Some(k2) = next_valid {
+                    start = k2;
+                } else if live_last_index <= limit {
+                    // No valid non-empty suffix fits within `retain_cap` and no uncommitted entries exist above
+                    // `limit`: drop the retained tail completely so `max_segments` and `max_bytes` are enforced.
+                    start = n;
+                    break;
+                } else {
+                    break;
+                }
+            }
+            start
+        };
+
+        let (effective_retain_from, predecessor_term) = if keep_start >= candidates.len() {
+            (live_last_index.saturating_add(1), live_last_term)
+        } else {
+            let oldest_first = candidates[keep_start].predecessor_index().saturating_add(1);
+            let rf = desired.max(oldest_first);
+            let pred_idx = rf
+                .checked_sub(1)
+                .ok_or_else(|| Fault::from(Cause::Corrupt))?;
+            let pred_term = log_index
+                .term_at(pred_idx)
+                .ok_or_else(|| Fault::from(Cause::Corrupt))?;
+            (rf, pred_term)
+        };
+
+        // Determine paths to remove from the generation root's live sealed set.
+        let kept_paths: BTreeSet<&str> = candidates[keep_start..]
+            .iter()
+            .map(Candidate::path)
+            .collect();
+        let mut removed_paths: Vec<String> = Vec::new();
+        if let Some(old_path) = &self.retained_path {
+            removed_paths.push(old_path.clone());
+        }
+        if let Some(existing) = &self.retained {
+            for seg in &existing.segments {
+                if !kept_paths.contains(seg.path.as_str()) {
+                    removed_paths.push(seg.path.clone());
+                }
+            }
+        }
+
+        // 3. Stage data segments, adopt ONLY newly retained WAL segments (existing ones stay in `held.live` without
+        //    rehashing!), stage `retained.sprt`, and create the new empty live WAL.
+        let stage_result: Result<StagedRetained<X>, Fault> = (|| {
+            for file in &built {
+                self.root
+                    .stage_file(generation, &file.name, &file.bytes)
+                    .map_err(|e| self.map_root_fault(e))?;
+            }
+            let mut disk = self.disk.clone();
+            let base = disk.root();
+            for file in &built {
+                let found = read_file(&mut disk, &base.join(sealed_path(generation, &file.name)))
+                    .map_err(read_fault)?;
+                if found != file.bytes {
+                    return Err(Fault::from(Cause::Corrupt));
+                }
+            }
+
+            let mut kept_segments: Vec<RetainedSegmentMeta> =
+                Vec::with_capacity(candidates.len().saturating_sub(keep_start));
+            for cand in &candidates[keep_start..] {
+                match cand {
+                    Candidate::Existing(meta) => {
+                        // Already in `held.live`: carried forward without re-reading or rehashing!
+                        kept_segments.push(meta.clone());
+                    }
+                    Candidate::New(summary, path) => {
+                        let sealed = self
+                            .root
+                            .adopt_sealed(generation, path)
+                            .map_err(|e| self.map_root_fault(e))?;
+                        if sealed.len != summary.certified_len {
+                            return Err(Fault::from(Cause::Corrupt));
+                        }
+                        kept_segments.push(RetainedSegmentMeta {
+                            path: path.clone(),
+                            wal_generation: self.wal_generation,
+                            segment: summary.segment,
+                            unit: live_unit,
+                            certified_len: summary.certified_len,
+                            certified_frontier_offset: summary.certified_frontier_offset,
+                            certified_frontier_ordinal: summary.certified_frontier_ordinal,
+                            certified_frontier_checksum: summary.certified_frontier_checksum,
+                            has_entries: summary.has_entries,
+                            first_index: summary.first_index,
+                            first_term: summary.first_term,
+                            last_index: summary.last_index,
+                            last_term: summary.last_term,
+                            predecessor_index: summary.predecessor_index,
+                            predecessor_term: summary.predecessor_term,
+                            truncations: summary.truncations.clone(),
+                            sha256: sealed.digest,
+                        });
+                    }
+                }
+            }
+
+            let new_retained = if kept_segments.is_empty() {
+                None
+            } else {
+                let manifest = RetainedManifest {
+                    group: self.group,
+                    live_wal_generation: next_wal_gen,
+                    retain_from: effective_retain_from,
+                    predecessor_term,
+                    max_segments: u32::try_from(policy.max_segments).unwrap_or(u32::MAX),
+                    max_bytes: policy.max_bytes,
+                    segments: kept_segments,
+                };
+                let encoded = manifest.encode();
+                self.root
+                    .stage_file(generation, RETAINED_FILE, &encoded)
+                    .map_err(|e| self.map_root_fault(e))?;
+                let found = read_file(
+                    &mut disk,
+                    &base.join(sealed_path(generation, RETAINED_FILE)),
+                )
+                .map_err(read_fault)?;
+                if found != encoded {
+                    return Err(Fault::from(Cause::Corrupt));
+                }
+                Some(manifest)
+            };
+
+            let new_wal_cfg = GroupConfig {
+                group: wal_group_of(&self.group),
+                generation: next_wal_gen,
+                incarnation: self.config.incarnation,
+                segment_bytes: self.config.segment_bytes,
+            };
+            let mut new_wal = WalIo::open_with_crash(
+                self.disk.clone(),
+                &next_wal_dir,
+                new_wal_cfg,
+                self.crash.clone(),
+            )
+            .map_err(wal_fault)?;
+            let new_proven = new_wal
+                .create(live_last_index, live_last_term, hard_state)
+                .map_err(wal_fault)?;
+            Ok(StagedRetained {
+                retained: new_retained,
+                wal: new_wal,
+                proven: new_proven,
+            })
+        })();
+
+        let StagedRetained {
+            retained: new_retained,
+            wal: new_wal,
+            proven: new_proven,
+        } = match stage_result {
+            Ok(staged) => staged,
+            Err(fault) => {
+                let _ = self.root.discard(generation);
+                let _ = clear_child(&mut self.disk.clone(), &next_wal_dir);
+                return Err(fault);
+            }
+        };
+
+        let new_meta_reader = match new_wal.reader().map_err(wal_fault) {
+            Ok(r) => r.with_retained(new_retained.as_ref()),
+            Err(fault) => {
+                drop(new_wal.into_disk());
+                let _ = self.root.discard(generation);
+                let _ = clear_child(&mut self.disk.clone(), &next_wal_dir);
+                return Err(fault);
+            }
+        };
+        let new_source_reader = match new_wal.reader().map_err(wal_fault) {
+            Ok(r) => r.with_retained(new_retained.as_ref()),
+            Err(fault) => {
+                drop(new_wal.into_disk());
+                let _ = self.root.discard(generation);
+                let _ = clear_child(&mut self.disk.clone(), &next_wal_dir);
+                return Err(fault);
+            }
+        };
+
+        // Precompute the clamped LogIndex BEFORE publishing so post-commit installation is infallible and `wal` /
+        // `WalCore` can never diverge onto different WAL generations.
+        let clamped_index = if new_retained.is_some() {
+            let mut idx = log_index.clone();
+            match idx.compact_to(effective_retain_from) {
+                Ok(()) => idx,
+                Err(_) => {
+                    drop(new_wal.into_disk());
+                    let _ = self.root.discard(generation);
+                    let _ = clear_child(&mut self.disk.clone(), &next_wal_dir);
+                    return Err(Fault::from(Cause::Corrupt));
+                }
+            }
+        } else {
+            LogIndex::empty(live_last_index, live_last_term)
+        };
+
+        // 4. Atomic compare-and-swap commit of the generation root: rotates only `wal_generation`.
+        let publication = Publication {
+            cut: limit,
+            deny_generation: 0,
+            mutable: mutable_files_pair(&self.group, next_wal_gen, self.meta_generation),
+            remove: removed_paths,
+        };
+        let committed = match self
+            .root
+            .commit(generation, Some(self.generation), &publication)
+        {
+            Ok(committed) => committed,
+            Err(e) => {
+                drop(new_wal.into_disk());
+                let fault = self.map_root_fault(e);
+                if fault.retryable() {
+                    let _ = self.root.discard(generation);
+                    let _ = clear_child(&mut self.disk.clone(), &next_wal_dir);
+                }
+                return Err(fault);
+            }
+        };
+
+        // 5. Install the new WAL generation, clamped LogIndex and readers (infallible: generation is already live).
+        let retained_count = new_retained.as_ref().map_or(0, |m| m.segments.len());
+        let old_wal = std::mem::replace(wal, new_wal);
+        drop(old_wal.into_disk());
+        let retired = source.reinstall(new_source_reader, next_wal_gen, &[]);
+        self.reader = new_meta_reader;
+        self.generation = generation;
+        self.wal_generation = next_wal_gen;
+        self.apply.generation = next_wal_gen;
+        self.retained_path = new_retained
+            .as_ref()
+            .map(|_| sealed_path(generation, RETAINED_FILE));
+        self.retained = new_retained;
+        self.apply.set_sealed_cut(limit);
+        self.unsealed.drain(..split);
+        // Pruning outcomes is cleanup after the cut is already durable and installed: a transient refusal leaves the
+        // outcomes for the next cut, and a non-retryable failure (which latched the domain) is surfaced in
+        // `record_error` without aborting `RetainedCutDone` (so `WalCore` never diverges from `WalIo`).
+        let prune_error = self
+            .prune_outcomes(limit, limit - prev_sealed)
+            .err()
+            .filter(|f| !f.retryable());
+        let bytes_written = Disk::bytes_submitted(&self.disk) - before;
+
+        let before_merge = Disk::bytes_submitted(&self.disk);
+        let mut manifest_segments = committed.segments;
+        let mut record_error = committed
+            .record_error
+            .as_ref()
+            .map(record_fault)
+            .or(prune_error);
+        let merged = self.root.merge_next(Some(generation), false);
+        let (merge_generation, merge_error) = match merged {
+            Ok(Some(merged)) => {
+                self.generation = merged.generation;
+                manifest_segments = merged.segments;
+                record_error = record_error.or(merged.record_error.as_ref().map(record_fault));
+                (Some(merged.generation), None)
+            }
+            Ok(None) => (None, None),
+            Err(e) => (None, Some(self.map_root_fault(e))),
+        };
+        let report = CutReport {
+            cut: limit,
+            generation,
+            frames_read,
+            bytes_read,
+            files: built.iter().map(|b| b.name.clone()).collect(),
+            bytes_written,
+            manifest_segments,
+            merge_generation,
+            merge_bytes_written: pre_merge_bytes
+                + (Disk::bytes_submitted(&self.disk) - before_merge),
+            forced_merges,
+            merge_error,
+            record_error,
+            retain_from: Some(effective_retain_from),
+            retained_segments: retained_count,
+            wal_generation: next_wal_gen,
+        };
+        Ok(Some(RetainedCutDone {
+            done: CutDone {
+                report,
+                segments: built.into_iter().map(|b| b.segment).collect(),
+            },
+            proven: new_proven,
+            clamped_index,
+            retired,
+        }))
+    }
+
+    /// Single-threaded / test entry point for [`MetaSide::cut_retained_inner`]: rotates the WAL and reinstalls `core`.
+    #[cfg(feature = "testing")]
+    pub fn cut_retained_with_wal(
+        &mut self,
+        limit: u64,
+        wal: &mut WalIo<DomainDisk<X>, SharedCrash>,
+        core: &mut WalCore,
+        source: &StoreSource<X>,
+        policy: RetainPolicy,
+    ) -> Result<Option<CutDone>, Fault> {
+        let log_index = core.log_index().clone();
+        let summaries = core.segment_summaries().to_vec();
+        let unit = core.unit();
+        let hard_state = core.certified_hard_state();
+        let live_last_index = core.certified_last_index();
+        let Some(RetainedCutDone {
+            done,
+            proven,
+            clamped_index,
+            ..
+        }) = self.cut_retained_inner(
+            limit,
+            wal,
+            source,
+            policy,
+            &log_index,
+            &summaries,
+            unit,
+            hard_state,
+            live_last_index,
+        )?
+        else {
+            return Ok(None);
+        };
+        core.reinstall_after_cut(&proven, clamped_index);
+        Ok(Some(done))
     }
 
     /// The stored receipt of an identity, as of the last commit (a read of the metadata store, not a write).

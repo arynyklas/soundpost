@@ -52,6 +52,12 @@ pub struct CutReport {
     /// Why the verified-set record could not be advanced by the cut or the merge (a failed sync latched the domain; the
     /// generation is published all the same).
     pub record_error: Option<Fault>,
+    /// The clamped `first_index` after a WAL-rotating retained-tail cut (`None` for a window-only cut).
+    pub retain_from: Option<u64>,
+    /// Number of read-only retained WAL segments carried in the live generation after this cut.
+    pub retained_segments: usize,
+    /// The live WAL file generation after this cut.
+    pub wal_generation: u64,
 }
 
 /// What a cut hands to the owner: the report, and the new sealed segments to add to the view.

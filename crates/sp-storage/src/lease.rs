@@ -102,8 +102,15 @@ impl Drop for Lease<'_> {
     fn drop(&mut self) {
         drop(self.handle.take());
         let mut state = self.table.lock();
-        if let Some(entry) = state.open.get_mut(&self.path) {
+        let retired = state.retired;
+        let remove = if let Some(entry) = state.open.get_mut(&self.path) {
             entry.leases = entry.leases.saturating_sub(1);
+            retired && entry.leases == 0
+        } else {
+            false
+        };
+        if remove {
+            state.open.remove(&self.path);
         }
         drop(state);
         self.table.released.notify_all();
@@ -188,7 +195,10 @@ impl FileLeases {
     /// the check being made under the same mutex as every open and every lease, so an open either began before (it is
     /// counted, listed and waited for) or is refused. Reads that hold a lease go on until they end it.
     pub fn retire(&self) {
-        self.lock().retired = true;
+        let mut state = self.lock();
+        state.retired = true;
+        state.open.retain(|_, entry| entry.leases > 0);
+        drop(state);
         self.released.notify_all();
     }
 

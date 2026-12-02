@@ -946,6 +946,8 @@ impl SimGroup {
             wal,
             meta,
             proven,
+            log_index,
+            segment_summaries,
             source,
             view,
             applied,
@@ -955,13 +957,15 @@ impl SimGroup {
             deny: opened_deny,
         } = GroupStore::open(domain.disk(), &store_config, crash, None)?;
         let cell = Arc::new(ViewCell::new(view.clone()));
-        let core = GroupCore::new(
+        let core = GroupCore::with_wal_state(
             GroupCoreConfig {
                 group,
                 incarnation: config.incarnation,
                 segment_bytes: config.segment_bytes,
             },
             &proven,
+            log_index,
+            segment_summaries,
             applied,
         );
         let schedule = CutSchedule::staggered(config.slot, report.sealed_cut, config.cut_every);

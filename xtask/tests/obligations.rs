@@ -1748,7 +1748,7 @@ mod gate {
     }
 
     /// The matrix `xtask/src/models.rs` pins (`REQUIRED`), restated: configuration, expectation.
-    const MATRIX: [(&str, &str); 19] = [
+    const MATRIX: [(&str, &str); 22] = [
         ("correct", "pass"),
         ("early_ack", "violates NoReleaseBeforeSync"),
         ("apply_before_sync", "violates ReleasedIsDurable"),
@@ -1769,6 +1769,14 @@ mod gate {
             "violates OnlyCurrentGenerationServed",
         ),
         ("root_not_synced", "violates OnlyCurrentGenerationServed"),
+        (
+            "recovery_ignores_truncate",
+            "violates RecoveryNeverDropsAProvenDurableFrame",
+        ),
+        (
+            "truncate_not_certified_before_append",
+            "violates RecoveryNeverDropsAProvenDurableFrame",
+        ),
         (
             "reach_release_after_live_sync",
             "reaches Unreachable_ReleaseAfterLiveSync",
@@ -1810,8 +1818,12 @@ mod gate {
             "reach_live_certify_then_damage",
             "reaches Unreachable_LiveCertifiedFrameDamagedIsCorrupt",
         ),
+        (
+            "reach_truncate_replaces_suffix",
+            "reaches Unreachable_TruncateReplacesSuffix",
+        ),
     ];
-    const MUTANT_FLAGS: [(&str, &str); 7] = [
+    const MUTANT_FLAGS: [(&str, &str); 9] = [
         ("early_ack", "EarlyAck"),
         ("apply_before_sync", "ApplyBeforeSync"),
         ("tail_as_torn", "TailAsTorn"),
@@ -1819,6 +1831,11 @@ mod gate {
         ("ignore_older_bad_slot", "IgnoreOlderBadSlot"),
         ("serve_before_current_synced", "ServeBeforeCurrentSynced"),
         ("root_not_synced", "RootNotSynced"),
+        ("recovery_ignores_truncate", "RecoveryIgnoresTruncate"),
+        (
+            "truncate_not_certified_before_append",
+            "TruncateNotCertifiedBeforeAppend",
+        ),
     ];
     const CORRECT_INVARIANTS: [&str; 9] = [
         "TypeOK",
@@ -1876,7 +1893,7 @@ exit "$(cat "$0.d/$cfg.code")"
 
     fn cfg_text(name: &str, expect: &str) -> String {
         let mut c = format!(
-            "\\* expect: {expect}\nSPECIFICATION Spec\nCHECK_DEADLOCK FALSE\nCONSTANTS\n    Batches = {{b1, b2, b3}}\n    MaxIdx = 3\n    SegSize = 1\n    MaxCrashes = 2\n    MaxFails = 1\n    MaxDamage = 1\n    MaxSwitches = 1\n    DamageFrames = TRUE\n    DamageSlots = TRUE\n    DamageRoots = TRUE\n"
+            "\\* expect: {expect}\nSPECIFICATION Spec\nCHECK_DEADLOCK FALSE\nCONSTANTS\n    Batches = {{b1, b2, b3}}\n    MaxIdx = 3\n    SegSize = 1\n    MaxCrashes = 2\n    MaxFails = 1\n    MaxDamage = 1\n    MaxTruncs = 1\n    MaxSwitches = 1\n    DamageFrames = TRUE\n    DamageSlots = TRUE\n    DamageRoots = TRUE\n"
         );
         let flag = MUTANT_FLAGS
             .iter()
@@ -1889,6 +1906,8 @@ exit "$(cat "$0.d/$cfg.code")"
             "IgnoreOlderBadSlot",
             "ServeBeforeCurrentSynced",
             "RootNotSynced",
+            "RecoveryIgnoresTruncate",
+            "TruncateNotCertifiedBeforeAppend",
         ] {
             c.push_str(&format!(
                 "    {m} = {}\n",
@@ -2043,6 +2062,8 @@ exit "$(cat "$0.d/$cfg.code")"
                 "early_ack",
                 "tail_as_torn",
                 "reach_live_certify_then_damage",
+                "recovery_ignores_truncate",
+                "truncate_not_certified_before_append",
             ] {
                 let (ok, text) = self.models("ok", &["export", name]);
                 assert!(ok, "{text}");

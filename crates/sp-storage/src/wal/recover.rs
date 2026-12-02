@@ -26,11 +26,13 @@
 use sp_durablefs::DurableDisk;
 use sp_sim::{Disk, DiskError};
 
-use super::frame::{HardState, Kind, Position, frame_len};
+use super::frame::{HardState, Kind, Position, decode_truncate, frame_len};
 use super::frontier::{
     FrontierHeader, MAX_UNIT, REGION, Slot, SlotFrame, decode_header, decode_slot, frame_align,
     slot_offset,
 };
+use super::index::LogIndex;
+use super::retained::WalSegmentSummary;
 use super::segment::{FrameFault, Locator, WalPaths, parse_segment_name, read_frame_at};
 
 /// The last certified frame, as recovery or the core knows it.
@@ -79,11 +81,14 @@ pub struct Truncated {
     pub removed: bool,
 }
 
-/// What recovery found: the proven prefix and the ranges beyond it.
+/// What recovery found: the proven prefix, the ranges beyond it, the canonical in-memory [`LogIndex`] and per-segment
+/// certified summaries for retained-tail cuts.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Recovered {
     pub proven: Proven,
     pub truncated: Vec<Truncated>,
+    pub index: LogIndex,
+    pub segment_summaries: Vec<WalSegmentSummary>,
 }
 
 /// Media corruption inside what the WAL promised: the store refuses service.
@@ -123,6 +128,8 @@ pub enum Corruption {
     FrontierMismatch(String),
     /// The last hard-state frame is not the hard state the frontier records.
     HardStateMismatch,
+    /// The certified hard state's commit index lies above the certified last index of the log.
+    CommitBeyondLog { commit: u64, last_index: u64 },
 }
 
 impl core::fmt::Display for Corruption {
@@ -177,6 +184,12 @@ impl core::fmt::Display for Corruption {
                 write!(
                     f,
                     "the last hard-state frame is not the frontier's hard state"
+                )
+            }
+            Corruption::CommitBeyondLog { commit, last_index } => {
+                write!(
+                    f,
+                    "the hard state commit index {commit} exceeds the certified last index {last_index}"
                 )
             }
         }
@@ -236,12 +249,25 @@ pub fn recover<D: DurableDisk>(
     group: u64,
     generation: u64,
 ) -> Result<Recovered, OpenError> {
+    recover_with_retained(disk, paths, group, generation, None)
+}
+
+/// [`recover`] seeded with the canonical [`LogIndex`] replayed from retained read-only WAL segments of superseded
+/// generations (PR-7), so any cross-boundary [`Kind::Truncate`] frame in the live WAL is verified against the true
+/// predecessor term and the returned `Recovered::index` spans retained + live.
+pub fn recover_with_retained<D: DurableDisk>(
+    disk: &mut D,
+    paths: &WalPaths,
+    group: u64,
+    generation: u64,
+    retained: Option<&LogIndex>,
+) -> Result<Recovered, OpenError> {
     let frontier = match disk.open(&paths.frontier()) {
         Ok(file) => file,
         Err(DiskError::NotFound) => return Err(OpenError::Absent),
         Err(e) => return Err(OpenError::Io(e)),
     };
-    let result = recover_from(disk, paths, group, generation, frontier);
+    let result = recover_from(disk, paths, group, generation, frontier, retained);
     disk.close(frontier);
     result
 }
@@ -264,6 +290,7 @@ fn recover_from<D: DurableDisk>(
     group: u64,
     generation: u64,
     frontier: D::File,
+    retained: Option<&LogIndex>,
 ) -> Result<Recovered, OpenError> {
     let file_len = disk.len(frontier).map_err(OpenError::Io)?;
 
@@ -364,13 +391,20 @@ fn recover_from<D: DurableDisk>(
         _ => {}
     }
 
-    let scanned = scan(disk, paths, &header, unit, &proven, older.last)?;
+    let scanned = scan(disk, paths, &header, unit, &proven, older.last, retained)?;
     if scanned.hard_state != proven.hard_state {
         return Err(corrupt(Corruption::HardStateMismatch));
     }
     // The older slot's hard state is checked against the log at its own boundary.
     if older.last.is_some() && scanned.other_hard_state != Some(older.hard_state) {
         return Err(corrupt(Corruption::HardStateMismatch));
+    }
+    // A commit index above the certified last index is corrupt (Task 2.8, D7.1-23).
+    if proven.hard_state.commit > scanned.last_index {
+        return Err(corrupt(Corruption::CommitBeyondLog {
+            commit: proven.hard_state.commit,
+            last_index: scanned.last_index,
+        }));
     }
 
     let (tail_segment, tail_offset) = scanned.tail;
@@ -435,6 +469,8 @@ fn recover_from<D: DurableDisk>(
             frames: scanned.frames,
         },
         truncated,
+        index: scanned.index,
+        segment_summaries: scanned.segment_summaries,
     })
 }
 
@@ -452,6 +488,8 @@ struct Scanned {
     other_seen: bool,
     /// The hard state of the scanned log right after that frame.
     other_hard_state: Option<HardState>,
+    index: LogIndex,
+    segment_summaries: Vec<WalSegmentSummary>,
 }
 
 fn open_segment<D: DurableDisk>(
@@ -481,7 +519,21 @@ fn scan<D: DurableDisk>(
     unit: u32,
     proven: &Slot,
     other: Option<SlotFrame>,
+    retained: Option<&LogIndex>,
 ) -> Result<Scanned, OpenError> {
+    let initial_index = match retained {
+        Some(ret) => {
+            if ret.last_index() != header.base_index
+                || ret.term_at(header.base_index) != Some(header.base_term)
+            {
+                return Err(corrupt(Corruption::FrontierMismatch(
+                    "the retained tail does not match this WAL's base index and term".to_owned(),
+                )));
+            }
+            ret.clone()
+        }
+        None => LogIndex::empty(header.base_index, header.base_term),
+    };
     let mut state = Scanned {
         last_index: header.base_index,
         last_term: header.base_term,
@@ -492,6 +544,8 @@ fn scan<D: DurableDisk>(
         tail_len: 0,
         other_seen: false,
         other_hard_state: None,
+        index: initial_index,
+        segment_summaries: Vec::new(),
     };
     let mut open: Option<D::File> = None;
     let result = walk(
@@ -515,6 +569,25 @@ fn scan<D: DurableDisk>(
     Ok(state)
 }
 
+fn new_segment_summary(segment: u64, pred_index: u64, pred_term: u64) -> WalSegmentSummary {
+    WalSegmentSummary {
+        segment,
+        certified_len: 0,
+        certified_frontier_offset: 0,
+        certified_frontier_ordinal: 0,
+        certified_frontier_checksum: 0,
+        has_frames: false,
+        has_entries: false,
+        first_index: 0,
+        first_term: 0,
+        last_index: pred_index,
+        last_term: pred_term,
+        predecessor_index: pred_index,
+        predecessor_term: pred_term,
+        truncations: Vec::new(),
+    }
+}
+
 fn walk<D: DurableDisk>(
     disk: &mut D,
     paths: &WalPaths,
@@ -536,6 +609,7 @@ fn walk<D: DurableDisk>(
         state.tail_len = len;
         return Ok(());
     };
+    let mut cur_summary = new_segment_summary(0, state.last_index, state.last_term);
     loop {
         if segment > target.segment || (segment == target.segment && offset > target.offset) {
             return Err(corrupt(Corruption::FrontierMismatch(format!(
@@ -546,6 +620,9 @@ fn walk<D: DurableDisk>(
         if offset >= len {
             // The frames of this segment end here.
             if segment < target.segment {
+                if cur_summary.has_frames {
+                    state.segment_summaries.push(cur_summary);
+                }
                 if let Some(old) = open.take() {
                     disk.close(old);
                 }
@@ -555,6 +632,7 @@ fn walk<D: DurableDisk>(
                 *open = Some(next);
                 file = next;
                 len = next_len;
+                cur_summary = new_segment_summary(segment, state.last_index, state.last_term);
                 continue;
             }
             return Err(corrupt(Corruption::SegmentShort { segment, offset }));
@@ -578,6 +656,23 @@ fn walk<D: DurableDisk>(
                 if state.last_index.checked_add(1) != Some(frame.index) {
                     return Err(sequence("the entry does not follow the previous index"));
                 }
+                let loc = Locator {
+                    group: header.group,
+                    generation: header.generation,
+                    segment,
+                    offset,
+                    index: frame.index,
+                    term: frame.term,
+                };
+                state
+                    .index
+                    .push(loc)
+                    .map_err(|_| sequence("entry creates a hole in the log index"))?;
+                if !cur_summary.has_entries {
+                    cur_summary.has_entries = true;
+                    cur_summary.first_index = frame.index;
+                    cur_summary.first_term = frame.term;
+                }
                 state.last_index = frame.index;
                 state.last_term = frame.term;
             }
@@ -588,6 +683,35 @@ fn walk<D: DurableDisk>(
                 state.hard_state = HardState::decode(&frame.payload)
                     .ok_or_else(|| sequence("the hard-state payload is not three words"))?;
             }
+            Kind::Truncate => {
+                let from_index = decode_truncate(&frame.payload)
+                    .ok_or_else(|| sequence("the truncate payload is not one u64"))?;
+                if from_index <= state.hard_state.commit {
+                    return Err(sequence("a truncate frame reaches at or below commit"));
+                }
+                let keep_through = from_index
+                    .checked_sub(1)
+                    .ok_or_else(|| sequence("a truncate frame has from_index 0"))?;
+                if from_index < state.index.first_index()
+                    || from_index > state.last_index.saturating_add(1)
+                {
+                    return Err(sequence("a truncate frame is out of log bounds"));
+                }
+                if frame.index != keep_through
+                    || state.index.term_at(keep_through) != Some(frame.term)
+                {
+                    return Err(sequence(
+                        "the truncate frame header disagrees with its predecessor",
+                    ));
+                }
+                state
+                    .index
+                    .truncate(from_index)
+                    .map_err(|_| sequence("truncate failed on log index"))?;
+                state.last_index = keep_through;
+                state.last_term = frame.term;
+                cur_summary.truncations.push(from_index);
+            }
         }
         if frame.ordinal != state.frames {
             return Err(sequence(
@@ -597,6 +721,13 @@ fn walk<D: DurableDisk>(
         state.frames += 1;
         let length = u32::try_from(frame.payload.len()).unwrap_or(u32::MAX);
         let size = frame_len(length, unit);
+        cur_summary.has_frames = true;
+        cur_summary.certified_len = offset + size;
+        cur_summary.certified_frontier_offset = offset;
+        cur_summary.certified_frontier_ordinal = frame.ordinal;
+        cur_summary.certified_frontier_checksum = frame.checksum;
+        cur_summary.last_index = state.last_index;
+        cur_summary.last_term = state.last_term;
         if let Some(o) = other
             && (o.segment, o.offset) == (segment, offset)
         {
@@ -624,6 +755,9 @@ fn walk<D: DurableDisk>(
                     "the frame at segment {segment} offset {offset} is not the one the frontier describes"
                 ))));
             }
+            if cur_summary.has_frames {
+                state.segment_summaries.push(cur_summary);
+            }
             state.last_kind = Some(frame.kind);
             state.tail = (segment, offset + size);
             state.tail_len = len;
@@ -643,7 +777,18 @@ pub fn open<D: DurableDisk>(
     group: u64,
     generation: u64,
 ) -> Result<Recovered, OpenError> {
-    let recovered = recover(disk, paths, group, generation)?;
+    open_with_retained(disk, paths, group, generation, None)
+}
+
+/// [`open`] with an optional retained-tail [`LogIndex`] preceding this WAL generation (PR-7).
+pub fn open_with_retained<D: DurableDisk>(
+    disk: &mut D,
+    paths: &WalPaths,
+    group: u64,
+    generation: u64,
+    retained: Option<&LogIndex>,
+) -> Result<Recovered, OpenError> {
+    let recovered = recover_with_retained(disk, paths, group, generation, retained)?;
     let probed = disk
         .logical_block_size(paths.dir())
         .map_err(OpenError::Io)?;

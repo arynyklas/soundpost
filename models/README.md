@@ -50,6 +50,8 @@ The first comment lines of a `.cfg` state its expectation (`\* expect: pass`, `v
 | `ignore_older_bad_slot` | recovery ignores a failing frontier slot that is older than the valid one and serves the same certified prefix (the plan requires `Corrupt`) | `RecoveryNeverDropsAProvenDurableFrame` |
 | `serve_before_current_synced` | readers move to the new generation when `CURRENT` is replaced, before its directory is synced | `OnlyCurrentGenerationServed` |
 | `root_not_synced` | `CURRENT` is replaced without syncing the sealed files and the root of the new generation | `OnlyCurrentGenerationServed` |
+| `recovery_ignores_truncate` | recovery ignores a durable `Truncate{from}` frame in the proven prefix and serves the replaced old suffix (Task 2.8) | `RecoveryNeverDropsAProvenDurableFrame` |
+| `truncate_not_certified_before_append` | the replacement entry is written and certified without first writing and syncing `Truncate{from}` (Task 2.8) | `RecoveryNeverDropsAProvenDurableFrame` |
 
 `tail_as_torn_slot`, `ignore_older_bad_slot`, `serve_before_current_synced` and `root_not_synced` go beyond the three mutants of the plan. `ignore_older_bad_slot` is the blind spot of a retained-history check: it serves the same certified prefix, so the earlier form of the invariant (a serving store keeps `hist`, `Corrupt` is allowed after any damage) accepts it; the decision check against the disk as found rejects it.
 
@@ -68,34 +70,38 @@ The first comment lines of a `.cfg` state its expectation (`\* expect: pass`, `v
 | `reach_recovery_proof_after_failed_frontier_write` | a frontier write failed yet landed; recovery proves the longer prefix (the kept branch; the lost branch is every other reopen after a failed write) |
 | `reach_recovery_proof_after_failed_frontier_sync` | a frontier sync failed yet the slot is on the disk; recovery proves the longer prefix |
 | `reach_live_certify_then_damage` | a frame certified by a successful live frontier sync (frames synced, frontier written and synced) is damaged, a crash and a reopen follow, and recovery refuses (`Corrupt`); the counterexample is a schedule fixture for Task 1.4 |
+| `reach_truncate_replaces_suffix` | an uncommitted suffix is replaced by a durable `Truncate{from}` + replacement frame and recovery serves the replacement (Task 2.8) |
 
 ### Bounds and results
 
-Recorded by `cargo xtask models check` on a lab build VM (16 cores, TLC 2.19 on Temurin 21.0.13.1, tools jar v1.7.4), model files of the commit that last changed them.
+Recorded by `cargo xtask models check --model wal --workers 14` on a lab build VM (16 cores, TLC 2.19 on Temurin 21.0.13.1, tools jar v1.7.4), model files of the commit that last changed them.
 
-`correct`: 3 batches (symmetry-reduced), at most 3 log entries, one frame per WAL segment (`SegSize = 1`, so every frame past the first rotates), at most 2 crashes, 1 failed disk operation, 1 media damage and 1 generation switch (`MaxCrashes = 2`, `MaxFails = 1`, `MaxDamage = 1`, `MaxSwitches = 1`; the three damage targets on). The mutants run with 2 batches, 2 entries and 1 crash, other bounds as `correct`, and stop at their first violation; each witness uses the least bounds that reach its step and stops at it.
+`correct`: 3 batches (symmetry-reduced), at most 3 log entries, one frame per WAL segment (`SegSize = 1`, so every frame past the first rotates), at most 2 crashes, 1 failed disk operation, 1 media damage, 1 generation switch and 1 uncommitted suffix truncation (`MaxCrashes = 2`, `MaxFails = 1`, `MaxDamage = 1`, `MaxSwitches = 1`, `MaxTruncs = 1`; the three damage targets on). The mutants run with 2 batches, 1–2 entries and 1 crash, other bounds as `correct`, and stop at their first violation; each witness uses the least bounds that reach its step and stops at it.
 
 | configuration | verdict | states generated | distinct states | depth | time (workers) |
 |---|---|---|---|---|---|
-| `correct` | no violation | 182,805,184 | 44,177,463 | 49 | 287.3 s (14 workers; 294 to 379 s in other runs) |
-| `early_ack` | `NoReleaseBeforeSync` violated | 53,223 | 52,278 | 8 | 2.4 s (1) |
-| `apply_before_sync` | `ReleasedIsDurable` violated | 4,381 | 4,377 | 6 | 1.1 s (1) |
-| `tail_as_torn` | `RecoveryNeverDropsAProvenDurableFrame` violated | 10,642 | 10,638 | 8 | 1.5 s (1) |
-| `tail_as_torn_slot` | `RecoveryNeverDropsAProvenDurableFrame` violated | 503 | 503 | 4 | 1.0 s (1) |
-| `ignore_older_bad_slot` | `RecoveryNeverDropsAProvenDurableFrame` violated | 503 | 503 | 4 | 0.9 s (1) |
-| `serve_before_current_synced` | `OnlyCurrentGenerationServed` violated | 1,686 | 1,686 | 5 | 1.1 s (1) |
-| `root_not_synced` | `OnlyCurrentGenerationServed` violated | 20,210 | 20,210 | 7 | 1.6 s (1) |
-| `reach_release_after_live_sync` | `Unreachable_ReleaseAfterLiveSync` violated | 16 | 10 | 10 | 0.9 s (1) |
-| `reach_release_after_recovery_proof` | `Unreachable_ReleaseAfterRecoveryProof` violated | 116 | 78 | 11 | 0.9 s (1) |
-| `reach_replay_after_crash` | `Unreachable_ReplayAfterCrash` violated | 56 | 34 | 10 | 1.0 s (1) |
-| `reach_recovery_truncates_tail` | `Unreachable_RecoveryTruncatesTail` violated | 44 | 20 | 5 | 0.9 s (1) |
-| `reach_slot_reuse` | `Unreachable_SlotReuse` violated | 10,493 | 2,385 | 17 | 1.2 s (1) |
-| `reach_generation_switch_completes` | `Unreachable_GenerationSwitchCompletes` violated | 15 | 11 | 6 | 0.9 s (1) |
-| `reach_recovery_on_new_generation` | `Unreachable_RecoveryOnNewGeneration` violated | 488 | 346 | 7 | 1.0 s (1) |
-| `reach_refusal_after_damage` | `Unreachable_RefusalAfterDamage` violated | 48 | 24 | 4 | 0.9 s (1) |
-| `reach_recovery_proof_after_failed_frontier_write` | `Unreachable_RecoveryProofAfterFailedFrontierWrite` violated | 237 | 237 | 7 | 1.0 s (1) |
-| `reach_recovery_proof_after_failed_frontier_sync` | `Unreachable_RecoveryProofAfterFailedFrontierSync` violated | 518 | 516 | 8 | 1.0 s (1) |
-| `reach_live_certify_then_damage` | `Unreachable_LiveCertifiedFrameDamagedIsCorrupt` violated | 1,270 | 1,251 | 9 | 1.1 s (1) |
+| `correct` | no violation | 663,160,224 | 170,526,110 | 62 | 1,414.7 s (14) |
+| `early_ack` | `NoReleaseBeforeSync` violated | 54,457 | 52,278 | 8 | 2.5 s (1) |
+| `apply_before_sync` | `ReleasedIsDurable` violated | 4,537 | 4,377 | 6 | 1.3 s (1) |
+| `tail_as_torn` | `RecoveryNeverDropsAProvenDurableFrame` violated | 11,054 | 10,638 | 8 | 1.5 s (1) |
+| `tail_as_torn_slot` | `RecoveryNeverDropsAProvenDurableFrame` violated | 509 | 503 | 4 | 1.0 s (1) |
+| `ignore_older_bad_slot` | `RecoveryNeverDropsAProvenDurableFrame` violated | 509 | 503 | 4 | 1.0 s (1) |
+| `serve_before_current_synced` | `OnlyCurrentGenerationServed` violated | 1,702 | 1,686 | 5 | 1.4 s (1) |
+| `root_not_synced` | `OnlyCurrentGenerationServed` violated | 21,132 | 20,210 | 7 | 1.6 s (1) |
+| `recovery_ignores_truncate` | `RecoveryNeverDropsAProvenDurableFrame` violated | 31,000 | 26,597 | 13 | 2.1 s (1) |
+| `truncate_not_certified_before_append` | `RecoveryNeverDropsAProvenDurableFrame` violated | 17,706 | 13,908 | 12 | 1.6 s (1) |
+| `reach_release_after_live_sync` | `Unreachable_ReleaseAfterLiveSync` violated | 19 | 10 | 10 | 0.9 s (1) |
+| `reach_release_after_recovery_proof` | `Unreachable_ReleaseAfterRecoveryProof` violated | 129 | 78 | 11 | 0.9 s (1) |
+| `reach_replay_after_crash` | `Unreachable_ReplayAfterCrash` violated | 65 | 34 | 10 | 0.9 s (1) |
+| `reach_recovery_truncates_tail` | `Unreachable_RecoveryTruncatesTail` violated | 48 | 20 | 5 | 1.0 s (1) |
+| `reach_slot_reuse` | `Unreachable_SlotReuse` violated | 10,816 | 2,385 | 17 | 1.2 s (1) |
+| `reach_generation_switch_completes` | `Unreachable_GenerationSwitchCompletes` violated | 16 | 11 | 6 | 0.9 s (1) |
+| `reach_recovery_on_new_generation` | `Unreachable_RecoveryOnNewGeneration` violated | 555 | 346 | 7 | 1.1 s (1) |
+| `reach_refusal_after_damage` | `Unreachable_RefusalAfterDamage` violated | 53 | 24 | 4 | 0.9 s (1) |
+| `reach_recovery_proof_after_failed_frontier_write` | `Unreachable_RecoveryProofAfterFailedFrontierWrite` violated | 253 | 237 | 7 | 1.0 s (1) |
+| `reach_recovery_proof_after_failed_frontier_sync` | `Unreachable_RecoveryProofAfterFailedFrontierSync` violated | 559 | 516 | 8 | 1.1 s (1) |
+| `reach_live_certify_then_damage` | `Unreachable_LiveCertifiedFrameDamagedIsCorrupt` violated | 1,374 | 1,251 | 9 | 1.2 s (1) |
+| `reach_truncate_replaces_suffix` | `Unreachable_TruncateReplacesSuffix` violated | 229 | 124 | 13 | 1.0 s (1) |
 
 The exhaustive search covers every interleaving within these bounds; it is not a proof for larger ones. State count is not coverage: the witnesses above are the coverage evidence, and the cases still out of the envelope are listed under "Not modelled".
 
@@ -120,7 +126,7 @@ cargo xtask models export composed/EvidenceFromAppliedState    # models/schedule
 cargo xtask models export erasure/SwitchIgnoresSuffix          # models/schedules/erasure/SwitchIgnoresSuffix.json
 ```
 
-`check` parses every `.cfg` by TLC's own grammar (keywords with their arguments, comments and layout aside), so an indented, same-line or continued keyword is seen and refused like any other; it runs TLC once per configuration (always with one worker for every `Record = TRUE` configuration and every Phase 0 counterexample, whatever `--workers` says, because only the one-worker breadth-first search returns the same shortest counterexample run to run and committed schedules are compared with it; `correct` and non-recording Phase 2 counterexamples use the workers asked for, all cores by default), judges each run (a pass needs exit status 0, terminal statistics and, for `correct`, at least a million distinct states; a violation needs TLC's violation status, a counterexample of at least two states and, where the schedule is recorded, a `sched` that reads back; any other error line is a failure), and writes `target/models/result.json` (broken down per model in `"models": [...]` with bounds, states, depth, time and exit status of every configuration, the sha256 of each specification, of each configuration, of each TLC output and of the jar, the build digest, whether the run is complete) and the full output of every run as `target/models/<config>.out.txt` (for `wal`), `target/models/replica/<config>.out.txt` (for `replica`), `target/models/snapshot/<config>.out.txt` (for `snapshot`), `target/models/membership/<config>.out.txt` (for `membership`), `target/models/composed/<config>.out.txt` (for `composed`) or `target/models/erasure/<config>.out.txt` (for `erasure`). It exits non-zero when an expectation is not met, when any active model's matrix is not the pinned one, when a required schedule (`early_ack`, `tail_as_torn`, `reach_live_certify_then_damage` for `wal`; `FollowerAcksBeforePersist`, `LeaderCountsOwnBeforePersist`, `AckBeforeApply`, `ReadIndexWithoutQuorum`, `TruncateCommitted` for `replica`; `InstallInPlace`, `AckBeforeInstall` for `snapshot`; `PromoteBeforeCatchUp`, `RemoveBeforePromote`, `SkipJointForTwoChanges` for `membership`; `EvidenceFromAppliedState`, `ReleaseWithoutFence`, `ReadyBeforeBarrier` for `composed`; `SwitchIgnoresSuffix`, `InstallStaleSnapshotNoWithdraw` for `erasure`) is missing or no longer the counterexample of its configuration, or when the tools are not the pinned ones. The gate's `model` runner treats the record as an index only: it needs a complete record bound to the gate's build digest, made of the files as they are now (exactly the pinned matrix), and it derives every verdict again from the recorded outputs (sha256 checked) and exit statuses with the same judgement, never from a recorded `ok`; the required schedules must be the recorded counterexamples; the invariant must be in `correct`'s list (a cited `Unreachable_*` property is credited by the `reach_*` configuration that violated it).
+`check` parses every `.cfg` by TLC's own grammar (keywords with their arguments, comments and layout aside), so an indented, same-line or continued keyword is seen and refused like any other; it runs TLC once per configuration (always with one worker for every `Record = TRUE` configuration and every Phase 0 counterexample, whatever `--workers` says, because only the one-worker breadth-first search returns the same shortest counterexample run to run and committed schedules are compared with it; `correct` and non-recording Phase 2 counterexamples use the workers asked for, all cores by default), judges each run (a pass needs exit status 0, terminal statistics and, for `correct`, at least a million distinct states; a violation needs TLC's violation status, a counterexample of at least two states and, where the schedule is recorded, a `sched` that reads back; any other error line is a failure), and writes `target/models/result.json` (broken down per model in `"models": [...]` with bounds, states, depth, time and exit status of every configuration, the sha256 of each specification, of each configuration, of each TLC output and of the jar, the build digest, whether the run is complete) and the full output of every run as `target/models/<config>.out.txt` (for `wal`), `target/models/replica/<config>.out.txt` (for `replica`), `target/models/snapshot/<config>.out.txt` (for `snapshot`), `target/models/membership/<config>.out.txt` (for `membership`), `target/models/composed/<config>.out.txt` (for `composed`) or `target/models/erasure/<config>.out.txt` (for `erasure`). It exits non-zero when an expectation is not met, when any active model's matrix is not the pinned one, when a required schedule (`early_ack`, `tail_as_torn`, `reach_live_certify_then_damage`, `recovery_ignores_truncate`, `truncate_not_certified_before_append` for `wal`; `FollowerAcksBeforePersist`, `LeaderCountsOwnBeforePersist`, `AckBeforeApply`, `ReadIndexWithoutQuorum`, `TruncateCommitted` for `replica`; `InstallInPlace`, `AckBeforeInstall` for `snapshot`; `PromoteBeforeCatchUp`, `RemoveBeforePromote`, `SkipJointForTwoChanges` for `membership`; `EvidenceFromAppliedState`, `ReleaseWithoutFence`, `ReadyBeforeBarrier` for `composed`; `SwitchIgnoresSuffix`, `InstallStaleSnapshotNoWithdraw` for `erasure`) is missing or no longer the counterexample of its configuration, or when the tools are not the pinned ones. The gate's `model` runner treats the record as an index only: it needs a complete record bound to the gate's build digest, made of the files as they are now (exactly the pinned matrix), and it derives every verdict again from the recorded outputs (sha256 checked) and exit statuses with the same judgement, never from a recorded `ok`; the required schedules must be the recorded counterexamples; the invariant must be in `correct`'s list (a cited `Unreachable_*` property is credited by the `reach_*` configuration that violated it).
 
 ## `replica/ThreeVoter.tla`: three-voter commit, durable apply, ACK and read (Task 2.3)
 

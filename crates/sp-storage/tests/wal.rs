@@ -1130,6 +1130,7 @@ fn damage_sweep(world: &mut World<IoResult>) -> Result<(), String> {
                 payload: bytes(&mut rng, 50),
             },
             Kind::HardState => h(term, 9, index),
+            Kind::Truncate => unreachable!("loop only tests Entry and HardState"),
         }]);
         for policy in [CrashPolicy::Lose, CrashPolicy::Keep] {
             for whole_log in [false, true] {

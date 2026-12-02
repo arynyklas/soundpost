@@ -35,10 +35,10 @@ use sp_sim::{Completion, CompletionId};
 use crate::apply::{EntryOutcome, EntryRef, Staged};
 use crate::cut::CutDone;
 use crate::deny::DenyEpoch;
-use crate::segment::SegmentSet;
+use crate::segment::{Segment, SegmentSet};
 use crate::view::{View, ViewCell};
 use crate::wal::core::{Action as WalAction, AppendError, CoreConfig, Input, IoResult, WalCore};
-use crate::wal::{HardState, Locator, MAX_PAYLOAD, Proven, WalEvent};
+use crate::wal::{HardState, Locator, LogIndex, MAX_PAYLOAD, Proven, WalEvent, WalSegmentSummary};
 use crate::window::{Row, Window};
 
 /// The milestones of an entry, in their order.
@@ -145,17 +145,36 @@ impl GroupCore {
     /// A core over the WAL whose proven prefix is `proven`, with every entry up to `applied` already applied (an open
     /// replays the committed unapplied ones before it builds the core, so `applied` is the certified last index).
     pub fn new(config: GroupCoreConfig, proven: &Proven, applied: u64) -> GroupCore {
+        GroupCore::with_wal_state(
+            config,
+            proven,
+            LogIndex::empty(proven.last_index, proven.last_term),
+            Vec::new(),
+            applied,
+        )
+    }
+
+    /// [`GroupCore::new`] seeded with the recovered [`LogIndex`] and live WAL segment summaries (for PR-7 cuts).
+    pub(crate) fn with_wal_state(
+        config: GroupCoreConfig,
+        proven: &Proven,
+        index: LogIndex,
+        summaries: Vec<WalSegmentSummary>,
+        applied: u64,
+    ) -> GroupCore {
         debug_assert_eq!(
             applied, proven.last_index,
             "an open replays every committed entry before the core starts"
         );
         GroupCore {
-            wal: WalCore::new(
+            wal: WalCore::with_index(
                 CoreConfig {
                     incarnation: config.incarnation,
                     segment_bytes: config.segment_bytes,
                 },
                 proven,
+                index,
+                summaries,
             ),
             wal_group: proven.group,
             generation: proven.generation,
@@ -172,6 +191,15 @@ impl GroupCore {
             trace: Vec::new(),
             dropped: 0,
         }
+    }
+
+    pub(crate) fn wal(&self) -> &WalCore {
+        &self.wal
+    }
+
+    pub(crate) fn reinstall_retained(&mut self, proven: &Proven, log_index: LogIndex) {
+        self.wal.reinstall_after_cut(proven, log_index);
+        self.generation = proven.generation;
     }
 
     /// Consumes one event and returns the actions it causes, in order. `gate` is asked, in this same call, for every
@@ -879,5 +907,30 @@ impl GroupRt {
             cut.saturating_add(self.schedule.every.max(1))
         };
         self.publish(cut);
+    }
+
+    /// Installs what a PR-7 retained-tail cut made: rotates the WAL core to the new empty generation while preserving
+    /// the clamped [`LogIndex`], appends the newly sealed segments, trims the window, updates the era, and publishes
+    /// the new view. Only on a quiet owner.
+    pub(crate) fn reinstall_retained(
+        &mut self,
+        proven: &Proven,
+        log_index: LogIndex,
+        new_segments: &[Arc<Segment>],
+        cut: u64,
+        era: u64,
+    ) {
+        self.core.reinstall_retained(proven, log_index);
+        self.segments = Arc::new(self.segments.with(new_segments));
+        self.window = self.window.after(cut);
+        self.era = era;
+        self.cut_inflight = false;
+        self.schedule.sealed_cut = cut;
+        self.schedule.next = if self.schedule.every == u64::MAX {
+            u64::MAX
+        } else {
+            cut.saturating_add(self.schedule.every.max(1))
+        };
+        self.publish(self.core.published());
     }
 }

@@ -86,11 +86,13 @@ fn no_public_function_of_the_group_wal_takes_a_disk_or_a_path_after_open() {
         "create",
         "dir",
         "into_disk",
+        "log_index",
         "open",
         "open_with_crash",
         "read_frame",
         "recover",
         "status",
+        "truncate_and_append",
     ];
     expected.sort_unstable();
     assert_eq!(names, expected, "a public function was added or removed");

@@ -40,16 +40,16 @@ configured segment size of a non-empty segment, and a frame larger than a whole 
 
 ```text
  0  4  magic "SPWF"
- 4  1  kind: 1 = Entry, 2 = HardState
+ 4  1  kind: 1 = Entry, 2 = HardState, 3 = Truncate
  5  3  reserved, zero
  8  4  checksum: CRC-32C (Castagnoli, as iSCSI, RFC 3720) over the header, this field read as zero, then the payload
-12  4  length of the payload in bytes, at most 16 MiB
+12  4  length of the payload in bytes, at most 16 MiB (24 for HardState, 8 for Truncate)
 16  8  group
 24  8  generation
 32  8  segment number
 40  8  offset of the frame in the segment
-48  8  index  (Entry: the entry's index. HardState: the index of the last entry before it, the base if none)
-56  8  term   (likewise)
+48  8  index  (Entry: the entry's index. HardState: the index of the last entry before it, the base if none. Truncate: from_index - 1)
+56  8  term   (Entry/HardState: likewise. Truncate: term(from_index - 1))
 64  8  ordinal: the number of frames before this one in the log, from 0
 72  .. payload, then zero padding up to a multiple of the frame alignment
 ```
@@ -58,9 +58,14 @@ The checksum covers group, generation, segment, offset, index, term, kind, lengt
 the position: a valid frame found at another offset, segment, generation or group is rejected as a frame of another
 position, not read as a frame of its new place. A length above 16 MiB is refused from the header alone, before anything is
 allocated or read for it; so is a length that does not fit in the file. The padding is not covered by the checksum
-but must be zero, so that a change of any byte of a frame is detected. A HardState payload is three words: term, vote,
-commit. Entry indexes are contiguous from `base index + 1`; a HardState frame carries the index and term of the entry
-before it.
+but must be zero, so that a change of any byte of a frame is detected. A `HardState` payload is three words: term, vote,
+commit. A `Truncate` payload is one 8-byte little-endian `u64`, `from_index` (`>= 1`), which logically removes every
+uncommitted entry at index `>= from_index` so that replacement entries starting at `from_index` follow in the same
+atomic group commit (`truncate_and_append`). Truncating at or below the certified or queued commit index (or below the
+available anchor) is refused before any I/O as a fatal fault (`AppendError::TruncatesCommitted`). Entry indexes are
+contiguous from `base index + 1` (or from `from_index` immediately after a `Truncate` frame); a `HardState` frame
+carries the index and term of the entry before it, and a `Truncate` frame carries `index = from_index - 1` and
+`term = term(from_index - 1)`.
 
 ### The frontier file
 
@@ -190,10 +195,12 @@ duplicate, or an answer to nothing certifies nothing.
    frame (a smaller ordinal), and it is checked against the log as well: the frame at the position it names must be the
    frame it describes, and its hard state must equal the hard state of the scanned log right after that frame.
 3. Every frame from the start of the log to the frame the slot names must validate: checksum, zero padding, position,
-   contiguous offsets and segments, ordinals counting up from 0 without a gap, indexes one after the other, hard-state
-   frames at the last entry; the last frame must be the one the slot describes, and the last hard-state frame must
-   equal the slot's hard state. Any failure inside the proven prefix is corruption, never a torn tail (controller
-   ruling R-1).
+   contiguous offsets and segments, ordinals counting up from 0 without a gap, indexes one after the other (with
+   `Kind::Truncate { from_index }` logically discarding every earlier entry at `index >= from_index` so a later frame
+   at an index wins and replaced frames are never served or counted), hard-state frames at the last entry; the last
+   frame must be the one the slot describes, and the last hard-state frame must equal the slot's hard state. A certified
+   hard state whose `commit` exceeds the certified `last_index` is corruption (`Corruption::CommitBeyondLog`). Any
+   failure inside the proven prefix is corruption, never a torn tail (controller ruling R-1).
 4. Everything beyond the proven prefix was never certified and nothing released depended on it: the tail of the segment
    holding the last certified frame is cut off, synced, and every later segment is removed and the directory synced
    (even a complete frame with a bad checksum, or a good one). The result names the proven prefix and the truncated
@@ -660,6 +667,58 @@ domain cannot be listed. The era of the files an answer was built from is checke
 and again before the verification, so a page built from a superseded generation is never handed over (`stale`,
 retryable). A manual cut asked for while an erasure holds the group is refused at the owner (retryable).
 
+## In-memory log index and bounded retained WAL tail (Task 2.8, PR-7, rows `D7.1-23`, `D7.1-24`)
+
+### `LogIndex`
+
+`LogIndex` indexes the canonical certified log in memory across retained read-only WAL segments and the live WAL,
+rebuilt on open from the certified prefix and maintained on every certified append, truncation and cut:
+
+* `term_at(index)` answers in O(1) from compressed `TermRun`s without disk I/O for `first_index - 1..=last_index`,
+  preserving `term(first_index - 1)` across cuts and compaction.
+* `locator_of(index)` answers in O(1) for `first_index..=last_index`; replaced frames are discarded immediately on
+  `Kind::Truncate` and holes are never admitted or served (`LogIndexError::Hole`).
+
+### Retained WAL tail (`gen-<n>/retained.sprt`, `SPRT`, version 1)
+
+At a WAL-rotating cut (`MetaSide::cut_retained_with_wal`, `Engine::cut_retained_now`), only `wal_generation` advances
+(`wal-<w+1>/` starts empty at `(live_last_index, live_last_term, certified_hard_state)`, while `meta_generation` stays
+unchanged so no metadata copy or snapshot write runs). No WAL entry is ever rewritten: superseded WAL segments covering
+`retain_from = min(apply_cut, slowest_connected_voter_match + 1)` (clamped by `retain_cap`, default
+`DEFAULT_RETAIN_CAP_SEGMENTS = 16` segments and `DEFAULT_RETAIN_CAP_BYTES = 256 MiB`, never dropping uncommitted entries
+above `apply_cut`) stay read-only on disk and are adopted into the generation root's manifest (`GenerationRoot::adopt_sealed`)
+on their first cut. Segments carried across subsequent cuts stay in `held.live` and are **not** re-read or rehashed on
+the write path; R-2 incremental verification and the background pass re-verify every retained segment by its pinned
+SHA-256 digest.
+
+The canonical provenance of the retained tail lives in the sealed file `gen-<n>/retained.sprt`:
+
+```text
+  0  4  magic "SPRT"          4  4  format version, 1
+  8 16  group                24  8  live_wal_generation
+ 32  8  retain_from          40  8  predecessor_term (= term(retain_from - 1))
+ 48  4  max_segments         52  8  max_bytes
+ 60  4  segment_count
+ 64 ..  per retained segment, in strictly ascending (wal_generation, segment) order:
+        path_len u16, path (e.g. "wal/seg-00000000000000000000"),
+        wal_generation u64, segment u64, unit u32,
+        certified_len u64, certified_frontier_offset u64, certified_frontier_ordinal u64,
+        certified_frontier_checksum u32, has_entries u8,
+        first_index u64, first_term u64, last_index u64, last_term u64,
+        predecessor_index u64, predecessor_term u64,
+        trunc_count u32, truncations [u64; trunc_count],
+        sha256 [32]
+ ..  4  CRC-32C of everything before it
+```
+
+On open, `GroupStore::open` cross-checks every `RetainedSegmentMeta` bijectively against `generation.sealed` (`len` and
+`sha256`), replays the retained segments in chronological order verifying every frame, truncation ancestry, segment and
+ordinal contiguity, and strict contiguity into `(live_base_index, live_base_term)`, clamps `LogIndex` to `retain_from`,
+and then recovers the live WAL seeded with that index (so a `Kind::Truncate` crossing the retained/live boundary
+verifies cleanly). Any missing segment, hole, ordinal gap, mismatch or bit-rot fails closed (`Cause::Corrupt`).
+Retained segments are removed from the manifest on the first cut when no connected voter needs them, when `retain_cap`
+is exceeded, and unconditionally on erasure (because they hold payload bytes).
+
 ## Not yet specified
 
-The compacted page codecs belong to later tasks. Multi-voter suffix handling is a Phase 2 model obligation.
+The compacted page codecs belong to later tasks. Multi-voter WAL integration and snapshot installation belong to Phase 2 tasks 2.9–2.13.

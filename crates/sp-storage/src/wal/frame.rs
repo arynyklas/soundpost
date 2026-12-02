@@ -37,6 +37,8 @@ pub const HEADER_LEN: usize = 72;
 pub const MAX_PAYLOAD: u32 = 16 * 1024 * 1024;
 /// The size of a hard-state payload.
 pub const HARD_STATE_LEN: usize = 24;
+/// The size of a truncate payload (one little-endian `u64`: `from_index`).
+pub const TRUNCATE_LEN: usize = 8;
 
 const CRC32C_POLY: u32 = 0x82F6_3B78;
 
@@ -98,6 +100,9 @@ pub enum Kind {
     Entry = 1,
     /// The hard state (term, vote, commit) made durable in order with the entries it governs.
     HardState = 2,
+    /// A durable suffix truncation: logically discards every uncommitted entry at index `>= from_index` (payload is
+    /// `from_index` as 8 little-endian bytes; header carries `index = from_index - 1` and its predecessor term).
+    Truncate = 3,
 }
 
 impl Kind {
@@ -105,9 +110,23 @@ impl Kind {
         match byte {
             1 => Some(Kind::Entry),
             2 => Some(Kind::HardState),
+            3 => Some(Kind::Truncate),
             _ => None,
         }
     }
+}
+
+/// Encodes the payload of a [`Kind::Truncate`] frame (`from_index`, little-endian).
+pub fn encode_truncate(from_index: u64) -> [u8; TRUNCATE_LEN] {
+    from_index.to_le_bytes()
+}
+
+/// Decodes the payload of a [`Kind::Truncate`] frame; `None` unless `bytes` is exactly [`TRUNCATE_LEN`] bytes.
+pub fn decode_truncate(bytes: &[u8]) -> Option<u64> {
+    if bytes.len() != TRUNCATE_LEN {
+        return None;
+    }
+    Some(le_u64(bytes, 0))
 }
 
 /// The Raft hard state: current term, the vote of this term (0: none) and the commit index.
@@ -276,7 +295,9 @@ pub fn encode(
             });
         }
     };
-    if kind == Kind::HardState && payload.len() != HARD_STATE_LEN {
+    if (kind == Kind::HardState && payload.len() != HARD_STATE_LEN)
+        || (kind == Kind::Truncate && payload.len() != TRUNCATE_LEN)
+    {
         return Err(FrameError::Shape);
     }
     let total =
@@ -360,7 +381,9 @@ pub fn decode(bytes: &[u8], expected: Position, unit: u32) -> Result<Frame, Fram
             found: header.position,
         });
     }
-    if header.kind == Kind::HardState && payload.len() != HARD_STATE_LEN {
+    if (header.kind == Kind::HardState && payload.len() != HARD_STATE_LEN)
+        || (header.kind == Kind::Truncate && payload.len() != TRUNCATE_LEN)
+    {
         return Err(FrameError::Shape);
     }
     Ok(Frame {

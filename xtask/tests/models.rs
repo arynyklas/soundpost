@@ -31,7 +31,7 @@ const COMPOSED_TRACE: &str = "Error: The behavior up to this point is:\nState 1:
 const ERASURE_TRACE: &str = "Error: The behavior up to this point is:\nState 1: <Initial predicate>\n/\\ sched = <<>>\nState 2: <CommitDenyFence line 1, col 1 to line 2, col 2 of module ErasureVoters>\n/\\ sched = <<[ev |-> \"append_entry\", idx |-> 2, kind |-> \"deny_fence\", mode |-> retire_org]>>\n7 states generated, 4 distinct states found, 1 states left on queue.\n";
 const PASSED: &str = "Model checking completed. No error has been found.\n3000000 states generated, 2000000 distinct states found, 0 states left on queue.\nThe depth of the complete state graph search is 22.\n";
 
-const WAL_MATRIX: [(&str, &str); 19] = [
+const WAL_MATRIX: [(&str, &str); 22] = [
     ("correct", "pass"),
     ("early_ack", "violates NoReleaseBeforeSync"),
     ("apply_before_sync", "violates ReleasedIsDurable"),
@@ -52,6 +52,14 @@ const WAL_MATRIX: [(&str, &str); 19] = [
         "violates OnlyCurrentGenerationServed",
     ),
     ("root_not_synced", "violates OnlyCurrentGenerationServed"),
+    (
+        "recovery_ignores_truncate",
+        "violates RecoveryNeverDropsAProvenDurableFrame",
+    ),
+    (
+        "truncate_not_certified_before_append",
+        "violates RecoveryNeverDropsAProvenDurableFrame",
+    ),
     (
         "reach_release_after_live_sync",
         "reaches Unreachable_ReleaseAfterLiveSync",
@@ -92,6 +100,10 @@ const WAL_MATRIX: [(&str, &str); 19] = [
     (
         "reach_live_certify_then_damage",
         "reaches Unreachable_LiveCertifiedFrameDamagedIsCorrupt",
+    ),
+    (
+        "reach_truncate_replaces_suffix",
+        "reaches Unreachable_TruncateReplacesSuffix",
     ),
 ];
 
@@ -564,6 +576,8 @@ impl Fixture {
             "early_ack",
             "tail_as_torn",
             "reach_live_certify_then_damage",
+            "recovery_ignores_truncate",
+            "truncate_not_certified_before_append",
         ] {
             let (ok, text) = self.run(&["export", name]);
             assert!(ok, "export wal {name}: {text}");
@@ -957,9 +971,11 @@ fn phase0_model_matrix_and_schedules_are_unchanged() {
         vec![
             "early_ack.json".to_owned(),
             "reach_live_certify_then_damage.json".to_owned(),
+            "recovery_ignores_truncate.json".to_owned(),
             "tail_as_torn.json".to_owned(),
+            "truncate_not_certified_before_append.json".to_owned(),
         ],
-        "Phase 0 schedule fixtures changed"
+        "WalApplyAck schedule fixtures changed"
     );
 }
 

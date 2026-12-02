@@ -28,6 +28,7 @@ Registration is bound to execution: a `sim` test runs its suite through `sp_sim:
 | durablefs-manifest-model-sim | sim | sp-durablefs | 16 | 3800000 |
 | wal-crash-sim | sim | sp-storage | 16 | 640000 |
 | wal-order-sim | sim | sp-storage | 8 | 200000000 |
+| wal-truncate-sim | sim | sp-storage | 16 | 5400000 |
 | wal-kill | process-kill | sp-storage | — | — |
 | wal-barrier-kill | process-kill | sp-storage | — | — |
 | meta-crash-sim | sim | sp-storage | 16 | 36000 |
@@ -62,6 +63,7 @@ Registration is bound to execution: a `sim` test runs its suite through `sp_sim:
 | durablefs-manifest-model-sim | crates/sp-durablefs/tests/generation.rs::a_random_history_of_commits_removals_and_merges_seals_the_files_of_its_model |
 | wal-crash-sim | crates/sp-storage/tests/wal.rs::every_certified_frame_survives_a_crash_at_any_operation |
 | wal-order-sim | crates/sp-storage/tests/wal.rs::a_batch_is_certified_only_after_its_frames_frontier_and_new_segments_are_durable |
+| wal-truncate-sim | crates/sp-storage/tests/wal_truncate.rs::a_conflicting_suffix_is_replaced_by_a_durable_truncate_and_recovery_serves_the_replacement |
 | wal-kill | crates/sp-storage/tests/wal.rs::every_frame_certified_before_the_kill_reads_back |
 | wal-barrier-kill | crates/sp-storage/tests/wal.rs::a_restart_after_a_kill_at_frontier_written_syncs_the_proven_prefix_before_certifying |
 | meta-crash-sim | crates/sp-storage/tests/meta_bounds.rs::a_crash_between_any_two_backend_calls_reopens_all_old_or_all_new |

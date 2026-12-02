@@ -59,13 +59,15 @@ pub struct ModelSpec {
 }
 
 /// The constants of `WalApplyAck` that each enable one wrong transition.
-const MUTATIONS: [&str; 6] = [
+const MUTATIONS: [&str; 8] = [
     "EarlyAck",
     "ApplyBeforeSync",
     "TailAsTorn",
     "IgnoreOlderBadSlot",
     "ServeBeforeCurrentSynced",
     "RootNotSynced",
+    "RecoveryIgnoresTruncate",
+    "TruncateNotCertifiedBeforeAppend",
 ];
 /// The other switches of a `WalApplyAck` configuration (each TRUE or FALSE).
 const SWITCHES: [&str; 4] = ["Record", "DamageFrames", "DamageSlots", "DamageRoots"];
@@ -73,7 +75,7 @@ const SWITCHES: [&str; 4] = ["Record", "DamageFrames", "DamageSlots", "DamageRoo
 /// each. It is pinned here, not in the files: a configuration that is missing, extra or expects something else is
 /// an error, so a green run cannot leave out a mutant or a witness. A `reach_*` witness expects the violation of
 /// its `Unreachable_*` property: the risky step is reachable in the unmutated model.
-const REQUIRED: [(&str, &str); 19] = [
+const REQUIRED: [(&str, &str); 22] = [
     ("correct", "pass"),
     ("early_ack", "violates NoReleaseBeforeSync"),
     ("apply_before_sync", "violates ReleasedIsDurable"),
@@ -94,6 +96,14 @@ const REQUIRED: [(&str, &str); 19] = [
         "violates OnlyCurrentGenerationServed",
     ),
     ("root_not_synced", "violates OnlyCurrentGenerationServed"),
+    (
+        "recovery_ignores_truncate",
+        "violates RecoveryNeverDropsAProvenDurableFrame",
+    ),
+    (
+        "truncate_not_certified_before_append",
+        "violates RecoveryNeverDropsAProvenDurableFrame",
+    ),
     (
         "reach_release_after_live_sync",
         "reaches Unreachable_ReleaseAfterLiveSync",
@@ -135,13 +145,19 @@ const REQUIRED: [(&str, &str); 19] = [
         "reach_live_certify_then_damage",
         "reaches Unreachable_LiveCertifiedFrameDamagedIsCorrupt",
     ),
+    (
+        "reach_truncate_replaces_suffix",
+        "reaches Unreachable_TruncateReplacesSuffix",
+    ),
 ];
 /// The counterexamples (of a mutant) and witnesses (of a reachable step) that are committed schedule fixtures for
 /// `WalApplyAck`: each must exist and be current.
-const REQUIRED_SCHEDULES: [&str; 3] = [
+const REQUIRED_SCHEDULES: [&str; 5] = [
     "early_ack",
     "tail_as_torn",
     "reach_live_certify_then_damage",
+    "recovery_ignores_truncate",
+    "truncate_not_certified_before_append",
 ];
 /// What `WalApplyAck` `correct` must check, and the least it must search: the invariants, the bounds that make the
 /// risky steps reachable (the witnesses prove they are) and an exhaustive search of at least this many distinct
@@ -158,8 +174,10 @@ const CORRECT_INVARIANTS: [&str; 8] = [
 ];
 const CORRECT_MIN_DISTINCT: u64 = 1_000_000;
 /// The exogenous events of a version-1 schedule and the exact fields of each (`ev` aside).
-const EVENTS: [(&str, &[&str]); 16] = [
+const EVENTS: [(&str, &[&str]); 18] = [
     ("propose", &["batch"]),
+    ("truncate_from", &["batch", "from"]),
+    ("wal_truncate", &["from", "gen", "ok"]),
     ("wal_write", &["gen", "index", "ok"]),
     ("wal_sync", &["ok"]),
     ("segment_create", &["gen", "segment"]),
@@ -1547,6 +1565,7 @@ fn wal_check_correct(config: &Config, at: &str) -> Result<(), String> {
         ("MaxFails", 1),
         ("MaxDamage", 1),
         ("MaxSwitches", 1),
+        ("MaxTruncs", 1),
     ] {
         at_least_const(config, at, name, least)?;
     }

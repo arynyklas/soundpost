@@ -71,7 +71,7 @@ use crate::store::{
     meta_fault, mutable_files, read_fault, root_fault, wal_child, wal_fault, wal_group_of,
     write_fault,
 };
-use crate::wal::{GroupConfig, HardState, Proven, WalIo, WalReader};
+use crate::wal::{GroupConfig, HardState, Proven, RETAINED_FILE, WalIo, WalReader};
 
 /// What the report says an erasure cannot guarantee (row `O42-1`).
 pub const NOT_GUARANTEED: &[&str] = &[
@@ -178,13 +178,13 @@ impl EraseReport {
 
 /// What a reclamation did to the superseded files of one domain.
 #[derive(Debug, Default)]
-pub(crate) struct Reclaimed {
+pub struct Reclaimed {
     pub removed: Vec<ResidualFile>,
     pub held: Vec<ResidualFile>,
 }
 
 /// What an erasure installed: the new files of a group, for its owner to take over.
-pub(crate) struct Installed<X: DurableDisk + Send + 'static>
+pub struct Installed<X: DurableDisk + Send + 'static>
 where
     X::File: Send + Sync + 'static,
 {
@@ -194,7 +194,7 @@ where
     pub segments: Arc<SegmentSet>,
     pub era: u64,
     /// The readers of the generation that was replaced.
-    pub retired: Retired<X>,
+    pub(crate) retired: Retired<X>,
     /// This is the erasure an earlier call committed and could not read back (see [`MetaSide::erase`]), finished now
     /// instead of the one this call asked for: the caller asks again.
     pub resumed: bool,
@@ -327,7 +327,7 @@ where
     /// how long the read-back of the committed generation is repeated when it is refused for resources (see
     /// `install`).
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn erase(
+    pub fn erase(
         &mut self,
         wal: &mut WalIo<DomainDisk<X>, SharedCrash>,
         source: &StoreSource<X>,
@@ -348,8 +348,7 @@ where
         }
         check()?;
         let cut = certified;
-        let base_term = if cut == 0 { 0 } else { TERM };
-        let from_file_generation = self.file_generation;
+        let from_file_generation = self.wal_generation.max(self.meta_generation);
         let next = from_file_generation + 1;
         let (wal_dir, meta_dir) = (wal_child(next), meta_child(next));
         let mut disk = self.disk.clone();
@@ -364,7 +363,7 @@ where
         // 1. what outlives the rows
         let (mut receipts, mut denies, mut tombstones, mut org_epochs) =
             (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-        {
+        let applied_term = {
             let snapshot = self
                 .store
                 .as_ref()
@@ -374,7 +373,15 @@ where
             snapshot.each_deny(|key, value| denies.push((key, value)))?;
             snapshot.each_tombstone(|key, value| tombstones.push((key, value)))?;
             snapshot.each_org_epoch(|org, value| org_epochs.push((org, value)))?;
-        }
+            snapshot.applied(&self.group)?.map_or(0, |a| a.term)
+        };
+        let base_term = if cut == 0 {
+            0
+        } else if applied_term > 0 {
+            applied_term
+        } else {
+            TERM
+        };
 
         // 2a. the rows of the window, minus the erased ones (they are read from the WAL frames that carry them)
         let rows = self.unsealed.clone();
@@ -526,6 +533,15 @@ where
         if let Some(old) = &self.snapshot_path {
             removed_paths.push(old.clone());
         }
+        // Erasure MUST drop all payload-bearing retained read-only WAL segments and their manifest (PR-7, D7.1-24).
+        if let Some(old_retained_path) = &self.retained_path {
+            removed_paths.push(old_retained_path.clone());
+        }
+        if let Some(retained) = &self.retained {
+            for seg in &retained.segments {
+                removed_paths.push(seg.path.clone());
+            }
+        }
         check()?;
 
         let config = GroupConfig {
@@ -649,8 +665,11 @@ where
         self.store = Some(store);
         self.reader = meta_reader;
         self.generation = generation;
-        self.file_generation = next;
+        self.wal_generation = next;
+        self.meta_generation = next;
         self.snapshot_path = Some(snapshot_path);
+        self.retained_path = None;
+        self.retained = None;
         self.apply.set_sealed_cut(cut);
         self.apply.generation = next;
         self.apply.forget(&dropped_samples);
@@ -786,7 +805,7 @@ where
         let _ = self.ensure_store();
         let _ = self.root.discard(generation);
         let mut disk = self.disk.clone();
-        let next = self.file_generation + 1;
+        let next = self.wal_generation.max(self.meta_generation) + 1;
         let _ = clear_child(&mut disk, &wal_child(next));
         let _ = clear_child(&mut disk, &meta_child(next));
     }
@@ -794,7 +813,7 @@ where
     /// Every file of the write domain, classified against the live generation: live (the live root's files, the
     /// manifest and the sealed files, the live file generation's WAL and metadata database, the pointer and the records)
     /// or superseded. The inventory is the domain's own listing, never a memory of what was deleted.
-    pub(crate) fn inventory(&mut self, slot: RouteSlot) -> Result<Vec<ResidualFile>, Fault> {
+    pub fn inventory(&mut self, slot: RouteSlot) -> Result<Vec<ResidualFile>, Fault> {
         let live = self
             .root
             .live_paths()
@@ -851,7 +870,7 @@ where
                 let path = format!("{dir}/{name}");
                 if let Some(n) = number_of(&dir, "gen-") {
                     let in_live = live.sealed.contains(&path) || live.manifest.contains(&path);
-                    let class = if name == MANIFEST_FILE {
+                    let class = if name == MANIFEST_FILE || name == RETAINED_FILE {
                         FileClass::Manifest
                     } else if name == SNAPSHOT_FILE {
                         FileClass::Snapshot
@@ -874,7 +893,9 @@ where
                     } else {
                         FileClass::Other
                     };
-                    let is_live = g == self.file_generation || pending_file_gen == Some(g);
+                    let is_live = g == self.wal_generation
+                        || pending_file_gen == Some(g)
+                        || live.sealed.contains(&path);
                     add(&mut disk, path, g, class, is_live)?;
                 } else if let Some(g) = child_generation(&dir, "meta") {
                     let class = if name.starts_with("meta.redb") {
@@ -882,7 +903,7 @@ where
                     } else {
                         FileClass::Other
                     };
-                    let is_live = g == self.file_generation || pending_file_gen == Some(g);
+                    let is_live = g == self.meta_generation || pending_file_gen == Some(g);
                     add(&mut disk, path, g, class, is_live)?;
                 } else {
                     add(&mut disk, path, live.generation, FileClass::Other, true)?;
@@ -893,9 +914,9 @@ where
             let (sub_gen, sub_live) = if let Some(n) = number_of(&dir, "gen-") {
                 (n, n == live.generation)
             } else if let Some(g) = child_generation(&dir, "wal") {
-                (g, g == self.file_generation || pending_file_gen == Some(g))
+                (g, g == self.wal_generation || pending_file_gen == Some(g))
             } else if let Some(g) = child_generation(&dir, "meta") {
-                (g, g == self.file_generation || pending_file_gen == Some(g))
+                (g, g == self.meta_generation || pending_file_gen == Some(g))
             } else {
                 (live.generation, true)
             };
@@ -927,7 +948,7 @@ where
     /// Removes the superseded files of the domain that nothing holds: not those a read still has a handle on
     /// (`leases`, the paths the handles were leased under), not those the guard vetoes. The removals are made durable
     /// (every directory synced) before this returns. Held files are reported with why.
-    pub(crate) fn reclaim(
+    pub fn reclaim(
         &mut self,
         slot: RouteSlot,
         leases: &BTreeSet<String>,
@@ -990,7 +1011,7 @@ where
         if self.store.is_none() {
             let store = MetaStore::open_with_crash(
                 self.disk.clone(),
-                &meta_child(self.file_generation),
+                &meta_child(self.meta_generation),
                 self.crash.clone(),
             )
             .map_err(meta_fault)?;

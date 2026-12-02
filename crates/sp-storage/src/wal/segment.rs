@@ -18,7 +18,8 @@ use sp_durablefs::DurableDisk;
 use sp_sim::{Disk, DiskError};
 
 use super::frame::{
-    Frame, FrameError, HEADER_LEN, HardState, Position, decode, decode_header, frame_len,
+    Frame, FrameError, HEADER_LEN, HardState, Kind, Position, decode, decode_header,
+    decode_truncate, frame_len,
 };
 use super::frontier::{
     FrontierHeader, MAX_UNIT, Slot, encode_header, encode_slot_region, frame_align, slot_offset,
@@ -252,11 +253,9 @@ pub fn read_frame<D: DurableDisk>(
     Ok(frame)
 }
 
-/// Reads, in log order, every entry frame with an index above `after` and up to `upto` (inclusive), each with its
-/// locator, with the same verification as [`read_frame`]: the way an open finds the committed entries it has to apply
-/// (design section 7.1: "replay committed unapplied entries"). It starts at the first frame of the log and skips what
-/// is not wanted, because a frame's position is not known from its index; the log it walks is the proven prefix (an
-/// open truncated everything beyond it), so a log that ends before `upto` is corruption.
+/// Reads, in log order, every canonical entry frame with an index above `after` and up to `upto` (inclusive), each
+/// with its locator, with the same verification as [`read_frame`]: replays `Kind::Truncate` frames across the proven
+/// prefix so replaced frames are never returned. A log that ends before `upto` is corruption.
 pub(crate) fn scan_entries<D: DurableDisk>(
     disk: &mut D,
     paths: &WalPaths,
@@ -265,15 +264,16 @@ pub(crate) fn scan_entries<D: DurableDisk>(
     after: u64,
     upto: u64,
 ) -> Result<Vec<(Locator, Frame)>, ReadError> {
-    let mut out = Vec::new();
+    let mut out: Vec<(Locator, Frame)> = Vec::new();
     if upto <= after {
         return Ok(out);
     }
     let (group, generation) = identity;
-    let (mut segment, mut offset) = (0u64, 0u64);
+    let mut segment = 0u64;
     loop {
         let file = match disk.open(&paths.segment(segment)) {
             Ok(file) => file,
+            Err(DiskError::NotFound) if segment > 0 => break,
             Err(DiskError::NotFound) => {
                 return Err(ReadError::Corrupt(Corruption::SegmentMissing { segment }));
             }
@@ -286,6 +286,7 @@ pub(crate) fn scan_entries<D: DurableDisk>(
                 return Err(ReadError::Io(e));
             }
         };
+        let mut offset = 0u64;
         while offset < len {
             let position = Position {
                 group,
@@ -304,9 +305,9 @@ pub(crate) fn scan_entries<D: DurableDisk>(
                 }
             };
             let size = frame_len(u32::try_from(frame.payload.len()).unwrap_or(u32::MAX), unit);
-            if frame.kind == super::frame::Kind::Entry {
-                let (index, term) = (frame.index, frame.term);
-                if index > after {
+            match frame.kind {
+                Kind::Entry => {
+                    let (index, term) = (frame.index, frame.term);
                     out.push((
                         Locator {
                             group,
@@ -319,17 +320,30 @@ pub(crate) fn scan_entries<D: DurableDisk>(
                         frame,
                     ));
                 }
-                if index >= upto {
-                    disk.close(file);
-                    return Ok(out);
+                Kind::Truncate => {
+                    let Some(from_index) = decode_truncate(&frame.payload) else {
+                        disk.close(file);
+                        return Err(ReadError::Corrupt(Corruption::Frame {
+                            segment,
+                            offset,
+                            reason: "invalid truncate payload".to_owned(),
+                        }));
+                    };
+                    out.retain(|(loc, _)| loc.index < from_index);
                 }
+                Kind::HardState => {}
             }
             offset += size;
         }
         disk.close(file);
         segment += 1;
-        offset = 0;
     }
+    out.retain(|(loc, _)| loc.index > after && loc.index <= upto);
+    let expected = upto - after;
+    if out.len() as u64 != expected || out.last().map(|(loc, _)| loc.index) != Some(upto) {
+        return Err(ReadError::Corrupt(Corruption::SegmentMissing { segment }));
+    }
+    Ok(out)
 }
 
 /// What a new WAL starts from.

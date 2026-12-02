@@ -48,13 +48,14 @@ use crate::residual::{HeldReason, ResidualFile, ResidualReport};
 use crate::scan::{GroupRead, Hooks, ReadEnv, ReadLimits, ReadSite, Scan, ScanRequest};
 use crate::slots::SlotPool;
 use crate::store::{
-    GroupStore, MetaSide, Opened, Retired, SharedCrash, StoreConfig, StoreSource, root_fault,
+    GroupStore, MetaSide, Opened, RetainedCutDone, Retired, SharedCrash, StoreConfig, StoreSource,
+    root_fault,
 };
 #[cfg(feature = "testing")]
 use crate::view::ViewHandle;
 use crate::view::{RecordSource, ViewCell};
-use crate::wal::WalIo;
 use crate::wal::core::{Action as WalAction, IoResult};
+use crate::wal::{RetainPolicy, WalIo};
 
 /// How often a thread that waits on a reply, a lookup or a view looks at its context.
 const POLL: Duration = Duration::from_millis(5);
@@ -244,6 +245,15 @@ enum LoopMsg {
         slot: usize,
         reply: CutReply,
     },
+    /// A PR-7 WAL-rotating retained-tail cut is requested on `slot` (the job is in `slot.retained_cut_req`):
+    /// admission is paused until the group is quiet, then the WAL rotates and the new view is published.
+    CutRetainedNow {
+        slot: usize,
+    },
+    /// The retained-tail cut job finished (its outcome is in `slot.retained_cut_done`).
+    CutRetainedDone {
+        slot: usize,
+    },
     /// An erasure is asked of the owner of this slot (the job is in the slot's `erasing`): admission is stopped, and the
     /// owner starts it when the group is quiet.
     Erase {
@@ -307,6 +317,10 @@ where
     erasing: Mutex<Option<EraseJob<X>>>,
     /// What the erasure job made, for the owner to install.
     erased: Mutex<Option<Result<Installed<X>, Fault>>>,
+    /// A pending PR-7 retained-tail cut request waiting for the slot to go quiet.
+    retained_cut_req: Mutex<Option<(RetainPolicy, CutReply)>>,
+    /// The result of a PR-7 retained-tail cut job, ready for the owner loop to install.
+    retained_cut_done: Mutex<Option<Result<Option<RetainedCutDone<X>>, Fault>>>,
     /// An erasure published its generation and is not installed (its read-back was refused for resources): admission
     /// stays stopped, because this owner still serves the old files, until the owner's own retry (see
     /// [`ERASE_RESUME_FIRST`]) or the next erasure finishes it.
@@ -639,7 +653,13 @@ where
             ..
         })) => {
             rt.reinstall(&proven, segments, era);
-            lock(&slot.retired).push(retired);
+            {
+                let mut retired_list = lock(&slot.retired);
+                retired_list.retain(|r| r.handles() > 0);
+                if retired.handles() > 0 {
+                    retired_list.push(retired);
+                }
+            }
             lock(&slot.finished).push(erased);
             run_waiting_caller = lock(&slot.erasing).is_some();
         }
@@ -673,6 +693,116 @@ enum ErasePhase {
     Waiting,
     Erasing,
     Resuming,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RetainedCutPhase {
+    Waiting,
+    Running,
+}
+
+fn start_retained_cut<X: DurableDisk + Send + 'static>(
+    shared: &Arc<Shared<X>>,
+    slot: &Arc<SlotShared<X>>,
+    rt: &GroupRt,
+    ix: usize,
+) -> bool
+where
+    X::File: Send + Sync + 'static,
+{
+    let policy = lock(&slot.retained_cut_req).as_ref().map(|(p, _)| *p);
+    let Some(policy) = policy else {
+        slot.paused
+            .store(slot.unfinished.load(Ordering::SeqCst), Ordering::SeqCst);
+        return false;
+    };
+    if shared.closing.load(Ordering::SeqCst) {
+        if let Some((_, reply)) = lock(&slot.retained_cut_req).take() {
+            let _ = reply.send(Err(Fault::from(Cause::Closing)));
+        }
+        slot.paused
+            .store(slot.unfinished.load(Ordering::SeqCst), Ordering::SeqCst);
+        return false;
+    }
+    let limit = rt.core().published();
+    let wal_core = rt.core().wal();
+    let log_index = wal_core.log_index().clone();
+    let summaries = wal_core.segment_summaries().to_vec();
+    let unit = wal_core.unit();
+    let hard_state = wal_core.certified_hard_state();
+    let live_last_index = wal_core.certified_last_index();
+
+    let (job_slot, tx) = (slot.clone(), shared.loops[slot.loop_ix].clone());
+    shared.meta_pool.submit_internal(
+        u16::try_from(ix).unwrap_or(u16::MAX),
+        Box::new(move || {
+            let result = (|| {
+                let mut meta = lock(&job_slot.meta);
+                let mut wal = lock(&job_slot.wal);
+                let (Some(meta), Some(wal)) = (meta.as_mut(), wal.as_mut()) else {
+                    return Err(Fault::from(Cause::Closing));
+                };
+                meta.cut_retained_inner(
+                    limit,
+                    wal,
+                    &job_slot.source,
+                    policy,
+                    &log_index,
+                    &summaries,
+                    unit,
+                    hard_state,
+                    live_last_index,
+                )
+            })();
+            *lock(&job_slot.retained_cut_done) = Some(result);
+            let _ = tx.send(LoopMsg::CutRetainedDone { slot: ix });
+        }),
+    );
+    true
+}
+
+fn finish_retained_cut<X: DurableDisk + Send + 'static>(
+    shared: &Arc<Shared<X>>,
+    slot: &Arc<SlotShared<X>>,
+    rt: &mut GroupRt,
+) where
+    X::File: Send + Sync + 'static,
+{
+    let outcome = lock(&slot.retained_cut_done).take();
+    let req = lock(&slot.retained_cut_req).take();
+    let answer = match outcome {
+        Some(Ok(Some(RetainedCutDone {
+            done,
+            proven,
+            clamped_index,
+            retired,
+        }))) => {
+            rt.reinstall_retained(
+                &proven,
+                clamped_index,
+                &done.segments,
+                done.report.cut,
+                done.report.wal_generation,
+            );
+            {
+                let mut retired_list = lock(&slot.retired);
+                retired_list.retain(|r| r.handles() > 0);
+                if retired.handles() > 0 {
+                    retired_list.push(retired);
+                }
+            }
+            record_cut(&mut lock(&shared.cuts), (slot.slot, done.report.clone()));
+            Ok(Some(done.report))
+        }
+        Some(Ok(None)) => Ok(None),
+        Some(Err(fault)) => Err(fault),
+        None => Err(Fault::from(Cause::Untyped)),
+    };
+    slot.paused
+        .store(slot.unfinished.load(Ordering::SeqCst), Ordering::SeqCst);
+    if let Some((_, reply)) = req {
+        let _ = reply.send(answer);
+    }
 }
 
 /// Takes over what an erasure job made: the owner is given the new WAL's proven state and the new segments and
@@ -733,6 +863,7 @@ fn run_loop<X: DurableDisk + Send + 'static>(
     let mut cut_waiters: HashMap<usize, Vec<CutReply>> = HashMap::new();
     // the slots whose erasure waits for the group to go quiet, runs for a caller, or runs a background resume
     let mut erase_state: HashMap<usize, ErasePhase> = HashMap::new();
+    let mut retained_cut_state: HashMap<usize, RetainedCutPhase> = HashMap::new();
     while let Ok(message) = rx.recv() {
         let ix = match &message {
             LoopMsg::Propose { slot, .. }
@@ -740,6 +871,8 @@ fn run_loop<X: DurableDisk + Send + 'static>(
             | LoopMsg::Applied { slot, .. }
             | LoopMsg::Cut { slot, .. }
             | LoopMsg::CutNow { slot, .. }
+            | LoopMsg::CutRetainedNow { slot }
+            | LoopMsg::CutRetainedDone { slot }
             | LoopMsg::Erase { slot }
             | LoopMsg::Erased { slot }
             | LoopMsg::Resume { slot } => *slot,
@@ -856,6 +989,15 @@ fn run_loop<X: DurableDisk + Send + 'static>(
                     });
                 }
             }
+            LoopMsg::CutRetainedNow { .. } => {
+                retained_cut_state
+                    .entry(ix)
+                    .or_insert(RetainedCutPhase::Waiting);
+            }
+            LoopMsg::CutRetainedDone { .. } => {
+                retained_cut_state.remove(&ix);
+                finish_retained_cut(&shared, &slot, rt);
+            }
             LoopMsg::Erase { .. } => {
                 // a retry of the owner's own that is running finishes first, then hands off to this caller
                 erase_state.entry(ix).or_insert(ErasePhase::Waiting);
@@ -900,6 +1042,20 @@ fn run_loop<X: DurableDisk + Send + 'static>(
                 erase_state.insert(ix, ErasePhase::Erasing);
             } else {
                 erase_state.remove(&ix);
+            }
+        }
+        // a retained-tail cut that waits starts as soon as the group is quiet
+        if retained_cut_state.get(&ix) == Some(&RetainedCutPhase::Waiting)
+            && let (Some(rt), Some(slot)) = (
+                owners.get(&ix),
+                shared.slots.get(ix).and_then(Option::as_ref),
+            )
+            && rt.is_quiet()
+        {
+            if start_retained_cut(&shared, slot, rt, ix) {
+                retained_cut_state.insert(ix, RetainedCutPhase::Running);
+            } else {
+                retained_cut_state.remove(&ix);
             }
         }
     }
@@ -1047,6 +1203,8 @@ where
                 wal,
                 mut meta,
                 proven,
+                log_index,
+                segment_summaries,
                 source,
                 view,
                 applied,
@@ -1067,13 +1225,15 @@ where
             // the fences the log holds are published before the group serves: a restart never opens intake without them
             let deny = Arc::new(DenyEpoch::new());
             deny.publish(opened_deny);
-            let core = GroupCore::new(
+            let core = GroupCore::with_wal_state(
                 GroupCoreConfig {
                     group,
                     incarnation,
                     segment_bytes: limits.segment_bytes,
                 },
                 &proven,
+                log_index,
+                segment_summaries,
                 applied,
             );
             let schedule = CutSchedule::staggered(slot, report.sealed_cut, limits.cut_commands);
@@ -1101,6 +1261,8 @@ where
                 paused: AtomicBool::new(false),
                 erasing: Mutex::new(None),
                 erased: Mutex::new(None),
+                retained_cut_req: Mutex::new(None),
+                retained_cut_done: Mutex::new(None),
                 unfinished: AtomicBool::new(false),
                 resuming: AtomicBool::new(false),
                 finished: Mutex::new(Vec::new()),
@@ -1718,6 +1880,58 @@ where
         }
     }
 
+    /// Performs a PR-7 WAL-rotating retained-tail cut on `slot`: pauses admission until the slot is quiet, seals the
+    /// window, adopts the bounded retained WAL tail under `policy` without rewriting any entry or rehashing carried
+    /// segments, rotates to a new empty live WAL, and publishes the updated view before resuming admission.
+    pub fn cut_retained_now(
+        &self,
+        ctx: &Ctx,
+        slot: RouteSlot,
+        policy: RetainPolicy,
+    ) -> Result<Option<CutReport>, Fault> {
+        let shared = &self.shared;
+        if shared.closing.load(Ordering::SeqCst) {
+            return Err(refusal(Cause::Closing));
+        }
+        let Some(group) = shared.slot(slot) else {
+            return Err(refusal(Cause::Invalid(InvalidReason::Route)));
+        };
+        ctx.check(&*shared.clock)?;
+        if shared.cuts_pending.fetch_add(1, Ordering::SeqCst) >= shared.limits.max_reads {
+            shared.cuts_pending.fetch_sub(1, Ordering::SeqCst);
+            return Err(overloaded());
+        }
+        let place = PendingCut(shared.cuts_pending.clone());
+        if group
+            .paused
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return Err(overloaded());
+        }
+        let (tx, rx) = mpsc::channel();
+        *lock(&group.retained_cut_req) = Some((policy, CutReply { tx, _place: place }));
+        if shared.loops[group.loop_ix]
+            .send(LoopMsg::CutRetainedNow {
+                slot: usize::from(slot.get()),
+            })
+            .is_err()
+        {
+            drop(lock(&group.retained_cut_req).take());
+            group
+                .paused
+                .store(group.unfinished.load(Ordering::SeqCst), Ordering::SeqCst);
+            return Err(refusal(Cause::Closing));
+        }
+        loop {
+            match rx.recv_timeout(POLL) {
+                Ok(report) => return report,
+                Err(RecvTimeoutError::Timeout) => ctx.check(&*shared.clock)?,
+                Err(RecvTimeoutError::Disconnected) => return Err(refusal(Cause::Closing)),
+            }
+        }
+    }
+
     /// The most recent cuts the engine made so far, in order, with their slot (bounded to [`MAX_RETAINED_CUTS`]).
     pub fn cuts(&self) -> Vec<(RouteSlot, CutReport)> {
         lock(&self.shared.cuts).iter().cloned().collect()
@@ -2033,7 +2247,10 @@ where
         // running) answers its caller: close waits for that, so no caller of an erasure is left without an answer (row
         // `O109-13`)
         for slot in shared.slots.iter().flatten() {
-            while lock(&slot.erasing).is_some() || slot.resuming.load(Ordering::SeqCst) {
+            while lock(&slot.erasing).is_some()
+                || lock(&slot.retained_cut_req).is_some()
+                || slot.resuming.load(Ordering::SeqCst)
+            {
                 std::thread::sleep(POLL);
             }
         }
@@ -2106,6 +2323,9 @@ mod tests {
                         forced_merges: 0,
                         merge_error: None,
                         record_error: None,
+                        retain_from: None,
+                        retained_segments: 0,
+                        wal_generation: 1,
                     },
                 ),
             );

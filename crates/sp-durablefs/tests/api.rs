@@ -54,6 +54,7 @@ fn no_public_function_takes_a_root_together_with_a_disk_or_a_path_for_its_domain
     let mut names: Vec<&str> = signatures.iter().map(|(n, _)| n.as_str()).collect();
     names.sort_unstable();
     let mut expected = vec![
+        "adopt_sealed",
         "background_pass",
         "commit",
         "current",

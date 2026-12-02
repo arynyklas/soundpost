@@ -26,15 +26,25 @@ pub(crate) mod driver;
 pub(crate) mod frame;
 mod frontier;
 mod group;
+pub(crate) mod index;
 mod io;
 pub(crate) mod recover;
+pub(crate) mod retained;
 pub(crate) mod segment;
 
 pub use self::core::{AppendError, CertifiedFrame, Input, Latch, Status, WalEvent};
-pub use frame::{Frame, FrameError, HARD_STATE_LEN, HEADER_LEN, HardState, Kind, MAX_PAYLOAD};
+pub use frame::{
+    Frame, FrameError, HARD_STATE_LEN, HEADER_LEN, HardState, Kind, MAX_PAYLOAD, TRUNCATE_LEN,
+    decode_truncate, encode_truncate,
+};
 pub use group::{GroupConfig, GroupError, GroupWal};
+pub use index::{LogIndex, LogIndexError, TermRun, WorkingSet};
 pub use io::{MAX_OPEN_READERS, WalIo, WalReader};
 pub use recover::{Corruption, FrameRef, OpenError, Proven, Recovered, Truncated};
+pub use retained::{
+    DEFAULT_RETAIN_CAP_BYTES, DEFAULT_RETAIN_CAP_SEGMENTS, RETAINED_FILE, RETAINED_VERSION,
+    RetainPolicy, RetainedManifest, RetainedSegmentMeta, WalSegmentSummary,
+};
 pub use segment::{CreateError, Locator, ReadError};
 
 // The raw layer: the sans-IO core, the driver, the codecs and the free functions that take a disk and a path. They
@@ -56,6 +66,6 @@ pub use frontier::{
     slot_offset, valid_unit,
 };
 #[cfg(feature = "testing")]
-pub use recover::{open, recover, sync_proven};
+pub use recover::{open, open_with_retained, recover, recover_with_retained, sync_proven};
 #[cfg(feature = "testing")]
 pub use segment::{CreateParams, WalPaths, create, parse_segment_name, read_frame};

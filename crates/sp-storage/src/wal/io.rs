@@ -10,6 +10,7 @@
 //! loop and hands each action to a worker pool that calls [`WalIo::execute`], so the loop never waits for a disk;
 //! [`WalReader`] reads frames by locator from any thread, off the loop (the read ruled here from Task 1.4).
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use sp_durablefs::{CrashPoints, Member, MemberGate, NoCrash, Owner, ReadableMember, child_dir};
@@ -20,8 +21,11 @@ use crate::lease::{FileLeases, LeaseError};
 use super::core::{Action, Actions, IoResult, Latch, WalCore, WalEvent};
 use super::driver::WalDriver;
 use super::frame::{Frame, HardState};
+use super::frontier::{REGION, decode_header, slot_offset};
 use super::group::{GroupConfig, GroupError};
-use super::recover::{Corruption, OpenError, Proven, Recovered, open, sync_proven};
+use super::index::LogIndex;
+use super::recover::{Corruption, OpenError, Proven, Recovered, open_with_retained, sync_proven};
+use super::retained::RetainedManifest;
 use super::segment::{
     CreateError, CreateParams, Locator, ReadError, WalPaths, create, read_frame, read_frame_via,
     scan_entries,
@@ -218,18 +222,64 @@ impl<D: Member, C: CrashPoints> WalIo<D, C> {
         }
     }
 
+    /// Peeks the `(base_index, base_term)` recorded in the live WAL's frontier header without modifying anything, so
+    /// [`crate::store::GroupStore::open`] can verify retained read-only WAL segments against the live WAL's base before
+    /// calling [`WalIo::recover_with_retained`].
+    pub(crate) fn peek_base(&mut self) -> Result<(u64, u64), GroupError> {
+        if !matches!(self.state, IoState::Unopened) || self.disk.gate() != MemberGate::Ready {
+            return Err(self.entry().err().unwrap_or(GroupError::NotOpen));
+        }
+        let file = match self.disk.open(&self.paths.frontier()) {
+            Ok(f) => f,
+            Err(DiskError::NotFound) => return Err(GroupError::Open(OpenError::Absent)),
+            Err(e) => return Err(GroupError::Open(OpenError::Io(e))),
+        };
+        let res = (|| {
+            let file_len = self.disk.len(file).map_err(OpenError::Io)?;
+            if file_len < slot_offset(1) + REGION {
+                return Err(OpenError::Corrupt(Corruption::FrontierHeader(
+                    "the frontier file is shorter than its header and two slots".to_owned(),
+                )));
+            }
+            let mut buf = vec![0u8; REGION as usize];
+            self.disk
+                .read_exact_at(file, 0, &mut buf)
+                .map_err(OpenError::Io)?;
+            let header = decode_header(&buf)
+                .map_err(|e| OpenError::Corrupt(Corruption::FrontierHeader(e.to_string())))?;
+            if (header.group, header.generation) != (self.config.group, self.config.generation) {
+                return Err(OpenError::Corrupt(Corruption::FrontierHeader(format!(
+                    "the file belongs to group {} generation {}, not group {} generation {}",
+                    header.group, header.generation, self.config.group, self.config.generation
+                ))));
+            }
+            Ok((header.base_index, header.base_term))
+        })();
+        self.disk.close(file);
+        res.map_err(GroupError::Open)
+    }
+
     /// Recovers the WAL (the proven-boundary rule, [`super::open`]): refuses with the typed corruption, changing
     /// nothing, or truncates what lies beyond the proven prefix, **establishes the restart barrier** (R-18) and only
     /// then makes the object ready. Only on a freshly opened object.
     pub fn recover(&mut self) -> Result<Recovered, GroupError> {
+        self.recover_with_retained(None)
+    }
+
+    /// [`WalIo::recover`] seeded with the canonical [`LogIndex`] replayed from retained read-only WAL segments (PR-7).
+    pub fn recover_with_retained(
+        &mut self,
+        retained: Option<&LogIndex>,
+    ) -> Result<Recovered, GroupError> {
         if !matches!(self.state, IoState::Unopened) || self.disk.gate() != MemberGate::Ready {
             return Err(self.entry().err().unwrap_or(GroupError::NotOpen));
         }
-        let recovered = match open(
+        let recovered = match open_with_retained(
             &mut self.disk,
             &self.paths,
             self.config.group,
             self.config.generation,
+            retained,
         ) {
             Ok(recovered) => recovered,
             Err(e) => {
@@ -327,6 +377,7 @@ impl<D: Member, C: CrashPoints> WalIo<D, C> {
             paths: self.paths.clone(),
             unit: *unit,
             identity: (self.config.group, self.config.generation),
+            retained: BTreeMap::new(),
             leases: FileLeases::new(MAX_OPEN_READERS),
         })
     }
@@ -364,10 +415,27 @@ pub struct WalReader<D: ReadableMember> {
     paths: WalPaths,
     unit: u32,
     identity: (u64, u64),
+    /// Retained read-only WAL generations (PR-7), keyed by WAL generation -> `(WalPaths, unit)`.
+    retained: BTreeMap<u64, (WalPaths, u32)>,
     leases: FileLeases,
 }
 
 impl<D: ReadableMember + Clone> WalReader<D> {
+    /// Registers retained read-only WAL generations from `manifest` so [`WalReader::read_frame`] resolves locators
+    /// across both retained segments and the live WAL.
+    pub(crate) fn with_retained(mut self, manifest: Option<&RetainedManifest>) -> Self {
+        if let Some(manifest) = manifest {
+            let root = self.disk.root();
+            for seg in &manifest.segments {
+                self.retained.entry(seg.wal_generation).or_insert_with(|| {
+                    let dir = root.join(crate::store::wal_child(seg.wal_generation));
+                    (WalPaths::new(dir), seg.unit)
+                });
+            }
+        }
+        self
+    }
+
     /// Whether the domain still serves this reader's handle: the latch and the owner epoch, read without the disk
     /// mutex (ruling R-21).
     pub fn gate(&self) -> Result<(), GroupError> {
@@ -403,10 +471,18 @@ impl<D: ReadableMember + Clone> WalReader<D> {
         self.leases.drain(ctx, clock)
     }
 
-    /// Reads and verifies the frame a locator names.
+    /// Reads and verifies the frame a locator names (from the live WAL or any retained WAL generation registered with
+    /// [`WalReader::with_retained`]).
     pub fn read_frame(&self, at: &Locator) -> Result<Frame, GroupError> {
         self.gate()?;
-        let path = self.paths.segment(at.segment);
+        let (paths, unit) = if at.generation == self.identity.1 {
+            (&self.paths, self.unit)
+        } else if let Some((ret_paths, ret_unit)) = self.retained.get(&at.generation) {
+            (ret_paths, *ret_unit)
+        } else {
+            return Err(GroupError::Read(ReadError::WrongFrame));
+        };
+        let path = paths.segment(at.segment);
         let key = path.to_string_lossy().into_owned();
         let lease = self
             .leases
@@ -422,7 +498,7 @@ impl<D: ReadableMember + Clone> WalReader<D> {
                 LeaseError::Open(DiskError::Exhausted) => GroupError::HandlesBusy,
                 LeaseError::Open(e) => GroupError::Read(ReadError::Io(e)),
             })?;
-        read_frame_via(lease.reader(), self.unit, at).map_err(|e| match e {
+        read_frame_via(lease.reader(), unit, at).map_err(|e| match e {
             ReadError::Io(DiskError::Latched) => GroupError::DomainLatched,
             other => GroupError::Read(other),
         })
@@ -440,5 +516,30 @@ impl<D: ReadableMember + Clone> WalReader<D> {
             upto,
         )
         .map_err(GroupError::Read)
+    }
+
+    /// Reads every canonical entry frame in `after + 1..=upto` using `index` (covering both retained and live WAL
+    /// generations), verifying every frame against its locator.
+    pub(crate) fn entries_from_index(
+        &self,
+        index: &LogIndex,
+        after: u64,
+        upto: u64,
+    ) -> Result<Vec<(Locator, Frame)>, GroupError> {
+        self.gate()?;
+        if upto <= after {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::with_capacity(usize::try_from(upto - after).unwrap_or(0));
+        for i in after + 1..=upto {
+            let loc = index
+                .locator_of(i)
+                .ok_or(GroupError::Read(ReadError::Corrupt(
+                    Corruption::SegmentMissing { segment: 0 },
+                )))?;
+            let frame = self.read_frame(&loc)?;
+            out.push((loc, frame));
+        }
+        Ok(out)
     }
 }

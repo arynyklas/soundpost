@@ -946,6 +946,9 @@ pub struct GenerationRoot<D: Member, C: CrashPoints = NoCrash> {
     burned: BTreeSet<u64>,
     /// Generation numbers this object staged files for.
     staged: BTreeSet<u64>,
+    /// Existing immutable files under the domain root adopted into generation `n` without copying them into `gen-<n>/`
+    /// (for example, PR-7 retained WAL segments). Keyed by generation number; cleared on commit or discard.
+    adopted: BTreeMap<u64, Vec<SealedFile>>,
 }
 
 /// Domains of this process that were latched, by [`DurableDisk::domain_key`]: the fallback when the `UNCERTAIN` marker
@@ -1045,6 +1048,7 @@ impl<D: Member, C: CrashPoints> GenerationRoot<D, C> {
             owner,
             burned: BTreeSet::new(),
             staged: BTreeSet::new(),
+            adopted: BTreeMap::new(),
         })
     }
 
@@ -1066,6 +1070,7 @@ impl<D: Member, C: CrashPoints> GenerationRoot<D, C> {
             self.state = State::Latched;
         }
         self.held = None;
+        self.adopted.clear();
         if let Some(n) = burn {
             self.burned.insert(n);
         }
@@ -1154,6 +1159,72 @@ impl<D: Member, C: CrashPoints> GenerationRoot<D, C> {
             return Err(Error::Disk(e));
         }
         Ok(())
+    }
+
+    /// Adopts an existing immutable file under the domain root (`relative`, e.g. a superseded WAL segment retained
+    /// read-only under PR-7) into generation `n`'s manifest without copying or rewriting it. Syncs and hashes the file
+    /// once when first adopted; subsequent generations carry it in `held.live` without rehashing until `Publication::remove`
+    /// drops it. Refuses paths outside the domain, paths with `.`/`..`/leading `/`/NUL, or files already sealed in the
+    /// current generation.
+    pub fn adopt_sealed(&mut self, n: u64, relative: &str) -> Result<SealedFile, Error> {
+        if relative.is_empty()
+            || relative.len() > MAX_NAME
+            || relative.starts_with('/')
+            || relative.ends_with('/')
+            || relative.contains('\0')
+            || relative
+                .split('/')
+                .any(|part| part.is_empty() || part == "." || part == "..")
+            || relative == MANIFEST_FILE
+        {
+            return Err(Error::Invalid(
+                "an adopted sealed file must be named by a normalized relative path under the domain root",
+            ));
+        }
+        self.require_open()?;
+        self.check_new_number(n)?;
+        if self
+            .held
+            .as_ref()
+            .is_some_and(|held| held.live.contains_key(relative))
+        {
+            return Err(Error::Invalid(
+                "the file is already sealed in the current generation",
+            ));
+        }
+        if self
+            .adopted
+            .get(&n)
+            .is_some_and(|list| list.iter().any(|f| f.path == relative))
+        {
+            return Err(Error::Invalid(
+                "the file was already adopted for this generation",
+            ));
+        }
+        let full = self.dir.join(relative);
+        let file = self.disk.open(&full).map_err(Error::Disk)?;
+        let synced = self.disk.sync_data(file);
+        let digested = match synced {
+            Ok(()) => digest_open(&mut self.disk, file),
+            Err(e) => Err(e),
+        };
+        self.disk.close(file);
+        let (len, digest) = match digested {
+            Ok(pair) => pair,
+            Err(e) => {
+                if write_or_sync_latches(&e, self.disk.gate()) {
+                    self.latch(Some(n));
+                }
+                return Err(Error::Disk(e));
+            }
+        };
+        let sealed = SealedFile {
+            path: relative.to_owned(),
+            len,
+            digest,
+        };
+        self.adopted.entry(n).or_default().push(sealed.clone());
+        Ok(sealed)
     }
 
     /// `n` must be newer than the current generation and not burned.
@@ -1664,6 +1735,18 @@ impl<D: Member, C: CrashPoints> GenerationRoot<D, C> {
                 digest,
             });
         }
+        if let Some(adopted) = self.adopted.remove(&n) {
+            if merged.is_some() && !adopted.is_empty() {
+                return Err(Error::Invalid(
+                    "a manifest merge is a generation of its own: it adopts no files",
+                ));
+            }
+            adds.extend(adopted);
+        }
+        adds.sort_by(|a, b| a.path.cmp(&b.path));
+        if adds.windows(2).any(|w| w[0].path == w[1].path) {
+            return Err(Error::Invalid("a sealed file path was listed twice"));
+        }
         let mut removes = publication.remove.clone();
         removes.sort();
 
@@ -2028,6 +2111,7 @@ impl<D: Member, C: CrashPoints> GenerationRoot<D, C> {
                 "only a generation newer than the current one can be discarded",
             ));
         }
+        self.adopted.remove(&n);
         let staging = self.stage_dir(n);
         for name in self.disk.list(&staging).map_err(Error::Disk)? {
             match self.disk.remove(&staging.join(name)) {

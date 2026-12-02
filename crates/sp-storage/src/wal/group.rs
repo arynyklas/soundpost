@@ -34,6 +34,7 @@ use sp_sim::DiskError;
 
 use super::core::{AppendError, CoreConfig, Input, Latch, Status as CoreStatus, WalCore, WalEvent};
 use super::frame::{Frame, HardState};
+use super::index::LogIndex;
 use super::io::WalIo;
 use super::recover::{OpenError, Proven, Recovered};
 use super::segment::{CreateError, Locator, ReadError};
@@ -155,6 +156,17 @@ impl<D: Member, C: CrashPoints> GroupWal<D, C> {
         )));
     }
 
+    fn ready_recovered(&mut self, recovered: &Recovered) {
+        let config = self.io.config();
+        self.core = Some(Box::new(WalCore::from_recovered(
+            CoreConfig {
+                incarnation: config.incarnation,
+                segment_bytes: config.segment_bytes,
+            },
+            recovered,
+        )));
+    }
+
     /// Creates the WAL: probes and records the logical block size, and seeds the frontier with the snapshot base
     /// (see [`super::create`]). The group is then ready for appends. Only on a freshly opened object.
     pub fn create(
@@ -175,22 +187,18 @@ impl<D: Member, C: CrashPoints> GroupWal<D, C> {
     /// a freshly opened object.
     pub fn recover(&mut self) -> Result<Recovered, GroupError> {
         let recovered = self.io.recover()?;
-        self.ready(&recovered.proven);
+        self.ready_recovered(&recovered);
         Ok(recovered)
     }
 
-    /// Appends a batch and drives it to its certification (and that of everything queued behind it). Returns the batch
-    /// number and the events of the core: [`WalEvent::Certified`] for the frontier that was synced. If a write or sync
-    /// failed the group is latched and this returns [`GroupError::Latched`]: the batch is not certified. If the create
-    /// of a new segment was refused for want of a resource the group is not latched and this returns
-    /// [`GroupError::Disk`] with [`DiskError::Exhausted`]: nothing was certified or written to the new segment, and the
-    /// batch can be appended again (ruling R-39).
-    pub fn append(&mut self, inputs: Vec<Input>) -> Result<(u64, Vec<WalEvent>), GroupError> {
-        self.io.entry()?;
+    fn drive_batch(
+        &mut self,
+        batch: u64,
+        actions: super::core::Actions,
+    ) -> Result<(u64, Vec<WalEvent>), GroupError> {
         let Some(core) = self.core.as_mut() else {
             return Err(GroupError::NotOpen);
         };
-        let (batch, actions) = core.append(inputs).map_err(GroupError::Append)?;
         let events = self.io.drain(core, actions);
         let latch = events.iter().find_map(|event| match event {
             WalEvent::Latched(latch) => Some(latch.clone()),
@@ -213,6 +221,47 @@ impl<D: Member, C: CrashPoints> GroupWal<D, C> {
         // durable means the batch is not reported certified (the gate is read under the domain's disk mutex).
         self.io.final_gate()?;
         Ok((batch, events))
+    }
+
+    /// Appends a batch and drives it to its certification (and that of everything queued behind it). Returns the batch
+    /// number and the events of the core: [`WalEvent::Certified`] for the frontier that was synced. If a write or sync
+    /// failed the group is latched and this returns [`GroupError::Latched`]: the batch is not certified. If the create
+    /// of a new segment was refused for want of a resource the group is not latched and this returns
+    /// [`GroupError::Disk`] with [`DiskError::Exhausted`]: nothing was certified or written to the new segment, and the
+    /// batch can be appended again (ruling R-39).
+    pub fn append(&mut self, inputs: Vec<Input>) -> Result<(u64, Vec<WalEvent>), GroupError> {
+        self.io.entry()?;
+        let Some(core) = self.core.as_mut() else {
+            return Err(GroupError::NotOpen);
+        };
+        let (batch, actions) = core.append(inputs).map_err(GroupError::Append)?;
+        self.drive_batch(batch, actions)
+    }
+
+    /// Durably truncates the uncommitted suffix starting at `from` and appends replacement `inputs` as one atomic
+    /// group commit. Refuses with [`GroupError::Append`] (`TruncatesCommitted`) if `from <= commit`.
+    pub fn truncate_and_append(
+        &mut self,
+        from: u64,
+        inputs: Vec<Input>,
+    ) -> Result<(u64, Vec<WalEvent>), GroupError> {
+        self.io.entry()?;
+        let Some(core) = self.core.as_mut() else {
+            return Err(GroupError::NotOpen);
+        };
+        let (batch, actions) = core
+            .truncate_and_append(from, inputs)
+            .map_err(GroupError::Append)?;
+        self.drive_batch(batch, actions)
+    }
+
+    /// The in-memory canonical [`LogIndex`] of the certified log.
+    pub fn log_index(&self) -> Result<&LogIndex, GroupError> {
+        self.io.entry()?;
+        match &self.core {
+            Some(core) => Ok(core.log_index()),
+            None => Err(GroupError::NotOpen),
+        }
     }
 
     /// Reads the frame a locator names (see [`super::read_frame`]).

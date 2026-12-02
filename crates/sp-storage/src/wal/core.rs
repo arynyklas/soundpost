@@ -39,9 +39,11 @@ use std::collections::VecDeque;
 
 use sp_sim::{Completion, CompletionId, DiskError};
 
-use super::frame::{HardState, Kind, MAX_PAYLOAD, Position, encode, frame_len};
+use super::frame::{HardState, Kind, MAX_PAYLOAD, Position, encode, encode_truncate, frame_len};
 use super::frontier::{Slot, SlotFrame, encode_slot};
-use super::recover::Proven;
+use super::index::LogIndex;
+use super::recover::{Proven, Recovered};
+use super::retained::WalSegmentSummary;
 use super::segment::Locator;
 
 /// The result of an I/O operation a driver executed.
@@ -127,6 +129,12 @@ pub enum AppendError {
     IndexExhausted,
     /// The frontier sequence cannot advance: refused before any I/O rather than wrapping.
     SequenceExhausted,
+    /// A suffix truncation reached at or below the committed index (or below the available anchor): fatal protocol
+    /// fault, never admitted.
+    TruncatesCommitted {
+        from: u64,
+        commit: u64,
+    },
 }
 
 impl core::fmt::Display for AppendError {
@@ -148,6 +156,12 @@ impl core::fmt::Display for AppendError {
                 write!(
                     f,
                     "a payload of {length} bytes exceeds the bound {MAX_PAYLOAD}"
+                )
+            }
+            AppendError::TruncatesCommitted { from, commit } => {
+                write!(
+                    f,
+                    "refused to truncate from index {from}: commit index is {commit}"
                 )
             }
         }
@@ -245,19 +259,32 @@ enum Step {
     SyncFrontier,
 }
 
+enum Op {
+    Entry {
+        index: u64,
+        term: u64,
+        payload: Vec<u8>,
+    },
+    HardState(HardState),
+    Truncate {
+        from_index: u64,
+    },
+}
+
 struct Queued {
     batch: u64,
-    inputs: Vec<Input>,
+    ops: Vec<Op>,
 }
 
 /// Where the plan of the log stood before a group commit was planned: what a refused group commit goes back to.
-#[derive(Clone, Copy)]
 struct Rollback {
     tail_segment: u64,
     tail_offset: u64,
     planned_index: u64,
     planned_term: u64,
     planned_hard_state: HardState,
+    planned_log: LogIndex,
+    planned_summaries: Vec<WalSegmentSummary>,
 }
 
 struct Inflight {
@@ -272,6 +299,27 @@ struct Inflight {
     rollback: Rollback,
     frames: Vec<CertifiedFrame>,
     after: Certified,
+    after_index: LogIndex,
+    after_summaries: Vec<WalSegmentSummary>,
+}
+
+fn empty_summary(segment: u64, pred_index: u64, pred_term: u64) -> WalSegmentSummary {
+    WalSegmentSummary {
+        segment,
+        certified_len: 0,
+        certified_frontier_offset: 0,
+        certified_frontier_ordinal: 0,
+        certified_frontier_checksum: 0,
+        has_frames: false,
+        has_entries: false,
+        first_index: 0,
+        first_term: 0,
+        last_index: pred_index,
+        last_term: pred_term,
+        predecessor_index: pred_index,
+        predecessor_term: pred_term,
+        truncations: Vec::new(),
+    }
 }
 
 /// The WAL core of one group and file generation.
@@ -283,14 +331,19 @@ pub struct WalCore {
     base_index: u64,
     base_term: u64,
     certified: Certified,
+    certified_index: LogIndex,
+    certified_summaries: Vec<WalSegmentSummary>,
     /// Where the next frame is placed, and the last entry placed, counting every batch started.
     tail_segment: u64,
     tail_offset: u64,
     planned_index: u64,
     planned_term: u64,
     planned_hard_state: HardState,
-    /// The last index accepted by `append`, counting what is queued.
+    planned_log: LogIndex,
+    planned_summaries: Vec<WalSegmentSummary>,
+    /// The last index and highest commit accepted by `append`/`truncate_and_append`, counting what is queued.
     queued_index: u64,
+    queued_commit: u64,
     queue: VecDeque<Queued>,
     inflight: Option<Inflight>,
     next_batch: u64,
@@ -301,7 +354,31 @@ pub struct WalCore {
 
 impl WalCore {
     /// A core that continues a WAL whose proven prefix is `proven` (from [`super::create`] or [`super::open`]).
+    /// When `proven` already contains certified entries and full historical lookups are needed, prefer
+    /// [`WalCore::from_recovered`].
     pub fn new(config: CoreConfig, proven: &Proven) -> WalCore {
+        let index = LogIndex::empty(proven.last_index, proven.last_term);
+        WalCore::with_index(config, proven, index, Vec::new())
+    }
+
+    /// A core seeded with the full recovered [`LogIndex`] and per-segment summaries from [`super::open`] or
+    /// [`super::recover_with_retained`].
+    pub fn from_recovered(config: CoreConfig, recovered: &Recovered) -> WalCore {
+        WalCore::with_index(
+            config,
+            &recovered.proven,
+            recovered.index.clone(),
+            recovered.segment_summaries.clone(),
+        )
+    }
+
+    /// A core seeded with an explicit [`LogIndex`] and per-segment summaries of the live WAL generation.
+    pub fn with_index(
+        config: CoreConfig,
+        proven: &Proven,
+        index: LogIndex,
+        summaries: Vec<WalSegmentSummary>,
+    ) -> WalCore {
         let locator = match &proven.last {
             Some(frame) => frame.locator,
             None => Locator {
@@ -327,12 +404,17 @@ impl WalCore {
                 last_index: proven.last_index,
                 hard_state: proven.hard_state,
             },
+            certified_index: index.clone(),
+            certified_summaries: summaries.clone(),
             tail_segment: proven.tail_segment,
             tail_offset: proven.tail_offset,
             planned_index: proven.last_index,
             planned_term: proven.last_term,
             planned_hard_state: proven.hard_state,
+            planned_log: index,
+            planned_summaries: summaries,
             queued_index: proven.last_index,
+            queued_commit: proven.hard_state.commit,
             queue: VecDeque::new(),
             inflight: None,
             next_batch: 1,
@@ -340,6 +422,49 @@ impl WalCore {
             status: Status::Ready,
             dropped: 0,
         }
+    }
+
+    /// Switches an idle core to a newly created live WAL generation after a PR-7 retained-tail cut, preserving the
+    /// clamped retained [`LogIndex`] and resetting the live WAL's per-segment summaries.
+    pub fn reinstall_after_cut(&mut self, proven: &Proven, retained_index: LogIndex) {
+        debug_assert!(
+            self.is_idle(),
+            "reinstall_after_cut requires an idle WAL core"
+        );
+        let locator = match &proven.last {
+            Some(frame) => frame.locator,
+            None => Locator {
+                group: proven.group,
+                generation: proven.generation,
+                segment: 0,
+                offset: 0,
+                index: proven.base_index,
+                term: proven.base_term,
+            },
+        };
+        self.group = proven.group;
+        self.generation = proven.generation;
+        self.unit = proven.unit;
+        self.base_index = proven.base_index;
+        self.base_term = proven.base_term;
+        self.certified = Certified {
+            seq: proven.seq,
+            locator,
+            frames: proven.frames,
+            last_index: proven.last_index,
+            hard_state: proven.hard_state,
+        };
+        self.certified_index = retained_index.clone();
+        self.certified_summaries = Vec::new();
+        self.tail_segment = proven.tail_segment;
+        self.tail_offset = proven.tail_offset;
+        self.planned_index = proven.last_index;
+        self.planned_term = proven.last_term;
+        self.planned_hard_state = proven.hard_state;
+        self.planned_log = retained_index;
+        self.planned_summaries = Vec::new();
+        self.queued_index = proven.last_index;
+        self.queued_commit = proven.hard_state.commit;
     }
 
     /// Queues a batch of frames. Returns its number and the actions to execute (empty when another batch is in
@@ -356,30 +481,134 @@ impl WalCore {
             return Err(AppendError::SequenceExhausted);
         }
         let mut last = self.queued_index;
+        let mut new_commit = self.queued_commit;
         for input in &inputs {
-            if let Input::Entry { index, payload, .. } = input {
-                if payload.len() > MAX_PAYLOAD as usize {
-                    return Err(AppendError::TooLarge {
-                        length: payload.len(),
-                    });
+            match input {
+                Input::Entry { index, payload, .. } => {
+                    if payload.len() > MAX_PAYLOAD as usize {
+                        return Err(AppendError::TooLarge {
+                            length: payload.len(),
+                        });
+                    }
+                    if *index == u64::MAX || last == u64::MAX {
+                        return Err(AppendError::IndexExhausted);
+                    }
+                    let expected = last + 1;
+                    if *index != expected {
+                        return Err(AppendError::OutOfOrder {
+                            expected,
+                            got: *index,
+                        });
+                    }
+                    last = *index;
                 }
-                if *index == u64::MAX || last == u64::MAX {
-                    return Err(AppendError::IndexExhausted);
+                Input::HardState(hs) => {
+                    new_commit = new_commit.max(hs.commit);
                 }
-                let expected = last + 1;
-                if *index != expected {
-                    return Err(AppendError::OutOfOrder {
-                        expected,
-                        got: *index,
-                    });
-                }
-                last = *index;
             }
         }
         self.queued_index = last;
+        self.queued_commit = new_commit;
         let batch = self.next_batch;
         self.next_batch += 1;
-        self.queue.push_back(Queued { batch, inputs });
+        let ops = inputs
+            .into_iter()
+            .map(|input| match input {
+                Input::Entry {
+                    index,
+                    term,
+                    payload,
+                } => Op::Entry {
+                    index,
+                    term,
+                    payload,
+                },
+                Input::HardState(hs) => Op::HardState(hs),
+            })
+            .collect();
+        self.queue.push_back(Queued { batch, ops });
+        let mut out = Actions::default();
+        self.start(&mut out);
+        Ok((batch, out))
+    }
+
+    /// Durably truncates the uncommitted suffix starting at `from` and appends replacement `inputs` as one atomic
+    /// group commit (a `Kind::Truncate { from_index: from }` frame followed by `inputs`, covered by one frontier).
+    /// Refuses with [`AppendError::TruncatesCommitted`] if `from` is `0`, at or below the certified/queued commit
+    /// index, or below the available log anchor.
+    pub fn truncate_and_append(
+        &mut self,
+        from: u64,
+        inputs: Vec<Input>,
+    ) -> Result<(u64, Actions), AppendError> {
+        if let Status::Latched(latch) = &self.status {
+            return Err(AppendError::Latched(latch.clone()));
+        }
+        if self.certified.seq >= u64::MAX - 1 {
+            return Err(AppendError::SequenceExhausted);
+        }
+        let commit = self.certified.hard_state.commit.max(self.queued_commit);
+        let floor = commit.max(self.certified_index.anchor().0);
+        if from == 0 || from <= floor {
+            return Err(AppendError::TruncatesCommitted {
+                from,
+                commit: floor,
+            });
+        }
+        if from > self.queued_index.saturating_add(1) {
+            return Err(AppendError::OutOfOrder {
+                expected: self.queued_index.saturating_add(1),
+                got: from,
+            });
+        }
+        let mut last = from - 1;
+        let mut new_commit = self.queued_commit;
+        for input in &inputs {
+            match input {
+                Input::Entry { index, payload, .. } => {
+                    if payload.len() > MAX_PAYLOAD as usize {
+                        return Err(AppendError::TooLarge {
+                            length: payload.len(),
+                        });
+                    }
+                    if *index == u64::MAX || last == u64::MAX {
+                        return Err(AppendError::IndexExhausted);
+                    }
+                    let expected = last + 1;
+                    if *index != expected {
+                        return Err(AppendError::OutOfOrder {
+                            expected,
+                            got: *index,
+                        });
+                    }
+                    last = *index;
+                }
+                Input::HardState(hs) => {
+                    new_commit = new_commit.max(hs.commit);
+                }
+            }
+        }
+        self.queued_index = last;
+        self.queued_commit = new_commit;
+        let batch = self.next_batch;
+        self.next_batch += 1;
+        let mut ops = Vec::with_capacity(1 + inputs.len());
+        ops.push(Op::Truncate { from_index: from });
+        for input in inputs {
+            ops.push(match input {
+                Input::Entry {
+                    index,
+                    term,
+                    payload,
+                } => Op::Entry {
+                    index,
+                    term,
+                    payload,
+                },
+                Input::HardState(hs) => Op::HardState(hs),
+            });
+        }
+        self.queue.push_back(Queued { batch, ops });
         let mut out = Actions::default();
         self.start(&mut out);
         Ok((batch, out))
@@ -449,9 +678,12 @@ impl WalCore {
             self.planned_index = back.planned_index;
             self.planned_term = back.planned_term;
             self.planned_hard_state = back.planned_hard_state;
+            self.planned_log = back.planned_log;
+            self.planned_summaries = back.planned_summaries;
         }
         self.queue.clear();
         self.queued_index = self.certified.last_index;
+        self.queued_commit = self.certified.hard_state.commit;
     }
 
     /// The last frame certified: the locator of the last frame (entry or hard state) a frontier sync covered. For a
@@ -468,6 +700,21 @@ impl WalCore {
     /// The index of the last certified entry (the snapshot base if none).
     pub fn certified_last_index(&self) -> u64 {
         self.certified.last_index
+    }
+
+    /// The in-memory canonical [`LogIndex`] covering the certified log (retained read-only segments + live WAL).
+    pub fn log_index(&self) -> &LogIndex {
+        &self.certified_index
+    }
+
+    /// Per-segment certified summaries of the current live WAL generation (used by PR-7 cuts without rescanning).
+    pub fn segment_summaries(&self) -> &[WalSegmentSummary] {
+        &self.certified_summaries
+    }
+
+    /// Frame alignment unit of this WAL generation.
+    pub fn unit(&self) -> u32 {
+        self.unit
     }
 
     /// Whether no frame is certified.
@@ -499,19 +746,23 @@ impl WalCore {
         {
             return;
         }
-        let mut inputs = Vec::new();
+        let mut ops = Vec::new();
         let mut through_batch = 0;
         while let Some(queued) = self.queue.pop_front() {
             through_batch = queued.batch;
-            inputs.extend(queued.inputs);
+            ops.extend(queued.ops);
         }
 
         let unit = self.unit;
         let mut steps: VecDeque<Step> = VecDeque::new();
         let mut frames = Vec::new();
+        let mut physical_frames = 0u64;
+        let mut last_frame_locator: Option<Locator> = None;
         let (mut segment, mut offset) = (self.tail_segment, self.tail_offset);
         let (mut index, mut term) = (self.planned_index, self.planned_term);
         let mut hard_state = self.planned_hard_state;
+        let mut planned_log = self.planned_log.clone();
+        let mut planned_summaries = self.planned_summaries.clone();
         // The frames of the segment being filled: (segment, first offset, bytes).
         let mut piece: Option<(u64, u64, Vec<u8>)> = None;
         let mut last: Option<SlotFrame> = None;
@@ -526,20 +777,36 @@ impl WalCore {
             }
         };
 
-        for input in inputs {
-            let (kind, frame_index, frame_term, payload) = match input {
-                Input::Entry {
+        for op in ops {
+            let (kind, frame_index, frame_term, payload, truncate_from) = match op {
+                Op::Entry {
                     index: i,
                     term: t,
                     payload,
                 } => {
                     index = i;
                     term = t;
-                    (Kind::Entry, i, t, payload)
+                    (Kind::Entry, i, t, payload, None)
                 }
-                Input::HardState(hs) => {
+                Op::HardState(hs) => {
                     hard_state = hs;
-                    (Kind::HardState, index, term, hs.encode().to_vec())
+                    (Kind::HardState, index, term, hs.encode().to_vec(), None)
+                }
+                Op::Truncate { from_index } => {
+                    let keep_through = from_index - 1;
+                    planned_log
+                        .truncate(from_index)
+                        .expect("validated truncate_and_append from_index");
+                    let keep_term = planned_log.term_at(keep_through).unwrap_or(self.base_term);
+                    index = keep_through;
+                    term = keep_term;
+                    (
+                        Kind::Truncate,
+                        keep_through,
+                        keep_term,
+                        encode_truncate(from_index).to_vec(),
+                        Some(from_index),
+                    )
                 }
             };
             let length = u32::try_from(payload.len()).unwrap_or(u32::MAX);
@@ -550,14 +817,39 @@ impl WalCore {
                 offset = 0;
                 steps.push_back(Step::Rotate(segment));
             }
+            // Ensure `planned_summaries` has an entry for `segment` seeded with the log state right before its first
+            // frame (for an Entry, that is the state before this entry; for Truncate, the state before this truncate).
+            if planned_summaries
+                .last()
+                .is_none_or(|s| s.segment != segment)
+            {
+                let (pred_idx, pred_term) = match kind {
+                    Kind::Entry => (
+                        planned_log.last_index(),
+                        planned_log
+                            .term_at(planned_log.last_index())
+                            .unwrap_or(self.base_term),
+                    ),
+                    Kind::HardState | Kind::Truncate => {
+                        // For Truncate, planned_log was already truncated above, so pull the predecessor from the
+                        // previous segment summary if present or fall back to (self.planned_index, self.planned_term).
+                        if let Some(prev) = planned_summaries.last() {
+                            (prev.last_index, prev.last_term)
+                        } else {
+                            (self.planned_index, self.planned_term)
+                        }
+                    }
+                };
+                planned_summaries.push(empty_summary(segment, pred_idx, pred_term));
+            }
             let position = Position {
                 group: self.group,
                 generation: self.generation,
                 segment,
                 offset,
             };
-            // `append` bounded every payload and a hard state is always three words: encoding cannot fail.
-            let ordinal = self.certified.frames + frames.len() as u64;
+            // `append` bounded every payload, a hard state is three words, and a truncate is one word.
+            let ordinal = self.certified.frames + physical_frames;
             let bytes = encode(
                 position,
                 kind,
@@ -567,11 +859,54 @@ impl WalCore {
                 &payload,
                 unit,
             )
-            .expect("a bounded payload and a three-word hard state encode");
+            .expect("a bounded payload, hard state, or truncate encodes");
             let checksum = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
             match piece.as_mut() {
                 Some((_, _, buf)) => buf.extend_from_slice(&bytes),
                 None => piece = Some((segment, offset, bytes)),
+            }
+            let locator = Locator {
+                group: self.group,
+                generation: self.generation,
+                segment,
+                offset,
+                index: frame_index,
+                term: frame_term,
+            };
+            let summary = planned_summaries
+                .last_mut()
+                .expect("summary pushed for current segment");
+            summary.has_frames = true;
+            summary.certified_len = offset + size;
+            summary.certified_frontier_offset = offset;
+            summary.certified_frontier_ordinal = ordinal;
+            summary.certified_frontier_checksum = checksum;
+            match kind {
+                Kind::Entry => {
+                    planned_log
+                        .push(locator)
+                        .expect("validated contiguous entry");
+                    if !summary.has_entries {
+                        summary.has_entries = true;
+                        summary.first_index = frame_index;
+                        summary.first_term = frame_term;
+                    }
+                    summary.last_index = frame_index;
+                    summary.last_term = frame_term;
+                }
+                Kind::Truncate => {
+                    if let Some(from_index) = truncate_from {
+                        summary.truncations.push(from_index);
+                        // Replaced uncommitted entries coalesced into this same group commit must never be reported in
+                        // `WalEvent::Certified` (D7.1-23).
+                        frames.retain(|f: &CertifiedFrame| {
+                            !(f.kind == Kind::Entry && f.locator.index >= from_index)
+                        });
+                    }
+                    summary.last_index = frame_index;
+                    summary.last_term = frame_term;
+                }
+                Kind::HardState => {}
             }
             last = Some(SlotFrame {
                 segment,
@@ -582,17 +917,9 @@ impl WalCore {
                 length,
                 ordinal,
             });
-            frames.push(CertifiedFrame {
-                locator: Locator {
-                    group: self.group,
-                    generation: self.generation,
-                    segment,
-                    offset,
-                    index: frame_index,
-                    term: frame_term,
-                },
-                kind,
-            });
+            last_frame_locator = Some(locator);
+            physical_frames += 1;
+            frames.push(CertifiedFrame { locator, kind });
             offset += size;
         }
         flush(&mut piece, &mut steps);
@@ -615,23 +942,24 @@ impl WalCore {
         });
         steps.push_back(Step::SyncFrontier);
 
-        let last_locator = frames
-            .last()
-            .map(|frame| frame.locator)
-            .unwrap_or(self.certified.locator);
-        let count = self.certified.frames + frames.len() as u64;
+        let last_locator = last_frame_locator.unwrap_or(self.certified.locator);
+        let count = self.certified.frames + physical_frames;
         let rollback = Rollback {
             tail_segment: self.tail_segment,
             tail_offset: self.tail_offset,
             planned_index: self.planned_index,
             planned_term: self.planned_term,
             planned_hard_state: self.planned_hard_state,
+            planned_log: self.planned_log.clone(),
+            planned_summaries: self.planned_summaries.clone(),
         };
         self.tail_segment = segment;
         self.tail_offset = offset;
         self.planned_index = index;
         self.planned_term = term;
         self.planned_hard_state = hard_state;
+        self.planned_log = planned_log.clone();
+        self.planned_summaries = planned_summaries.clone();
         let group_seq = self.next_seq;
         self.next_seq += 1;
         self.inflight = Some(Inflight {
@@ -650,6 +978,8 @@ impl WalCore {
                 last_index: index,
                 hard_state,
             },
+            after_index: planned_log,
+            after_summaries: planned_summaries,
         });
         self.advance(out);
     }
@@ -663,6 +993,8 @@ impl WalCore {
             let done = self.inflight.take();
             if let Some(done) = done {
                 self.certified = done.after;
+                self.certified_index = done.after_index;
+                self.certified_summaries = done.after_summaries;
                 out.events.push(WalEvent::Certified {
                     through_batch: done.through_batch,
                     frames: done.frames,
