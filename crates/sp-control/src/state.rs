@@ -6,6 +6,7 @@ use sp_model::Id;
 
 use crate::audit::AuditLedger;
 use crate::command::{Precondition, RecordKey};
+use crate::erase::ErasureLedger;
 use crate::fence::SagaLedger;
 use crate::layout::LayoutTable;
 use crate::policy::PolicyLedger;
@@ -42,6 +43,7 @@ pub struct ControlDigests {
     pub effect_hwm: [u8; 32],
     pub plan: [u8; 32],
     pub evaluation: [u8; 32],
+    pub erasure: [u8; 32],
     pub overall: [u8; 32],
 }
 
@@ -74,6 +76,7 @@ pub struct ControlState {
     pub(crate) effect_hwms: EffectHwmLedger,
     pub(crate) plans: PlanLedger,
     pub(crate) evaluations: EvaluationLedger,
+    pub(crate) erasure: ErasureLedger,
 }
 
 impl ControlState {
@@ -104,6 +107,7 @@ impl ControlState {
             effect_hwms: EffectHwmLedger::default(),
             plans: PlanLedger::default(),
             evaluations: EvaluationLedger::default(),
+            erasure: ErasureLedger::default(),
         }
     }
 
@@ -213,6 +217,43 @@ impl ControlState {
         &self.evaluations
     }
 
+    pub fn erasure(&self) -> &ErasureLedger {
+        &self.erasure
+    }
+
+    /// Scrubs all erased org/project records in memory and records control scrub completion at
+    /// `generation` (used by sans-IO simulation harnesses without an on-disk `ControlDomain`).
+    pub fn complete_in_memory_scrub(&mut self, generation: u64) -> usize {
+        let removed = self.scrub_erased_scopes();
+        self.erasure.scrub_mut().on_scrubbed(generation);
+        removed
+    }
+
+    /// Key-prefix filter removing all scoped records belonging to erased organizations and
+    /// erased projects across control ledger tables (`O41-1`).
+    pub(crate) fn scrub_erased_scopes(&mut self) -> usize {
+        let erased_orgs = self.erasure.scrub().erased_orgs.clone();
+        let erased_projects = self.erasure.scrub().erased_projects.clone();
+        if erased_orgs.is_empty() && erased_projects.is_empty() {
+            return 0;
+        }
+        let mut removed = 0usize;
+        removed += self.books.scrub_scopes(&erased_orgs);
+        removed += self.admissions.scrub_scopes(&erased_orgs, &erased_projects);
+        removed += self
+            .settlements
+            .scrub_scopes(&erased_orgs, &erased_projects);
+        removed += self
+            .reservations
+            .scrub_scopes(&erased_orgs, &erased_projects);
+        removed += self.quotas.scrub_scopes(&erased_orgs, &erased_projects);
+        removed += self.series.scrub_scopes(&erased_orgs, &erased_projects);
+        removed += self.policies.scrub_scopes(&erased_orgs, &erased_projects);
+        removed += self.plans.scrub_scopes(&erased_orgs);
+        removed += self.evaluations.scrub_scopes(&erased_orgs);
+        removed
+    }
+
     /// Returns the current per-record version of `key` (`0` if absent).
     pub fn record_version(&self, key: &RecordKey) -> u64 {
         match key {
@@ -256,6 +297,11 @@ impl ControlState {
                 rule_id,
                 eval_at_ns,
             } => self.evaluations.version(*org, *rule_id, *eval_at_ns),
+            RecordKey::ErasureOp {
+                op_id,
+                coverage_epoch,
+            } => self.erasure.op_version(*op_id, *coverage_epoch),
+            RecordKey::LegalHold { hold_id } => self.erasure.hold_version(*hold_id),
         }
     }
 
@@ -291,6 +337,7 @@ impl ControlState {
         let effect_hwm = self.effect_hwms.table_digest();
         let plan = self.plans.table_digest();
         let evaluation = self.evaluations.table_digest();
+        let erasure = self.erasure.table_digest();
 
         let mut h = Sha256::new();
         h.update(b"sp-control-state-v1");
@@ -318,6 +365,7 @@ impl ControlState {
             &effect_hwm,
             &plan,
             &evaluation,
+            &erasure,
         ] {
             h.update(d);
         }
@@ -346,6 +394,7 @@ impl ControlState {
             effect_hwm,
             plan,
             evaluation,
+            erasure,
             overall,
         }
     }
@@ -374,5 +423,6 @@ impl ControlState {
         self.effect_hwms.reset_txn_counters();
         self.plans.reset_txn_counters();
         self.evaluations.reset_txn_counters();
+        self.erasure.reset_txn_counters();
     }
 }

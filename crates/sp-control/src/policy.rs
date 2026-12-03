@@ -113,6 +113,18 @@ impl PolicyLedger {
         self.records.iter()
     }
 
+    pub(crate) fn scrub_scopes(
+        &mut self,
+        erased_orgs: &std::collections::BTreeSet<Id>,
+        erased_projects: &std::collections::BTreeSet<(Id, Id)>,
+    ) -> usize {
+        let before = self.records.len();
+        self.records.retain(|&(org, proj, _), _| {
+            !erased_orgs.contains(&org) && !erased_projects.contains(&(org, proj))
+        });
+        before - self.records.len()
+    }
+
     pub(crate) fn reset_txn_counters(&mut self) {
         self.touched_keys = 0;
     }

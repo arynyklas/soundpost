@@ -91,6 +91,7 @@ const TBL_AUDIT: TableDefinition<&[u8], &[u8]> = TableDefinition::new("audit_led
 const TBL_EFFECT_HWM: TableDefinition<&[u8], &[u8]> = TableDefinition::new("effect_hwm_ledger");
 const TBL_PLAN: TableDefinition<&[u8], &[u8]> = TableDefinition::new("plan_ledger");
 const TBL_EVALUATION: TableDefinition<&[u8], &[u8]> = TableDefinition::new("evaluation_ledger");
+const TBL_ERASURE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("erasure_ledger");
 const META_HEADER_KEY: &[u8] = b"header";
 
 // ------------------------------------------------------------------------------------------------
@@ -750,6 +751,9 @@ where
             let _ = tx
                 .open_table(TBL_EVALUATION)
                 .map_err(|e| ControlStoreError::Redb(e.to_string()))?;
+            let _ = tx
+                .open_table(TBL_ERASURE)
+                .map_err(|e| ControlStoreError::Redb(e.to_string()))?;
             tx.commit()
                 .map_err(|e| ControlStoreError::Redb(e.to_string()))?;
         }
@@ -835,6 +839,7 @@ where
                 TableKind::EffectHwm => TBL_EFFECT_HWM,
                 TableKind::Plan => TBL_PLAN,
                 TableKind::Evaluation => TBL_EVALUATION,
+                TableKind::Erasure => TBL_ERASURE,
             };
             let mut tbl = tx
                 .open_table(def)
@@ -1052,6 +1057,15 @@ where
             for (&(org, rid, ts), rec) in state.evaluations().iter() {
                 let k = EvaluationRecord::key_bytes(org, rid, ts);
                 t.insert(k.as_slice(), rec.encode().as_slice())
+                    .map_err(|e| ControlStoreError::Redb(e.to_string()))?;
+            }
+        }
+        {
+            let mut t = tx
+                .open_table(TBL_ERASURE)
+                .map_err(|e| ControlStoreError::Redb(e.to_string()))?;
+            for (k, v) in state.erasure().iter_rows() {
+                t.insert(k.as_slice(), v.as_slice())
                     .map_err(|e| ControlStoreError::Redb(e.to_string()))?;
             }
         }
@@ -1324,6 +1338,18 @@ where
                 EvaluationRecord::decode_with_key(org, rid, ts, v.value())
                     .map_err(|e| ControlStoreError::Corrupt(e.to_string()))?,
             );
+        }
+        for row in tx
+            .open_table(TBL_ERASURE)
+            .map_err(|e| ControlStoreError::Redb(e.to_string()))?
+            .iter()
+            .map_err(|e| ControlStoreError::Redb(e.to_string()))?
+        {
+            let (k, v) = row.map_err(|e| ControlStoreError::Redb(e.to_string()))?;
+            state
+                .erasure
+                .load_row(k.value(), v.value())
+                .map_err(|e| ControlStoreError::Corrupt(e.to_string()))?;
         }
 
         Ok((state, header))
@@ -1726,6 +1752,19 @@ where
             db.commit_delta(&combined_delta, &new_header)?;
         }
 
+        // O41-1 crash safety: if in an erasure era and any superseded `wal-*` / `ctl-*` files
+        // still exist on disk (e.g. crash between `root.commit` and file reclamation), force
+        // `install_pending_scrub = true` and `scrub_acked = false` so receipts never pass while
+        // erased scope bytes may remain in old control files!
+        if state.erasure().scrub().erasure_era > 0
+            && has_superseded_control_files(&mut probe, &cut_meta.wal_child, &cut_meta.db_child)?
+        {
+            let mut pending = state.erasure().scrub().clone();
+            pending.install_pending_scrub = true;
+            pending.scrub_acked = false;
+            let _ = state.erasure.put_scrub(pending);
+        }
+
         let report = ControlOpenReport {
             generation: current_gen,
             cut_index: cut_meta.cut_index,
@@ -1773,6 +1812,14 @@ where
 
     pub fn last_cut_index(&self) -> u64 {
         self.cut_index
+    }
+
+    pub fn current_generation(&self) -> u64 {
+        self.current_gen
+    }
+
+    pub fn scrub_state(&self) -> &crate::erase::ControlScrubState {
+        self.state.erasure().scrub()
     }
 
     pub fn tail_stats(&self) -> (u64, u64) {
@@ -2546,8 +2593,22 @@ where
                     .to_owned(),
             });
         }
-        let restored = verify_and_restore_snapshot(snapshot, self.config.retry)
+        let mut restored = verify_and_restore_snapshot(snapshot, self.config.retry)
             .map_err(ControlStoreError::Snapshot)?;
+
+        // O41-1 (`ControlScrubAfterInstall`): installing a snapshot while an erasure era is active
+        // (locally or in the restored snapshot) marks `install_pending_scrub = true`, preserves all
+        // known erased scopes, and withdraws control's clean/scrubbed acknowledgement until a
+        // filtered generation rebuild runs.
+        let local_scrub = self.state.erasure().scrub().clone();
+        if local_scrub.erasure_era > 0 || restored.erasure().scrub().erasure_era > 0 {
+            let mut merged = restored.erasure().scrub().clone();
+            merged.erasure_era = merged.erasure_era.max(local_scrub.erasure_era);
+            merged.erased_orgs.extend(local_scrub.erased_orgs);
+            merged.erased_projects.extend(local_scrub.erased_projects);
+            merged.on_control_snapshot_installed();
+            let _ = restored.erasure.put_scrub(merged);
+        }
 
         // Keep manifest segments bounded before publishing the new snapshot generation (R-24).
         while self.root.manifest_segments() >= MAX_MANIFEST_SEGMENTS / 2 {
@@ -2567,6 +2628,10 @@ where
             .map_err(|e| ControlStoreError::Domain(e.to_string()))?;
         let new_wal_child = format!("wal-{next_gen}");
         let new_db_child = format!("ctl-{next_gen}");
+
+        // Clear any leftover unpublished stage from an earlier crashed scrub at `next_gen` so
+        // rerun after a crash at `"ctl_scrub_staged"` never fails with `file exists` (`O41-1`).
+        self.cleanup_failed_scrub_stage(next_gen, &new_wal_child, &new_db_child);
 
         // Build fresh redb database and fresh WAL in the new generation BEFORE publishing CURRENT.
         let new_db = ControlRedb::create_fresh(self.domain.disk(), &new_db_child)?;
@@ -2659,6 +2724,256 @@ where
         })
     }
 
+    /// Rebuilds the control domain into a fresh filtered generation scrubbed of all erased scopes
+    /// (key-prefix filter across scoped ledger tables) and reclaims all superseded `wal-*`,
+    /// `ctl-*`, `gen-*`, and `root-*` files so zero erased bytes remain on disk (`O41-1`,
+    /// `ControlScrubAfterInstall`).
+    pub fn scrub_erased_scopes(
+        &mut self,
+    ) -> Result<crate::erase::ControlScrubReport, ControlStoreError> {
+        self.scrub_erased_scopes_with_crash(&sp_durablefs::NoCrash)
+    }
+
+    /// Crash-injectable variant of [`Self::scrub_erased_scopes`] with named crash points:
+    /// `"ctl_scrub_staged"`, `"ctl_scrub_root_committed"`, and `"ctl_scrub_reclaimed"` (`O41-1`).
+    pub fn scrub_erased_scopes_with_crash(
+        &mut self,
+        crash: &dyn sp_durablefs::CrashPoints,
+    ) -> Result<crate::erase::ControlScrubReport, ControlStoreError> {
+        let from_generation = self.current_gen;
+
+        // Work on a cloned state so any failure BEFORE `root.commit` leaves `self.state` untouched.
+        let mut next_state = self.state.clone();
+        let records_scrubbed = next_state.scrub_erased_scopes();
+
+        // Keep manifest segments bounded before publishing the filtered generation (R-24).
+        while self.root.manifest_segments() >= MAX_MANIFEST_SEGMENTS / 2 {
+            let Some(committed) = self
+                .root
+                .merge_next(Some(self.current_gen), true)
+                .map_err(|e| ControlStoreError::Domain(e.to_string()))?
+            else {
+                break;
+            };
+            self.current_gen = committed.generation;
+        }
+
+        let next_gen = self
+            .root
+            .next_generation()
+            .map_err(|e| ControlStoreError::Domain(e.to_string()))?;
+        let new_wal_child = format!("wal-{next_gen}");
+        let new_db_child = format!("ctl-{next_gen}");
+
+        // Clear any leftover unpublished stage from an earlier crashed scrub at `next_gen` so
+        // rerun after a crash at `"ctl_scrub_staged"` never fails with `file exists` (`O41-1`).
+        self.cleanup_failed_scrub_stage(next_gen, &new_wal_child, &new_db_child);
+
+        // Crash safety (`O41-1`): write `new_db` with `install_pending_scrub = true` and
+        // `scrub_acked = false` BEFORE `root.commit`. Only AFTER all superseded `wal-*`/`ctl-*`
+        // files are durably removed do we commit the final `on_scrubbed(next_gen)` delta!
+        let mut pending_scrub = next_state.erasure().scrub().clone();
+        pending_scrub.has_erased_scope = false;
+        pending_scrub.install_pending_scrub = true;
+        pending_scrub.scrub_acked = false;
+        let _ = next_state.erasure.put_scrub(pending_scrub);
+
+        let cut_index = next_state.applied_index();
+        let cut_term = next_state.applied_term();
+
+        let new_db = ControlRedb::create_fresh(self.domain.disk(), &new_db_child)?;
+        if let Err(e) = new_db.write_full_state(&next_state, cut_term, cut_index) {
+            let _ = new_db.close_and_take_disk();
+            self.cleanup_failed_scrub_stage(next_gen, &new_wal_child, &new_db_child);
+            return Err(e);
+        }
+
+        let mut new_wal = match GroupWal::open(
+            self.domain.disk(),
+            &new_wal_child,
+            GroupConfig {
+                group: CONTROL_GROUP_ID,
+                generation: next_gen,
+                incarnation: self.config.identity.incarnation,
+                segment_bytes: self.config.segment_bytes,
+            },
+        ) {
+            Ok(w) => w,
+            Err(e) => {
+                let _ = new_db.close_and_take_disk();
+                self.cleanup_failed_scrub_stage(next_gen, &new_wal_child, &new_db_child);
+                return Err(ControlStoreError::Wal(e.to_string()));
+            }
+        };
+        if let Err(e) = new_wal.create(
+            cut_index,
+            cut_term,
+            HardState {
+                term: cut_term,
+                vote: 0,
+                commit: cut_index,
+            },
+        ) {
+            let _ = new_wal.into_disk();
+            let _ = new_db.close_and_take_disk();
+            self.cleanup_failed_scrub_stage(next_gen, &new_wal_child, &new_db_child);
+            return Err(ControlStoreError::Wal(e.to_string()));
+        }
+
+        let cut_meta = CutMeta {
+            generation: next_gen,
+            cut_index,
+            cut_term,
+            wal_child: new_wal_child.clone(),
+            db_child: new_db_child.clone(),
+        };
+        if let Err(e) = self
+            .root
+            .stage_file(next_gen, CUT_META_FILE, &cut_meta.encode())
+        {
+            let _ = new_wal.into_disk();
+            let _ = new_db.close_and_take_disk();
+            self.cleanup_failed_scrub_stage(next_gen, &new_wal_child, &new_db_child);
+            return Err(ControlStoreError::Domain(e.to_string()));
+        }
+        crash.hit("ctl_scrub_staged");
+
+        let remove = self.live_cut_meta_path.iter().cloned().collect();
+        let publication = Publication {
+            cut: cut_index,
+            deny_generation: next_state.erasure().scrub().erasure_era,
+            mutable: vec![
+                MutableFile {
+                    name: new_wal_child.clone(),
+                    incarnation: u128::from(next_gen),
+                    format_version: u32::from(CONTROL_FORMAT_VERSION),
+                    initial_state: Vec::new(),
+                },
+                MutableFile {
+                    name: new_db_child.clone(),
+                    incarnation: u128::from(next_gen),
+                    format_version: u32::from(CONTROL_FORMAT_VERSION),
+                    initial_state: Vec::new(),
+                },
+            ],
+            remove,
+        };
+        if let Err(e) = self
+            .root
+            .commit(next_gen, Some(self.current_gen), &publication)
+        {
+            let _ = new_wal.into_disk();
+            let _ = new_db.close_and_take_disk();
+            self.cleanup_failed_scrub_stage(next_gen, &new_wal_child, &new_db_child);
+            return Err(ControlStoreError::Domain(e.to_string()));
+        }
+
+        if let Some(old_wal) = self.wal.take() {
+            let _ = old_wal.into_disk();
+        }
+        if let Some(old_db) = self.db.take() {
+            let _ = old_db.close_and_take_disk();
+        }
+        self.state = next_state;
+        self.wal = Some(new_wal);
+        self.db = Some(new_db);
+        self.current_gen = next_gen;
+        self.cut_index = cut_index;
+        self.cut_term = cut_term;
+        self.wal_child = new_wal_child.clone();
+        self.db_child = new_db_child.clone();
+        self.live_cut_meta_path = Some(sp_durablefs::sealed_path(next_gen, CUT_META_FILE));
+        self.tail_commands = 0;
+        self.tail_bytes = 0;
+        self.authority.publish_from_state(&self.state);
+        crash.hit("ctl_scrub_root_committed");
+
+        // Reclaim ALL superseded `wal-*`, `ctl-*`, `gen-*`, and `root-*` files so zero erased
+        // scope bytes remain anywhere under the control domain directory (`O41-1`).
+        let live = self
+            .root
+            .live_paths()
+            .ok_or_else(|| ControlStoreError::Domain("missing live generation paths".to_owned()))?;
+        let mut disk = self.domain.disk();
+        let base = disk.root();
+        let mut files_removed = 0usize;
+        let mut dirs_to_sync = std::collections::BTreeSet::new();
+
+        for name in disk.list(&base).map_err(ControlStoreError::Disk)? {
+            if name.starts_with("root-") && name != live.root {
+                disk.remove_if_exists(&base.join(&name))
+                    .map_err(ControlStoreError::Disk)?;
+                dirs_to_sync.insert(base.clone());
+                files_removed += 1;
+            }
+        }
+        for dir in disk.list_other(&base).map_err(ControlStoreError::Disk)? {
+            let dir_path = base.join(&dir);
+            let is_superseded_wal = dir.starts_with("wal-") && dir != new_wal_child;
+            let is_superseded_ctl = dir.starts_with("ctl-") && dir != new_db_child;
+            let is_gen_dir = dir.starts_with("gen-");
+            if is_superseded_wal || is_superseded_ctl {
+                for fname in disk.list(&dir_path).map_err(ControlStoreError::Disk)? {
+                    disk.remove_if_exists(&dir_path.join(&fname))
+                        .map_err(ControlStoreError::Disk)?;
+                    files_removed += 1;
+                }
+                dirs_to_sync.insert(dir_path);
+                dirs_to_sync.insert(base.clone());
+            } else if is_gen_dir {
+                for fname in disk.list(&dir_path).map_err(ControlStoreError::Disk)? {
+                    let rel = format!("{dir}/{fname}");
+                    if !live.sealed.contains(&rel) && !live.manifest.contains(&rel) {
+                        disk.remove_if_exists(&dir_path.join(&fname))
+                            .map_err(ControlStoreError::Disk)?;
+                        dirs_to_sync.insert(dir_path.clone());
+                        files_removed += 1;
+                    }
+                }
+            }
+        }
+        for d in &dirs_to_sync {
+            disk.sync_dir(d).map_err(ControlStoreError::Disk)?;
+        }
+        crash.hit("ctl_scrub_reclaimed");
+
+        // ONLY AFTER all superseded files are durably removed, mark `scrub_acked = true` and
+        // `install_pending_scrub = false` durably in `new_db` (`O41-1`).
+        let mut done_scrub = self.state.erasure().scrub().clone();
+        done_scrub.on_scrubbed(next_gen);
+        let (sk, sv) = self.state.erasure.put_scrub(done_scrub);
+        let mut delta = WriteDelta::default();
+        delta.push_put(TableKind::Erasure, sk, sv);
+        let header =
+            MetaHeader::from_state(&self.state, self.cut_term, self.cut_index, self.tail_bytes);
+        self.db
+            .as_ref()
+            .ok_or(ControlStoreError::Latched)?
+            .commit_delta(&delta, &header)?;
+
+        Ok(crate::erase::ControlScrubReport {
+            from_generation,
+            to_generation: next_gen,
+            records_scrubbed,
+            files_removed,
+        })
+    }
+
+    fn cleanup_failed_scrub_stage(&mut self, next_gen: u64, wal_child: &str, db_child: &str) {
+        let _ = self.root.discard(next_gen);
+        let mut disk = self.domain.disk();
+        let base = disk.root();
+        for dir in [wal_child, db_child] {
+            let dir_path = base.join(dir);
+            if let Ok(files) = disk.list(&dir_path) {
+                for f in files {
+                    let _ = disk.remove_if_exists(&dir_path.join(&f));
+                }
+                let _ = disk.sync_dir(&dir_path);
+            }
+        }
+    }
+
     /// Cleanly closes WAL, `redb`, and `GenerationRoot`, returning the underlying disk `D`.
     pub fn into_disk(mut self) -> Result<D, ControlStoreError> {
         if let Some(wal) = self.wal.take() {
@@ -2673,4 +2988,29 @@ where
             .into_disk()
             .map_err(|_| ControlStoreError::Domain("dangling domain handle on close".to_owned()))
     }
+}
+
+fn has_superseded_control_files<D>(
+    disk: &mut DomainDisk<D>,
+    live_wal_child: &str,
+    live_db_child: &str,
+) -> Result<bool, ControlStoreError>
+where
+    D: DurableDisk + Send + 'static,
+    D::File: Send + 'static,
+{
+    let base = disk.root();
+    for dir in disk.list_other(&base).map_err(ControlStoreError::Disk)? {
+        let is_superseded_wal = dir.starts_with("wal-") && dir != live_wal_child;
+        let is_superseded_ctl = dir.starts_with("ctl-") && dir != live_db_child;
+        if (is_superseded_wal || is_superseded_ctl)
+            && !disk
+                .list(&base.join(&dir))
+                .map_err(ControlStoreError::Disk)?
+                .is_empty()
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }

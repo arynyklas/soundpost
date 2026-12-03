@@ -89,6 +89,8 @@ pub const TABLE_ORG_EPOCHS: u16 = 1 << 4;
 pub const TABLE_CONF_STATE: u16 = 1 << 5;
 /// Optional table flag carrying consumed reservations, cancel fences, and slot barriers (`C12-10`, `C12-14`).
 pub const TABLE_RESERVATIONS: u16 = 1 << 6;
+/// Optional table flag carrying the snapshot's logical deny/erasure epoch (`O110-19`, `O35-1`).
+pub const TABLE_DENY_EPOCH: u16 = 1 << 7;
 
 /// Bitmask requiring every metadata table (`D7.1-26`).
 pub const REQUIRED_TABLES_MASK: u16 = TABLE_APPLIED_CUT
@@ -98,8 +100,8 @@ pub const REQUIRED_TABLES_MASK: u16 = TABLE_APPLIED_CUT
     | TABLE_ORG_EPOCHS
     | TABLE_CONF_STATE;
 
-/// Bitmask of all recognized table flags (required + optional `TABLE_RESERVATIONS`).
-pub const ALLOWED_TABLES_MASK: u16 = REQUIRED_TABLES_MASK | TABLE_RESERVATIONS;
+/// Bitmask of all recognized table flags (required + optional `TABLE_RESERVATIONS` + `TABLE_DENY_EPOCH`).
+pub const ALLOWED_TABLES_MASK: u16 = REQUIRED_TABLES_MASK | TABLE_RESERVATIONS | TABLE_DENY_EPOCH;
 
 /// Which required metadata table was absent from a snapshot (`D7.1-26`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -155,6 +157,8 @@ pub struct SnapshotManifestPayload {
     pub conf_state: Option<SnapshotConfState>,
     /// Optional (`TABLE_RESERVATIONS`): consumed reservations, cancel fences, and slot barriers (`C12-10`, `C12-14`).
     pub reservation_snapshot: Option<ReservationSnapshot>,
+    /// Optional (`TABLE_DENY_EPOCH`): logical deny/erasure epoch active when the snapshot was built (`O110-19`).
+    pub deny_epoch: u64,
     pub segments: Vec<SnapshotSegmentDescriptor>,
 }
 
@@ -280,6 +284,9 @@ impl SnapshotManifestPayload {
                 .map_or_else(Vec::new, ReservationSnapshot::encode);
             w.u32(count_u32(rs_bytes.len()));
             w.raw(&rs_bytes);
+        }
+        if self.present_tables & TABLE_DENY_EPOCH != 0 {
+            w.u64(self.deny_epoch);
         }
 
         let mut segs = self.segments.clone();
@@ -478,6 +485,12 @@ impl SnapshotManifestPayload {
             None
         };
 
+        let deny_epoch = if present_tables & TABLE_DENY_EPOCH != 0 {
+            r.u64().map_err(map_c)?
+        } else {
+            0
+        };
+
         let seg_count = r.u32().map_err(map_c)? as usize;
         // Minimum width of one segment entry: 2 + 8 + 32 + 24 = 66 bytes.
         if seg_count.saturating_mul(66) > r.left() {
@@ -529,6 +542,7 @@ impl SnapshotManifestPayload {
             org_epochs,
             conf_state,
             reservation_snapshot,
+            deny_epoch,
             segments,
         })
     }
@@ -687,6 +701,7 @@ pub enum SnapshotInstallError {
     ForeignIncarnation { expected: u64, got: u64 },
     StaleTerm { current: u64, got: u64 },
     StaleTransfer,
+    StaleDenyEpoch { local: u64, snapshot: u64 },
     BehindCommit { cut: u64, commit: u64 },
     MissingMetadataTable(MissingTable),
     LocalIdMissingFromConfState { local_id: u64 },
@@ -710,6 +725,10 @@ impl fmt::Display for SnapshotInstallError {
                 write!(f, "stale snapshot term {got} < current term {current}")
             }
             Self::StaleTransfer => write!(f, "stale snapshot transfer dropped"),
+            Self::StaleDenyEpoch { local, snapshot } => write!(
+                f,
+                "stale pre-erasure snapshot refused: snapshot deny_epoch {snapshot} < local deny_epoch {local}"
+            ),
             Self::BehindCommit { cut, commit } => {
                 write!(f, "snapshot cut {cut} is at or below commit {commit}")
             }
@@ -775,6 +794,7 @@ pub struct SnapshotReceiver {
     local_incarnation: u64,
     current_term: u64,
     current_commit: u64,
+    local_deny_epoch: u64,
     max_seen: (u64, u64),
     last_completed: Option<(u64, u64)>,
     active_tid: Option<SnapshotTransferId>,
@@ -796,12 +816,23 @@ impl SnapshotReceiver {
             local_incarnation,
             current_term,
             current_commit,
+            local_deny_epoch: 0,
             max_seen: (0, 0),
             last_completed: None,
             active_tid: None,
             total_chunks: 0,
             chunks: BTreeMap::new(),
         }
+    }
+
+    /// Updates this receiver's applied logical deny epoch so any stale pre-erasure snapshot
+    /// (`snapshot.deny_epoch < local_deny_epoch`) is refused (`NoReintroductionAfterAck`, `O110-19`).
+    pub fn set_local_deny_epoch(&mut self, epoch: u64) {
+        self.local_deny_epoch = self.local_deny_epoch.max(epoch);
+    }
+
+    pub fn local_deny_epoch(&self) -> u64 {
+        self.local_deny_epoch
     }
 
     /// Updates the receiver's observed Raft term and commit index so stale/behind transfers are
@@ -951,6 +982,14 @@ impl SnapshotReceiver {
         manifest
             .validate_required_tables()
             .map_err(SnapshotInstallError::MissingMetadataTable)?;
+
+        // 2b. Refuse any stale pre-erasure snapshot whose deny epoch is behind this voter (`O110-19`).
+        if self.local_deny_epoch > manifest.deny_epoch {
+            return Err(SnapshotInstallError::StaleDenyEpoch {
+                local: self.local_deny_epoch,
+                snapshot: manifest.deny_epoch,
+            });
+        }
 
         // 3. Verify canonical manifest digest against transfer_id.digest.
         if sha256(&manifest_bytes) != tid.digest {
@@ -1352,6 +1391,7 @@ impl SnapshotReceiver {
             file_generation: next_fg,
             applied_cut: cut,
             wal_base_term: cut_term,
+            deny_epoch: manifest.deny_epoch,
             hard_state,
             conf_state,
             gen_snapshot,
@@ -1378,6 +1418,7 @@ where
     pub file_generation: u64,
     pub applied_cut: u64,
     pub wal_base_term: u64,
+    pub deny_epoch: u64,
     pub hard_state: HardState,
     pub conf_state: SnapshotConfState,
     pub(crate) gen_snapshot: GenerationSnapshot,
@@ -1399,13 +1440,14 @@ where
     pub file_generation: u64,
     pub applied_cut: u64,
     pub wal_base_term: u64,
+    pub deny_epoch: u64,
     pub hard_state: HardState,
     pub conf_state: SnapshotConfState,
     pub proven: Proven,
     pub segments: Arc<SegmentSet>,
     pub deny: Arc<DenySet>,
     /// Retired readers from the superseded file generation (for draining open read handles).
-    pub(crate) retired: Retired<X>,
+    pub retired: Retired<X>,
 }
 
 impl<X: DurableDisk + Send + 'static> InstalledSnapshot<X>
@@ -1441,7 +1483,7 @@ where
             .unwrap_or_default();
         let publication = Publication {
             cut: staged.applied_cut,
-            deny_generation: 0,
+            deny_generation: staged.deny_epoch,
             mutable: mutable_files(&self.group, staged.file_generation),
             remove: removed_paths.clone(),
         };
@@ -1497,6 +1539,7 @@ where
             file_generation,
             applied_cut,
             wal_base_term,
+            deny_epoch,
             hard_state,
             conf_state,
             reservation_snapshot,
@@ -1530,6 +1573,14 @@ where
         self.receipt_cursor = None;
         self.pass = None;
 
+        // If this voter tracks local erasure state on disk, bump `install_counter`, withdraw any
+        // standing ack, and record durable local erasure debt atomically (`O35-1`, `O35-2`).
+        let mut erase_disk = self.disk.clone();
+        if let Some(mut es) = crate::erase_voter::load_voter_erasure_state(&mut erase_disk)? {
+            es.on_snapshot_installed(file_generation, deny_epoch);
+            crate::erase_voter::save_voter_erasure_state(&mut erase_disk, &es)?;
+        }
+
         let old_wal = std::mem::replace(wal, new_wal);
         drop(old_wal.into_disk());
         let retired = source.reinstall(source_reader, file_generation, &removed_paths);
@@ -1539,6 +1590,7 @@ where
             file_generation,
             applied_cut,
             wal_base_term,
+            deny_epoch,
             hard_state,
             conf_state,
             proven,

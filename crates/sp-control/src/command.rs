@@ -13,9 +13,13 @@
 use core::fmt;
 
 use sp_model::{Cause, Cursor, Fault, Id, InvalidReason, ROUTE_SLOTS, RouteSlot, Stage, sha256};
+use sp_storage::erase_voter::VoterErasureAck;
 use sp_storage::reservation::{CancelEvidence, CancelEvidenceOutcome};
 
 use crate::audit::{AuditAction, MAX_AUDIT_REASON_BYTES};
+use crate::erase::{
+    ControlErasureMode, ErasureReceipt, LegalHoldRecord, MAX_COVERAGE_DISKS, VoterDiskId,
+};
 use crate::fence::{MAX_SAGA_SLOTS, SagaKind};
 use crate::layout::{GroupKind, Incarnation, NodeId, NodeRecord};
 use crate::reserve::{CancelPhase, CanonicalSeriesId, MAX_RESERVATION_SERIES_IDS, QuotaTarget};
@@ -184,6 +188,13 @@ pub enum RecordKey {
         rule_id: Id,
         eval_at_ns: i64,
     },
+    ErasureOp {
+        op_id: Id,
+        coverage_epoch: u64,
+    },
+    LegalHold {
+        hold_id: Id,
+    },
 }
 
 impl RecordKey {
@@ -296,6 +307,18 @@ impl RecordKey {
                 out.extend_from_slice(rule_id.as_bytes());
                 out.extend_from_slice(&eval_at_ns.to_le_bytes());
             }
+            RecordKey::ErasureOp {
+                op_id,
+                coverage_epoch,
+            } => {
+                out.push(17);
+                out.extend_from_slice(op_id.as_bytes());
+                out.extend_from_slice(&coverage_epoch.to_le_bytes());
+            }
+            RecordKey::LegalHold { hold_id } => {
+                out.push(18);
+                out.extend_from_slice(hold_id.as_bytes());
+            }
         }
         Ok(())
     }
@@ -363,6 +386,13 @@ impl RecordKey {
                 org: read_id(src, pos)?,
                 rule_id: read_id(src, pos)?,
                 eval_at_ns: read_i64(src, pos)?,
+            }),
+            17 => Ok(RecordKey::ErasureOp {
+                op_id: read_id(src, pos)?,
+                coverage_epoch: read_u64(src, pos)?,
+            }),
+            18 => Ok(RecordKey::LegalHold {
+                hold_id: read_id(src, pos)?,
             }),
             other => Err(CommandError::UnknownRecordKey(other)),
         }
@@ -470,9 +500,17 @@ impl Precondition {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CommandScope {
     InstanceAdmin,
-    OrgScoped { org: Id },
-    LoginScoped { principal: Id },
+    OrgScoped {
+        org: Id,
+    },
+    LoginScoped {
+        principal: Id,
+    },
     ClusterLayout,
+    /// Authenticated voter principal bound to its own Raft/voter ID (prevents ack forgery, `O43-2`).
+    VoterSelf {
+        voter: u64,
+    },
 }
 
 impl CommandScope {
@@ -488,6 +526,10 @@ impl CommandScope {
                 out.extend_from_slice(principal.as_bytes());
             }
             CommandScope::ClusterLayout => out.push(4),
+            CommandScope::VoterSelf { voter } => {
+                out.push(5);
+                out.extend_from_slice(&voter.to_le_bytes());
+            }
         }
     }
 
@@ -501,6 +543,13 @@ impl CommandScope {
                 principal: read_id(src, pos)?,
             }),
             4 => Ok(CommandScope::ClusterLayout),
+            5 => {
+                let voter = read_u64(src, pos)?;
+                if voter == 0 {
+                    return Err(CommandError::InvalidField("voter_scope"));
+                }
+                Ok(CommandScope::VoterSelf { voter })
+            }
             other => Err(CommandError::UnknownScope(other)),
         }
     }
@@ -704,6 +753,57 @@ pub enum Body {
         state_tag: u8,
         value_bits: u64,
     },
+
+    // Task 2.21 commands: coordinated erasure across voters (`O110-8`..`O110-22`, `O44-1`, `O43-1`,
+    // `O43-2`, `O41-1`, `O74-1`, `O74-2`).
+    BeginErasureOp {
+        op_id: Id,
+        coverage_epoch: u64,
+        group: Id,
+        mode: ControlErasureMode,
+        deny_fence_index: u64,
+        deny_epoch: u64,
+        initial_voters: Vec<VoterDiskId>,
+    },
+    /// Evidence-only voter acknowledgement bound to `CommandScope::VoterSelf` (`O43-1`, `O43-2`).
+    RecordVoterErasureAck {
+        ack: VoterErasureAck,
+    },
+    /// Evidence-only voter acknowledgement withdrawal bound to `CommandScope::VoterSelf` (`O35-1`, `O43-2`).
+    WithdrawVoterErasureAck {
+        voter: u64,
+        incarnation: u64,
+        op_id: Id,
+        coverage_epoch: u64,
+    },
+    /// Records disk replacement of a voter while keeping its retired disk in `coverage_set` (`O43-1`, `O74-1`).
+    RegisterDiskReplacement {
+        op_id: Id,
+        coverage_epoch: u64,
+        voter: u64,
+        old_incarnation: u64,
+        new_incarnation: u64,
+    },
+    /// Confirms a retired offline disk is destroyed/wiped (`proven_gone`, `O74-1`).
+    ConfirmRetiredDiskGone {
+        op_id: Id,
+        coverage_epoch: u64,
+        voter: u64,
+        incarnation: u64,
+    },
+    /// Places a Phase 2 fail-closed legal-hold admission-gate record (`O110-22`).
+    PlaceLegalHold {
+        hold: LegalHoldRecord,
+    },
+    /// Releases a legal-hold admission-gate record (`O110-22`).
+    ReleaseLegalHold {
+        hold_id: Id,
+        org: Id,
+    },
+    /// Persists an issued, re-validated erasure receipt (`O74-1`, `O74-2`).
+    RecordErasureReceipt {
+        receipt: ErasureReceipt,
+    },
 }
 
 const TAG_ADD_NODE: u16 = 0x0001;
@@ -733,6 +833,14 @@ const TAG_AUDIT: u16 = 0x0059;
 const TAG_SETTLE_WINDOW: u16 = 0x005A;
 const TAG_PUT_PLAN: u16 = 0x005B;
 const TAG_PUT_EVALUATION: u16 = 0x005C;
+const TAG_BEGIN_ERASURE_OP: u16 = 0x0060;
+const TAG_RECORD_VOTER_ERASURE_ACK: u16 = 0x0061;
+const TAG_WITHDRAW_VOTER_ERASURE_ACK: u16 = 0x0062;
+const TAG_REGISTER_DISK_REPLACEMENT: u16 = 0x0063;
+const TAG_CONFIRM_RETIRED_DISK_GONE: u16 = 0x0064;
+const TAG_PLACE_LEGAL_HOLD: u16 = 0x0065;
+const TAG_RELEASE_LEGAL_HOLD: u16 = 0x0066;
+const TAG_RECORD_ERASURE_RECEIPT: u16 = 0x0067;
 
 fn looks_like_local_path(s: &str) -> bool {
     let lower = s.to_ascii_lowercase();
@@ -773,6 +881,16 @@ fn validate_layout_label(s: &str, field: &'static str) -> Result<(), CommandErro
 }
 
 impl Body {
+    /// Returns true for voter erasure acknowledgement/withdrawal commands that record evidence
+    /// only and MUST NOT bump global control revision or alter authority preconditions of
+    /// unrelated commands (`O43-2`, R-42).
+    pub const fn is_evidence_only(&self) -> bool {
+        matches!(
+            self,
+            Body::RecordVoterErasureAck { .. } | Body::WithdrawVoterErasureAck { .. }
+        )
+    }
+
     fn encode(&self, out: &mut Vec<u8>) -> Result<(), CommandError> {
         match self {
             Body::AddNode(node) => {
@@ -1275,6 +1393,92 @@ impl Body {
                 out.push(*state_tag);
                 out.extend_from_slice(&value_bits.to_le_bytes());
             }
+            Body::BeginErasureOp {
+                op_id,
+                coverage_epoch,
+                group,
+                mode,
+                deny_fence_index,
+                deny_epoch,
+                initial_voters,
+            } => {
+                if initial_voters.len() > MAX_COVERAGE_DISKS {
+                    return Err(CommandError::Oversized {
+                        kind: "erasure_initial_voters",
+                        len: initial_voters.len(),
+                        limit: MAX_COVERAGE_DISKS,
+                    });
+                }
+                out.extend_from_slice(&TAG_BEGIN_ERASURE_OP.to_le_bytes());
+                out.extend_from_slice(op_id.as_bytes());
+                out.extend_from_slice(&coverage_epoch.to_le_bytes());
+                out.extend_from_slice(group.as_bytes());
+                mode.encode(out);
+                out.extend_from_slice(&deny_fence_index.to_le_bytes());
+                out.extend_from_slice(&deny_epoch.to_le_bytes());
+                out.extend_from_slice(&(initial_voters.len() as u16).to_le_bytes());
+                for d in initial_voters {
+                    d.encode(out);
+                }
+            }
+            Body::RecordVoterErasureAck { ack } => {
+                out.extend_from_slice(&TAG_RECORD_VOTER_ERASURE_ACK.to_le_bytes());
+                out.extend_from_slice(&ack.encode());
+            }
+            Body::WithdrawVoterErasureAck {
+                voter,
+                incarnation,
+                op_id,
+                coverage_epoch,
+            } => {
+                out.extend_from_slice(&TAG_WITHDRAW_VOTER_ERASURE_ACK.to_le_bytes());
+                out.extend_from_slice(&voter.to_le_bytes());
+                out.extend_from_slice(&incarnation.to_le_bytes());
+                out.extend_from_slice(op_id.as_bytes());
+                out.extend_from_slice(&coverage_epoch.to_le_bytes());
+            }
+            Body::RegisterDiskReplacement {
+                op_id,
+                coverage_epoch,
+                voter,
+                old_incarnation,
+                new_incarnation,
+            } => {
+                out.extend_from_slice(&TAG_REGISTER_DISK_REPLACEMENT.to_le_bytes());
+                out.extend_from_slice(op_id.as_bytes());
+                out.extend_from_slice(&coverage_epoch.to_le_bytes());
+                out.extend_from_slice(&voter.to_le_bytes());
+                out.extend_from_slice(&old_incarnation.to_le_bytes());
+                out.extend_from_slice(&new_incarnation.to_le_bytes());
+            }
+            Body::ConfirmRetiredDiskGone {
+                op_id,
+                coverage_epoch,
+                voter,
+                incarnation,
+            } => {
+                out.extend_from_slice(&TAG_CONFIRM_RETIRED_DISK_GONE.to_le_bytes());
+                out.extend_from_slice(op_id.as_bytes());
+                out.extend_from_slice(&coverage_epoch.to_le_bytes());
+                out.extend_from_slice(&voter.to_le_bytes());
+                out.extend_from_slice(&incarnation.to_le_bytes());
+            }
+            Body::PlaceLegalHold { hold } => {
+                hold.validate()?;
+                out.extend_from_slice(&TAG_PLACE_LEGAL_HOLD.to_le_bytes());
+                let enc = hold.encode();
+                out.extend_from_slice(&(enc.len() as u32).to_le_bytes());
+                out.extend_from_slice(&enc);
+            }
+            Body::ReleaseLegalHold { hold_id, org } => {
+                out.extend_from_slice(&TAG_RELEASE_LEGAL_HOLD.to_le_bytes());
+                out.extend_from_slice(hold_id.as_bytes());
+                out.extend_from_slice(org.as_bytes());
+            }
+            Body::RecordErasureReceipt { receipt } => {
+                out.extend_from_slice(&TAG_RECORD_ERASURE_RECEIPT.to_le_bytes());
+                out.extend_from_slice(&receipt.encode());
+            }
         }
         Ok(())
     }
@@ -1645,6 +1849,79 @@ impl Body {
                 state_tag: read_u8(src, pos)?,
                 value_bits: read_u64(src, pos)?,
             }),
+            TAG_BEGIN_ERASURE_OP => {
+                let op_id = read_id(src, pos)?;
+                let coverage_epoch = read_u64(src, pos)?;
+                let group = read_id(src, pos)?;
+                let mode = ControlErasureMode::decode(src, pos)?;
+                let deny_fence_index = read_u64(src, pos)?;
+                let deny_epoch = read_u64(src, pos)?;
+                let n = read_u16(src, pos)? as usize;
+                if n > MAX_COVERAGE_DISKS {
+                    return Err(CommandError::Oversized {
+                        kind: "erasure_initial_voters",
+                        len: n,
+                        limit: MAX_COVERAGE_DISKS,
+                    });
+                }
+                let mut initial_voters = Vec::with_capacity(n);
+                for _ in 0..n {
+                    initial_voters.push(VoterDiskId::decode(src, pos)?);
+                }
+                Ok(Body::BeginErasureOp {
+                    op_id,
+                    coverage_epoch,
+                    group,
+                    mode,
+                    deny_fence_index,
+                    deny_epoch,
+                    initial_voters,
+                })
+            }
+            TAG_RECORD_VOTER_ERASURE_ACK => {
+                if *pos + VoterErasureAck::ENCODED_LEN > src.len() {
+                    return Err(CommandError::Truncated);
+                }
+                let ack = VoterErasureAck::decode(&src[*pos..*pos + VoterErasureAck::ENCODED_LEN])
+                    .map_err(|_| CommandError::InvalidField("voter_erasure_ack"))?;
+                *pos += VoterErasureAck::ENCODED_LEN;
+                Ok(Body::RecordVoterErasureAck { ack })
+            }
+            TAG_WITHDRAW_VOTER_ERASURE_ACK => Ok(Body::WithdrawVoterErasureAck {
+                voter: read_u64(src, pos)?,
+                incarnation: read_u64(src, pos)?,
+                op_id: read_id(src, pos)?,
+                coverage_epoch: read_u64(src, pos)?,
+            }),
+            TAG_REGISTER_DISK_REPLACEMENT => Ok(Body::RegisterDiskReplacement {
+                op_id: read_id(src, pos)?,
+                coverage_epoch: read_u64(src, pos)?,
+                voter: read_u64(src, pos)?,
+                old_incarnation: read_u64(src, pos)?,
+                new_incarnation: read_u64(src, pos)?,
+            }),
+            TAG_CONFIRM_RETIRED_DISK_GONE => Ok(Body::ConfirmRetiredDiskGone {
+                op_id: read_id(src, pos)?,
+                coverage_epoch: read_u64(src, pos)?,
+                voter: read_u64(src, pos)?,
+                incarnation: read_u64(src, pos)?,
+            }),
+            TAG_PLACE_LEGAL_HOLD => {
+                let len = read_u32(src, pos)? as usize;
+                if *pos + len > src.len() {
+                    return Err(CommandError::Truncated);
+                }
+                let hold = LegalHoldRecord::decode(&src[*pos..*pos + len])?;
+                *pos += len;
+                Ok(Body::PlaceLegalHold { hold })
+            }
+            TAG_RELEASE_LEGAL_HOLD => Ok(Body::ReleaseLegalHold {
+                hold_id: read_id(src, pos)?,
+                org: read_id(src, pos)?,
+            }),
+            TAG_RECORD_ERASURE_RECEIPT => Ok(Body::RecordErasureReceipt {
+                receipt: ErasureReceipt::decode(src, pos)?,
+            }),
             unknown => Err(CommandError::UnknownCommand(unknown)),
         }
     }
@@ -1947,6 +2224,121 @@ impl Command {
             Body::PutPlanRecord { org, .. } | Body::PutEvaluationRecord { org, .. } => {
                 if self.scope != (CommandScope::OrgScoped { org: *org }) {
                     return Err(CommandError::ScopeMismatch);
+                }
+            }
+            Body::BeginErasureOp {
+                coverage_epoch,
+                mode,
+                deny_fence_index,
+                deny_epoch,
+                initial_voters,
+                ..
+            } => {
+                let org = mode.org();
+                if self.scope != (CommandScope::OrgScoped { org })
+                    && self.scope != CommandScope::InstanceAdmin
+                {
+                    return Err(CommandError::ScopeMismatch);
+                }
+                if *coverage_epoch == 0
+                    || *deny_fence_index == 0
+                    || *deny_epoch == 0
+                    || initial_voters.is_empty()
+                    || initial_voters.len() > MAX_COVERAGE_DISKS
+                {
+                    return Err(CommandError::InvalidField("begin_erasure_op"));
+                }
+                let mut seen_voters = std::collections::BTreeSet::new();
+                for d in initial_voters {
+                    if d.voter == 0 || d.incarnation == 0 || !seen_voters.insert(d.voter) {
+                        return Err(CommandError::InvalidField(
+                            "duplicate or zero voter in initial_voters",
+                        ));
+                    }
+                }
+            }
+            Body::RecordVoterErasureAck { ack } => {
+                // O43-2: anti-forgery — only the voter's own authenticated VoterSelf scope may
+                // submit an acknowledgement for `ack.voter`.
+                if self.scope != (CommandScope::VoterSelf { voter: ack.voter }) {
+                    return Err(CommandError::ScopeMismatch);
+                }
+                if ack.voter == 0 || ack.incarnation == 0 || ack.coverage_epoch == 0 {
+                    return Err(CommandError::InvalidField("voter_erasure_ack"));
+                }
+            }
+            Body::WithdrawVoterErasureAck {
+                voter,
+                incarnation,
+                coverage_epoch,
+                ..
+            } => {
+                // O43-2: anti-forgery — only the voter itself may withdraw its own ack.
+                if self.scope != (CommandScope::VoterSelf { voter: *voter }) {
+                    return Err(CommandError::ScopeMismatch);
+                }
+                if *voter == 0 || *incarnation == 0 || *coverage_epoch == 0 {
+                    return Err(CommandError::InvalidField("withdraw_voter_erasure_ack"));
+                }
+            }
+            Body::RegisterDiskReplacement {
+                coverage_epoch,
+                voter,
+                old_incarnation,
+                new_incarnation,
+                ..
+            } => {
+                if self.scope != CommandScope::ClusterLayout
+                    && self.scope != CommandScope::InstanceAdmin
+                {
+                    return Err(CommandError::ScopeMismatch);
+                }
+                if *coverage_epoch == 0
+                    || *voter == 0
+                    || *old_incarnation == 0
+                    || *new_incarnation <= *old_incarnation
+                {
+                    return Err(CommandError::InvalidField("register_disk_replacement"));
+                }
+            }
+            Body::ConfirmRetiredDiskGone {
+                coverage_epoch,
+                voter,
+                incarnation,
+                ..
+            } => {
+                if self.scope != CommandScope::ClusterLayout
+                    && self.scope != CommandScope::InstanceAdmin
+                {
+                    return Err(CommandError::ScopeMismatch);
+                }
+                if *coverage_epoch == 0 || *voter == 0 || *incarnation == 0 {
+                    return Err(CommandError::InvalidField("confirm_retired_disk_gone"));
+                }
+            }
+            Body::PlaceLegalHold { hold } => {
+                if self.scope != (CommandScope::OrgScoped { org: hold.org })
+                    && self.scope != CommandScope::InstanceAdmin
+                {
+                    return Err(CommandError::ScopeMismatch);
+                }
+                hold.validate()?;
+            }
+            Body::ReleaseLegalHold { org, .. } => {
+                if self.scope != (CommandScope::OrgScoped { org: *org })
+                    && self.scope != CommandScope::InstanceAdmin
+                {
+                    return Err(CommandError::ScopeMismatch);
+                }
+            }
+            Body::RecordErasureReceipt { receipt } => {
+                if self.scope != CommandScope::InstanceAdmin
+                    && !matches!(self.scope, CommandScope::OrgScoped { .. })
+                {
+                    return Err(CommandError::ScopeMismatch);
+                }
+                if receipt.coverage_epoch == 0 || receipt.read_point == 0 {
+                    return Err(CommandError::InvalidField("erasure_receipt"));
                 }
             }
         }

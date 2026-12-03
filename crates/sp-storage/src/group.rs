@@ -1485,6 +1485,69 @@ impl GroupRt {
         self.publish(cut);
     }
 
+    /// Installs what a coordinated multi-voter erasure made: replaces the WAL core with the new
+    /// generation's `proven` + `log_index` + `segment_summaries`, re-binding every carried
+    /// proven-free suffix entry `(cut, last]` to its new locator while preserving any pending
+    /// client tokens and release state so admission never stops (`O110-8`, `O110-21`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn reinstall_erased_with_suffix(
+        &mut self,
+        proven: &Proven,
+        log_index: LogIndex,
+        summaries: Vec<WalSegmentSummary>,
+        carried_suffix: Vec<(u64, u64, Locator, Vec<u8>)>,
+        cut: u64,
+        segments: Arc<SegmentSet>,
+        era: u64,
+    ) {
+        let old_tokens: BTreeMap<u64, Option<u64>> = self
+            .core
+            .entries
+            .iter()
+            .map(|(&idx, entry)| (idx, entry.token))
+            .collect();
+        let async_release = self.core.async_release;
+        let old_commit = self.core.commit.max(cut);
+        let old_commit_term = self.core.commit_term;
+        let old_awaiting = std::mem::take(&mut self.core.awaiting_release);
+        let old_release_reqs = std::mem::take(&mut self.core.release_requests);
+        let old_trace = std::mem::take(&mut self.core.trace);
+
+        let mut new_core = GroupCore::with_wal_state_replicated(
+            self.core.config,
+            proven,
+            log_index,
+            summaries,
+            cut,
+            carried_suffix,
+        )
+        .with_async_release(async_release);
+        for (idx, entry) in &mut new_core.entries {
+            if let Some(tok) = old_tokens.get(idx).copied().flatten() {
+                entry.token = Some(tok);
+            }
+        }
+        new_core.commit = old_commit.min(proven.last_index);
+        new_core.commit_term = old_commit_term.max(proven.hard_state.term);
+        new_core.awaiting_release = old_awaiting;
+        new_core.release_requests = old_release_reqs;
+        new_core.trace = old_trace;
+
+        self.core = new_core;
+        self.window = self.window.after(cut);
+        self.segments = segments;
+        self.era = era;
+        self.stash.retain(|&k, _| k > cut);
+        self.cut_inflight = false;
+        self.schedule.sealed_cut = cut;
+        self.schedule.next = if self.schedule.every == u64::MAX {
+            u64::MAX
+        } else {
+            cut.saturating_add(self.schedule.every.max(1))
+        };
+        self.publish(cut);
+    }
+
     /// Installs what a PR-7 retained-tail cut made: rotates the WAL core to the new empty generation while preserving
     /// the clamped [`LogIndex`], appends the newly sealed segments, trims the window, updates the era, and publishes
     /// the new view. Only on a quiet owner.

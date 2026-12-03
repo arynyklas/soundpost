@@ -273,6 +273,21 @@ pub struct QuotaLedger {
 }
 
 impl QuotaLedger {
+    pub(crate) fn scrub_scopes(
+        &mut self,
+        erased_orgs: &std::collections::BTreeSet<Id>,
+        erased_projects: &std::collections::BTreeSet<(Id, Id)>,
+    ) -> usize {
+        let before = self.records.len();
+        self.records.retain(|target, _| match *target {
+            QuotaTarget::Org { org } => !erased_orgs.contains(&org),
+            QuotaTarget::Project { org, project } | QuotaTarget::Source { org, project, .. } => {
+                !erased_orgs.contains(&org) && !erased_projects.contains(&(org, project))
+            }
+        });
+        before - self.records.len()
+    }
+
     pub fn get(&self, target: QuotaTarget) -> Option<&QuotaRecord> {
         self.records.get(&target)
     }
@@ -503,6 +518,18 @@ pub struct ReservationLedger {
 }
 
 impl ReservationLedger {
+    pub(crate) fn scrub_scopes(
+        &mut self,
+        erased_orgs: &std::collections::BTreeSet<Id>,
+        erased_projects: &std::collections::BTreeSet<(Id, Id)>,
+    ) -> usize {
+        let before = self.records.len();
+        self.records.retain(|_, rec| {
+            !erased_orgs.contains(&rec.org) && !erased_projects.contains(&(rec.org, rec.project))
+        });
+        before - self.records.len()
+    }
+
     pub fn get(&self, reservation_id: Id) -> Option<&ReservationRecord> {
         self.records.get(&reservation_id)
     }
@@ -640,6 +667,18 @@ pub struct ProjectSeriesLedger {
 }
 
 impl ProjectSeriesLedger {
+    pub(crate) fn scrub_scopes(
+        &mut self,
+        erased_orgs: &std::collections::BTreeSet<Id>,
+        erased_projects: &std::collections::BTreeSet<(Id, Id)>,
+    ) -> usize {
+        let before = self.records.len();
+        self.records.retain(|&(org, project, _), _| {
+            !erased_orgs.contains(&org) && !erased_projects.contains(&(org, project))
+        });
+        before - self.records.len()
+    }
+
     pub fn contains(&self, org: Id, project: Id, series_id: CanonicalSeriesId) -> bool {
         self.records.contains_key(&(org, project, series_id))
     }

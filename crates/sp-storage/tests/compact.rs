@@ -1261,6 +1261,7 @@ fn compaction_deduplicates_only_replication_and_batch_identity() {
 }
 
 // obligation: D7.3-5
+// obligation: O43-1
 #[test]
 fn compaction_never_leaves_an_erased_byte_behind_an_erasure() {
     let s = slot(12);

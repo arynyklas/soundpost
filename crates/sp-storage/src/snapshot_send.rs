@@ -25,16 +25,19 @@ use sp_durablefs::{DomainDisk, DurableDisk, Member, read_file};
 use sp_model::{Cause, Fault, Id, sha256};
 
 use crate::cut;
+use crate::deny::DenySet;
 use crate::entry::decode_batch;
+use crate::erase::ErasePredicate;
 use crate::erase_guard::EraseGuard;
 use crate::meta::Snapshot as MetaSnapshot;
 use crate::reservation::ReservationSnapshot;
 use crate::residual::FileClass;
-use crate::segment::Segment;
+use crate::segment::{self, Segment, SegmentKey, day_of};
 use crate::snapshot::SnapshotConfState;
 use crate::snapshot_install::{
     MAX_SNAPSHOT_CHUNK_PAYLOAD, REQUIRED_TABLES_MASK, SnapshotChunk, SnapshotChunkKind,
-    SnapshotManifestPayload, SnapshotSegmentDescriptor, SnapshotTransferId, TABLE_RESERVATIONS,
+    SnapshotManifestPayload, SnapshotSegmentDescriptor, SnapshotTransferId, TABLE_DENY_EPOCH,
+    TABLE_RESERVATIONS,
 };
 use crate::store::{MetaSide, read_fault, wal_child, wal_fault};
 use crate::wal::{HardState, WalReader};
@@ -174,6 +177,8 @@ where
     cut: u64,
     cut_term: u64,
     leader_term: u64,
+    deny_epoch: u64,
+    filter: Option<ErasePredicate>,
     hard_state: HardState,
     conf_state: SnapshotConfState,
     meta_snapshot: MetaSnapshot<DomainDisk<X>>,
@@ -239,6 +244,8 @@ where
             cut,
             cut_term,
             leader_term,
+            deny_epoch,
+            filter,
             hard_state,
             conf_state,
             meta_snapshot,
@@ -334,7 +341,7 @@ where
             }
         }
         let effect_cursor = meta_snapshot.effect_cursor(&group)?;
-        let (present_tables, reservation_snapshot) = if consumed.is_empty()
+        let (mut present_tables, reservation_snapshot) = if consumed.is_empty()
             && cancelled.is_empty()
             && barriers.is_empty()
             && effect_cursor == 0
@@ -353,19 +360,99 @@ where
                 }),
             )
         };
+        if deny_epoch > 0 {
+            present_tables |= TABLE_DENY_EPOCH;
+        }
+        let active_deny = if deny_epoch > 0 || filter.is_some() {
+            Some(DenySet::from_stored(&denies, &tombstones, &org_epochs))
+        } else {
+            None
+        };
+        let row_is_erased = |org: Id,
+                             project: Id,
+                             kind: sp_model::Signal,
+                             time_ns: i64,
+                             retain_until_ns: u64|
+         -> bool {
+            filter
+                .as_ref()
+                .is_some_and(|p| p.removes(org, project, kind, time_ns, retain_until_ns))
+                || active_deny
+                    .as_ref()
+                    .is_some_and(|d| d.hides(org, project, kind, time_ns))
+        };
 
         // 2. Read and validate every pinned sealed `.seg` file from disk (off owner loop).
+        //    When in an erasure era (`deny_epoch > 0` or `filter.is_some()`), filter out matching
+        //    rows so no post-erasure snapshot ever carries erased bytes (`O110-19`).
         let base = disk.root();
         let mut used_names = BTreeSet::new();
         let mut segments: Vec<PinnedSegment> = Vec::new();
         for rel_path in &sealed_segment_paths {
-            let bytes = read_file(&mut disk, &base.join(rel_path)).map_err(read_fault)?;
-            let seg = Segment::open(rel_path, &bytes)?;
+            let mut bytes = read_file(&mut disk, &base.join(rel_path)).map_err(read_fault)?;
+            let mut seg = Segment::open(rel_path, &bytes)?;
             if seg.header.last_index > cut {
                 return Err(SnapshotBuildError::BeyondCapturedCut {
                     captured: cut,
                     found: seg.header.last_index,
                 });
+            }
+            if deny_epoch > 0 || filter.is_some() {
+                let header = &seg.header;
+                let may_touch = filter.as_ref().is_some_and(|p| {
+                    header.org == p.org
+                        && (p.expired_through_ns.is_some()
+                            || p.deny.as_ref().is_some_and(|d| {
+                                d.may_hide(
+                                    header.org,
+                                    header.project,
+                                    header.kind,
+                                    header.min_time_ns,
+                                    header.max_time_ns,
+                                )
+                            }))
+                }) || active_deny.as_ref().is_some_and(|d| {
+                    d.may_hide(
+                        header.org,
+                        header.project,
+                        header.kind,
+                        header.min_time_ns,
+                        header.max_time_ns,
+                    )
+                });
+                if may_touch {
+                    let (_, seg_rows) = segment::decode(&bytes)?;
+                    let orig_len = seg_rows.len();
+                    let kept: Vec<_> = seg_rows
+                        .into_iter()
+                        .filter(|row| {
+                            !row_is_erased(
+                                header.org,
+                                header.project,
+                                row.record.kind,
+                                row.record.time_ns,
+                                row.record.retain_until_ns,
+                            )
+                        })
+                        .collect();
+                    if kept.is_empty() {
+                        continue;
+                    }
+                    if kept.len() != orig_len {
+                        let key = SegmentKey {
+                            org: header.org,
+                            project: header.project,
+                            kind: header.kind,
+                            source_class: header.source_class,
+                            policy_epoch: header.policy_epoch,
+                            day: day_of(header.min_time_ns),
+                        };
+                        let encoding = segment::SegmentEncoding::from_code(header.encoding)
+                            .unwrap_or(segment::SegmentEncoding::RowsV1);
+                        bytes = segment::encode_with_encoding(&key, &kept, encoding)?;
+                        seg = Segment::open(rel_path, &bytes)?;
+                    }
+                }
             }
             let flat_name = unique_flat_name(rel_path, &mut used_names);
             let digest = sha256(&bytes);
@@ -382,12 +469,33 @@ where
             });
         }
 
-        // 3. Seal any unsealed window rows `<= cut` in memory (without mutating sender's live gen).
+        // 3. Seal any unsealed window rows `<= cut` in memory (filtering matching rows when in an
+        //    erasure era, without mutating sender's live generation).
         if !unsealed_rows.is_empty() {
-            let built = cut::build(0, &unsealed_rows, &mut |locator| {
-                let frame = reader.read_frame(locator).map_err(wal_fault)?;
-                decode_batch(&frame.payload)
-            })?;
+            let built = if deny_epoch > 0 || filter.is_some() {
+                cut::build_kept(
+                    0,
+                    &unsealed_rows,
+                    &mut |locator| {
+                        let frame = reader.read_frame(locator).map_err(wal_fault)?;
+                        decode_batch(&frame.payload)
+                    },
+                    &mut |row, record| {
+                        !row_is_erased(
+                            row.org,
+                            row.project,
+                            record.kind,
+                            record.time_ns,
+                            record.retain_until_ns,
+                        )
+                    },
+                )?
+            } else {
+                cut::build(0, &unsealed_rows, &mut |locator| {
+                    let frame = reader.read_frame(locator).map_err(wal_fault)?;
+                    decode_batch(&frame.payload)
+                })?
+            };
             for file in built {
                 if file.segment.header.last_index > cut {
                     return Err(SnapshotBuildError::BeyondCapturedCut {
@@ -425,6 +533,7 @@ where
             org_epochs: Some(org_epochs),
             conf_state: Some(conf_state),
             reservation_snapshot,
+            deny_epoch,
             segments: segments.iter().map(|s| s.descriptor.clone()).collect(),
         };
         let manifest_bytes = manifest.encode_raw();
@@ -511,9 +620,26 @@ where
         &mut self,
         cut: u64,
         leader_term: u64,
+        hard_state: HardState,
+        conf_state: SnapshotConfState,
+        pins: SnapshotPinTracker,
+    ) -> Result<CapturedCut<X>, SnapshotBuildError> {
+        self.capture_snapshot_pin_filtered(cut, leader_term, hard_state, conf_state, pins, 0, None)
+    }
+
+    /// Like [`Self::capture_snapshot_pin`], stamping `deny_epoch` into the snapshot manifest and
+    /// filtering out any rows matching `filter` or the active deny set so no post-erasure snapshot
+    /// ever carries erased bytes (`O110-19`, `NoReintroductionAfterAck`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn capture_snapshot_pin_filtered(
+        &mut self,
+        cut: u64,
+        leader_term: u64,
         mut hard_state: HardState,
         conf_state: SnapshotConfState,
         pins: SnapshotPinTracker,
+        deny_epoch: u64,
+        filter: Option<ErasePredicate>,
     ) -> Result<CapturedCut<X>, SnapshotBuildError> {
         if cut > self.applied {
             return Err(SnapshotBuildError::BeyondCapturedCut {
@@ -578,6 +704,8 @@ where
             cut,
             cut_term,
             leader_term,
+            deny_epoch,
+            filter,
             hard_state,
             conf_state,
             meta_snapshot,

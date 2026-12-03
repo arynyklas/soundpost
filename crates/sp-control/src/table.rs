@@ -60,10 +60,11 @@ pub enum TableKind {
     EffectHwm = 16,
     Plan = 17,
     Evaluation = 18,
+    Erasure = 19,
 }
 
 impl TableKind {
-    pub const ALL: [TableKind; 18] = [
+    pub const ALL: [TableKind; 19] = [
         TableKind::Admission,
         TableKind::Settlement,
         TableKind::Retry,
@@ -82,6 +83,7 @@ impl TableKind {
         TableKind::EffectHwm,
         TableKind::Plan,
         TableKind::Evaluation,
+        TableKind::Erasure,
     ];
 
     pub const fn from_u8(v: u8) -> Option<TableKind> {
@@ -104,6 +106,7 @@ impl TableKind {
             16 => Some(TableKind::EffectHwm),
             17 => Some(TableKind::Plan),
             18 => Some(TableKind::Evaluation),
+            19 => Some(TableKind::Erasure),
             _ => None,
         }
     }
@@ -128,6 +131,7 @@ impl TableKind {
             TableKind::EffectHwm => crate::pump::EffectHwmLedger::NAME,
             TableKind::Plan => PlanLedger::NAME,
             TableKind::Evaluation => EvaluationLedger::NAME,
+            TableKind::Erasure => crate::erase::ErasureLedger::NAME,
         }
     }
 }
@@ -244,6 +248,18 @@ pub struct AdmissionLedger {
 }
 
 impl AdmissionLedger {
+    pub(crate) fn scrub_scopes(
+        &mut self,
+        erased_orgs: &BTreeSet<Id>,
+        erased_projects: &BTreeSet<(Id, Id)>,
+    ) -> usize {
+        let before = self.records.len();
+        self.records.retain(|_, rec| {
+            !erased_orgs.contains(&rec.org) && !erased_projects.contains(&(rec.org, rec.project))
+        });
+        before - self.records.len()
+    }
+
     pub fn get(&self, reservation_id: Id) -> Option<&AdmissionRecord> {
         self.records.get(&reservation_id)
     }
@@ -365,6 +381,18 @@ pub struct SettlementLedger {
 }
 
 impl SettlementLedger {
+    pub(crate) fn scrub_scopes(
+        &mut self,
+        erased_orgs: &BTreeSet<Id>,
+        erased_projects: &BTreeSet<(Id, Id)>,
+    ) -> usize {
+        let before = self.records.len();
+        self.records.retain(|&(_, scope), _| {
+            !erased_orgs.contains(&scope) && !erased_projects.iter().any(|&(_, p)| p == scope)
+        });
+        before - self.records.len()
+    }
+
     pub fn get(&self, window_id: u64, scope: Id) -> Option<&SettlementRecord> {
         self.records.get(&(window_id, scope))
     }
@@ -493,6 +521,13 @@ pub struct BookLedger {
 }
 
 impl BookLedger {
+    pub(crate) fn scrub_scopes(&mut self, erased_orgs: &BTreeSet<Id>) -> usize {
+        let before = self.records.len();
+        self.records
+            .retain(|&(org, _), _| !erased_orgs.contains(&org));
+        before - self.records.len()
+    }
+
     pub fn get(&self, org: Id, book_id: Id) -> Option<&BookRecord> {
         self.records.get(&(org, book_id))
     }
@@ -1652,6 +1687,13 @@ pub struct PlanLedger {
 }
 
 impl PlanLedger {
+    pub(crate) fn scrub_scopes(&mut self, erased_orgs: &BTreeSet<Id>) -> usize {
+        let before = self.records.len();
+        self.records
+            .retain(|&(org, _), _| !erased_orgs.contains(&org));
+        before - self.records.len()
+    }
+
     pub fn get(&self, org: Id, plan_id: Id) -> Option<&PlanRecord> {
         self.records.get(&(org, plan_id))
     }
@@ -1790,6 +1832,13 @@ pub struct EvaluationLedger {
 }
 
 impl EvaluationLedger {
+    pub(crate) fn scrub_scopes(&mut self, erased_orgs: &BTreeSet<Id>) -> usize {
+        let before = self.records.len();
+        self.records
+            .retain(|&(org, _, _), _| !erased_orgs.contains(&org));
+        before - self.records.len()
+    }
+
     pub fn get(&self, org: Id, rule_id: Id, eval_at_ns: i64) -> Option<&EvaluationRecord> {
         self.records.get(&(org, rule_id, eval_at_ns))
     }

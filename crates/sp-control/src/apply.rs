@@ -17,6 +17,7 @@ use sp_storage::reservation::CancelEvidenceOutcome;
 use crate::audit::{AuditAction, AuditRecord};
 use crate::command::{Body, Command, CommandResult, ControlEntry, RecordKey};
 use crate::effects::{ControlEffect, OutboxRecord};
+use crate::erase::{ErasureOpRecord, VoterDiskId};
 use crate::fence::{BarrierSagaRecord, SagaKind, SagaPhase};
 use crate::policy::SourcePolicyRecord;
 use crate::pump::GroupEffectHwmRecord;
@@ -1437,11 +1438,246 @@ pub fn apply(txn: &mut Txn<'_>, entry: &ControlEntry) -> Outcome<CommandResult> 
                 eval_at_ns: *eval_at_ns,
             }])
         }
+        Body::BeginErasureOp {
+            op_id,
+            coverage_epoch,
+            group,
+            mode,
+            deny_fence_index,
+            deny_epoch,
+            initial_voters,
+        } => match mode.validate_phase2() {
+            Err(cause) => Err(cause),
+            Ok(()) => {
+                if txn.state.erasure.get_op(*op_id, *coverage_epoch).is_some() {
+                    Err(Cause::Conflict)
+                } else {
+                    let mut coverage_set = std::collections::BTreeSet::new();
+                    let mut current_voters = BTreeMap::new();
+                    for &d in initial_voters {
+                        coverage_set.insert(d);
+                        current_voters.insert(d.voter, d.incarnation);
+                    }
+                    let rec = ErasureOpRecord {
+                        op_id: *op_id,
+                        coverage_epoch: *coverage_epoch,
+                        group: *group,
+                        org: mode.org(),
+                        mode: *mode,
+                        deny_fence_index: *deny_fence_index,
+                        deny_epoch: *deny_epoch,
+                        control_commit_index: entry.index,
+                        coverage_set,
+                        current_voters,
+                        retired_disks: std::collections::BTreeSet::new(),
+                        proven_gone_disks: std::collections::BTreeSet::new(),
+                        acks: BTreeMap::new(),
+                        receipt: None,
+                        version: 1,
+                    };
+                    let (k, v) = txn.state.erasure.put_op(rec);
+                    txn.delta.push_put(TableKind::Erasure, k, v);
+                    let mut scrub = txn.state.erasure.scrub().clone();
+                    scrub.note_erasure_mode(*mode);
+                    let (sk, sv) = txn.state.erasure.put_scrub(scrub);
+                    txn.delta.push_put(TableKind::Erasure, sk, sv);
+                    Ok(vec![RecordKey::ErasureOp {
+                        op_id: *op_id,
+                        coverage_epoch: *coverage_epoch,
+                    }])
+                }
+            }
+        },
+        Body::RecordVoterErasureAck { ack } => {
+            // O43-2: evidence-only, caller-bound, idempotent with zero idle churn.
+            let Some(mut op) = txn
+                .state
+                .erasure
+                .get_op(ack.op_id, ack.coverage_epoch)
+                .cloned()
+            else {
+                return finalize_rejected(txn, entry, content_digest, Cause::NotFound);
+            };
+            let disk = VoterDiskId {
+                voter: ack.voter,
+                incarnation: ack.incarnation,
+            };
+            if !op.coverage_set.contains(&disk) || ack.cut < op.deny_fence_index {
+                return finalize_rejected(
+                    txn,
+                    entry,
+                    content_digest,
+                    Cause::Invalid(InvalidReason::Batch),
+                );
+            }
+            if op.acks.get(&disk) == Some(ack) {
+                // Already current: zero state mutation and zero idle churn (`O43-2`).
+                Ok(Vec::new())
+            } else if let Some(prev) = op.acks.get(&disk)
+                && (ack.install_counter, ack.generation) < (prev.install_counter, prev.generation)
+            {
+                // Reject reordered/stale ack that would regress a newer (install_counter, gen).
+                Err(Cause::Conflict)
+            } else {
+                op.acks.insert(disk, ack.clone());
+                op.version = op.version.saturating_add(1);
+                let (k, v) = txn.state.erasure.put_op(op);
+                txn.delta.push_put(TableKind::Erasure, k, v);
+                Ok(vec![RecordKey::ErasureOp {
+                    op_id: ack.op_id,
+                    coverage_epoch: ack.coverage_epoch,
+                }])
+            }
+        }
+        Body::WithdrawVoterErasureAck {
+            voter,
+            incarnation,
+            op_id,
+            coverage_epoch,
+        } => {
+            // O35-1, O43-2: evidence-only withdrawal on snapshot install; idempotent with zero churn.
+            let Some(mut op) = txn.state.erasure.get_op(*op_id, *coverage_epoch).cloned() else {
+                return finalize_rejected(txn, entry, content_digest, Cause::NotFound);
+            };
+            let disk = VoterDiskId {
+                voter: *voter,
+                incarnation: *incarnation,
+            };
+            if op.acks.remove(&disk).is_some() {
+                op.version = op.version.saturating_add(1);
+                let (k, v) = txn.state.erasure.put_op(op);
+                txn.delta.push_put(TableKind::Erasure, k, v);
+                Ok(vec![RecordKey::ErasureOp {
+                    op_id: *op_id,
+                    coverage_epoch: *coverage_epoch,
+                }])
+            } else {
+                Ok(Vec::new())
+            }
+        }
+        Body::RegisterDiskReplacement {
+            op_id,
+            coverage_epoch,
+            voter,
+            old_incarnation,
+            new_incarnation,
+        } => {
+            let Some(mut op) = txn.state.erasure.get_op(*op_id, *coverage_epoch).cloned() else {
+                return finalize_rejected(txn, entry, content_digest, Cause::NotFound);
+            };
+            let old_disk = VoterDiskId {
+                voter: *voter,
+                incarnation: *old_incarnation,
+            };
+            let new_disk = VoterDiskId {
+                voter: *voter,
+                incarnation: *new_incarnation,
+            };
+            if op.current_voters.get(voter) != Some(old_incarnation) {
+                Err(Cause::Conflict)
+            } else {
+                // O43-1 & O74-1: new disk enters coverage_set with NO inherited ack; old disk
+                // remains in coverage_set and retired_disks until proven gone or pre-acked.
+                op.coverage_set.insert(old_disk);
+                op.coverage_set.insert(new_disk);
+                op.retired_disks.insert(old_disk);
+                op.current_voters.insert(*voter, *new_incarnation);
+                op.acks.remove(&new_disk);
+                op.version = op.version.saturating_add(1);
+                let (k, v) = txn.state.erasure.put_op(op);
+                txn.delta.push_put(TableKind::Erasure, k, v);
+                Ok(vec![RecordKey::ErasureOp {
+                    op_id: *op_id,
+                    coverage_epoch: *coverage_epoch,
+                }])
+            }
+        }
+        Body::ConfirmRetiredDiskGone {
+            op_id,
+            coverage_epoch,
+            voter,
+            incarnation,
+        } => {
+            let Some(mut op) = txn.state.erasure.get_op(*op_id, *coverage_epoch).cloned() else {
+                return finalize_rejected(txn, entry, content_digest, Cause::NotFound);
+            };
+            let disk = VoterDiskId {
+                voter: *voter,
+                incarnation: *incarnation,
+            };
+            if !op.retired_disks.contains(&disk) {
+                Err(Cause::NotFound)
+            } else {
+                op.proven_gone_disks.insert(disk);
+                op.version = op.version.saturating_add(1);
+                let (k, v) = txn.state.erasure.put_op(op);
+                txn.delta.push_put(TableKind::Erasure, k, v);
+                Ok(vec![RecordKey::ErasureOp {
+                    op_id: *op_id,
+                    coverage_epoch: *coverage_epoch,
+                }])
+            }
+        }
+        Body::PlaceLegalHold { hold } => {
+            let mut rec = hold.clone();
+            rec.active = true;
+            rec.version = txn.state.erasure.hold_version(rec.hold_id) + 1;
+            let hold_id = rec.hold_id;
+            let (k, v) = txn.state.erasure.put_hold(rec);
+            txn.delta.push_put(TableKind::Erasure, k, v);
+            Ok(vec![RecordKey::LegalHold { hold_id }])
+        }
+        Body::ReleaseLegalHold { hold_id, org } => {
+            let Some(mut rec) = txn.state.erasure.get_hold(*hold_id).cloned() else {
+                return finalize_rejected(txn, entry, content_digest, Cause::NotFound);
+            };
+            if rec.org != *org {
+                Err(Cause::Forbidden)
+            } else {
+                rec.active = false;
+                rec.version = rec.version.saturating_add(1);
+                let (k, v) = txn.state.erasure.put_hold(rec);
+                txn.delta.push_put(TableKind::Erasure, k, v);
+                Ok(vec![RecordKey::LegalHold { hold_id: *hold_id }])
+            }
+        }
+        Body::RecordErasureReceipt { receipt } => {
+            let Some(mut op) = txn
+                .state
+                .erasure
+                .get_op(receipt.op_id, receipt.coverage_epoch)
+                .cloned()
+            else {
+                return finalize_rejected(txn, entry, content_digest, Cause::NotFound);
+            };
+            if let crate::command::CommandScope::OrgScoped { org } = entry.command.scope
+                && org != op.org
+            {
+                Err(Cause::Forbidden)
+            } else if receipt.read_point < op.deny_fence_index
+                || receipt.control_read_index < op.control_commit_index
+            {
+                Err(Cause::Invalid(InvalidReason::Batch))
+            } else {
+                op.receipt = Some(receipt.clone());
+                op.version = op.version.saturating_add(1);
+                let (k, v) = txn.state.erasure.put_op(op);
+                txn.delta.push_put(TableKind::Erasure, k, v);
+                Ok(vec![RecordKey::ErasureOp {
+                    op_id: receipt.op_id,
+                    coverage_epoch: receipt.coverage_epoch,
+                }])
+            }
+        }
     };
 
     match applied_result {
         Ok(affected) => {
-            txn.state.revision = txn.state.revision.saturating_add(1);
+            // O43-2: evidence-only voter erasure acknowledgements/withdrawals NEVER bump global
+            // control revision and NEVER alter authority preconditions of unrelated commands.
+            if !entry.command.body.is_evidence_only() {
+                txn.state.revision = txn.state.revision.saturating_add(1);
+            }
             let res = CommandResult {
                 revision: txn.state.revision,
                 affected,

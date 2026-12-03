@@ -34,6 +34,7 @@ pub mod audit;
 pub mod authority;
 pub mod command;
 pub mod effects;
+pub mod erase;
 pub mod fence;
 pub mod layout;
 pub mod policy;

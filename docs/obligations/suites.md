@@ -71,6 +71,8 @@ Registration is bound to execution: a `sim` test runs its suite through `sp_sim:
 | ctl-saga-sim | sim | sp-control | 16 | 10000 |
 | pressure-sim | sim | sp-control | 16 | 10000 |
 | compact-sim | sim | sp-storage | 16 | 10000 |
+| erase-voters-sim | sim | sp-replica | 16 | 10000 |
+| erase-voters-kill | process-kill | sp-storage | — | — |
 
 | suite | test |
 |---|---|
@@ -205,3 +207,15 @@ Registration is bound to execution: a `sim` test runs its suite through `sp_sim:
 | compact-sim | crates/sp-storage/tests/compact_sim.rs::a_crash_at_every_compaction_step_leaves_the_old_or_the_new_generation |
 | compact-sim | crates/sp-storage/tests/compact_sim.rs::compaction_runs_beside_appends_and_scans_without_blocking_them |
 | compact-sim | crates/sp-storage/tests/compact_sim.rs::two_voters_with_different_compaction_states_answer_every_scan_identically |
+| erase-voters-sim | crates/sp-replica/tests/erase_cluster_sim.rs::a_crash_at_every_erase_step_on_every_voter_converges |
+| erase-voters-sim | crates/sp-replica/tests/erase_cluster_sim.rs::a_deferred_switch_reports_erase_held_after_its_bound_and_never_blocks_admission |
+| erase-voters-sim | crates/sp-replica/tests/erase_cluster_sim.rs::a_voter_erases_its_own_files_while_admission_continues_and_holds_no_matching_byte_after_its_ack |
+| erase-voters-sim | crates/sp-replica/tests/erase_cluster_sim.rs::an_in_flight_snapshot_built_before_the_erasure_cannot_reintroduce_erased_bytes |
+| erase-voters-sim | crates/sp-replica/tests/erase_cluster_sim.rs::an_install_withdraws_the_ack_and_the_voter_erases_again |
+| erase-voters-sim | crates/sp-replica/tests/erase_cluster_sim.rs::an_offline_voter_blocks_the_receipt_and_not_the_logical_deny |
+| erase-voters-sim | crates/sp-replica/tests/erase_cluster_sim.rs::fail_closed_legal_hold_gate_blocks_destructive_erasure_on_overlapping_hold_or_unconfirmed_control_quorum |
+| erase-voters-sim | crates/sp-replica/tests/erase_cluster_sim.rs::local_erasure_debt_survives_restart_and_concurrent_install_or_erasure_and_only_clears_on_own_files |
+| erase-voters-sim | crates/sp-replica/tests/erase_cluster_sim.rs::multi_operation_erasure_receipts_isolate_operations_and_enforce_same_checks_on_any_answering_voter |
+| erase-voters-sim | crates/sp-replica/tests/erase_cluster_sim.rs::the_generation_switch_waits_while_a_suffix_entry_may_match_and_completes_when_the_log_moves_on |
+| erase-voters-sim | crates/sp-replica/tests/erase_cluster_sim.rs::voter_erasure_acks_record_evidence_only_prevent_forgery_and_never_churn_while_idle |
+| erase-voters-kill | crates/sp-storage/tests/erase_voters.rs::a_crash_at_every_erase_step_on_every_voter_converges_process_kill |

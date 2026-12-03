@@ -478,6 +478,9 @@ pub fn build_control_snapshot(
         let k = EvaluationRecord::key_bytes(org, rid, ts);
         push_record(TableKind::Evaluation, &k, &rec.encode())?;
     }
+    for (k, v) in state.erasure().iter_rows() {
+        push_record(TableKind::Erasure, &k, &v)?;
+    }
 
     if !cur.is_empty() || packed_chunks.is_empty() {
         packed_chunks.push(cur);
@@ -779,6 +782,12 @@ pub fn verify_and_restore_snapshot(
                     let rec = EvaluationRecord::decode_with_key(org, rid, ts, val)
                         .map_err(|e| SnapshotError::CorruptRecord(e.to_string()))?;
                     state.evaluations.load(rec);
+                }
+                TableKind::Erasure => {
+                    state
+                        .erasure
+                        .load_row(key, val)
+                        .map_err(|e| SnapshotError::CorruptRecord(e.to_string()))?;
                 }
             }
             seen_records += 1;

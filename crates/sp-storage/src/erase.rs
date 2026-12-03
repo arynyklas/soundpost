@@ -936,6 +936,7 @@ where
                 || name == "LOCK"
                 || name == "DOMAIN"
                 || name == "CREATED"
+                || name == crate::erase_voter::ERASE_STATE_FILE
                 || name.starts_with("BURNED-")
             {
                 add(&mut disk, name, live.generation, FileClass::Pointer, true)?;
@@ -988,6 +989,15 @@ where
                     };
                     let is_live = g == self.meta_generation || pending_file_gen == Some(g);
                     add(&mut disk, path, g, class, is_live)?;
+                } else if dir.starts_with(crate::erase_voter::STAGED_SNAPSHOT_DIR_PREFIX) {
+                    // Uncommitted staged incoming snapshot directory (may hold pre-erasure bytes):
+                    // always superseded so reclamation removes it (`O110-19`, `O110-8`).
+                    let class = if name.ends_with(".seg") {
+                        FileClass::Segment
+                    } else {
+                        FileClass::Snapshot
+                    };
+                    add(&mut disk, path, live.generation, class, false)?;
                 } else {
                     add(&mut disk, path, live.generation, FileClass::Other, true)?;
                 }

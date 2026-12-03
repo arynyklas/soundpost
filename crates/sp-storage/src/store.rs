@@ -407,7 +407,7 @@ where
 }
 
 /// The readers of a file generation an erasure replaced: what its reclamation waits for before it removes the files.
-pub(crate) struct Retired<X: DurableDisk + Send + 'static>
+pub struct Retired<X: DurableDisk + Send + 'static>
 where
     X::File: Send + Sync + 'static,
 {
@@ -442,14 +442,14 @@ where
     }
 
     /// The files a read still holds a handle on, as the paths the handles were leased under.
-    pub(crate) fn held(&self) -> Vec<String> {
+    pub fn held(&self) -> Vec<String> {
         let mut held = self.inner.files.open_paths();
         held.extend(self.inner.wal.open_paths());
         held
     }
 
     /// The handles of the replaced generation that are open now.
-    pub(crate) fn handles(&self) -> usize {
+    pub fn handles(&self) -> usize {
         self.inner.files.open_handles() + self.inner.wal.open_handles()
     }
 }
@@ -529,7 +529,7 @@ where
     }
 
     /// Lets go of the retired paths in `gone` (the files are removed: nothing can open them any more).
-    pub(crate) fn forget_retired(&self, gone: &[String]) {
+    pub fn forget_retired(&self, gone: &[String]) {
         let inner = self.current();
         let mut retired = inner.retired.lock().unwrap_or_else(PoisonError::into_inner);
         for path in gone {
@@ -2290,6 +2290,11 @@ where
         self.wal_generation
     }
 
+    /// The next file generation number that `erase_coordinated` will publish.
+    pub fn next_file_generation(&self) -> u64 {
+        self.wal_generation.max(self.meta_generation) + 1
+    }
+
     /// The decoded Raft `ConfState` sealed in the live generation, if present.
     pub fn conf_state(&self) -> Option<&SnapshotConfState> {
         self.conf_state.as_ref()
@@ -2298,6 +2303,76 @@ where
     /// The relative filename of the live generation root (`root-<n>`), if open.
     pub fn live_root_file(&self) -> Option<String> {
         self.root.live_paths().map(|lp| lp.root)
+    }
+
+    /// Cloned handle of the underlying domain disk for voter-local metadata persistence
+    /// (`ERASE_STATE`, staged snapshot cleanup).
+    pub fn disk_handle(&self) -> DomainDisk<X> {
+        self.disk.clone()
+    }
+
+    /// Reads certified WAL entries strictly in `(from_exclusive, to_inclusive]` from the live WAL
+    /// using `log_index` (used to extract the unapplied suffix for coordinated erasure cut proof).
+    pub fn read_wal_suffix(
+        &self,
+        log_index: &LogIndex,
+        from_exclusive: u64,
+        to_inclusive: u64,
+    ) -> Result<Vec<crate::erase_cut::SuffixEntry>, Fault> {
+        if to_inclusive <= from_exclusive {
+            return Ok(Vec::new());
+        }
+        let frames = self
+            .reader
+            .entries_from_index(log_index, from_exclusive, to_inclusive)
+            .map_err(wal_fault)?;
+        Ok(frames
+            .into_iter()
+            .map(|(loc, frame)| crate::erase_cut::SuffixEntry {
+                index: loc.index,
+                term: loc.term,
+                payload: frame.payload,
+            })
+            .collect())
+    }
+
+    /// Writes uncommitted incoming snapshot files into `<domain>/snap-stage-<name>/` for testing
+    /// and staging stale pre-erasure snapshots (`O110-19`, `ErasureVoters.tla` `StageStaleSnapshot`).
+    pub fn stage_incoming_snapshot_dir(
+        &mut self,
+        dir_suffix: &str,
+        files: &[(&str, &[u8])],
+    ) -> Result<String, Fault> {
+        let dir_name = format!(
+            "{}{}",
+            crate::erase_voter::STAGED_SNAPSHOT_DIR_PREFIX,
+            dir_suffix
+        );
+        let mut disk = self.disk.clone();
+        let dir = sp_durablefs::child_dir(&disk.root(), &dir_name)
+            .map_err(|_| Fault::from(Cause::Invalid(sp_model::InvalidReason::Batch)))?;
+        for (file_name, bytes) in files {
+            let path = dir.join(file_name);
+            let f = disk.create(&path).map_err(write_fault)?;
+            let res = disk
+                .write_all_at(f, 0, bytes)
+                .and_then(|()| disk.sync_data(f));
+            disk.close(f);
+            res.map_err(write_fault)?;
+        }
+        disk.sync_dir(&dir).map_err(write_fault)?;
+        let root = disk.root();
+        disk.sync_dir(&root).map_err(write_fault)?;
+        Ok(dir_name)
+    }
+
+    /// Discards an uncommitted `<domain>/snap-stage-*` directory durably (`DiscardStagedSnapshot`).
+    pub fn discard_incoming_snapshot_dir(&mut self, dir_name: &str) -> Result<(), Fault> {
+        if !dir_name.starts_with(crate::erase_voter::STAGED_SNAPSHOT_DIR_PREFIX) {
+            return Err(Fault::from(Cause::Invalid(sp_model::InvalidReason::Batch)));
+        }
+        let mut disk = self.disk.clone();
+        clear_child(&mut disk, dir_name)
     }
 
     /// One step of the background verification of the sealed files (rulings R-2 and R-23): when a full pass is due (at

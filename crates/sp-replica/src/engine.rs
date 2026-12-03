@@ -29,7 +29,7 @@
 //! This module is a pure sans-IO core scanned by `cargo xtask lint-seams` (no `std::fs`,
 //! `std::time`, `std::net`, `std::thread`, `std::process`, or ambient randomness).
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
 use raft::eraftpb::{
@@ -56,8 +56,20 @@ use sp_storage::compact::{
 use sp_storage::cut::CutDone;
 use sp_storage::deny::{DenyEpoch, DenySet};
 use sp_storage::engine::{Readiness, UnreadyReason};
-use sp_storage::entry::{MAX_ENTRY, decode_batch, encode_batch_checked, encoded_batch_len};
+use sp_storage::entry::{
+    MAX_ENTRY, decode_batch, decode_probe, encode_batch_checked, encoded_batch_len,
+};
+use sp_storage::erase::ErasePredicate;
+use sp_storage::erase_cut::{
+    LocalCutDecision, LocalCutInput, SuffixProof, prove_suffix_free, select_local_cut,
+};
 use sp_storage::erase_guard::EraseGuard;
+use sp_storage::erase_voter::{
+    ErasePhase, LegalHoldCheck, LegalHoldGate, VoterEraseStepOutcome, VoterErasureAck,
+    VoterErasureOp, VoterErasureReport, VoterErasureState, load_voter_erasure_state,
+    save_voter_erasure_state,
+};
+use sp_storage::fence_entry::{decode_epoch_barrier, decode_recording_intent};
 use sp_storage::group::{
     CutSchedule, Dispatch, GroupCore, GroupCoreConfig, GroupRt, Milestone, OpMeta, ReleaseRequest,
     ReplicatedEntry,
@@ -67,12 +79,14 @@ use sp_storage::pressure::{
     AdmissionDecision, PressureClass, PressureRefusal, PressureStatus, PressureTracker,
 };
 use sp_storage::receipt::{self, ReceiptRequest};
+use sp_storage::residual::{HeldReason, ResidualReport};
 use sp_storage::segment::{SegRow, decode_row, index_key, is_paged_encoding};
 use sp_storage::snapshot::SnapshotConfState;
-use sp_storage::snapshot_install::{InstalledSnapshot, StagedSnapshotInstall};
+use sp_storage::snapshot_install::{InstalledSnapshot, SnapshotReceiver, StagedSnapshotInstall};
+use sp_storage::snapshot_send::{CapturedCut, SnapshotBuildError, SnapshotPinTracker};
 use sp_storage::store::{
-    GroupStore, MetaSide, OpenReport, Opened, SharedCrash, StoreConfig, StoreSource, group_id,
-    root_fault,
+    GroupStore, MetaSide, OpenReport, Opened, Retired, SharedCrash, StoreConfig, StoreSource,
+    group_id, root_fault,
 };
 use sp_storage::view::{AuthorityCell, RecordSource, View, ViewCell};
 use sp_storage::wal::{
@@ -393,6 +407,13 @@ where
     last_mono: Mono,
     /// Sealed segments replaced by local compaction, tracked by weak refs for deferred reclamation.
     compacted_superseded: Vec<SupersededSegment>,
+    /// Active readers from file generations superseded by erasure or snapshot install (`O110-8`).
+    retired_readers: Vec<Retired<X>>,
+    /// Durable per-voter local erasure state machine & erasure debt (`O35-1`, `O35-2`, `O43-1`).
+    voter_erasure: VoterErasureState,
+    /// Most recent locally withdrawn erasure acknowledgement (e.g. from snapshot install or
+    /// delayed matching WAL append), queued for control-plane submission.
+    last_withdrawn_ack: Option<VoterErasureAck>,
     /// Held for its R-13 lifetime lock; dropped last.
     domain: Domain<X>,
 }
@@ -499,11 +520,30 @@ where
             cell.clone(),
             view.window.clone(),
             view.segments.clone(),
-            opened_deny,
+            opened_deny.clone(),
             serving,
             schedule,
         );
         group_rt.set_authority(authority.clone());
+
+        // Recover durable per-voter local erasure state (`O35-2`, `O43-1`, `O110-8`, `O35-1`).
+        // A replaced disk with a different incarnation inherits zero acknowledgements
+        // (`ReplacedDiskInheritsNothing`). Reconcile only committed `pending_transition` intents so
+        // an unrelated cut or snapshot install can NEVER be misclassified as an erasure switch!
+        let mut voter_erasure = match load_voter_erasure_state(&mut meta.disk_handle())? {
+            Some(mut loaded)
+                if loaded.voter == config.raft_id && loaded.incarnation == config.incarnation =>
+            {
+                if loaded.reconcile_after_open(report.file_generation) {
+                    save_voter_erasure_state(&mut meta.disk_handle(), &loaded)?;
+                }
+                loaded
+            }
+            _ => VoterErasureState::new(config.raft_id, config.incarnation, report.file_generation),
+        };
+        if !opened_deny.is_empty() && voter_erasure.local_deny_epoch == 0 {
+            voter_erasure.local_deny_epoch = report.file_generation.max(1);
+        }
 
         let mut rg = ReplicatedGroup {
             slot: config.slot,
@@ -531,6 +571,9 @@ where
             pending_snapshot_ready: None,
             last_mono: Mono::from_nanos(0),
             compacted_superseded: Vec::new(),
+            retired_readers: Vec::new(),
+            voter_erasure,
+            last_withdrawn_ack: None,
             domain,
         };
         let mut out = StepOutput::default();
@@ -1013,7 +1056,7 @@ where
 
     /// Atomically commits a staged snapshot install against this group's `MetaSide`, `WalIo`, and
     /// `StoreSource`, reinstalling `GroupRt` and certifying `ready_number` on success or latching
-    /// fail-closed on failure (`D7.1-19`, `D16-1`).
+    /// fail-closed on failure (`D7.1-19`, `D16-1`, `O110-19`, `O35-1`, `O35-2`).
     pub fn commit_snapshot_install(
         &mut self,
         generation: u64,
@@ -1022,11 +1065,52 @@ where
         clock: Option<&dyn Clock>,
     ) -> Result<(InstalledSnapshot<X>, StepOutput), (Fault, StepOutput)> {
         self.note_clock(clock);
+        // Defense-in-depth (`O110-19`): refuse any stale pre-erasure snapshot whose `deny_epoch`
+        // is behind this voter's applied deny epoch, even if the transport/caller forgot to wire
+        // `SnapshotReceiver::set_local_deny_epoch`! Aborts the staged directory cleanly WITHOUT
+        // latching the healthy domain (nothing on `CURRENT` changed).
+        if self.voter_erasure.should_refuse_snapshot(staged.deny_epoch) {
+            self.meta.abort_snapshot_install(staged);
+            return Err((Fault::from(Cause::ReadBehind), StepOutput::default()));
+        }
+
+        // Persist durable install intent BEFORE `GenerationRoot::commit` so a crash between
+        // `root.commit` and post-install state persistence still increments `install_counter`,
+        // withdraws standing acks, and marks local erasure debt on restart (`O35-1`, `O35-2`).
+        self.voter_erasure
+            .begin_install_intent(staged.file_generation, staged.deny_epoch);
+        if let Err(fault) =
+            save_voter_erasure_state(&mut self.meta.disk_handle(), &self.voter_erasure)
+        {
+            self.voter_erasure.clear_pending_transition();
+            self.meta.abort_snapshot_install(staged);
+            let out = self.on_snapshot_install_failed(generation, ready_number, clock);
+            return Err((fault, out));
+        }
+
         match self
             .meta
             .commit_snapshot_install(staged, &mut self.wal, &self.source, &self.crash)
         {
             Ok(installed) => {
+                self.retired_readers.retain(|r| r.handles() > 0);
+                if installed.retired.handles() > 0 {
+                    self.retired_readers.push(installed.retired.clone());
+                }
+                // Strictly local install accounting (`O35-1`, `O35-2`): increment install counter,
+                // withdraw any standing ack, and mark durable erasure debt if in an erasure era.
+                let withdrawn = self
+                    .voter_erasure
+                    .on_snapshot_installed(installed.file_generation, installed.deny_epoch);
+                if withdrawn.is_some() {
+                    self.last_withdrawn_ack = withdrawn;
+                }
+                if let Err(fault) =
+                    save_voter_erasure_state(&mut self.meta.disk_handle(), &self.voter_erasure)
+                {
+                    let out = self.on_snapshot_install_failed(generation, ready_number, clock);
+                    return Err((fault, out));
+                }
                 let out = self.on_snapshot_installed(
                     generation,
                     ready_number,
@@ -1039,6 +1123,8 @@ where
                 Ok((installed, out))
             }
             Err(fault) => {
+                self.voter_erasure.clear_pending_transition();
+                let _ = save_voter_erasure_state(&mut self.meta.disk_handle(), &self.voter_erasure);
                 let out = self.on_snapshot_install_failed(generation, ready_number, clock);
                 Err((fault, out))
             }
@@ -1503,6 +1589,463 @@ where
             .reclaim_compacted(&self.source, &mut self.compacted_superseded, guard)
     }
 
+    // --------------------------------------------------------------------------------------------
+    // Coordinated multi-voter erasure (Task 2.21; O110-8..22, O44-1, O43-1..2, O35-1..2, O74-1..2)
+    // --------------------------------------------------------------------------------------------
+
+    /// Returns this voter's durable local erasure state (`D43`: own files only).
+    pub fn voter_erasure_state(&self) -> &VoterErasureState {
+        &self.voter_erasure
+    }
+
+    /// Mutable access to this voter's local erasure state (for test/harness tuning such as defer bound).
+    pub fn voter_erasure_state_mut(&mut self) -> &mut VoterErasureState {
+        &mut self.voter_erasure
+    }
+
+    /// Persists this voter's durable local erasure state to `<domain>/ERASE_STATE` (`O35-2`).
+    pub fn save_voter_erasure_state(&self) -> Result<(), Fault> {
+        save_voter_erasure_state(&mut self.meta.disk_handle(), &self.voter_erasure)
+    }
+
+    /// Takes the most recent locally withdrawn erasure acknowledgement (produced by snapshot
+    /// install, delayed matching WAL append, or staged stale snapshot), if any.
+    pub fn take_withdrawn_ack(&mut self) -> Option<VoterErasureAck> {
+        self.last_withdrawn_ack.take()
+    }
+
+    /// Proposes a `SPDN` deny fence entry through `ReplicaCore` so every voter replicates and
+    /// applies the logical deny barrier in Raft order (`O44-1`).
+    pub fn propose_deny_fence(
+        &mut self,
+        token: u64,
+        fence_payload: Vec<u8>,
+        clock: Option<&dyn Clock>,
+    ) -> StepOutput {
+        let mut out = StepOutput::default();
+        if self.is_latched() {
+            out.events.push(GroupOutEvent::Reply {
+                token,
+                outcome: Outcome::not_committed(Cause::Latched),
+            });
+            return out;
+        }
+        let actions = self.replica.on_event(ReplicaEvent::Propose {
+            token,
+            payload: fence_payload,
+        });
+        self.process_replica_actions(actions, clock, &mut out);
+        out
+    }
+
+    /// Begins a coordinated local erasure pass for `op` after its deny fence has been applied on
+    /// this voter. Refuses Phase 5 entity-mode predicates with typed [`Cause::Unsupported`] and
+    /// persists durable local erasure debt (`O110-21`, `O35-2`).
+    pub fn begin_voter_erasure(
+        &mut self,
+        op: VoterErasureOp,
+        has_local_matching_bytes: bool,
+    ) -> Result<(), Fault> {
+        if self.is_latched() {
+            return Err(Fault::from(Cause::Latched));
+        }
+        self.voter_erasure
+            .on_deny_fence_applied(op, has_local_matching_bytes)?;
+        save_voter_erasure_state(&mut self.meta.disk_handle(), &self.voter_erasure)
+    }
+
+    /// Builds a [`SnapshotReceiver`] pre-configured with this voter's group, Raft ID, incarnation,
+    /// current term/commit frontier, and applied `local_deny_epoch` so stale pre-erasure snapshots
+    /// are always rejected (`O110-19`, `NoReintroductionAfterAck`).
+    pub fn new_snapshot_receiver(&self) -> SnapshotReceiver {
+        let mut rx = SnapshotReceiver::new(
+            self.group,
+            self.replica.id(),
+            self.voter_erasure.incarnation,
+            self.replica.term().max(1),
+            self.group_rt.core().applied(),
+        );
+        rx.set_local_deny_epoch(self.voter_erasure.local_deny_epoch);
+        rx
+    }
+
+    fn effective_leases(&self, caller_leases: &BTreeSet<String>) -> BTreeSet<String> {
+        let mut combined = caller_leases.clone();
+        for retired in &self.retired_readers {
+            combined.extend(retired.held());
+        }
+        for entry in &self.compacted_superseded {
+            if entry.segment.strong_count() > 0 {
+                combined.insert(entry.path.clone());
+            }
+        }
+        combined
+    }
+
+    /// Advances this voter's local coordinated erasure state machine by one step without ever
+    /// blocking admission (`O110-8`, `O110-21`, `O110-22`, `O35-2`, `O43-1`, `O43-2`):
+    ///
+    /// * Queries `legal_hold_gate` BEFORE any destructive rewrite (`O110-22` fail-closed).
+    /// * Proves every WAL suffix entry `(applied, persisted]` free using Task 2.9's pinned header
+    ///   (`decode_probe`); defers (`Pending -> Held`) if any entry may match without crossing or
+    ///   truncating the suffix.
+    /// * Switches generation carrying the proven-free suffix re-bound to `gen + 1`, compacts
+    ///   `ReplicaStorage` to `cut + 1`, and drops superseded retained WAL segments.
+    /// * Reclaims superseded files & staged stale snapshot directories once unpinned (including
+    ///   retired reader handles and pinned `View` segment leases), clears durable `local_debt`
+    ///   ONLY if no concurrent debt arrived, and emits a new [`VoterErasureAck`] ONLY when not
+    ///   already current (zero idle churn, `O43-2`).
+    pub fn step_voter_erasure(
+        &mut self,
+        legal_hold_gate: &dyn LegalHoldGate,
+        guard: &dyn EraseGuard,
+        leases: &BTreeSet<String>,
+    ) -> Result<VoterEraseStepOutcome, Fault> {
+        if self.is_latched() {
+            return Err(Fault::from(Cause::Latched));
+        }
+        let Some(op) = self.voter_erasure.active_op else {
+            return Ok(VoterEraseStepOutcome::Idle);
+        };
+        op.predicate.validate_phase2()?;
+
+        // Already cleanly reclaimed with zero remaining debt and no staged stale snapshot dirs.
+        if self.voter_erasure.phase == ErasePhase::Reclaimed
+            && !self.voter_erasure.local_debt
+            && self.voter_erasure.staged_stale_dirs.is_empty()
+        {
+            if let Some(ack) = self
+                .voter_erasure
+                .try_build_ack(self.group_rt.core().applied())
+            {
+                save_voter_erasure_state(&mut self.meta.disk_handle(), &self.voter_erasure)?;
+                return Ok(VoterEraseStepOutcome::Reclaimed {
+                    ack: Some(ack),
+                    files_removed: 0,
+                    debt_cleared: true,
+                });
+            }
+            return Ok(VoterEraseStepOutcome::Idle);
+        }
+
+        // Phase `Switched`: reclaim superseded files + any unpinned staged stale snapshot dirs.
+        if self.voter_erasure.phase == ErasePhase::Switched {
+            let pass_debt_epoch = self.voter_erasure.debt_epoch;
+            let effective_leases = self.effective_leases(leases);
+            let reclaimed = self.meta.reclaim(self.slot, &effective_leases, guard)?;
+            let gone: Vec<String> = reclaimed.removed.iter().map(|f| f.path.clone()).collect();
+            if !gone.is_empty() {
+                self.source.forget_retired(&gone);
+                let gone_set: BTreeSet<&str> = gone.iter().map(String::as_str).collect();
+                self.compacted_superseded
+                    .retain(|s| !gone_set.contains(s.path.as_str()));
+            }
+            self.retired_readers.retain(|r| r.handles() > 0);
+            let staged_dirs: Vec<String> = self
+                .voter_erasure
+                .staged_stale_dirs
+                .iter()
+                .cloned()
+                .collect();
+            for dir in staged_dirs {
+                if !effective_leases.contains(&dir)
+                    && self.meta.discard_incoming_snapshot_dir(&dir).is_ok()
+                {
+                    self.voter_erasure.on_discard_staged_snapshot(&dir);
+                }
+            }
+            let remaining_held = reclaimed.held.len();
+            let (wal_base, _) = self.group_rt.core().wal_log_index().anchor();
+            let persisted = self.group_rt.core().persisted();
+            let live_suffix = self.meta.read_wal_suffix(
+                self.group_rt.core().wal_log_index(),
+                wal_base,
+                persisted,
+            )?;
+            let live_wal_match = match prove_suffix_free(&op.predicate, &live_suffix)? {
+                SuffixProof::ProvenFree { .. } => None,
+                SuffixProof::MayMatch { blocking_index, .. } => Some(blocking_index),
+            };
+            let debt_cleared = self.voter_erasure.on_reclaimed(
+                pass_debt_epoch,
+                remaining_held,
+                live_wal_match.is_some(),
+                false,
+            );
+            if debt_cleared {
+                let ack = self
+                    .voter_erasure
+                    .try_build_ack(self.group_rt.core().applied());
+                save_voter_erasure_state(&mut self.meta.disk_handle(), &self.voter_erasure)?;
+                return Ok(VoterEraseStepOutcome::Reclaimed {
+                    ack,
+                    files_removed: reclaimed.removed.len(),
+                    debt_cleared: true,
+                });
+            }
+            save_voter_erasure_state(&mut self.meta.disk_handle(), &self.voter_erasure)?;
+            if self.voter_erasure.phase == ErasePhase::Pending {
+                return Ok(VoterEraseStepOutcome::Pending {
+                    cut: self.voter_erasure.cut_at_switch,
+                    blocking_index: live_wal_match.unwrap_or(self.voter_erasure.cut_at_switch),
+                    deferred_checks: self.voter_erasure.deferred_checks,
+                });
+            }
+            return Ok(VoterEraseStepOutcome::Switched {
+                generation: self.voter_erasure.file_generation,
+                cut: self.voter_erasure.cut_at_switch,
+                held_files: remaining_held + self.voter_erasure.staged_stale_dirs.len(),
+            });
+        }
+
+        // Fail-closed legal-hold gate BEFORE any destructive rewrite (`O110-22`, R-42).
+        match legal_hold_gate.check_legal_hold(&op.predicate) {
+            LegalHoldCheck::Clear { .. } => {}
+            LegalHoldCheck::Held {
+                hold_id, reason, ..
+            } => {
+                self.voter_erasure.on_legal_hold_blocked(reason.clone());
+                save_voter_erasure_state(&mut self.meta.disk_handle(), &self.voter_erasure)?;
+                return Ok(VoterEraseStepOutcome::HeldByLegalHold { hold_id, reason });
+            }
+            LegalHoldCheck::AuthorityUnconfirmed { reason } => {
+                self.voter_erasure
+                    .on_legal_hold_blocked(format!("authority-unconfirmed: {reason}"));
+                save_voter_erasure_state(&mut self.meta.disk_handle(), &self.voter_erasure)?;
+                return Ok(VoterEraseStepOutcome::AuthorityUnconfirmed { reason });
+            }
+        }
+
+        let applied = self.group_rt.core().applied();
+        let persisted = self.group_rt.core().persisted();
+        let (wal_base, _) = self.group_rt.core().wal_log_index().anchor();
+        let suffix =
+            self.meta
+                .read_wal_suffix(self.group_rt.core().wal_log_index(), applied, persisted)?;
+        match select_local_cut(
+            &LocalCutInput {
+                wal_base,
+                wal_last: persisted,
+                applied,
+                deny_fence_index: op.deny_fence_index,
+                predicate: op.predicate,
+            },
+            &suffix,
+        )? {
+            LocalCutDecision::NotReady { reason } => Ok(VoterEraseStepOutcome::Held {
+                reason: reason.to_owned(),
+                blocking_index: None,
+            }),
+            LocalCutDecision::Deferred {
+                cut,
+                blocking_index,
+                ..
+            } => {
+                let phase = self.voter_erasure.on_suffix_deferred(blocking_index);
+                save_voter_erasure_state(&mut self.meta.disk_handle(), &self.voter_erasure)?;
+                if phase == ErasePhase::Held {
+                    Ok(VoterEraseStepOutcome::Held {
+                        reason: self
+                            .voter_erasure
+                            .held_reason
+                            .clone()
+                            .unwrap_or_else(|| format!("suffix-may-match-at-{blocking_index}")),
+                        blocking_index: Some(blocking_index),
+                    })
+                } else {
+                    Ok(VoterEraseStepOutcome::Pending {
+                        cut,
+                        blocking_index,
+                        deferred_checks: self.voter_erasure.deferred_checks,
+                    })
+                }
+            }
+            LocalCutDecision::Ready { cut, .. } => {
+                let view = self.cell.current();
+                let old_era = view.era;
+                let hard_state = self.group_rt.core().hard_state();
+                let target_generation = self.meta.next_file_generation();
+                self.voter_erasure
+                    .begin_switch_intent(target_generation, cut);
+                save_voter_erasure_state(&mut self.meta.disk_handle(), &self.voter_erasure)?;
+
+                let installed = match self.meta.erase_coordinated(
+                    &mut self.wal,
+                    &self.source,
+                    &view.segments,
+                    hard_state,
+                    cut,
+                    op.deny_fence_index,
+                    op.deny_epoch,
+                    &suffix,
+                    &op.predicate,
+                    &|| Ok(()),
+                    &|_| Ok(()),
+                ) {
+                    Ok(i) => i,
+                    Err(e) => {
+                        self.voter_erasure.clear_pending_transition();
+                        let _ = save_voter_erasure_state(
+                            &mut self.meta.disk_handle(),
+                            &self.voter_erasure,
+                        );
+                        return Err(e);
+                    }
+                };
+                let new_era = installed.era;
+                let proven = installed.proven;
+                let log_index = installed.log_index.clone();
+                let segment_summaries = installed.segment_summaries.clone();
+                let carried_suffix = installed.carried_suffix.clone();
+                let segments = installed.segments.clone();
+                self.retired_readers.retain(|r| r.handles() > 0);
+                if installed.retired.handles() > 0 {
+                    self.retired_readers.push(installed.retired.clone());
+                }
+                // Track Weak references to erased/replaced sealed segments so any active pinned
+                // `View` reader holding an `Arc<Segment>` prevents reclamation and ack emission
+                // until the reader drops its `View` (`O110-8`, `AckBeforeReclaim` forbidden).
+                let new_seg_paths: BTreeSet<&str> =
+                    segments.segments.iter().map(|s| s.path.as_str()).collect();
+                for old_seg in &view.segments.segments {
+                    if !new_seg_paths.contains(old_seg.path.as_str()) {
+                        self.compacted_superseded.push(SupersededSegment {
+                            era: old_era,
+                            path: old_seg.path.clone(),
+                            segment: Arc::downgrade(old_seg),
+                        });
+                    }
+                }
+                drop(installed);
+                drop(view);
+
+                self.group_rt.reinstall_erased_with_suffix(
+                    &proven,
+                    log_index,
+                    segment_summaries,
+                    carried_suffix,
+                    cut,
+                    segments,
+                    new_era,
+                );
+                if cut > 0 {
+                    let _ = self.replica.on_event(ReplicaEvent::CompactLog {
+                        new_first_index: cut + 1,
+                    });
+                }
+                self.voter_erasure.on_switched(new_era, cut);
+                save_voter_erasure_state(&mut self.meta.disk_handle(), &self.voter_erasure)?;
+                let residual = self.build_residual_report(leases)?;
+                let held_files = residual.superseded().count();
+                Ok(VoterEraseStepOutcome::Switched {
+                    generation: new_era,
+                    cut,
+                    held_files: held_files + self.voter_erasure.staged_stale_dirs.len(),
+                })
+            }
+        }
+    }
+
+    fn build_residual_report(
+        &mut self,
+        leases: &BTreeSet<String>,
+    ) -> Result<ResidualReport, Fault> {
+        let effective = self.effective_leases(leases);
+        let mut files = self.meta.inventory(self.slot)?;
+        for file in &mut files {
+            if !file.live
+                && effective
+                    .iter()
+                    .any(|held| *held == file.path || held.ends_with(&format!("/{}", file.path)))
+            {
+                file.held.push(HeldReason::Lease);
+            }
+        }
+        Ok(ResidualReport {
+            files,
+            leased: effective.into_iter().collect(),
+            unavailable: Vec::new(),
+        })
+    }
+
+    /// Returns this voter's own-files erasure & residual report (`D43`: names only this voter's
+    /// local files, never reads another voter's files).
+    pub fn voter_residual_report(
+        &mut self,
+        leases: &BTreeSet<String>,
+    ) -> Result<VoterErasureReport, Fault> {
+        let residual = self.build_residual_report(leases)?;
+        Ok(VoterErasureReport {
+            voter: self.voter_erasure.voter,
+            incarnation: self.voter_erasure.incarnation,
+            file_generation: self.voter_erasure.file_generation,
+            install_counter: self.voter_erasure.install_counter,
+            local_deny_epoch: self.voter_erasure.local_deny_epoch,
+            phase: self.voter_erasure.phase,
+            held_reason: self.voter_erasure.held_reason.clone(),
+            local_debt: self.voter_erasure.local_debt,
+            staged_stale_dirs: self
+                .voter_erasure
+                .staged_stale_dirs
+                .iter()
+                .cloned()
+                .collect(),
+            residual,
+        })
+    }
+
+    /// Captures a filtered snapshot pin at this voter's applied cut carrying `local_deny_epoch`
+    /// (`O110-19`, `NoReintroductionAfterAck`).
+    pub fn capture_filtered_snapshot_pin(
+        &mut self,
+        pins: SnapshotPinTracker,
+        filter: Option<ErasePredicate>,
+    ) -> Result<CapturedCut<X>, SnapshotBuildError> {
+        let cut = self.group_rt.core().applied();
+        let term = self.replica.term().max(1);
+        let hs = self.group_rt.core().hard_state();
+        let cs = self.replica.conf_state();
+        let snap_cs = SnapshotConfState {
+            voters: cs.voters,
+            learners: cs.learners,
+            voters_outgoing: cs.voters_outgoing,
+            learners_next: cs.learners_next,
+            auto_leave: cs.auto_leave,
+        };
+        self.meta.capture_snapshot_pin_filtered(
+            cut,
+            term,
+            hs,
+            snap_cs,
+            pins,
+            self.voter_erasure.local_deny_epoch,
+            filter,
+        )
+    }
+
+    /// Stages a stale/uncommitted incoming snapshot directory on this voter's own disk,
+    /// immediately withdrawing any standing ack and marking local erasure debt (`O35-2`).
+    pub fn stage_stale_snapshot_dir(
+        &mut self,
+        dir_suffix: &str,
+        files: &[(&str, &[u8])],
+    ) -> Result<Option<VoterErasureAck>, Fault> {
+        let full = self.meta.stage_incoming_snapshot_dir(dir_suffix, files)?;
+        let withdrawn = self.voter_erasure.on_staged_stale_snapshot(full);
+        if withdrawn.is_some() {
+            self.last_withdrawn_ack = withdrawn.clone();
+        }
+        save_voter_erasure_state(&mut self.meta.disk_handle(), &self.voter_erasure)?;
+        Ok(withdrawn)
+    }
+
+    /// Discards a staged incoming snapshot directory from this voter's own disk.
+    pub fn discard_stale_snapshot_dir(&mut self, dir_name: &str) -> Result<(), Fault> {
+        self.meta.discard_incoming_snapshot_dir(dir_name)?;
+        self.voter_erasure.on_discard_staged_snapshot(dir_name);
+        save_voter_erasure_state(&mut self.meta.disk_handle(), &self.voter_erasure)
+    }
+
     /// Direct receipt lookup by key (for history verification after recovery).
     pub fn lookup_raw(&mut self, key: &ReceiptKey) -> Result<Option<meta::Receipt>, Fault> {
         self.meta.lookup(key)
@@ -1616,6 +2159,8 @@ where
                         (first.index <= self.queued_wal_last_index).then_some(first.index)
                     });
                     let mut repl_entries = Vec::with_capacity(entries.len());
+                    let active_pred = self.voter_erasure.active_op.map(|op| op.predicate);
+                    let mut delayed_match = false;
                     for e in entries {
                         let token = self.pending_proposal_tokens.remove(&(e.term, e.index));
                         let payload = if e.get_entry_type() == EntryType::EntryConfChangeV2 {
@@ -1623,6 +2168,16 @@ where
                         } else {
                             e.data
                         };
+                        if let Some(pred) = active_pred
+                            && !is_raft_internal(&payload)
+                            && decode_epoch_barrier(&payload).is_err()
+                            && decode_recording_intent(&payload).is_err()
+                            && decode_probe(&payload)
+                                .map(|probe| probe.may_match(&pred).unwrap_or(true))
+                                .unwrap_or(true)
+                        {
+                            delayed_match = true;
+                        }
                         self.queued_wal_last_index = e.index;
                         repl_entries.push(ReplicatedEntry {
                             index: e.index,
@@ -1630,6 +2185,16 @@ where
                             token,
                             payload,
                         });
+                    }
+                    if delayed_match {
+                        if let Some(withdrawn) = self.voter_erasure.on_delayed_matching_wal_append()
+                        {
+                            self.last_withdrawn_ack = Some(withdrawn);
+                        }
+                        let _ = save_voter_erasure_state(
+                            &mut self.meta.disk_handle(),
+                            &self.voter_erasure,
+                        );
                     }
                     let wal_hs = hard_state.as_ref().map(raft_to_wal_hs);
                     self.pending_wal_readies.push_back(number);
