@@ -147,7 +147,7 @@ fn written(u: &mut Unstructured<'_>, disk: &mut SimDisk, segment_bytes: u64) -> 
     let hard_state = HardState {
         term: u.int_in_range(0..=3u64).unwrap_or(0),
         vote: u.int_in_range(0..=3u64).unwrap_or(0),
-        commit: u.int_in_range(0..=3u64).unwrap_or(0),
+        commit: u.int_in_range(0..=base_index).unwrap_or(0),
     };
     let p = paths();
     let proven = create(
@@ -180,7 +180,7 @@ fn written(u: &mut Unstructured<'_>, disk: &mut SimDisk, segment_bytes: u64) -> 
                 inputs.push(Input::HardState(HardState {
                     term,
                     vote: u.int_in_range(0..=3u64).unwrap_or(0),
-                    commit: u.int_in_range(0..=index).unwrap_or(0),
+                    commit: u.int_in_range(0..=index.saturating_sub(1)).unwrap_or(0),
                 }));
             } else {
                 let len = u.int_in_range(0..=700usize).unwrap_or(0);

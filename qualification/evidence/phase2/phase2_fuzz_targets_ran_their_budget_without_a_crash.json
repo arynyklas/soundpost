@@ -1,0 +1,31 @@
+{
+  "version": 1,
+  "tools": {
+    "nightly": "rustc 1.102.0-nightly (c82ce1563 2026-11-27)",
+    "cargo_fuzz": "cargo-fuzz (libFuzzer, -max_total_time=660 -max_len=8192 -use_value_profile=1, 6 targets in parallel on a 16-core lab VM)",
+    "targets": {
+      "peer_wire": "7,927,331 runs in 661 s, 0 crashes",
+      "peer_x509": "28,658,199 runs in 661 s, 0 crashes",
+      "snapshot_chunk": "6,522,506 runs in 661 s, 0 crashes",
+      "control_decode": "5,775,083 runs in 661 s, 0 crashes",
+      "entry_probe": "575,168 runs in 661 s, 0 crashes",
+      "peer_handshake": "7,658,687 runs in 661 s, 0 crashes"
+    }
+  },
+  "records": [
+    {
+      "id": "phase2-fuzz-six-decoders",
+      "kind": "fuzz",
+      "verdict": "PASS",
+      "digest": "69bbf758859a434c3b24bda996aa57b86c094563f2a78ab81ee98a76ba404ae0",
+      "commit": "de5d8e9e5b8a1d28c6713975372107133457db00",
+      "packages": ["sp-replica", "sp-control", "sp-storage"],
+      "counts": {
+        "targets": 6,
+        "seconds_per_target": 661,
+        "total_runs": 57116974,
+        "crashes": 0
+      }
+    }
+  ]
+}

@@ -114,8 +114,8 @@ MUTANTS = [
         "skipped_deny_revalidation_apply",
         "apply decides a batch again against the fences ordered before it",
         "crates/sp-storage/src/apply.rs",
-        "if current.rejects(&batch) {",
-        "if false && current.rejects(&batch) {",
+        "if current.rejects(&batch)\n",
+        "if false && current.rejects(&batch)\n",
         "sp-storage",
     ),
     (

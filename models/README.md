@@ -830,6 +830,20 @@ The two committed fixtures (`SwitchIgnoresSuffix.json` and `InstallStaleSnapshot
 | `ctrl_scrub_gen` | `gen` | control domain rebuilds filtered generation `gen` |
 | `issue_receipt` | `read_point` | erasure receipt issued at `read_point` |
 
+## Phase 2 exit combined verification run (Task 2.23 Step 1)
+
+Combined `cargo xtask models check` run across all six active models (`wal`, `replica`, `snapshot`, `membership`, `composed`, `erasure`) on a 16-core Linux lab VM (`JDK 21.0.13.1`, `tla2tools.jar` v1.7.4, `workers auto` for `correct` / non-recording configs, `workers 1` for recording counterexamples): **123 / 123 configurations PASS**, **334,198,673 distinct `correct` states exhaustively checked**, **0 invariant violations on `correct`**, **0 surviving mutants**, **100% witnesses reached**, and every exported schedule replayed against the real Rust cores in the simulator with asserted skipped-event counts (`I-rmodel-12`).
+
+| model | spec | configs (pass/total) | `correct` states generated | `correct` distinct states | depth | `correct` time |
+|---|---|---:|---:|---:|---:|---:|
+| `wal` | `models/wal/WalApplyAck.tla` | 22 / 22 | 663,160,224 | 170,526,110 | 62 | 1,552.1 s |
+| `replica` | `models/replica/ThreeVoter.tla` | 27 / 27 | 658,424,069 | 94,166,742 | 47 | 1,848.8 s |
+| `snapshot` | `models/replica/SnapshotInstall.tla` | 18 / 18 | 74,830,910 | 15,302,555 | 38 | 94.0 s |
+| `membership` | `models/replica/Membership.tla` | 18 / 18 | 41,946,859 | 9,768,360 | 27 | 71.0 s |
+| `composed` | `models/composed/TwoSlotControl.tla` | 21 / 21 | 141,569,263 | 31,808,960 | 30 | 205.7 s |
+| `erasure` | `models/erasure/ErasureVoters.tla` | 17 / 17 | 65,714,665 | 12,625,946 | 49 | 275.5 s |
+| **Total** | **6 models** | **123 / 123** | **1,645,645,990** | **334,198,673** | — | **4,047.1 s** |
+
 ## Adding a model
 
 `xtask/src/models.rs` drives a pinned list of all six models (`MODELS`: `wal` for `models/wal/WalApplyAck.tla`, `replica` for `models/replica/ThreeVoter.tla`, `snapshot` for `models/replica/SnapshotInstall.tla`, `membership` for `models/replica/Membership.tla`, `composed` for `models/composed/TwoSlotControl.tla` and `erasure` for `models/erasure/ErasureVoters.tla`). A future phase model adds its directory, cites an obligation row above every invariant (`\* obligation: <ID>`), states the expectation of each configuration in the first comment lines of its `.cfg`, appends its `ModelSpec` and pinned matrix to `MODELS` in `xtask/src/models.rs`, and records its bounds and TLC figures here.

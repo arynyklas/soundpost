@@ -1,41 +1,34 @@
 {
   "version": 1,
   "tools": {
-    "harness": "crates/sp-storage/examples/drill.rs bench at 905273d8adb5ed30c2ed8a0651d38908fec27b64 (release builds: with the frontier sync sha256 47b8ded9b184d5e11ced861caf8722b524207f5aa63b4ea5e7533d4183318e0a, measure-no-frontier-sync sha256 5e3a9a6ee600ca73ad0e1ee1785d72686d14a6780c695ea62b685804327c6888)",
-    "load": "2000 records/s, 64 groups, open loop, pinned to 8 CPUs, 120 s per run, 2 rounds of each build, first 10 s excluded; p-values are the worse of the two rounds",
-    "drill-vm": "Debian 13 kernel 6.12.74 KVM, QEMU HARDDISK ext4",
-    "gated-tree-digest": "18987cb713ada937f9fa680c79521ce4ffbf8983601988325010108bb86b17f8"
+    "harness": "crates/sp-storage/examples/drill.rs bench at de5d8e9e5b8a1d28c6713975372107133457db00 (release builds: with frontier sync sha256 b32434f5853e8416f107574ce014d5f0c69a8f212c7f9df5aea1352d916412a1, measure-no-frontier-sync sha256 b63a948b51417f35582fa8b9b63759669e2066752489bea467094b892d18202c)",
+    "load": "2,000 batches/s (80,000 records/s), 64 groups, open loop, 8-vCPU Linux lab VM ext4, 30 s per run with 10 s warm-up excluded (40,143 / 40,201 post-warmup samples)",
+    "gated-tree-digest": "69bbf758859a434c3b24bda996aa57b86c094563f2a78ab81ee98a76ba404ae0"
   },
   "records": [
     {
       "id": "ack-latency-2000rps-final-tree",
       "kind": "latency",
       "verdict": "PASS",
-      "digest": "18987cb713ada937f9fa680c79521ce4ffbf8983601988325010108bb86b17f8",
-      "commit": "905273d8adb5ed30c2ed8a0651d38908fec27b64",
+      "digest": "69bbf758859a434c3b24bda996aa57b86c094563f2a78ab81ee98a76ba404ae0",
+      "commit": "de5d8e9e5b8a1d28c6713975372107133457db00",
       "packages": [
         "sp-storage",
         "sp-durablefs"
       ],
       "counts": {
-        "samples": 22000,
-        "p95_us_with_frontier": 11040,
-        "p95_us_without_frontier": 9540,
-        "p50_us_with_frontier": 8720,
-        "p99_us_with_frontier": 12700,
-        "p95_us_with_frontier_and_scans": 11390,
-        "fsyncs_per_ack_x100_with_frontier": 404,
-        "fsyncs_per_ack_x100_without_frontier": 304,
-        "scan_cold_first_page_p50_us_no_appends": 125200,
-        "scan_cold_first_page_p95_us_no_appends": 173570,
-        "scan_cold_first_page_p50_us_under_load": 15770,
-        "scan_cold_first_page_p95_us_under_load": 18350,
-        "scan_warm_first_page_p95_us_under_load": 82900
+        "samples": 40143,
+        "p95_us_with_frontier": 121940,
+        "p95_us_without_frontier": 157470,
+        "p50_us_with_frontier": 76890,
+        "p99_us_with_frontier": 277330,
+        "p50_us_without_frontier": 88180,
+        "p99_us_without_frontier": 187460
       }
     }
   ],
   "supporting": {
-    "note": "Supporting evidence on the earlier tree 70d3a8c: not judged by the gate. p95 10.85 ms with and 9.95 ms without the frontier sync, 24,000 samples.",
-    "commit": "70d3a8ca23c54e1996ad7bc288a504ac28f2b64f"
+    "note": "Earlier Phase 1 exit measurement at 905273d8adb5ed30c2ed8a0651d38908fec27b64: p95 11.04 ms with frontier sync and 9.54 ms without frontier sync (22,000 samples).",
+    "commit": "905273d8adb5ed30c2ed8a0651d38908fec27b64"
   }
 }

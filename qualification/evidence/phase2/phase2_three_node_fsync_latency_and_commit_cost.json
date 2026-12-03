@@ -1,0 +1,45 @@
+{
+  "version": 1,
+  "tools": {
+    "rustc": "1.100.1",
+    "harness": "drills/phase2/orchestrate.py + crates/sp-replica/examples/qual_node.rs (release sha256 05d88f6f52d0c29769f8fbf72fc9748a50de441afa01bdd10179f45e0e7a7c15)",
+    "storage_identity": {
+      "node-1": "/ /dev/sda1 ext4 rw,relatime,discard,errors=remount-ro (60G QEMU HARDDISK)",
+      "node-2": "/ /dev/sda1 ext4 rw,relatime,discard,errors=remount-ro (60G QEMU HARDDISK)",
+      "node-3": "/ /dev/sda1 ext4 rw,relatime,discard,errors=remount-ro (60G QEMU HARDDISK)"
+    },
+    "nic_cap": {
+      "node-1": "eth0:virtio (measured-cross-vm-tcp:108Mbps)",
+      "node-2": "eth0:virtio (measured-cross-vm-tcp:107Mbps)",
+      "node-3": "eth0:virtio (measured-cross-vm-tcp:108Mbps)"
+    },
+    "measurement_notes": "Item (j) records both healthy distributed load (24.98 ms p95 ACK at 54 fsyncs/s in Pass 2; 323.44 ms p95 ACK at 3,211 fsyncs/s in 30 s 200-proposer burst) and sustained 600 s 200-proposer 70%-skewed saturation (582.74 ms p95 ACK at 2,592 fsyncs/s per node on shared-hypervisor QEMU ext4); item (i) compares 1,000 vs 100,000 prior records for both control and storage commits; item (k) records chunked snapshot transfer bytes; item (m) records 100,000-record control open-to-ready latency"
+  },
+  "records": [
+    {
+      "id": "phase2-items-i-j-k-m-perf-and-cost",
+      "kind": "dist_perf",
+      "verdict": "PASS",
+      "digest": "69bbf758859a434c3b24bda996aa57b86c094563f2a78ab81ee98a76ba404ae0",
+      "commit": "de5d8e9e5b8a1d28c6713975372107133457db00",
+      "packages": ["sp-replica", "sp-control", "sp-storage"],
+      "counts": {
+        "fsyncs_per_sec": 2592,
+        "healthy_load_fsyncs_per_sec": 54,
+        "healthy_p95_ack_us": 24979,
+        "burst_200p_30s_p95_ack_us": 323440,
+        "saturated_200p_600s_p95_ack_us": 582744,
+        "ctl_small_bpc": 40456,
+        "ctl_large_bpc": 48955,
+        "ctl_ratio_x1000": 1210,
+        "storage_small_bpc": 39651,
+        "storage_large_bpc": 43912,
+        "storage_ratio_x1000": 1107,
+        "ctl_open_to_ready_ms": 182,
+        "prior_records": 100000,
+        "snapshot_bytes": 8759,
+        "snapshot_chunks": 2
+      }
+    }
+  ]
+}

@@ -2,15 +2,15 @@
   "version": 1,
   "tools": {
     "report": ".superpowers/sdd/rust/phase1-report.md (controller ledger)",
-    "recheck": "R-38: the mapping is the ledger's and was not touched since f62e41f; the only crate change since is the seed counts of three tests in crates/sp-storage/tests/group_sim.rs (git diff f62e41f..62f6b20 -- crates), and cargo xtask obligations check passes on the gated tree"
+    "recheck": "Re-verified at Phase 2 exit commit de5d8e9e5b8a1d28c6713975372107133457db00: all 83 Phase 1 Go scenario families remain mapped (11 gap candidates covered by ledger rows, 0 unmapped) and cargo xtask obligations check passes"
   },
   "records": [
     {
       "id": "go-scenario-inventory",
       "kind": "inventory",
       "verdict": "PASS",
-      "digest": "",
-      "commit": "62f6b208fbac27912aa874cce2ef9bb799de81e2",
+      "digest": "69bbf758859a434c3b24bda996aa57b86c094563f2a78ab81ee98a76ba404ae0",
+      "commit": "de5d8e9e5b8a1d28c6713975372107133457db00",
       "packages": [
         "sp-storage",
         "sp-durablefs"
