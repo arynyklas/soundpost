@@ -223,9 +223,10 @@ mod legacy {
 
     use super::{RecordSource, View};
     use crate::access::Reader;
+    use crate::codec::decode_page;
     use crate::deny::DenyEpoch;
     use crate::entry::decode_batch;
-    use crate::segment::{decode_row, index_key};
+    use crate::segment::{SegRow, decode_row, index_key, is_paged_encoding};
     use crate::wal::Locator;
 
     /// A record as a read returns it, with the cursor of the entry it was applied at.
@@ -346,12 +347,13 @@ mod legacy {
                 return Ok(Vec::new());
             }
             let group = self.view.group;
-            let mut out: Vec<StoredRecord> = Vec::new();
+            let mut out: Vec<(u16, StoredRecord)> = Vec::new();
 
             // The sealed segments: every key of their index begins with the org and the project.
             let wanted = index_key(&org, &project, kind, owner_key, 0);
             let prefix = &wanted[..wanted.len() - 8];
-            for segment in &self.view.segments.segments {
+            let mut pages: BTreeMap<(usize, u64), Vec<SegRow>> = BTreeMap::new();
+            for (seg_ix, segment) in self.view.segments.segments.iter().enumerate() {
                 if segment.header.org != org
                     || segment.header.project != project
                     || segment.header.kind != kind
@@ -370,18 +372,43 @@ mod legacy {
                     {
                         continue;
                     }
-                    let bytes =
-                        self.source
-                            .segment_bytes(&segment.path, entry.offset, entry.len)?;
-                    let row = decode_row(&bytes)?;
-                    out.push(StoredRecord {
-                        cursor: Cursor {
-                            group,
-                            index: row.index,
+                    let row = if is_paged_encoding(segment.header.encoding) {
+                        let page_key = (seg_ix, entry.offset);
+                        if let std::collections::btree_map::Entry::Vacant(slot) =
+                            pages.entry(page_key)
+                        {
+                            let bytes = self.source.segment_bytes(
+                                &segment.path,
+                                entry.offset,
+                                entry.len,
+                            )?;
+                            let (ph, decoded) = decode_page(&bytes)?;
+                            if ph.kind != segment.header.kind {
+                                return Err(Fault::from(Cause::Corrupt));
+                            }
+                            slot.insert(decoded);
+                        }
+                        pages[&page_key]
+                            .get(entry.row_in_page as usize)
+                            .ok_or_else(|| Fault::from(Cause::Corrupt))?
+                            .clone()
+                    } else {
+                        let bytes =
+                            self.source
+                                .segment_bytes(&segment.path, entry.offset, entry.len)?;
+                        decode_row(&bytes)?
+                    };
+                    out.push((
+                        row.record_no,
+                        StoredRecord {
+                            cursor: Cursor {
+                                group,
+                                index: row.index,
+                            },
+                            batch: row.batch,
+                            record: row.record,
                         },
-                        batch: row.batch,
-                        record: row.record,
-                    });
+                    ));
                 }
             }
 
@@ -406,19 +433,23 @@ mod legacy {
                     .records
                     .get(usize::from(row.record))
                     .ok_or_else(|| Fault::from(Cause::Corrupt))?;
-                out.push(StoredRecord {
-                    cursor: Cursor {
-                        group,
-                        index: row.index,
+                out.push((
+                    row.record,
+                    StoredRecord {
+                        cursor: Cursor {
+                            group,
+                            index: row.index,
+                        },
+                        batch: row.batch,
+                        record: record.clone(),
                     },
-                    batch: row.batch,
-                    record: record.clone(),
-                });
+                ));
             }
 
-            // oldest entry first (a stable sort keeps the order of the records of one entry)
-            out.sort_by_key(|r| r.cursor.index);
-            Ok(out)
+            // Oldest entry first, then record ordinal within an entry (invariant across uncompacted
+            // and compacted time-sorted segments).
+            out.sort_by_key(|(ord, r)| (r.cursor.index, *ord));
+            Ok(out.into_iter().map(|(_, r)| r).collect())
         }
     }
 }

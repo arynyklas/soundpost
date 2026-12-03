@@ -111,12 +111,169 @@ impl RouteSlot {
     }
 }
 
-/// A metric sample value as the protocol carries it: the exact bits of a float (`FloatBits`, the 16-hex form: an
-/// ordinary NaN payload stays distinct from the stale marker) or an unsigned counter. Neither passes through `f64`.
+/// Prometheus stale marker bit pattern (C01: ordinary NaN payloads stay distinct from this marker).
+pub const STALE_NAN_BITS: u64 = 0x7ff0_0000_0000_0002;
+
+/// Counter reset hint carried by a native histogram sample (C01, design §7.3 & §8).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CounterResetHint {
+    Unknown,
+    Reset,
+    NotReset,
+    Gauge,
+}
+
+impl CounterResetHint {
+    pub const fn code(self) -> u8 {
+        match self {
+            CounterResetHint::Unknown => 0,
+            CounterResetHint::Reset => 1,
+            CounterResetHint::NotReset => 2,
+            CounterResetHint::Gauge => 3,
+        }
+    }
+
+    pub const fn from_code(code: u8) -> Option<CounterResetHint> {
+        match code {
+            0 => Some(CounterResetHint::Unknown),
+            1 => Some(CounterResetHint::Reset),
+            2 => Some(CounterResetHint::NotReset),
+            3 => Some(CounterResetHint::Gauge),
+            _ => None,
+        }
+    }
+}
+
+/// One bucket span of a native histogram (`offset` is signed delta from the previous span's end).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct HistogramSpan {
+    pub offset: i32,
+    pub length: u32,
+}
+
+/// Integer native histogram bucket counts (C01): delta-encoded signed `i64` counts for standard
+/// exponential schemas or unsigned absolute `u64` counts (e.g. custom-bounds schema `-53`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum IntegerBuckets {
+    Delta(Vec<i64>),
+    Absolute(Vec<u64>),
+}
+
+impl IntegerBuckets {
+    pub fn len(&self) -> usize {
+        match self {
+            IntegerBuckets::Delta(v) => v.len(),
+            IntegerBuckets::Absolute(v) => v.len(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// Tagged union of integer and float native histogram counts (C01, `D7.3-2`): flavor is preserved
+/// verbatim and integer counts above `2^53` never pass through `f64`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum HistogramFlavor {
+    Integer {
+        count: u64,
+        zero_count: u64,
+        positive_buckets: IntegerBuckets,
+        negative_buckets: IntegerBuckets,
+    },
+    Float {
+        count_bits: u64,
+        zero_count_bits: u64,
+        positive_buckets: Vec<u64>,
+        negative_buckets: Vec<u64>,
+    },
+}
+
+/// Native histogram metric sample (C01, `D7.3-2`): preserves flavor (integer vs float), schema,
+/// zero threshold, exact sum bits, counter reset hint, spans, custom bounds, bucket counts, and
+/// explicit stale marker distinction without narrowing public precision.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct NativeHistogram {
+    pub schema: i32,
+    pub zero_threshold_bits: u64,
+    pub sum_bits: u64,
+    pub reset_hint: CounterResetHint,
+    pub positive_spans: Vec<HistogramSpan>,
+    pub negative_spans: Vec<HistogramSpan>,
+    pub custom_bounds_bits: Vec<u64>,
+    pub stale: bool,
+    pub flavor: HistogramFlavor,
+}
+
+impl NativeHistogram {
+    /// Exact canonical binary length of this native histogram in entry framing.
+    pub fn encoded_len(&self) -> usize {
+        // flags (1) + schema (4) + zero_threshold_bits (8) + sum_bits (8)
+        // + pos_spans_len (4) + neg_spans_len (4) + custom_bounds_len (4) = 33
+        // + count (8) + zero_count (8) + pos_buckets_len (4) + neg_buckets_len (4) = 24
+        let (pos_b, neg_b) = match &self.flavor {
+            HistogramFlavor::Integer {
+                positive_buckets,
+                negative_buckets,
+                ..
+            } => (positive_buckets.len(), negative_buckets.len()),
+            HistogramFlavor::Float {
+                positive_buckets,
+                negative_buckets,
+                ..
+            } => (positive_buckets.len(), negative_buckets.len()),
+        };
+        57usize
+            .saturating_add(self.positive_spans.len().saturating_mul(8))
+            .saturating_add(self.negative_spans.len().saturating_mul(8))
+            .saturating_add(self.custom_bounds_bits.len().saturating_mul(8))
+            .saturating_add(pos_b.saturating_mul(8))
+            .saturating_add(neg_b.saturating_mul(8))
+    }
+
+    /// Whether this native histogram carries a stale distinction (explicit stale flag or stale sum bits).
+    pub const fn is_stale(&self) -> bool {
+        self.stale || self.sum_bits == STALE_NAN_BITS
+    }
+
+    /// Whether this native histogram uses float counts/buckets (as opposed to integer).
+    pub const fn is_float(&self) -> bool {
+        matches!(self.flavor, HistogramFlavor::Float { .. })
+    }
+}
+
+/// A metric sample value as the protocol carries it: exact IEEE-754 float bits (an ordinary NaN
+/// payload stays distinct from [`STALE_NAN_BITS`]), an unsigned 64-bit counter (never narrowed to
+/// `f64`), or a lossless [`NativeHistogram`] (integer or float flavor).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Value {
     Float { bits: u64 },
     Count(u64),
+    Histogram(Box<NativeHistogram>),
+}
+
+impl Value {
+    /// Exact IEEE-754 bit representation of `v` (preserving `-0.0`, NaN payloads, etc.).
+    pub const fn from_f64(v: f64) -> Value {
+        Value::Float { bits: v.to_bits() }
+    }
+
+    /// A float sample carrying the canonical Prometheus stale marker (`0x7ff0000000000002`).
+    pub const fn stale_float() -> Value {
+        Value::Float {
+            bits: STALE_NAN_BITS,
+        }
+    }
+
+    /// Whether this value carries a stale marker (distinct from ordinary NaN payloads).
+    pub fn is_stale(&self) -> bool {
+        match self {
+            Value::Float { bits } => *bits == STALE_NAN_BITS,
+            Value::Count(_) => false,
+            Value::Histogram(h) => h.is_stale(),
+        }
+    }
 }
 
 /// What a record carries: a metric sample, or the typed body of any other kind (opaque to the store, which keeps it
@@ -169,7 +326,8 @@ impl QuotaConsumption {
 
 fn record_canonical_bytes(record: &Record) -> u64 {
     let payload_len: u64 = match &record.payload {
-        Payload::Sample(_) => 16,
+        Payload::Sample(Value::Float { .. } | Value::Count(_)) => 16,
+        Payload::Sample(Value::Histogram(h)) => h.encoded_len() as u64,
         Payload::Body(body) => body.len() as u64,
     };
     (record.owner_key.len() as u64).saturating_add(payload_len)
@@ -258,7 +416,14 @@ impl NormalizedBatch {
                 return Err(InvalidReason::Batch);
             }
             let payload_len = match (&record.kind, &record.payload) {
-                (Signal::Metric, Payload::Sample(_)) => 16,
+                (Signal::Metric, Payload::Sample(Value::Float { .. } | Value::Count(_))) => 16,
+                (Signal::Metric, Payload::Sample(Value::Histogram(h))) => {
+                    let len = h.encoded_len();
+                    if len > MAX_BODY {
+                        return Err(InvalidReason::Batch);
+                    }
+                    len
+                }
                 (Signal::Metric, Payload::Body(_)) => return Err(InvalidReason::Batch),
                 (_, Payload::Sample(_)) => return Err(InvalidReason::Batch),
                 (_, Payload::Body(body)) if body.len() > MAX_BODY => {

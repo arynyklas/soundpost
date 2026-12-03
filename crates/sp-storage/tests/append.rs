@@ -379,7 +379,7 @@ fn float_bits_and_large_counts_are_stored_losslessly_through_wal_apply_sealing_a
     let records: Vec<_> = values
         .iter()
         .enumerate()
-        .map(|(i, v)| metric(&t, s, i, 10 + i as i64, *v, RETAIN))
+        .map(|(i, v)| metric(&t, s, i, 10 + i as i64, v.clone(), RETAIN))
         .collect();
     let check = |engine: &E, cursor: Cursor, stage: &str| {
         for (i, v) in values.iter().enumerate() {
@@ -387,7 +387,7 @@ fn float_bits_and_large_counts_are_stored_losslessly_through_wal_apply_sealing_a
             assert_eq!(rows.len(), 1, "{stage}: series {i}");
             assert_eq!(
                 rows[0].record.payload,
-                sp_model::Payload::Sample(*v),
+                sp_model::Payload::Sample(v.clone()),
                 "{stage}: series {i}"
             );
         }

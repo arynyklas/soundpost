@@ -28,8 +28,9 @@ mod sha256;
 mod signal;
 
 pub use batch::{
-    MAX_BATCH_BYTES, MAX_BODY, MAX_OWNER_KEY, MAX_RECORDS, NormalizedBatch, Payload,
-    QuotaConsumption, RECEIPT_VERSION, ROUTE_SLOTS, Receipt, Record, RouteSlot, SourceClass, Value,
+    CounterResetHint, HistogramFlavor, HistogramSpan, IntegerBuckets, MAX_BATCH_BYTES, MAX_BODY,
+    MAX_OWNER_KEY, MAX_RECORDS, NativeHistogram, NormalizedBatch, Payload, QuotaConsumption,
+    RECEIPT_VERSION, ROUTE_SLOTS, Receipt, Record, RouteSlot, STALE_NAN_BITS, SourceClass, Value,
 };
 pub use ctx::{CancelToken, Ctx};
 pub use cursor::Cursor;

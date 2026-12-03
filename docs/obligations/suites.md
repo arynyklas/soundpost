@@ -70,6 +70,7 @@ Registration is bound to execution: a `sim` test runs its suite through `sp_sim:
 | ctl-cancel-sim | sim | sp-control | 16 | 10000 |
 | ctl-saga-sim | sim | sp-control | 16 | 10000 |
 | pressure-sim | sim | sp-control | 16 | 10000 |
+| compact-sim | sim | sp-storage | 16 | 10000 |
 
 | suite | test |
 |---|---|
@@ -201,3 +202,6 @@ Registration is bound to execution: a `sim` test runs its suite through `sp_sim:
 | ctl-saga-sim | crates/sp-replica/tests/cluster_control_sim.rs::composed_three_voter_control_and_two_data_slots_end_to_end_reservation_cancel_and_saga_sim |
 | pressure-sim | crates/sp-control/tests/reserve_pressure.rs::at_95_telemetry_is_denied_and_control_audit_and_receipt_lookups_continue_until_the_reserve_is_exhausted |
 | pressure-sim | crates/sp-replica/tests/pressure_sim.rs::replicated_three_voter_pressure_reserve_and_full_disk_fsync_latch_sim |
+| compact-sim | crates/sp-storage/tests/compact_sim.rs::a_crash_at_every_compaction_step_leaves_the_old_or_the_new_generation |
+| compact-sim | crates/sp-storage/tests/compact_sim.rs::compaction_runs_beside_appends_and_scans_without_blocking_them |
+| compact-sim | crates/sp-storage/tests/compact_sim.rs::two_voters_with_different_compaction_states_answer_every_scan_identically |

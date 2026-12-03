@@ -11,10 +11,11 @@ use std::sync::Arc;
 use sp_model::{Cause, Cursor, Fault, Id, Payload, Record, Signal, Value};
 
 use crate::access::Reader;
+use crate::codec::decode_page;
 use crate::deny::DenySet;
 use crate::entry::decode_batch;
 use crate::scan::{Bodies, ColumnValues, Loss, Page, ReadEnv, RowId, Selector};
-use crate::segment::decode_row;
+use crate::segment::{SegRow, decode_row, is_paged_encoding};
 use crate::view::{RecordSource, View};
 use crate::wal::Locator;
 
@@ -306,7 +307,7 @@ impl PageBuf {
                 if self.bodies {
                     return Err(corrupt());
                 }
-                self.samples.push(*value);
+                self.samples.push(value.clone());
             }
             Payload::Body(body) => {
                 if !self.bodies {
@@ -360,6 +361,7 @@ pub(crate) fn fill(
 ) -> Result<(), Fault> {
     buf.clear();
     let mut frames: BTreeMap<(u16, Locator), sp_model::NormalizedBatch> = BTreeMap::new();
+    let mut pages: BTreeMap<(u16, u32, u64), Vec<SegRow>> = BTreeMap::new();
     for pick in picks {
         let pinned = &pins[usize::from(pick.pin)];
         let group = pinned.view.group;
@@ -384,6 +386,7 @@ pub(crate) fn fill(
                 buf.push(pick, group, record)?;
             }
             Src::Segment { segment, entry } => {
+                let seg_idx = segment;
                 let segment = pinned
                     .view
                     .segments
@@ -391,22 +394,52 @@ pub(crate) fn fill(
                     .get(segment as usize)
                     .ok_or_else(corrupt)?;
                 let index = segment.index.get(entry as usize).ok_or_else(corrupt)?;
-                let raw = judged(
-                    source,
-                    &pinned.view,
-                    source.segment_bytes(&segment.path, index.offset, index.len),
-                )?;
-                *bytes += raw.len() as u64;
-                env.hooks
-                    .fire(crate::scan::ReadSite::Decode { scan: reader });
-                let row = decode_row(&raw)?;
-                if row.index != pick.index
-                    || row.record_no != pick.ordinal
-                    || row.record.time_ns != pick.time_ns
-                {
-                    return Err(corrupt());
+                if is_paged_encoding(segment.header.encoding) {
+                    let page_key = (pick.pin, seg_idx, index.offset);
+                    if let std::collections::btree_map::Entry::Vacant(slot) = pages.entry(page_key)
+                    {
+                        let raw = judged(
+                            source,
+                            &pinned.view,
+                            source.segment_bytes(&segment.path, index.offset, index.len),
+                        )?;
+                        *bytes += raw.len() as u64;
+                        env.hooks
+                            .fire(crate::scan::ReadSite::Decode { scan: reader });
+                        let (ph, decoded) = decode_page(&raw)?;
+                        if ph.kind != segment.header.kind {
+                            return Err(corrupt());
+                        }
+                        slot.insert(decoded);
+                    }
+                    let row = pages[&page_key]
+                        .get(index.row_in_page as usize)
+                        .ok_or_else(corrupt)?;
+                    if row.index != pick.index
+                        || row.record_no != pick.ordinal
+                        || row.record.time_ns != pick.time_ns
+                    {
+                        return Err(corrupt());
+                    }
+                    buf.push(pick, group, &row.record)?;
+                } else {
+                    let raw = judged(
+                        source,
+                        &pinned.view,
+                        source.segment_bytes(&segment.path, index.offset, index.len),
+                    )?;
+                    *bytes += raw.len() as u64;
+                    env.hooks
+                        .fire(crate::scan::ReadSite::Decode { scan: reader });
+                    let row = decode_row(&raw)?;
+                    if row.index != pick.index
+                        || row.record_no != pick.ordinal
+                        || row.record.time_ns != pick.time_ns
+                    {
+                        return Err(corrupt());
+                    }
+                    buf.push(pick, group, &row.record)?;
                 }
-                buf.push(pick, group, &row.record)?;
             }
         }
     }

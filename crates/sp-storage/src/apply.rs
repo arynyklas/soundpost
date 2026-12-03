@@ -109,7 +109,7 @@ pub struct Staged {
     pub deny: Option<Arc<DenySet>>,
     /// Data-to-control consumption effects emitted by admitted batches of this cohort (`C05-17`).
     pub effects: Vec<DataControlEffect>,
-    series: Vec<(Vec<u8>, (u8, u64))>,
+    series: Vec<(Vec<u8>, Value)>,
     consumed: Vec<ConsumedRecord>,
     cancel_fences: Vec<CancelFenceRecord>,
     barriers: Vec<SlotBarrierRecord>,
@@ -120,14 +120,6 @@ pub struct Staged {
 /// obtained by stripping the trailing 8-byte big-endian timestamp.
 fn series_prefix(sample_key: &[u8]) -> &[u8] {
     &sample_key[..sample_key.len().saturating_sub(8)]
-}
-
-/// The tag and bits of a metric sample: its type and its exact value.
-fn sample_of(value: Value) -> (u8, u64) {
-    match value {
-        Value::Float { bits } => (1, bits),
-        Value::Count(n) => (2, n),
-    }
 }
 
 /// The corrupt fault: the store and the log do not describe one history.
@@ -188,7 +180,7 @@ pub struct ApplyState {
     pub group: Id,
     pub generation: u64,
     sealed_cut: u64,
-    series: BTreeMap<Vec<u8>, (u8, u64)>,
+    series: BTreeMap<Vec<u8>, Value>,
     known_series: BTreeMap<Vec<u8>, usize>,
     known_fields: BTreeMap<(Id, Id), BTreeSet<Vec<u8>>>,
     reservations: ReservationLedger,
@@ -323,7 +315,7 @@ impl ApplyState {
     }
 
     /// Records a sealed row's metric sample in the series state (an open loads the sealed segments with it).
-    pub fn load_sample(&mut self, key: Vec<u8>, sample: (u8, u64)) {
+    pub fn load_sample(&mut self, key: Vec<u8>, sample: Value) {
         let prefix = series_prefix(&key).to_vec();
         if self.series.insert(key, sample).is_none() {
             *self.known_series.entry(prefix).or_insert(0) += 1;
@@ -347,10 +339,10 @@ impl ApplyState {
         owner_key: &[u8],
         time_ns: i64,
         value: Value,
-    ) -> (Vec<u8>, (u8, u64)) {
+    ) -> (Vec<u8>, Value) {
         (
             index_key(org, project, Signal::Metric, owner_key, time_ns),
-            sample_of(value),
+            value,
         )
     }
 
@@ -380,7 +372,7 @@ impl ApplyState {
     /// payload does not decode is `corrupt` (the log is certified, so it is damage, not input), and so is a receipt in
     /// the store that an entry of the log not yet applied would have written: the whole apply fails.
     pub fn run(&self, tx: &mut Tx<'_>, entries: &[EntryRef]) -> Result<Staged, Fault> {
-        let mut staged_series: BTreeMap<Vec<u8>, (u8, u64)> = BTreeMap::new();
+        let mut staged_series: BTreeMap<Vec<u8>, Value> = BTreeMap::new();
         let mut staged_known_series: BTreeSet<Vec<u8>> = BTreeSet::new();
         let mut staged_fields: BTreeMap<(Id, Id), BTreeSet<Vec<u8>>> = BTreeMap::new();
         let mut staged_consumed: BTreeMap<Id, ConsumedRecord> = BTreeMap::new();
@@ -726,11 +718,10 @@ impl ApplyState {
                     Some(admitted_receipt),
                 )?;
                 // the equal-time rule, against the state at this position of the order
-                let mut entry_series: BTreeMap<Vec<u8>, (u8, u64)> = BTreeMap::new();
+                let mut entry_series: BTreeMap<Vec<u8>, Value> = BTreeMap::new();
                 let mut entry_rows = Vec::new();
                 for (ordinal, record) in batch.records.iter().enumerate() {
-                    if let Payload::Sample(value) = record.payload {
-                        let sample = sample_of(value);
+                    if let Payload::Sample(value) = &record.payload {
                         let k = index_key(
                             &batch.org,
                             &batch.project,
@@ -744,10 +735,10 @@ impl ApplyState {
                             .or_else(|| self.series.get(&k));
                         match known {
                             // identical type and value: the duplicate collapses, no second row
-                            Some(known) if *known == sample => continue,
+                            Some(known) if known == value => continue,
                             Some(_) => break 'entry rejected(OutcomeKind::Conflict)?,
                             None => {
-                                entry_series.insert(k, sample);
+                                entry_series.insert(k, value.clone());
                             }
                         }
                     }
@@ -832,7 +823,7 @@ impl ApplyState {
         M: Member + Send + 'static,
         M::File: Send + 'static,
     {
-        let mut staged_series: BTreeMap<Vec<u8>, (u8, u64)> = BTreeMap::new();
+        let mut staged_series: BTreeMap<Vec<u8>, Value> = BTreeMap::new();
         let mut staged_consumed: BTreeMap<Id, ConsumedRecord> = BTreeMap::new();
         let mut staged_cancelled: BTreeMap<Id, CancelFenceRecord> = BTreeMap::new();
         let mut staged_barriers = self.barriers.clone();
@@ -1040,13 +1031,13 @@ impl ApplyState {
                             }
                             continue;
                         }
-                        if let Payload::Sample(value) = record.payload {
+                        if let Payload::Sample(value) = &record.payload {
                             let (k, sample) = ApplyState::sample_key(
                                 &batch.org,
                                 &batch.project,
                                 &record.owner_key,
                                 record.time_ns,
-                                value,
+                                value.clone(),
                             );
                             staged_series.insert(k, sample);
                         }
@@ -1123,7 +1114,7 @@ impl ApplyState {
     /// transaction of the former committed).
     pub fn install(&mut self, staged: &Staged) {
         for (key, sample) in &staged.series {
-            self.load_sample(key.clone(), *sample);
+            self.load_sample(key.clone(), sample.clone());
         }
         for (pk, fk) in &staged.fields {
             self.known_fields.entry(*pk).or_default().insert(fk.clone());

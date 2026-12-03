@@ -48,10 +48,16 @@ use sp_sim::{Clock, Completion, CompletionId, DiskError, Mono, Wall};
 use sp_storage::apply::{
     EntryRef, Staged, decode_conf_change_entry, encode_conf_change_entry, is_raft_internal,
 };
+use sp_storage::codec::decode_page;
+use sp_storage::compact::{
+    CompactionOutcome, CompactionPolicy, CompactionReport, PreparedCompaction, SupersededSegment,
+    build_compaction_off_owner, plan_compaction,
+};
 use sp_storage::cut::CutDone;
 use sp_storage::deny::{DenyEpoch, DenySet};
 use sp_storage::engine::{Readiness, UnreadyReason};
 use sp_storage::entry::{MAX_ENTRY, decode_batch, encode_batch_checked, encoded_batch_len};
+use sp_storage::erase_guard::EraseGuard;
 use sp_storage::group::{
     CutSchedule, Dispatch, GroupCore, GroupCoreConfig, GroupRt, Milestone, OpMeta, ReleaseRequest,
     ReplicatedEntry,
@@ -61,7 +67,7 @@ use sp_storage::pressure::{
     AdmissionDecision, PressureClass, PressureRefusal, PressureStatus, PressureTracker,
 };
 use sp_storage::receipt::{self, ReceiptRequest};
-use sp_storage::segment::{decode_row, index_key};
+use sp_storage::segment::{SegRow, decode_row, index_key, is_paged_encoding};
 use sp_storage::snapshot::SnapshotConfState;
 use sp_storage::snapshot_install::{InstalledSnapshot, StagedSnapshotInstall};
 use sp_storage::store::{
@@ -385,6 +391,8 @@ where
     /// Last monotonic timestamp observed on any clocked call (fallback so `ReadIndexCoalescer`
     /// never silently drops `ReadReady` / `on_applied` when `clock` is `None`).
     last_mono: Mono,
+    /// Sealed segments replaced by local compaction, tracked by weak refs for deferred reclamation.
+    compacted_superseded: Vec<SupersededSegment>,
     /// Held for its R-13 lifetime lock; dropped last.
     domain: Domain<X>,
 }
@@ -522,6 +530,7 @@ where
             next_release_read_token: 200_000,
             pending_snapshot_ready: None,
             last_mono: Mono::from_nanos(0),
+            compacted_superseded: Vec::new(),
             domain,
         };
         let mut out = StepOutput::default();
@@ -1282,11 +1291,13 @@ where
             .copied()
             .filter(|&p| scope.allows(p, required_permission(signal)))
             .collect();
-        let mut rows = Vec::new();
+        let mut rows: Vec<(u16, ScannedRow)> = Vec::new();
         let mut visible_last: Option<u64> = None;
 
-        // 1. Sealed segments (with R-28 signal + RestrictedRaw source-grant enforcement).
-        for seg in &view.segments.segments {
+        // 1. Sealed segments (with R-28 signal + RestrictedRaw source-grant enforcement; supports
+        //    both RowsV1 and typed sealed pages PagesV1 / PagesZstdV1).
+        let mut pages: BTreeMap<(usize, u64), Vec<SegRow>> = BTreeMap::new();
+        for (seg_ix, seg) in view.segments.segments.iter().enumerate() {
             if seg.header.org != org
                 || seg.header.kind != signal
                 || !allowed_projects.contains(&seg.header.project)
@@ -1303,10 +1314,32 @@ where
                 ) {
                     continue;
                 }
-                let bytes = self
-                    .source
-                    .segment_bytes(&seg.path, entry.offset, entry.len)?;
-                let decoded = decode_row(&bytes)?;
+                let decoded = if is_paged_encoding(seg.header.encoding) {
+                    let page_key = (seg_ix, entry.offset);
+                    if let std::collections::btree_map::Entry::Vacant(slot) = pages.entry(page_key)
+                    {
+                        let bytes =
+                            self.source
+                                .segment_bytes(&seg.path, entry.offset, entry.len)?;
+                        let (ph, decoded_rows) = decode_page(&bytes)?;
+                        if ph.kind != seg.header.kind {
+                            return Err(Fault::from(Cause::Corrupt));
+                        }
+                        slot.insert(decoded_rows);
+                    }
+                    let row = pages[&page_key]
+                        .get(entry.row_in_page as usize)
+                        .ok_or_else(|| Fault::from(Cause::Corrupt))?;
+                    if row.index != entry.index || row.record_no != entry.record_no {
+                        return Err(Fault::from(Cause::Corrupt));
+                    }
+                    row.clone()
+                } else {
+                    let bytes = self
+                        .source
+                        .segment_bytes(&seg.path, entry.offset, entry.len)?;
+                    decode_row(&bytes)?
+                };
                 if decoded.record.retain_until_ns <= now_wall_ns
                     || deny_set.hides(org, seg.header.project, signal, decoded.record.time_ns)
                 {
@@ -1314,15 +1347,18 @@ where
                 }
                 visible_last = Some(visible_last.map_or(decoded.index, |l| l.max(decoded.index)));
                 if decoded.record.time_ns >= start_ns && decoded.record.time_ns < end_ns {
-                    rows.push(ScannedRow {
-                        slot: self.slot,
-                        group: self.group,
-                        index: decoded.index,
-                        batch: decoded.batch,
-                        project: seg.header.project,
-                        time_ns: decoded.record.time_ns,
-                        record: decoded.record,
-                    });
+                    rows.push((
+                        decoded.record_no,
+                        ScannedRow {
+                            slot: self.slot,
+                            group: self.group,
+                            index: decoded.index,
+                            batch: decoded.batch,
+                            project: seg.header.project,
+                            time_ns: decoded.record.time_ns,
+                            record: decoded.record,
+                        },
+                    ));
                 }
             }
         }
@@ -1354,15 +1390,18 @@ where
             }
             visible_last = Some(visible_last.map_or(row.index, |l| l.max(row.index)));
             if rec.time_ns >= start_ns && rec.time_ns < end_ns {
-                rows.push(ScannedRow {
-                    slot: self.slot,
-                    group: self.group,
-                    index: row.index,
-                    batch: row.batch,
-                    project: row.project,
-                    time_ns: rec.time_ns,
-                    record: rec.clone(),
-                });
+                rows.push((
+                    row.record,
+                    ScannedRow {
+                        slot: self.slot,
+                        group: self.group,
+                        index: row.index,
+                        batch: row.batch,
+                        project: row.project,
+                        time_ns: rec.time_ns,
+                        record: rec.clone(),
+                    },
+                ));
             }
         }
 
@@ -1392,7 +1431,8 @@ where
                     .map_err(Fault::from)?;
             }
         }
-        rows.sort_by_key(|r| (r.time_ns, r.index));
+        rows.sort_by_key(|(ord, r)| (r.time_ns, r.index, *ord));
+        let rows: Vec<ScannedRow> = rows.into_iter().map(|(_, r)| r).collect();
         let watermark = ShardWatermark {
             slot: self.slot,
             group: self.group,
@@ -1401,6 +1441,66 @@ where
             visible_last,
         };
         Ok((rows, watermark))
+    }
+
+    /// Runs local compaction Phase 1 off-owner (without any leader term or quorum read, `C05-5`).
+    pub fn start_compaction(
+        &self,
+        policy: CompactionPolicy,
+    ) -> Result<Option<PreparedCompaction>, Fault> {
+        if self.is_latched() {
+            return Err(Fault::from(Cause::Latched));
+        }
+        let view = self.cell.current();
+        let deny = self.deny.snapshot();
+        let Some(plan) = plan_compaction(&view, deny, policy) else {
+            return Ok(None);
+        };
+        let plan_era = plan.era;
+        let source = self.source.clone();
+        match build_compaction_off_owner(plan, |path| source.read_full_segment(path)) {
+            Ok(prepared) => Ok(Some(prepared)),
+            Err(err) if source.era() != plan_era || err.code() == sp_model::Code::Stale => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Runs local compaction Phase 2: atomically publishes the new generation and swaps the live
+    /// view without changing `era` or pausing replication (`D7.3-10`).
+    pub fn finish_compaction(
+        &mut self,
+        prepared: PreparedCompaction,
+    ) -> Result<Option<CompactionReport>, Fault> {
+        if self.is_latched() {
+            return Err(Fault::from(Cause::Latched));
+        }
+        let era = self.meta.wal_generation();
+        match self.meta.publish_compaction(prepared)? {
+            CompactionOutcome::Superseded => Ok(None),
+            CompactionOutcome::Done(done) => {
+                let done = *done;
+                self.group_rt.on_compact(era, &done.removed, &done.added);
+                self.compacted_superseded.extend(done.superseded);
+                Ok(Some(done.report))
+            }
+        }
+    }
+
+    /// Runs one complete local sealed-segment compaction pass on this voter (`C05-5`, `D7.3-10`).
+    pub fn compact_now(
+        &mut self,
+        policy: CompactionPolicy,
+    ) -> Result<Option<CompactionReport>, Fault> {
+        let Some(prepared) = self.start_compaction(policy)? else {
+            return Ok(None);
+        };
+        self.finish_compaction(prepared)
+    }
+
+    /// Reclaims superseded sealed segments left behind by local compaction once unpinned.
+    pub fn reclaim_compacted(&mut self, guard: &dyn EraseGuard) -> Result<usize, Fault> {
+        self.meta
+            .reclaim_compacted(&self.source, &mut self.compacted_superseded, guard)
     }
 
     /// Direct receipt lookup by key (for history verification after recovery).

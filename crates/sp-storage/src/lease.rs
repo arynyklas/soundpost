@@ -280,6 +280,22 @@ impl FileLeases {
         })
     }
 
+    /// Closes an idle handle for `path` if no read holds a lease on it and no open is in progress.
+    /// Returns `true` when no handle or open remains on `path` (safe to unlink once no view pins it).
+    pub fn try_close_idle(&self, path: &str) -> bool {
+        let mut state = self.lock();
+        if state.opening_paths.contains_key(path) {
+            return false;
+        }
+        if let Some(entry) = state.open.get(path) {
+            if entry.leases > 0 {
+                return false;
+            }
+            state.open.remove(path);
+        }
+        true
+    }
+
     /// Fences new opens, closes every idle handle and waits until no lease is out and no open is going on (at most as long
     /// as `ctx` allows: `cancelled` or `timeout`): what reclamation of superseded files waits for.
     pub fn drain(&self, ctx: &Ctx, clock: &dyn Clock) -> Result<(), Fault> {

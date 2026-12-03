@@ -60,10 +60,11 @@ pub struct Got {
     pub value: u64,
 }
 
-fn number(value: Value) -> u64 {
+fn number(value: &Value) -> u64 {
     match value {
-        Value::Count(n) => n,
-        Value::Float { bits } => bits,
+        Value::Count(n) => *n,
+        Value::Float { bits } => *bits,
+        Value::Histogram(h) => h.sum_bits,
     }
 }
 
@@ -81,7 +82,7 @@ pub fn drain(scan: &mut Scan) -> Result<Vec<Got>, Fault> {
             out.push(Got {
                 id: *id,
                 time: *time,
-                value: number(*value),
+                value: number(value),
             });
         }
     }
@@ -143,7 +144,7 @@ pub fn rows_of(page: &sp_storage::scan::Page<'_>) -> Vec<Got> {
         .map(|((id, time), value)| Got {
             id: *id,
             time: *time,
-            value: number(*value),
+            value: number(value),
         })
         .collect()
 }

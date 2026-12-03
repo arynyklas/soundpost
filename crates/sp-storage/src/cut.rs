@@ -17,7 +17,9 @@ use std::sync::Arc;
 use sp_durablefs::sealed_path;
 use sp_model::{Cause, Fault, NormalizedBatch, Record};
 
-use crate::segment::{SegRow, Segment, SegmentKey, day_of, encode, file_name};
+use crate::segment::{
+    SegRow, Segment, SegmentEncoding, SegmentKey, day_of, encode_with_encoding, file_name,
+};
 use crate::wal::Locator;
 use crate::window::Row;
 
@@ -82,7 +84,24 @@ pub fn build(
     rows: &[Row],
     batch: &mut dyn FnMut(&Locator) -> Result<NormalizedBatch, Fault>,
 ) -> Result<Vec<Built>, Fault> {
-    build_kept(generation, rows, batch, &mut |_, _| true)
+    build_kept_with_encoding(
+        generation,
+        rows,
+        SegmentEncoding::RowsV1,
+        batch,
+        &mut |_, _| true,
+    )
+}
+
+/// Like [`build`], encoding sealed segments with the requested [`SegmentEncoding`]
+/// (`RowsV1`, `PagesV1`, or `PagesZstdV1`).
+pub fn build_with_encoding(
+    generation: u64,
+    rows: &[Row],
+    encoding: SegmentEncoding,
+    batch: &mut dyn FnMut(&Locator) -> Result<NormalizedBatch, Fault>,
+) -> Result<Vec<Built>, Fault> {
+    build_kept_with_encoding(generation, rows, encoding, batch, &mut |_, _| true)
 }
 
 /// [`build`] for the rows `keep` says to keep: it is asked, for each row and the record the row names, whether the record
@@ -90,6 +109,17 @@ pub fn build(
 pub fn build_kept(
     generation: u64,
     rows: &[Row],
+    batch: &mut dyn FnMut(&Locator) -> Result<NormalizedBatch, Fault>,
+    keep: &mut dyn FnMut(&Row, &Record) -> bool,
+) -> Result<Vec<Built>, Fault> {
+    build_kept_with_encoding(generation, rows, SegmentEncoding::RowsV1, batch, keep)
+}
+
+/// [`build_kept`] with an explicit [`SegmentEncoding`].
+pub fn build_kept_with_encoding(
+    generation: u64,
+    rows: &[Row],
+    encoding: SegmentEncoding,
     batch: &mut dyn FnMut(&Locator) -> Result<NormalizedBatch, Fault>,
     keep: &mut dyn FnMut(&Row, &Record) -> bool,
 ) -> Result<Vec<Built>, Fault> {
@@ -128,7 +158,7 @@ pub fn build_kept(
     for (key, segment_rows) in groups {
         // one file per key in a cut: the key is in the name
         let name = file_name(&key, 0);
-        let bytes = encode(&key, &segment_rows);
+        let bytes = encode_with_encoding(&key, &segment_rows, encoding)?;
         let segment = Segment::open(&sealed_path(generation, &name), &bytes)?;
         built.push(Built {
             name,

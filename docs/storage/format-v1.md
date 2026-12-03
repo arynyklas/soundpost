@@ -517,7 +517,7 @@ O81-1). A manifest merge, when one is due, follows the cut as a generation of it
 ```text
   0  4  magic "SPSG"            4  4  version, 1
   8 16  org                    24 16  project
- 40  1  kind                   41  1  source class      42  1  encoding (1: rows v1)   43  5  zero
+ 40  1  kind                   41  1  source class      42  1  encoding (1: rows v1, 2: pages v1, 3: pages+zstd v1)   43  5  zero
  48  8  policy revision        56  8  least time        64  8  greatest time (signed ns)
  72  8  row count             80  8  first entry index 88  8  last entry index
  96  4  CRC-32C of all row bytes   100 4 zero   104 4 CRC-32C of header bytes 0..104   108 20 zero
@@ -769,6 +769,54 @@ is exceeded, and unconditionally on erasure (because they hold payload bytes).
 3. `MetaSide::commit_snapshot_install` publishes the complete recoverable tuple `{generation, WAL base index/term, raft frontier + hard state, complete ConfState, applied cut, published view}` via a single `GenerationRoot::commit` compare-and-swap on `CURRENT` (removing all superseded sealed paths in the same manifest segment). Raft `Ready` certification (and thus `MsgAppendResponse`) is permitted only after this CAS returns.
 4. Named crash points (`SNAPSHOT_INSTALL_POINTS`, verified by `snap-install-kill` via `KillHarness` on Linux ext4): `chunk_received`, `staged`, `files_synced`, `dirs_synced`, `selected`, `acked`. A crash before `selected` recovers the whole old tuple; a crash at or after `selected` recovers the whole new tuple.
 
-## Not yet specified
+## Sealed page codecs and local compaction (Task 2.20, obligations `D7.3-2`, `D7.3-5`, `D7.3-10`)
 
-The compacted page codecs belong to later tasks.
+### Native histogram record payload (`SPBE` v1 tag 4)
+
+In `SPBE` v1 entries and `RowsV1` segment bodies, metric records accept payload tag `4` (`Value::Histogram(Box<NativeHistogram>)`) alongside tag `1` (`Float` exact IEEE-754 `u64` bits), tag `2` (`Count` 64-bit unsigned integer), and tag `3` (`Body` bytes for non-metric signals). A `NativeHistogram` preserves without precision narrowing: `flavor` (`0 = Integer`, `1 = Float`), `reset_hint` (`0 = Unknown`, `1 = Reset`, `2 = NotReset`, `3 = Gauge`), `stale` flag (`0` or `1`, kept strictly distinct from `sum_bits == STALE_NAN_BITS` `0x7ff0_0000_0000_0002`), `schema: i32` (including custom-bounds schema `-53`), `zero_threshold_bits: u64`, `sum_bits: u64`, `positive_spans` and `negative_spans` (`{offset: i32, length: u32}`), `custom_bounds_bits: Vec<u64>`, and flavor-specific counts (`Integer`: `count: u64`, `zero_count: u64`, `Delta(Vec<i64>)` or `Absolute(Vec<u64>)` buckets; `Float`: `count_bits: u64`, `zero_count_bits: u64`, `Vec<u64>` IEEE-754 bit patterns for positive and negative buckets).
+
+### Sealed segment encodings (`SPSG` v1 header byte 42)
+
+Header byte 42 of an `SPSG` v1 segment selects the body encoding:
+
+* `1` (`ENCODING_ROWS_V1`): Phase 1 row-by-row framing (`{length, crc32c, body}`).
+* `2` (`ENCODING_PAGES_V1`): Back-to-back `SPPG` v1 typed sealed pages without zstd compression (adaptively chunked by both `page_rows` and `DEFAULT_PAGE_BYTES = 4 MiB` so large log/replay/profile/histogram records never exceed `MAX_DECODED_PAGE_BYTES = 16 MiB`).
+* `3` (`ENCODING_PAGES_ZSTD_V1`): Back-to-back `SPPG` v1 typed sealed pages (same adaptive chunking) with optional RFC 8878 zstd compression (`ZstdIfSmaller`: compressed when strictly smaller than the uncompressed typed payload, raw typed payload otherwise).
+
+Segment header fields `first_index` and `last_index` record the exact minimum and maximum `entry_index` across all rows in the segment (preserving safe index-range pruning even when out-of-order samples appear).
+
+### Typed sealed page envelope (`SPPG`, version 1)
+
+Each page in an `ENCODING_PAGES_V1` or `ENCODING_PAGES_ZSTD_V1` segment is a 28-byte little-endian header followed by `payload_len` bytes:
+
+```text
+  0  4  magic "SPPG"
+  4  1  version (1)
+  5  1  flags: bit 0 = RFC 8878 zstd frame (0 = raw typed payload, 1 = zstd); bits 1..7 = 0
+  6  1  signal kind code (0..10; must match segment header kind)
+  7  1  reserved (0)
+  8  4  row_count (u32, <= MAX_PAGE_ROWS = 65,536; default 1,024 rows/page)
+ 12  4  uncompressed_len (u32, <= MAX_DECODED_PAGE_BYTES = 16 MiB)
+ 16  4  payload_len (u32, exact byte length of payload following this 28-byte header)
+ 20  4  uncompressed_crc32c (CRC-32C of the uncompressed typed payload)
+ 24  4  wire_crc32c (CRC-32C of header bytes 0..24 concatenated with on-wire payload)
+ 28 ..  payload (payload_len bytes)
+```
+
+Every byte of the page header and on-wire payload is authenticated by `wire_crc32c` **before** zstd decompression, and the decompressed typed payload is independently verified against `uncompressed_len` and `uncompressed_crc32c`. When bit 0 of `flags` is set, decompression (`ruzstd` 0.9.1) validates the RFC 8878 frame header (magic `0xFD2FB528`, reserved bit 0, no external dictionary, sliding window `<= 16 MiB`, declared `Frame_Content_Size <= uncompressed_len`) before allocating any ring buffer, caps streaming output via `Read::take(uncompressed_len + 1)`, and requires frame completion with zero trailing bytes.
+
+Inside the uncompressed typed payload:
+
+* **Metadata columns:** `entry_indexes` (`u64`), `record_nos` (`u16` as `u64`), `admitted_ns` (`u64`), `retain_until_ns` (`u64`), and signed `time_ns` (`i64`) use overflow-safe modular (`wrapping_sub`/`wrapping_add` in `Z / 2^64 Z`) ZigZag + 64-value block bit-packing (selecting raw, delta, or delta-of-delta deterministically by smallest byte size, safe across `i64::MIN`/`i64::MAX` jumps and out-of-order negative deltas). `batches`, `sources`, and `owner_keys` use deterministic lexicographically sorted dictionaries with bit-packed indices (decoding enforces strict ascending order, bounded entry/byte caps checked against remaining input before allocation, `MAX_DICT_OUTPUT_BYTES = 16 MiB` total materialized byte cap against dictionary amplification bombs, and canonical non-overlong LEB128 varints).
+* **Metric values (`Signal::Metric`):** 2-bit packed value tags (`0 = Float`, `1 = Count`, `2 = NativeHistogram`), followed by bit-exact IEEE-754 float bit patterns (bit-reversed XOR 64-value block bit-packing or raw 64-bit words, preserving every NaN payload, `-0.0` vs `+0.0`, subnormals, infinities, and `STALE_NAN_BITS`), 64-bit unsigned counter delta/bit-packed values (no `f64` narrowing above `2^53`), and typed `NativeHistogram` columns preserving flavor, schema, zero threshold, sum bits, reset hint, spans, custom bounds, bucket counts, and stale flag verbatim (enforcing `encoded_len <= MAX_BODY` per histogram and aggregate `<= 16 MiB` before allocating per-histogram bucket vectors).
+* **Non-metric bodies (all other 9 signals):** deterministically selects raw length-prefixed bodies or dictionary-coded bodies by smallest byte length.
+
+Measured release-mode compression ratios and throughput (`1,024` rows/page, Linux x86_64 single core, `ruzstd` 0.9.1 `CompressionLevel::Fastest`): metrics `19.80x` (`PagesV1`) / `41.20x` (`PagesZstdV1`, 471.9 MiB/s encode, 573.1 MiB/s decode); native histograms `12.90x` / `109.96x` (461.5 MiB/s encode, 371.7 MiB/s decode); structured JSON logs `1.73x` / `16.86x` (130.3 MiB/s encode, 275.4 MiB/s decode); replay chunks `1.36x` / `9.78x` (107.6 MiB/s encode, 227.5 MiB/s decode). Full table in `docs/support/rust-dependencies.md`.
+
+### Local compaction generation semantics (`compact.rs`)
+
+Local compaction merges sealed segments of a single voter into a new node-local generation without any leader term or quorum read (`C05-5`):
+
+1. **Deterministic merge (`D7.3-5`):** Deduplicates **only** by replication identity `(entry_index, record_no)` and batch identity `(source_id, batch_id, record_no)` (`D6-5`, failing closed with `Cause::Corrupt` if identical identities carry divergent bit-exact record bytes; distinct sources sharing a `batch_id` remain distinct). Legitimate duplicate logs with distinct record identities, out-of-order samples, counter resets, native histogram flavors/resets/stale flags, and replay dependency checkpoints are preserved verbatim. Output rows are canonically ordered by `(owner_key, time_ns, entry_index, record_no, batch_id)` so every compaction schedule produces identical logical rows and identical compacted segment bytes.
+2. **Two-phase non-blocking execution (`D7.3-10`):** Phase 1 (`plan_compaction` + `build_compaction_off_owner`) snapshots the immutable `View` and published `DenySet`, reads input segments through the bounded positional-reader lease table outside the domain disk mutex (ruling R-21), merges, and encodes pages completely off the owner loop without pausing admission or holding `slot.meta`. Phase 2 (`MetaSide::publish_compaction`) verifies `era` and all input paths are still live (returning `Superseded` if a concurrent erasure or compaction replaced them), re-filters against the latest `ApplyState` deny set so compaction never stages an erased byte, discards any unpublished staging directories from an earlier crash, stages and reads back the compacted segments (`O110-15`, crash point `compact_staged`), commits via a single `GenerationRoot::commit` CAS preserving the WAL, metadata database (and all Task 2.18 metadata tables), sealed cut, uncompacted segments, snapshots, `conf_state.spcs`, and `retained.sprt` (crash point `compact_committed`), and atomically swaps the segments into the live `View` while keeping `era` unchanged (`compact_view_published`).
+3. **Crash atomicity and deferred reclamation:** A crash at any disk operation leaves either the intact old generation or the intact new generation. Superseded segment files are tracked by `Weak<Segment>` references on the current `era` and unlinked (with directory fsync) only after all active pinned scans drop their `Arc<Segment>`, idle read handles close, and `EraseGuard` permits removal.

@@ -790,9 +790,10 @@ mod drill {
             }
             for (i, (id, time)) in page.row_ids().iter().zip(page.times()).enumerate() {
                 let value = match page.values() {
-                    ColumnValues::Samples(values) => match values[i] {
-                        Value::Count(n) => n,
-                        Value::Float { bits } => bits,
+                    ColumnValues::Samples(values) => match &values[i] {
+                        Value::Count(n) => *n,
+                        Value::Float { bits } => *bits,
+                        Value::Histogram(h) => h.sum_bits,
                     },
                     ColumnValues::Bodies(bodies) => fnv(bodies.get(i).unwrap_or_default()),
                 };
@@ -912,6 +913,7 @@ mod drill {
                 let want = match &record.payload {
                     Payload::Sample(Value::Count(n)) => *n,
                     Payload::Sample(Value::Float { bits }) => *bits,
+                    Payload::Sample(Value::Histogram(h)) => h.sum_bits,
                     Payload::Body(body) => fnv(body),
                 };
                 match rows.get(&key) {

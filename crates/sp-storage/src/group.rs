@@ -1315,6 +1315,17 @@ impl GroupRt {
         self.maybe_cut(d);
     }
 
+    /// Atomically swaps compacted segments into the published [`View`] without changing `era` or
+    /// interrupting active scans pinned to prior views (`D7.3-10`). A stale completion from an
+    /// older file generation (`era != self.era`, e.g. after an erasure) is ignored.
+    pub fn on_compact(&mut self, era: u64, removed: &BTreeSet<String>, added: &[Arc<Segment>]) {
+        if self.era != era {
+            return;
+        }
+        self.segments = Arc::new(self.segments.replace(removed, added));
+        self.publish(self.core.published());
+    }
+
     /// Asks for a cut now, if none is running and something is applied beyond the last one. `false` when no cut was
     /// started.
     pub fn request_cut(&mut self, d: &mut dyn Dispatch) -> bool {

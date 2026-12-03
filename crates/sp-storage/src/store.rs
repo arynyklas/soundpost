@@ -380,6 +380,30 @@ where
             .map_err(read_fault)?;
         Ok(bytes)
     }
+
+    fn read_full_segment(&self, path: &str) -> Result<Vec<u8>, Fault> {
+        if self
+            .retired
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(path)
+        {
+            return Err(Fault::from(Cause::ReadBehind));
+        }
+        let lease = self
+            .files
+            .lease(path, || self.disk.open_reader(&self.root.join(path)))?;
+        let len = usize::try_from(lease.reader().size().map_err(read_fault)?)
+            .map_err(|_| Fault::from(Cause::Corrupt))?;
+        let mut bytes = vec![0u8; len];
+        if len > 0 {
+            lease
+                .reader()
+                .read_exact_at(0, &mut bytes)
+                .map_err(read_fault)?;
+        }
+        Ok(bytes)
+    }
 }
 
 /// The readers of a file generation an erasure replaced: what its reclamation waits for before it removes the files.
@@ -511,6 +535,19 @@ where
         for path in gone {
             retired.remove(path);
         }
+    }
+
+    /// Reads a complete sealed segment file off-owner through the bounded handle lease table
+    /// (outside the domain's disk mutex once opened, ruling R-21).
+    pub fn read_full_segment(&self, path: &str) -> Result<Vec<u8>, Fault> {
+        let path = path.to_owned();
+        self.offloaded(move |inner| inner.read_full_segment(&path))
+    }
+
+    /// Closes an idle leased handle for `path` if no active read uses it; returns `true` when
+    /// no handle or in-progress open remains on `path`.
+    pub(crate) fn try_close_idle_segment(&self, path: &str) -> bool {
+        self.current().files.try_close_idle(path)
     }
 
     /// The handles of sealed segment files open now (never more than [`MAX_OPEN_HANDLES`]).
@@ -1265,14 +1302,14 @@ impl GroupStore {
                 // below and must not see future sealed series or samples ahead of their position.
                 if row.index <= meta_applied
                     && header.kind == Signal::Metric
-                    && let sp_model::Payload::Sample(value) = row.record.payload
+                    && let sp_model::Payload::Sample(value) = &row.record.payload
                 {
                     let (key, sample) = ApplyState::sample_key(
                         &header.org,
                         &header.project,
                         &row.record.owner_key,
                         row.record.time_ns,
-                        value,
+                        value.clone(),
                     );
                     apply.load_sample(key, sample);
                 }
@@ -1611,6 +1648,10 @@ where
             }
         }
         let pre_merge_bytes = Disk::bytes_submitted(&self.disk) - before_pre_merges;
+        // Clean up any unpublished staging directories left behind by a crashed compaction or cut
+        // before allocating the next generation number so stale files can never collide or be
+        // swept into this cut's manifest.
+        self.discard_unpublished()?;
         let generation = self
             .root
             .next_generation()

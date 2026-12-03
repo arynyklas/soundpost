@@ -159,6 +159,23 @@ Peer transport mTLS shell (`crates/sp-replica/src/net/{tls,conn,server}.rs`, hos
 | `windows_x86_64_msvc` | 0.52.6 | MIT OR Apache-2.0 | locked | Windows target bindings under `windows-targets` (not compiled on Linux) | controller under owner delegation (D111), 2026-12-02, Task 2.12 |
 | `zeroize` | 1.9.2 | Apache-2.0 OR MIT | locked | secret-memory zeroing under `rustls` | controller under owner delegation (D111), 2026-12-02, Task 2.12 |
 
+### Locked at Task 2.20
+
+Optional RFC 8878 Zstandard compression for typed sealed pages (`crates/sp-storage/src/codec/zstd.rs`, `ENCODING_PAGES_ZSTD_V1 = 3`, obligation `D7.3-2`). Evaluated `zstd` (`zstd-safe` + `zstd-sys` C libzstd, which adds 12 crates including `cc`, `pkg-config`, `jobserver`, and `r-efi` plus C compiler sensitivity for reproducible `x86_64-unknown-linux-musl` builds) against `ruzstd` 0.9.1 (`default-features = false`, `features = ["std"]`): a single pure-Rust, MIT-licensed crate with **zero transitive dependencies**, zero `build.rs`, zero `rand`/`protobuf` edges, and byte-identical reproducible release builds. Decompression validates the RFC 8878 frame header (magic, reserved bit, no external dictionary, `window_size <= 16 MiB`, declared `Frame_Content_Size <= max_decoded`) before initializing the decoder ring buffer, enforces `Read::take(max_decoded + 1)` against decompression bombs, and requires frame completion with zero trailing bytes. License read directly from `vendor-rust/ruzstd/Cargo.toml` (`license = "MIT"`) and `vendor-rust/ruzstd/LICENSE` (MIT text). Vendored on the egress lab VM with `cargo vendor --manifest-path Cargo.toml --sync fuzz/Cargo.toml vendor-rust` and verified offline (`cargo deny --offline --locked check`, `cargo xtask deps check`, `cargo xtask notices --check`, and reproducible two-checkout release digest test).
+
+Measured release-mode (`--release`, single core on Linux x86_64) sealed segment compression ratio and end-to-end encode/decode throughput (MiB/s of `RowsV1` baseline bytes, 1,024 rows/page, `CompressionLevel::Fastest`):
+
+| Workload | Rows | `RowsV1` | `PagesV1` (ratio) | `PagesZstdV1` (ratio vs `RowsV1` / vs `PagesV1`) | Encode `PagesV1` / `PagesZstdV1` | Decode `PagesV1` / `PagesZstdV1` |
+|---|---|---|---|---|---|---|
+| Metrics (float + count, 32 series, 15 s) | 10,240 | 1,577,088 B | 79,648 B (19.80x) | 38,276 B (41.20x / 2.08x) | 733.3 / 471.9 MiB/s | 550.6 / 573.1 MiB/s |
+| Native histograms (int delta + float, 16 series) | 4,096 | 1,015,936 B | 78,740 B (12.90x) | 9,239 B (109.96x / 8.52x) | 555.2 / 461.5 MiB/s | 339.5 / 371.7 MiB/s |
+| Structured JSON logs (~140 B/row, 16 streams) | 8,192 | 2,071,064 B | 1,199,984 B (1.73x) | 122,825 B (16.86x / 9.77x) | 165.5 / 130.3 MiB/s | 181.8 / 275.4 MiB/s |
+| Replay chunks (dependency checkpoints, 8 sessions) | 1,024 | 352,996 B | 258,911 B (1.36x) | 36,076 B (9.78x / 7.18x) | 143.8 / 107.6 MiB/s | 158.9 / 227.5 MiB/s |
+
+| Crate | Version | License | Status | Purpose | Approver |
+|---|---|---|---|---|---|
+| `ruzstd` | 0.9.1 | MIT | locked | pure-Rust RFC 8878 zstd compression/decompression for typed sealed pages (`sp-storage`, `default-features = false`, `std`, zero transitive deps) | controller under owner delegation, 2026-12-03, Task 2.20 |
+
 ### Candidates (proposed, not in `Cargo.lock`)
 
 The plan's candidate table, resolved on a lab VM with internet access at the versions below (latest stable; `rustls` 0.24-dev and `libc` 1.0-alpha excluded), license read from each crate's own manifest and license files. A candidate becomes `locked` only in the task that first uses it, with `cargo deny`, the license texts and the feature rule rerun then. Transitive packages get their own rows then; the notes record what the probe found.

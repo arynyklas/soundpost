@@ -65,7 +65,7 @@ use crate::erase_guard::EraseGuard;
 use crate::meta::MetaStore;
 use crate::reservation::{RESERVATION_SNAPSHOT_FILE, ReservationSnapshot};
 use crate::residual::{FileClass, HeldReason, ResidualFile};
-use crate::segment::{self, Segment, SegmentKey, SegmentSet, day_of, encode, file_name, index_key};
+use crate::segment::{self, Segment, SegmentKey, SegmentSet, day_of, file_name, index_key};
 use crate::snapshot::{CONF_STATE_FILE, GenerationSnapshot, SNAPSHOT_FILE, SnapshotSegment};
 use crate::store::{
     MetaSide, Retired, SharedCrash, StoreSource, TERM, clear_child, disk_fault, meta_child,
@@ -532,7 +532,9 @@ where
                 ordinal += 1;
             };
             names.insert(name.clone());
-            let bytes = encode(&key, &keep);
+            let encoding = segment::SegmentEncoding::from_code(header.encoding)
+                .unwrap_or(segment::SegmentEncoding::RowsV1);
+            let bytes = segment::encode_with_encoding(&key, &keep, encoding)?;
             let segment = Segment::open(&sealed_path(generation, &name), &bytes)?;
             files.push(Built {
                 name,

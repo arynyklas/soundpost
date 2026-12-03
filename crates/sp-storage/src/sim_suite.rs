@@ -18,6 +18,10 @@ use sp_model::{Cause, Fault, Id, Outcome, Receipt, RouteSlot};
 use sp_sim::{Clock, Completion, CompletionId, Disk, DiskError, DiskResult, Event, SimDisk, World};
 
 use crate::apply::{EntryOutcome, EntryRef};
+use crate::compact::{
+    CompactionOutcome, CompactionPolicy, CompactionReport, PreparedCompaction, SupersededSegment,
+    build_compaction_off_owner, plan_compaction,
+};
 use crate::cut::{CutDone, CutReport};
 use crate::deny::DenyEpoch;
 use crate::erase::{ErasePredicate, EraseReport};
@@ -903,6 +907,8 @@ pub struct SimGroup {
     _domain: Domain<SimDiskHandle>,
     /// The published deny epoch of the group (a handle reads through it).
     deny: Arc<DenyEpoch>,
+    /// Sealed segments replaced by local compaction, tracked by weak refs for deferred reclamation.
+    compacted_superseded: Vec<SupersededSegment>,
 }
 
 impl SimGroup {
@@ -1006,6 +1012,7 @@ impl SimGroup {
             cuts: 0,
             _domain: domain,
             deny: handle_deny,
+            compacted_superseded: Vec::new(),
         })
     }
 
@@ -1304,5 +1311,81 @@ impl SimGroup {
     pub fn residual(&mut self) -> Result<Vec<ResidualFile>, Fault> {
         let slot = self.meta.config.slot;
         self.meta.inventory(slot)
+    }
+
+    /// Runs compaction Phase 1 completely off-owner (without mutating the group or pausing
+    /// admission): plans from the current [`crate::view::View`] and builds compacted sealed pages.
+    /// A simulation test can hold the returned [`PreparedCompaction`] across arbitrary appends,
+    /// cuts, and pinned scans to exercise a stalled compaction worker (`D7.3-10`).
+    pub fn start_compaction(
+        &self,
+        policy: CompactionPolicy,
+    ) -> Result<Option<PreparedCompaction>, Fault> {
+        if self.state.is_dead() {
+            return Err(Fault::from(Cause::Latched));
+        }
+        let view = self.cell.current();
+        let deny = self.deny.snapshot();
+        let Some(plan) = plan_compaction(&view, deny, policy) else {
+            return Ok(None);
+        };
+        let plan_era = plan.era;
+        let source = self.source.clone();
+        let prepared = match build_compaction_off_owner(plan, |path| source.read_full_segment(path))
+        {
+            Ok(prepared) => prepared,
+            Err(err)
+                if crate::view::RecordSource::era(&*source) != plan_era
+                    || err.code() == sp_model::Code::Stale =>
+            {
+                return Ok(None);
+            }
+            Err(err) => return Err(err),
+        };
+        Ok(Some(prepared))
+    }
+
+    /// Runs compaction Phase 2: atomically commits `prepared` via the generation root CAS and
+    /// swaps the compacted segments into the live view without changing `era`. Returns `Ok(None)`
+    /// if a concurrent erasure or compaction superseded the plan.
+    pub fn finish_compaction(
+        &mut self,
+        prepared: PreparedCompaction,
+    ) -> Result<Option<CompactionReport>, Fault> {
+        if self.state.is_dead() {
+            return Err(Fault::from(Cause::Latched));
+        }
+        let era = self.meta.wal_generation();
+        match self.meta.publish_compaction(prepared)? {
+            CompactionOutcome::Superseded => Ok(None),
+            CompactionOutcome::Done(done) => {
+                let done = *done;
+                self.rt.on_compact(era, &done.removed, &done.added);
+                self.compacted_superseded.extend(done.superseded);
+                Ok(Some(done.report))
+            }
+        }
+    }
+
+    /// Runs one complete local compaction pass (`start_compaction` + `finish_compaction`).
+    pub fn compact_now(
+        &mut self,
+        policy: CompactionPolicy,
+    ) -> Result<Option<CompactionReport>, Fault> {
+        let Some(prepared) = self.start_compaction(policy)? else {
+            return Ok(None);
+        };
+        self.finish_compaction(prepared)
+    }
+
+    /// Reclaims superseded segment files left behind by compaction once no active scan pins them.
+    pub fn reclaim_compacted(&mut self, guard: &dyn EraseGuard) -> Result<usize, Fault> {
+        self.meta
+            .reclaim_compacted(&self.source, &mut self.compacted_superseded, guard)
+    }
+
+    /// Direct mutable access to [`MetaSide`] for inspecting metadata tables across reopens.
+    pub fn meta_mut(&mut self) -> &mut MetaSide<SimDiskHandle> {
+        &mut self.meta
     }
 }

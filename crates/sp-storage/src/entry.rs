@@ -48,7 +48,8 @@
 //! decoded record so a tampered header can never hide matching records from erasure (`D6-18`).
 
 use sp_model::{
-    BatchHash, Cause, Fault, Id, InvalidReason, MAX_BATCH_BYTES, MAX_RECORDS, NormalizedBatch,
+    BatchHash, Cause, CounterResetHint, Fault, HistogramFlavor, HistogramSpan, Id, IntegerBuckets,
+    InvalidReason, MAX_BATCH_BYTES, MAX_BODY, MAX_RECORDS, NativeHistogram, NormalizedBatch,
     Payload, QuotaConsumption, Record, RouteSlot, SIGNALS, Signal, Value,
 };
 
@@ -369,6 +370,9 @@ impl Writer {
     pub fn u64(&mut self, v: u64) {
         self.0.extend_from_slice(&v.to_le_bytes());
     }
+    pub fn i32(&mut self, v: i32) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
     pub fn i64(&mut self, v: i64) {
         self.0.extend_from_slice(&v.to_le_bytes());
     }
@@ -422,6 +426,9 @@ impl<'a> Reader<'a> {
     pub fn u64(&mut self) -> Result<u64, Fault> {
         Ok(u64::from_le_bytes(self.array()?))
     }
+    pub fn i32(&mut self) -> Result<i32, Fault> {
+        Ok(i32::from_le_bytes(self.array()?))
+    }
     pub fn i64(&mut self) -> Result<i64, Fault> {
         Ok(i64::from_le_bytes(self.array()?))
     }
@@ -433,15 +440,221 @@ impl<'a> Reader<'a> {
 const TAG_FLOAT: u8 = 1;
 const TAG_COUNT: u8 = 2;
 const TAG_BODY: u8 = 3;
+const TAG_HISTOGRAM: u8 = 4;
 
 /// Exact encoded byte length of one record in `SPBE` v1.
 fn encoded_record_len(record: &Record) -> usize {
     // kind (1) + owner_key_len (4) + owner_key + time (8) + admitted (8) + retain (8) + tag (1)
     let base = 30usize.saturating_add(record.owner_key.len());
     match &record.payload {
-        Payload::Sample(_) => base.saturating_add(8),
+        Payload::Sample(Value::Float { .. } | Value::Count(_)) => base.saturating_add(8),
+        Payload::Sample(Value::Histogram(h)) => {
+            base.saturating_add(4).saturating_add(h.encoded_len())
+        }
         Payload::Body(body) => base.saturating_add(4).saturating_add(body.len()),
     }
+}
+
+pub(crate) fn write_histogram(w: &mut Writer, h: &NativeHistogram) {
+    let is_float = u8::from(h.is_float());
+    let stale = u8::from(h.stale) << 1;
+    let reset = h.reset_hint.code() << 2;
+    let (pos_abs, neg_abs) = match &h.flavor {
+        HistogramFlavor::Integer {
+            positive_buckets,
+            negative_buckets,
+            ..
+        } => (
+            u8::from(matches!(positive_buckets, IntegerBuckets::Absolute(_))) << 4,
+            u8::from(matches!(negative_buckets, IntegerBuckets::Absolute(_))) << 5,
+        ),
+        HistogramFlavor::Float { .. } => (0, 0),
+    };
+    w.u8(is_float | stale | reset | pos_abs | neg_abs);
+    w.i32(h.schema);
+    w.u64(h.zero_threshold_bits);
+    w.u64(h.sum_bits);
+    w.u32(u32::try_from(h.positive_spans.len()).unwrap_or(u32::MAX));
+    for s in &h.positive_spans {
+        w.i32(s.offset);
+        w.u32(s.length);
+    }
+    w.u32(u32::try_from(h.negative_spans.len()).unwrap_or(u32::MAX));
+    for s in &h.negative_spans {
+        w.i32(s.offset);
+        w.u32(s.length);
+    }
+    w.u32(u32::try_from(h.custom_bounds_bits.len()).unwrap_or(u32::MAX));
+    for &b in &h.custom_bounds_bits {
+        w.u64(b);
+    }
+    match &h.flavor {
+        HistogramFlavor::Integer {
+            count,
+            zero_count,
+            positive_buckets,
+            negative_buckets,
+        } => {
+            w.u64(*count);
+            w.u64(*zero_count);
+            match positive_buckets {
+                IntegerBuckets::Delta(v) => {
+                    w.u32(u32::try_from(v.len()).unwrap_or(u32::MAX));
+                    for &d in v {
+                        w.i64(d);
+                    }
+                }
+                IntegerBuckets::Absolute(v) => {
+                    w.u32(u32::try_from(v.len()).unwrap_or(u32::MAX));
+                    for &c in v {
+                        w.u64(c);
+                    }
+                }
+            }
+            match negative_buckets {
+                IntegerBuckets::Delta(v) => {
+                    w.u32(u32::try_from(v.len()).unwrap_or(u32::MAX));
+                    for &d in v {
+                        w.i64(d);
+                    }
+                }
+                IntegerBuckets::Absolute(v) => {
+                    w.u32(u32::try_from(v.len()).unwrap_or(u32::MAX));
+                    for &c in v {
+                        w.u64(c);
+                    }
+                }
+            }
+        }
+        HistogramFlavor::Float {
+            count_bits,
+            zero_count_bits,
+            positive_buckets,
+            negative_buckets,
+        } => {
+            w.u64(*count_bits);
+            w.u64(*zero_count_bits);
+            w.u32(u32::try_from(positive_buckets.len()).unwrap_or(u32::MAX));
+            for &b in positive_buckets {
+                w.u64(b);
+            }
+            w.u32(u32::try_from(negative_buckets.len()).unwrap_or(u32::MAX));
+            for &b in negative_buckets {
+                w.u64(b);
+            }
+        }
+    }
+}
+
+pub(crate) fn read_histogram(r: &mut Reader<'_>) -> Result<NativeHistogram, Fault> {
+    let flags = r.u8()?;
+    if flags & 0b1100_0000 != 0 {
+        return Err(corrupt());
+    }
+    let is_float = (flags & 1) != 0;
+    let stale = (flags & 2) != 0;
+    let reset_hint = CounterResetHint::from_code((flags >> 2) & 0x03).ok_or_else(corrupt)?;
+    let pos_abs = (flags & 0x10) != 0;
+    let neg_abs = (flags & 0x20) != 0;
+    if is_float && (pos_abs || neg_abs) {
+        return Err(corrupt());
+    }
+    let schema = r.i32()?;
+    let zero_threshold_bits = r.u64()?;
+    let sum_bits = r.u64()?;
+
+    let read_spans = |r: &mut Reader<'_>| -> Result<Vec<HistogramSpan>, Fault> {
+        let n = r.u32()? as usize;
+        if n.checked_mul(8).is_none_or(|b| b > r.left()) {
+            return Err(corrupt());
+        }
+        let mut out = Vec::with_capacity(n);
+        for _ in 0..n {
+            out.push(HistogramSpan {
+                offset: r.i32()?,
+                length: r.u32()?,
+            });
+        }
+        Ok(out)
+    };
+    let positive_spans = read_spans(r)?;
+    let negative_spans = read_spans(r)?;
+
+    let bounds_len = r.u32()? as usize;
+    if bounds_len.checked_mul(8).is_none_or(|b| b > r.left()) {
+        return Err(corrupt());
+    }
+    let mut custom_bounds_bits = Vec::with_capacity(bounds_len);
+    for _ in 0..bounds_len {
+        custom_bounds_bits.push(r.u64()?);
+    }
+
+    let read_u64s = |r: &mut Reader<'_>| -> Result<Vec<u64>, Fault> {
+        let n = r.u32()? as usize;
+        if n.checked_mul(8).is_none_or(|b| b > r.left()) {
+            return Err(corrupt());
+        }
+        let mut out = Vec::with_capacity(n);
+        for _ in 0..n {
+            out.push(r.u64()?);
+        }
+        Ok(out)
+    };
+    let read_i64s = |r: &mut Reader<'_>| -> Result<Vec<i64>, Fault> {
+        let n = r.u32()? as usize;
+        if n.checked_mul(8).is_none_or(|b| b > r.left()) {
+            return Err(corrupt());
+        }
+        let mut out = Vec::with_capacity(n);
+        for _ in 0..n {
+            out.push(r.i64()?);
+        }
+        Ok(out)
+    };
+
+    let flavor = if is_float {
+        let count_bits = r.u64()?;
+        let zero_count_bits = r.u64()?;
+        let positive_buckets = read_u64s(r)?;
+        let negative_buckets = read_u64s(r)?;
+        HistogramFlavor::Float {
+            count_bits,
+            zero_count_bits,
+            positive_buckets,
+            negative_buckets,
+        }
+    } else {
+        let count = r.u64()?;
+        let zero_count = r.u64()?;
+        let positive_buckets = if pos_abs {
+            IntegerBuckets::Absolute(read_u64s(r)?)
+        } else {
+            IntegerBuckets::Delta(read_i64s(r)?)
+        };
+        let negative_buckets = if neg_abs {
+            IntegerBuckets::Absolute(read_u64s(r)?)
+        } else {
+            IntegerBuckets::Delta(read_i64s(r)?)
+        };
+        HistogramFlavor::Integer {
+            count,
+            zero_count,
+            positive_buckets,
+            negative_buckets,
+        }
+    };
+
+    Ok(NativeHistogram {
+        schema,
+        zero_threshold_bits,
+        sum_bits,
+        reset_hint,
+        positive_spans,
+        negative_spans,
+        custom_bounds_bits,
+        stale,
+        flavor,
+    })
 }
 
 /// Computes the exact encoded byte length of `batch` under `SPBE` v1 without allocating.
@@ -485,6 +698,14 @@ pub(crate) fn write_record(w: &mut Writer, record: &Record) {
             w.u8(TAG_COUNT);
             w.u64(*n);
         }
+        Payload::Sample(Value::Histogram(h)) => {
+            w.u8(TAG_HISTOGRAM);
+            let mut buf = Writer(Vec::with_capacity(h.encoded_len()));
+            write_histogram(&mut buf, h);
+            debug_assert_eq!(buf.0.len(), h.encoded_len());
+            w.u32(u32::try_from(buf.0.len()).unwrap_or(u32::MAX));
+            w.raw(&buf.0);
+        }
         Payload::Body(body) => {
             w.u8(TAG_BODY);
             w.u32(u32::try_from(body.len()).unwrap_or(u32::MAX));
@@ -503,6 +724,19 @@ pub(crate) fn read_record(r: &mut Reader<'_>) -> Result<Record, Fault> {
     let payload = match r.u8()? {
         TAG_FLOAT => Payload::Sample(Value::Float { bits: r.u64()? }),
         TAG_COUNT => Payload::Sample(Value::Count(r.u64()?)),
+        TAG_HISTOGRAM => {
+            let len = r.u32()? as usize;
+            if len > MAX_BODY {
+                return Err(corrupt());
+            }
+            let raw = r.raw(len)?;
+            let mut hr = Reader::new(raw);
+            let hist = read_histogram(&mut hr)?;
+            if hr.left() != 0 {
+                return Err(corrupt());
+            }
+            Payload::Sample(Value::Histogram(Box::new(hist)))
+        }
         TAG_BODY => {
             let len = r.u32()? as usize;
             Payload::Body(r.raw(len)?.to_vec())

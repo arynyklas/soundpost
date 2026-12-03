@@ -35,6 +35,10 @@ use sp_model::{
 use sp_sim::{Clock, Completion, CompletionId, DiskError, Mono, Wall};
 
 use crate::apply::{EntryRef, Staged};
+use crate::compact::{
+    CompactionOutcome, CompactionPolicy, CompactionReport, SupersededSegment,
+    build_compaction_off_owner, plan_compaction,
+};
 use crate::cut::CutReport;
 use crate::deny::{DeletePredicate, DenyCursor, DenyEpoch, DenySet, fence_payload};
 use crate::entry::{ErasureModePredicate, MAX_ENTRY, encode_batch_checked, encoded_batch_len};
@@ -49,6 +53,7 @@ use crate::pressure::{
 use crate::receipt::{self, ReceiptRequest};
 use crate::residual::{HeldReason, ResidualFile, ResidualReport};
 use crate::scan::{GroupRead, Hooks, ReadEnv, ReadLimits, ReadSite, Scan, ScanRequest};
+use crate::segment::Segment;
 use crate::slots::SlotPool;
 use crate::store::{
     GroupStore, MetaSide, Opened, RetainedCutDone, Retired, SharedCrash, StoreConfig, StoreSource,
@@ -304,6 +309,15 @@ enum LoopMsg {
     Resume {
         slot: usize,
     },
+    /// A local compaction committed a new generation: atomically swap its segments into the slot's
+    /// published [`View`] without changing `era` or pausing admission (`D7.3-10`).
+    Compacted {
+        slot: usize,
+        era: u64,
+        removed: BTreeSet<String>,
+        added: Vec<Arc<Segment>>,
+        ack: mpsc::SyncSender<()>,
+    },
     Stop,
 }
 
@@ -368,6 +382,8 @@ where
     finished: Mutex<Vec<SlotErasure>>,
     /// The readers of the file generations erasures replaced, until their handles are closed.
     retired: Mutex<Vec<Retired<X>>>,
+    /// Sealed segments replaced by local compaction, tracked by weak refs so active scans finish safely.
+    compacted_superseded: Mutex<Vec<SupersededSegment>>,
     /// The files a guard vetoed at the last reclamation, with its reason.
     vetoed: Mutex<BTreeMap<String, String>>,
     /// The background verification passes that completed, and the fault of the one that found damage.
@@ -919,7 +935,8 @@ fn run_loop<X: DurableDisk + Send + 'static>(
             | LoopMsg::CutRetainedDone { slot }
             | LoopMsg::Erase { slot }
             | LoopMsg::Erased { slot }
-            | LoopMsg::Resume { slot } => *slot,
+            | LoopMsg::Resume { slot }
+            | LoopMsg::Compacted { slot, .. } => *slot,
             LoopMsg::Stop => break,
         };
         let (Some(rt), Some(slot)) = (
@@ -1076,6 +1093,17 @@ fn run_loop<X: DurableDisk + Send + 'static>(
                         erase_state.insert(ix, ErasePhase::Resuming);
                     }
                 }
+            }
+            LoopMsg::Compacted {
+                era,
+                removed,
+                added,
+                ack,
+                ..
+            } => {
+                rt.on_compact(era, &removed, &added);
+                shared.crash.hit("compact_view_published");
+                let _ = ack.send(());
             }
             LoopMsg::Stop => break,
         }
@@ -1329,6 +1357,7 @@ where
                 resuming: AtomicBool::new(false),
                 finished: Mutex::new(Vec::new()),
                 retired: Mutex::new(Vec::new()),
+                compacted_superseded: Mutex::new(Vec::new()),
                 vetoed: Mutex::new(vetoes(&reclaimed.held)),
                 passes: AtomicU64::new(0),
                 verify_fault: Mutex::new(None),
@@ -2074,6 +2103,116 @@ where
         lock(&self.shared.cuts).iter().cloned().collect()
     }
 
+    /// Runs one local sealed-segment compaction pass on `slot` without pausing admission or
+    /// blocking appends, cuts, or scans (`D7.3-10`).
+    ///
+    /// Phase 1 (planning, reading input segments, deterministic merge/dedup, typed page encoding,
+    /// and optional zstd compression) executes completely off the owner loop and outside
+    /// `slot.meta`. Phase 2 briefly publishes the new generation atomically via CAS and installs
+    /// the compacted segments into the live [`crate::view::View`] without changing `era`.
+    /// Returns `Ok(None)` when no segments are eligible or when a concurrent erasure/compaction
+    /// superseded the plan.
+    pub fn compact_now(
+        &self,
+        ctx: &Ctx,
+        slot: RouteSlot,
+        policy: CompactionPolicy,
+    ) -> Result<Option<CompactionReport>, Fault> {
+        self.compact_with_hook(ctx, slot, policy, || {})
+    }
+
+    /// Like [`Engine::compact_now`], invoking `after_build` after Phase 1 finishes (still completely
+    /// off-owner and without holding `slot.meta`) and before Phase 2 acquires `slot.meta`.
+    pub fn compact_with_hook(
+        &self,
+        ctx: &Ctx,
+        slot: RouteSlot,
+        policy: CompactionPolicy,
+        after_build: impl FnOnce(),
+    ) -> Result<Option<CompactionReport>, Fault> {
+        let shared = &self.shared;
+        if shared.closing.load(Ordering::SeqCst) {
+            return Err(refusal(Cause::Closing));
+        }
+        ctx.check(&*shared.clock)?;
+        let Some(group) = shared.slot(slot) else {
+            return Err(refusal(Cause::Invalid(InvalidReason::Route)));
+        };
+        RecordSource::gate(&*group.source)?;
+
+        // Phase 1: completely off-owner and outside `group.meta` (never pauses admission!).
+        let view = group.cell.current();
+        let deny = group.deny.snapshot();
+        let Some(plan) = plan_compaction(&view, deny, policy) else {
+            return Ok(None);
+        };
+        let plan_era = plan.era;
+        let source = group.source.clone();
+        let prepared = match build_compaction_off_owner(plan, |path| source.read_full_segment(path))
+        {
+            Ok(prepared) => prepared,
+            Err(err) if source.era() != plan_era || err.code() == sp_model::Code::Stale => {
+                return Ok(None);
+            }
+            Err(err) => return Err(err),
+        };
+        drop(view);
+        after_build();
+
+        ctx.check(&*shared.clock)?;
+        if shared.closing.load(Ordering::SeqCst) {
+            return Err(refusal(Cause::Closing));
+        }
+
+        // Phase 2: brief atomic publication under `group.meta`; swap the view BEFORE releasing
+        // `group.meta` so any subsequent erasure sees the post-compaction segment set.
+        let mut meta_guard = lock(&group.meta);
+        let Some(meta) = meta_guard.as_mut() else {
+            return Err(refusal(Cause::Closing));
+        };
+        let era = meta.wal_generation();
+        let done = match meta.publish_compaction(prepared)? {
+            CompactionOutcome::Superseded => return Ok(None),
+            CompactionOutcome::Done(done) => *done,
+        };
+        let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+        let sent = shared.loops[group.loop_ix].send(LoopMsg::Compacted {
+            slot: usize::from(slot.get()),
+            era,
+            removed: done.removed,
+            added: done.added,
+            ack: ack_tx,
+        });
+        if sent.is_ok() {
+            let _ = ack_rx.recv();
+        }
+        lock(&group.compacted_superseded).extend(done.superseded);
+        drop(meta_guard);
+        Ok(Some(done.report))
+    }
+
+    /// Reclaims superseded sealed segment files left behind by compaction on `slot` once no
+    /// active scan pins them, no open read handle holds them, and `guard` permits removal.
+    pub fn reclaim_compacted(
+        &self,
+        slot: RouteSlot,
+        guard: &dyn EraseGuard,
+    ) -> Result<usize, Fault> {
+        let shared = &self.shared;
+        if shared.closing.load(Ordering::SeqCst) {
+            return Err(refusal(Cause::Closing));
+        }
+        let Some(group) = shared.slot(slot) else {
+            return Err(refusal(Cause::Invalid(InvalidReason::Route)));
+        };
+        let mut meta_guard = lock(&group.meta);
+        let Some(meta) = meta_guard.as_mut() else {
+            return Err(refusal(Cause::Closing));
+        };
+        let mut superseded = lock(&group.compacted_superseded);
+        meta.reclaim_compacted(&group.source, &mut superseded, guard)
+    }
+
     /// Erases the rows the published deny fences of `cap`'s organization hide, physically (design section 12, decision
     /// D110): in each open group, in turn, admission stops, the group goes quiet, the next file generation (a new WAL,
     /// metadata database and sealed segments without the erased rows, and the snapshot they start from) is published by
@@ -2269,7 +2408,7 @@ where
                 // a context that ends leaves the lease out; the files it holds are reported held below
                 let _ = readers.drain(ctx, &*self.shared.clock);
             }
-            let leases: BTreeSet<String> = retired.iter().flat_map(Retired::held).collect();
+            let mut leases: BTreeSet<String> = retired.iter().flat_map(Retired::held).collect();
             let mut meta = lock(&slot.meta);
             if slot.resuming.load(Ordering::SeqCst) {
                 drop(meta);
@@ -2278,7 +2417,25 @@ where
             let Some(meta) = meta.as_mut() else {
                 return Err(refusal(Cause::Closing));
             };
-            break meta.reclaim(slot.slot, &leases, guard)?;
+            let current_era = meta.wal_generation();
+            {
+                let compacted = lock(&slot.compacted_superseded);
+                for entry in compacted.iter() {
+                    if entry.is_pinned(current_era)
+                        || (entry.era == current_era
+                            && !slot.source.try_close_idle_segment(&entry.path))
+                    {
+                        leases.insert(entry.path.clone());
+                    }
+                }
+            }
+            let reclaimed = meta.reclaim(slot.slot, &leases, guard)?;
+            let removed_set: BTreeSet<&str> =
+                reclaimed.removed.iter().map(|f| f.path.as_str()).collect();
+            lock(&slot.compacted_superseded).retain(|entry| {
+                entry.era == current_era && !removed_set.contains(entry.path.as_str())
+            });
+            break reclaimed;
         };
         let gone: Vec<String> = reclaimed.removed.iter().map(|f| f.path.clone()).collect();
         slot.source.forget_retired(&gone);
@@ -2335,7 +2492,14 @@ where
                 report.unavailable.push(slot.slot);
                 continue;
             };
-            let leases: Vec<String> = lock(&slot.retired).iter().flat_map(Retired::held).collect();
+            let mut leases: Vec<String> =
+                lock(&slot.retired).iter().flat_map(Retired::held).collect();
+            let current_era = slot.source.era();
+            for entry in lock(&slot.compacted_superseded).iter() {
+                if entry.is_pinned(current_era) {
+                    leases.push(entry.path.clone());
+                }
+            }
             let vetoed = lock(&slot.vetoed).clone();
             for file in files.iter_mut().filter(|file| !file.live) {
                 if leases

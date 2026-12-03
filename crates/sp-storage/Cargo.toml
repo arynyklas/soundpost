@@ -27,6 +27,9 @@ sp-auth = { version = "0.0.0", path = "../sp-auth" }
 # The typed metadata store (`meta`). Its `StorageBackend` is the seam to `sp_sim::Disk`; the file backend that
 # `redb` also ships is never used (`docs/support/rust-dependencies.md`).
 redb = "5.0.0"
+# Optional RFC 8878 zstd page compression/decompression (Task 2.20, `docs/support/rust-dependencies.md`).
+# Pure Rust, MIT license, zero transitive dependencies (`default-features = false`, `std` only).
+ruzstd = { version = "0.9.1", default-features = false, features = ["std"] }
 
 [dev-dependencies]
 # The integration tests reach the raw layer through this dev-only edge.

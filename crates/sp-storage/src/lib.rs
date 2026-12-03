@@ -26,6 +26,8 @@
 
 pub(crate) mod access;
 pub mod apply;
+pub mod codec;
+pub mod compact;
 pub mod cut;
 pub mod deny;
 pub mod engine;

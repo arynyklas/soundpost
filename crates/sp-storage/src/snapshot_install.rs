@@ -1477,13 +1477,13 @@ where
             if seg.header.kind == Signal::Metric {
                 let bytes = read_file(&mut loader, &base.join(&seg.path)).map_err(read_fault)?;
                 let _ = Segment::open_with(&seg.path, &bytes, |header, row| {
-                    if let Payload::Sample(value) = row.record.payload {
+                    if let Payload::Sample(value) = &row.record.payload {
                         let (key, sample) = ApplyState::sample_key(
                             &header.org,
                             &header.project,
                             &row.record.owner_key,
                             row.record.time_ns,
-                            value,
+                            value.clone(),
                         );
                         new_apply.load_sample(key, sample);
                     }
