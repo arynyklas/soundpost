@@ -64,21 +64,40 @@ def run_host(host, cmd, timeout=60):
 
 def measure_tcp_mbps(host):
     probe_py = (
-        "import socket,threading,time\n"
-        "srv=socket.socket(); srv.bind(('127.0.0.1',0)); srv.listen(1); port=srv.getsockname()[1]\n"
-        "def rx():\n"
-        "  c,_=srv.accept()\n"
-        "  while c.recv(65536): pass\n"
-        "  c.close(); srv.close()\n"
-        "t=threading.Thread(target=rx,daemon=True); t.start()\n"
-        "cli=socket.create_connection(('127.0.0.1',port))\n"
-        "buf=b'x'*65536; n=0; t0=time.monotonic()\n"
-        "while time.monotonic()-t0<0.15: cli.sendall(buf); n+=len(buf)\n"
-        "cli.close(); t.join(timeout=2.0)\n"
-        "dt=max(0.001,time.monotonic()-t0)\n"
-        "print(int((n*8)/(dt*1_000_000)))\n"
+        "import socket,threading,time; "
+        "srv=socket.socket(); srv.bind(('127.0.0.1',0)); srv.listen(1); port=srv.getsockname()[1]; "
+        "rx=lambda: (lambda c: ([None for _ in iter(lambda: c.recv(65536), b'')], c.close(), srv.close()))(srv.accept()[0]); "
+        "t=threading.Thread(target=rx,daemon=True); t.start(); "
+        "cli=socket.create_connection(('127.0.0.1',port)); "
+        "buf=b'x'*65536; n=0; t0=time.monotonic(); "
+        "exec('while time.monotonic()-t0<0.2:\\n cli.sendall(buf)\\n n+=len(buf)'); "
+        "cli.close(); t.join(timeout=2.0); "
+        "dt=max(0.001,time.monotonic()-t0); "
+        "print(int((n*8)/(dt*1_000_000)))"
     )
-    rc, out, _ = run_host(host, f"python3 -c {json.dumps(probe_py)}", timeout=15)
+    rc, out, _ = run_host(host, f"python3 -c \"{probe_py}\"", timeout=15)
+    if rc == 0 and out.strip().isdigit():
+        return int(out.strip())
+    return 0
+
+
+def measure_peer_tcp_mbps(src_host, dst_host, dst_ip, port=19899):
+    """Measure real cross-host TCP throughput in Mbps between two lab VMs for virtio NICs."""
+    srv_py = (
+        f"import socket; s=socket.socket(); s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1); "
+        f"s.bind(('0.0.0.0',{port})); s.listen(1); s.settimeout(10); c,_=s.accept(); "
+        f"exec('while c.recv(65536): pass'); c.close(); s.close()"
+    )
+    cli_py = (
+        f"import socket,time; c=socket.create_connection(('{dst_ip}',{port}),timeout=5); "
+        f"b=b'x'*65536; n=0; t0=time.monotonic(); "
+        f"exec('while time.monotonic()-t0<0.5:\\n c.sendall(b)\\n n+=len(b)'); "
+        f"c.close(); dt=max(0.001,time.monotonic()-t0); print(int((n*8)/(dt*1_000_000)))"
+    )
+    srv_cmd = f"nohup python3 -c \"{srv_py}\" >/dev/null 2>&1 < /dev/null &"
+    run_host(dst_host, srv_cmd, timeout=15)
+    time.sleep(0.3)
+    rc, out, _ = run_host(src_host, f"python3 -c \"{cli_py}\"", timeout=15)
     if rc == 0 and out.strip().isdigit():
         return int(out.strip())
     return 0
@@ -1342,8 +1361,8 @@ class RemoteCluster:
             for (s, d), laddr in sorted(self.relay_links.items())
         )
         cmd = (
-            f"pkill -f '{remote_relay}' 2>/dev/null || true; "
-            f"setsid nohup python3 {remote_relay} --ctrl-bind 0.0.0.0:{self.base_port} {link_args} "
+            f"if [ -f {self.work_dir}/relay.pid ]; then kill $(cat {self.work_dir}/relay.pid) 2>/dev/null || true; sleep 0.2; fi; "
+            f"nohup python3 {remote_relay} --ctrl-bind 0.0.0.0:{self.base_port} {link_args} "
             f"> {self.work_dir}/relay.log 2>&1 < /dev/null & echo $! > {self.work_dir}/relay.pid"
         )
         run_host(self.relay_host, cmd, timeout=20)
@@ -1368,31 +1387,41 @@ class RemoteCluster:
         if voters is not None:
             extra_flags += "--voters " + ",".join(str(v) for v in voters) + " "
         cmd = (
-            f"{prep} && (ulimit -n 65536 2>/dev/null || true) && "
-            f"setsid nohup {self.binary} --node-id {node_id} --incarnation {self.incarnations[node_id]} "
+            f"{prep} || exit 1; ulimit -n 65536 2>/dev/null || true; "
+            f"nohup {self.binary} --node-id {node_id} --incarnation {self.incarnations[node_id]} "
             f"--data-dir {ddir} --peer-bind {self.peer_addrs[node_id]} --ctrl-bind {self.ctrl_addrs[node_id]} "
             f"--peers {peers_arg} --slots {self.slots} --cut-every 64 {extra_flags}"
             f">> {self.work_dir}/node-{node_id}.log 2>&1 < /dev/null & echo $! > {self.work_dir}/node-{node_id}.pid"
         )
         run_host(host, cmd, timeout=30)
-        for _ in range(100):
+        for _ in range(150):
             try:
                 if rpc(self.ctrl_addrs[node_id], {"cmd": "status"}, timeout=2.0).get("ok"):
                     return
             except OSError:
-                time.sleep(0.2)
+                time.sleep(0.25)
         raise RuntimeError(f"remote node {node_id} did not become ready")
 
     def kill_node(self, node_id, sig=signal.SIGKILL):
         host = self.hosts[node_id]
         signum = int(sig)
+        if signum != int(signal.SIGKILL):
+            try:
+                rpc(self.ctrl_addrs[node_id], {"cmd": "shutdown"}, timeout=3.0)
+            except OSError:
+                pass
         run_host(
             host,
             f"if [ -f {self.work_dir}/node-{node_id}.pid ]; then "
-            f"kill -{signum} $(cat {self.work_dir}/node-{node_id}.pid) 2>/dev/null || true; fi",
-            timeout=15,
+            f"PID=$(cat {self.work_dir}/node-{node_id}.pid); "
+            f"kill -{signum} \"$PID\" 2>/dev/null || true; "
+            f"for _ in $(seq 1 25); do kill -0 \"$PID\" 2>/dev/null || break; sleep 0.2; done; "
+            f"kill -9 \"$PID\" 2>/dev/null || true; "
+            f"for _ in $(seq 1 25); do kill -0 \"$PID\" 2>/dev/null || break; sleep 0.2; done; "
+            f"fi",
+            timeout=25,
         )
-        time.sleep(0.4)
+        time.sleep(0.2)
 
     def stop_all(self):
         for nid in (1, 2, 3, 4):
@@ -1412,18 +1441,24 @@ def run_reboot_cycles(reboot_vm, binary, work_dir, cycles=3):
     missing = 0
     witnesses = []
     read_backs = []
+    ddir = f"{work_dir}/reboot-node"
+    run_host(
+        reboot_vm,
+        f"if [ -f {work_dir}/reboot.pid ]; then PID=$(cat {work_dir}/reboot.pid); "
+        f"kill -9 \"$PID\" 2>/dev/null || true; fi; rm -rf {ddir} && mkdir -p {ddir}",
+        timeout=15,
+    )
     for c in range(1, cycles + 1):
         rc, before, _ = run_host(reboot_vm, "cat /proc/sys/kernel/random/boot_id", timeout=15)
         if rc != 0:
             return {"verdict": "FAIL", "error": f"reboot VM unreachable before cycle {c}"}
         before = before.strip()
-        ddir = f"{work_dir}/reboot-node"
         # Start a single-node qual_node, write and ACK a batch, record witness, then sysrq reboot!
         start_cmd = (
-            f"mkdir -p {ddir} && (ulimit -n 65536 2>/dev/null || true) && "
-            f"setsid nohup {binary} --node-id 1 --incarnation 1 "
+            f"mkdir -p {ddir} || exit 1; ulimit -n 65536 2>/dev/null || true; "
+            f"nohup {binary} --node-id 1 --incarnation 1 "
             f"--voters 1 --data-dir {ddir} --peer-bind 127.0.0.1:19811 --ctrl-bind 0.0.0.0:19821 "
-            f"--slots 2 --cut-every 16 >> {work_dir}/reboot.log 2>&1 < /dev/null &"
+            f"--slots 2 --cut-every 16 >> {work_dir}/reboot.log 2>&1 < /dev/null & echo $! > {work_dir}/reboot.pid"
         )
         run_host(reboot_vm, start_cmd, timeout=20)
         ip_rc, ip_out, _ = run_host(reboot_vm, "hostname -I | awk '{print $1}'", timeout=15)
@@ -1443,8 +1478,13 @@ def run_reboot_cycles(reboot_vm, binary, work_dir, cycles=3):
             return {"verdict": "FAIL", "error": f"cycle {c} append failed: {ack}"}
         witnesses.append({"cycle": c, "batch_no": bno, "cursor_index": ack.get("cursor_index", 0)})
         # Abrupt guest reboot (no sync, no unmount; PR-13: process/VM-level, not physical power loss).
-        # run_host catches TimeoutExpired when the kernel reboots before TCP FIN/RST arrives.
-        run_host(reboot_vm, "echo b > /proc/sysrq-trigger", timeout=10)
+        # Trigger via sudo -n when connected as non-root; run_host catches TimeoutExpired when the kernel reboots.
+        run_host(
+            reboot_vm,
+            "if [ \"$(id -u)\" -eq 0 ]; then echo 1 > /proc/sys/kernel/sysrq; echo b > /proc/sysrq-trigger; "
+            "else sudo -n sh -c 'echo 1 > /proc/sys/kernel/sysrq; echo b > /proc/sysrq-trigger'; fi",
+            timeout=10,
+        )
         after = None
         for _ in range(120):
             time.sleep(3)
@@ -1461,12 +1501,21 @@ def run_reboot_cycles(reboot_vm, binary, work_dir, cycles=3):
                     break
             except OSError:
                 time.sleep(0.2)
+        wait_for_leaders({1: ctrl}, [1], 3, timeout_s=20.0)
         rb = rpc(ctrl, {"cmd": "read_back", "slot": 0, "batch_no": bno, "key_seed": bno})
         read_backs.append({"cycle": c, "batch_no": bno, "receipt_ok": rb.get("receipt_ok"), "rows_found": rb.get("rows_found", 0), "cursor_index": rb.get("cursor_index", 0)})
         try:
             rpc(ctrl, {"cmd": "shutdown"}, timeout=2.0)
         except OSError:
             pass
+        run_host(
+            reboot_vm,
+            f"if [ -f {work_dir}/reboot.pid ]; then PID=$(cat {work_dir}/reboot.pid); "
+            f"kill -TERM \"$PID\" 2>/dev/null || true; "
+            f"for _ in $(seq 1 20); do kill -0 \"$PID\" 2>/dev/null || break; sleep 0.2; done; "
+            f"kill -9 \"$PID\" 2>/dev/null || true; fi",
+            timeout=15,
+        )
         if not rb.get("receipt_ok") or rb.get("rows_found", 0) < 1 or rb.get("cursor_index") != ack.get("cursor_index"):
             missing += 1
     return {
@@ -1543,6 +1592,14 @@ def main():
         slots=slots,
         base_port=args.base_port,
     )
+    # For virtio NICs that report no ethtool link speed, measure actual cross-VM TCP throughput!
+    for i, src_h in enumerate(hosts):
+        key = f"node-{i+1}"
+        if ":virtio" in probes[key]["nic"]:
+            peer_idx = (i + 1) % 3
+            mbps = measure_peer_tcp_mbps(src_h, hosts[peer_idx], cluster.host_ips[peer_idx + 1], port=19890 + i)
+            if mbps > 0:
+                probes[key]["nic"] = f"{probes[key]['nic']} (measured-cross-vm-tcp:{mbps}Mbps)"
     try:
         cluster.start_relay()
         for nid in (1, 2, 3):

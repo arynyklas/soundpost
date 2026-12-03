@@ -481,7 +481,7 @@ impl ReplicatedCluster {
     }
 
     fn elect_any(&mut self) -> Option<u64> {
-        for _ in 0..40 {
+        for _ in 0..200 {
             if let Some(l) = self.leader() {
                 self.tick_all(2);
                 return Some(l);

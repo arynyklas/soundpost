@@ -772,6 +772,17 @@ pub fn replay_snapshot_schedule(
                                     acks_sent += 1;
                                 }
                             }
+                            if follower.term() < *term {
+                                return Err(format!(
+                                    "snapshot install did not advance follower term to {}",
+                                    *term
+                                ));
+                            }
+                            if follower.conf_state().voters != voters {
+                                return Err(
+                                    "snapshot install did not adopt conf_state voters".to_owned()
+                                );
+                            }
                         }
                         staged_chunks.clear();
                         active_tid = None;
@@ -810,13 +821,14 @@ pub fn replay_snapshot_schedule(
                                 torn_install = true;
                             } else {
                                 current_gen = g;
+                                let cs = ConfState {
+                                    voters: voters.to_vec(),
+                                    ..ConfState::default()
+                                };
                                 let meta = SnapshotMetadata {
                                     index: stored_cut,
                                     term: if stored_cut == 0 { 0 } else { 1 },
-                                    conf_state: Some(ConfState {
-                                        voters: voters.to_vec(),
-                                        ..ConfState::default()
-                                    }),
+                                    conf_state: Some(cs.clone()),
                                 };
                                 let hs = HardState {
                                     term: if stored_cut == 0 { 0 } else { 1 },
@@ -826,10 +838,7 @@ pub fn replay_snapshot_schedule(
                                 let storage = ReplicaStorage::from_recovered(
                                     meta,
                                     hs,
-                                    ConfState {
-                                        voters: voters.to_vec(),
-                                        ..ConfState::default()
-                                    },
+                                    cs,
                                     Vec::<Entry>::new(),
                                     stored_cut,
                                     CacheLimits::default(),
@@ -845,6 +854,14 @@ pub fn replay_snapshot_schedule(
                                     ))),
                                 )
                                 .map_err(|e| format!("reopen follower: {e}"))?;
+                                if reopened.conf_state().voters != voters
+                                    || reopened.storage().conf_state_now().voters != voters
+                                {
+                                    return Err(
+                                        "reopened follower lost snapshot conf_state voters"
+                                            .to_owned(),
+                                    );
+                                }
                                 follower = reopened;
                             }
                         }

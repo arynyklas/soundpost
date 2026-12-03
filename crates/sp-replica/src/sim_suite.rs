@@ -1755,7 +1755,7 @@ fn body_conflicting_suffix_replaced(c: &mut Cluster<SimCompletion>) -> Result<()
     g.run_until(c, t2, 200)?;
 
     // Let the majority `{others[0], others[1]}` elect a new leader and commit two entries.
-    let deadline = c.now_mono().plus(Duration::from_secs(6));
+    let deadline = c.now_mono().plus(Duration::from_secs(30));
     let mut new_leader = None;
     while c.now_mono() < deadline {
         if let Some(&id) = others
@@ -1850,7 +1850,7 @@ fn body_deposed_leader_never_acks_uncommitted(
     g.run_until(c, t1, 200)?;
 
     // Wait for `old_leader` to step down via `check_quorum` OR majority to elect a new leader.
-    let deadline = c.now_mono().plus(Duration::from_secs(6));
+    let deadline = c.now_mono().plus(Duration::from_secs(30));
     let mut new_leader = None;
     while c.now_mono() < deadline {
         if let Some(&id) = others

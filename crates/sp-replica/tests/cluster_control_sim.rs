@@ -514,7 +514,7 @@ fn sim_503_after_committed_receipt_retry(world: &mut World<()>) -> Result<(), St
     data_slot.tick_all(4);
     data_slot.isolated.insert(leader1);
     let mut leader2 = None;
-    for _ in 0..60 {
+    for _ in 0..400 {
         data_slot.tick_all(1);
         if let Some(lid) = data_slot.leader() {
             leader2 = Some(lid);

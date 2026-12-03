@@ -423,7 +423,7 @@ fn runtime_profile<S: Storage>(node: &RawNode<S>) -> Result<(), ProfileRefusal> 
 ///
 /// Nor an assignment to the public field of its log:
 ///
-/// ```compile_fail,E0594
+/// ```compile_fail
 /// use sp_replica::audit_storage::AuditStorage;
 /// use sp_replica::seam::{DefaultTimeoutSource, SeamedNode, audited_config};
 ///

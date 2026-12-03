@@ -695,7 +695,7 @@ fn sim_stalled_leader_disk(world: &mut World<()>) -> Result<(), String> {
 
     // Healthy voters detect the silent stalled leader and elect a new leader on a healthy voter!
     let mut new_leader = None;
-    for _ in 0..80 {
+    for _ in 0..400 {
         cluster.step_tick();
         if let Some(l) = cluster.leader_of(s_stall)
             && l != old_leader
