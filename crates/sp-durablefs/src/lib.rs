@@ -24,6 +24,8 @@ use sp_sim::{Disk, DiskError, DiskResult, SimDisk, SimFile};
 mod crashpoints;
 mod nofile;
 pub use nofile::{NofileError, ensure_descriptors};
+mod statvfs;
+pub use statvfs::{LinuxPressureMeter, disk_space_from_statvfs_fields, statvfs_space};
 mod domain;
 mod generation;
 #[cfg(target_os = "linux")]

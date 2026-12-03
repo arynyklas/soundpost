@@ -25,9 +25,9 @@ testing = []
 sp-sim = { version = "0.0.0", path = "../sp-sim" }
 sha2 = { version = "0.11.2", default-features = false }
 
-# Task 1.9, ruling R-34: `getrlimit`/`setrlimit` of the descriptor ceiling in safe code (no subprocess, no `unsafe`).
+# Task 1.9, ruling R-34 (`getrlimit`/`setrlimit`) and Task 2.19 (`statvfs`, PR-11): safe Rust syscalls (no `unsafe`).
 [target.'cfg(target_os = "linux")'.dependencies]
-rustix = { version = "1.1.6", default-features = false, features = ["process", "std"] }
+rustix = { version = "1.1.6", default-features = false, features = ["fs", "process", "std"] }
 
 [dev-dependencies]
 # The integration tests reach the raw codecs through this dev-only edge.

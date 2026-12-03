@@ -22,9 +22,10 @@ use sp_durablefs::{
     Domain, DomainDisk, DurableDisk, GenerationRoot, LatchPolicy, MAX_MANIFEST_SEGMENTS, Member,
     MemberGate, MutableFile, Publication, child_dir,
 };
-use sp_model::{Cause, Fault, Id, Outcome, Stage};
+use sp_model::{Cause, Fault, Id, Outcome, Signal, Stage};
 use sp_sim::{Disk, DiskError, DiskResult};
 use sp_storage::pool::{Job, OrderedPool, Pool, Refused};
+use sp_storage::pressure::{AdmissionDecision, PressureRefusal, PressureStatus, PressureTracker};
 use sp_storage::wal::{GroupConfig, GroupWal, HardState, Input};
 
 use crate::apply::apply_entry;
@@ -348,6 +349,7 @@ pub enum ControlStoreError {
     Command(CommandError),
     Snapshot(SnapshotError),
     Disk(DiskError),
+    Pressure(PressureRefusal),
     Corrupt(String),
     Latched,
 }
@@ -362,6 +364,7 @@ impl ControlStoreError {
             ControlStoreError::Latched => Fault::at(Stage::Ambiguous, Cause::Latched),
             ControlStoreError::Corrupt(_) => Fault::at(Stage::NotCommitted, Cause::Corrupt),
             ControlStoreError::Command(e) => e.to_fault(),
+            ControlStoreError::Pressure(r) => r.to_fault(),
             _ => Fault::at(Stage::NotCommitted, Cause::FailedClosed),
         }
     }
@@ -384,6 +387,7 @@ impl fmt::Display for ControlStoreError {
             Self::Command(e) => write!(f, "control command error: {e}"),
             Self::Snapshot(e) => write!(f, "control snapshot error: {e}"),
             Self::Disk(e) => write!(f, "control disk error: {e}"),
+            Self::Pressure(r) => write!(f, "control disk pressure refusal: {r}"),
             Self::Corrupt(s) => write!(f, "corrupt control store: {s}"),
             Self::Latched => write!(f, "control domain is latched"),
         }
@@ -1423,6 +1427,7 @@ where
     live_cut_meta_path: Option<String>,
     tail_commands: u64,
     tail_bytes: u64,
+    pressure: Option<PressureTracker>,
 }
 
 /// Return tuple for [`ControlDomain::commit_command_with_effects`] and
@@ -1537,6 +1542,7 @@ where
             live_cut_meta_path,
             tail_commands: 0,
             tail_bytes: 0,
+            pressure: None,
         })
     }
 
@@ -1747,6 +1753,7 @@ where
                 live_cut_meta_path: Some(cut_meta_sealed.path.clone()),
                 tail_commands,
                 tail_bytes,
+                pressure: None,
             },
             report,
         ))
@@ -1775,6 +1782,91 @@ where
     /// Total bytes submitted to the underlying disk so far (`I-ctl-1`).
     pub fn bytes_submitted(&self) -> u64 {
         self.probe.bytes_submitted()
+    }
+
+    /// Whether the underlying control write domain has latched failed.
+    pub fn is_latched(&self) -> bool {
+        self.probe.gate() != MemberGate::Ready
+            || self.db.as_ref().is_none_or(|db| db.shared.is_latched())
+    }
+
+    /// Attaches a PR-11 [`PressureTracker`] to this control domain (`D12-2`, `D12-15`, `D12-16`).
+    /// Performs an initial sample immediately so a failing meter never starts from a false safe reading.
+    pub fn attach_pressure_tracker(&mut self, mut tracker: PressureTracker) -> PressureStatus {
+        let status = tracker.sample();
+        self.pressure = Some(tracker);
+        status
+    }
+
+    /// Returns the attached [`PressureTracker`], if any.
+    pub fn pressure_tracker(&self) -> Option<&PressureTracker> {
+        self.pressure.as_ref()
+    }
+
+    /// Mutable access to the attached [`PressureTracker`], if any.
+    pub fn pressure_tracker_mut(&mut self) -> Option<&mut PressureTracker> {
+        self.pressure.as_mut()
+    }
+
+    /// Samples the attached pressure meter and returns the updated typed status.
+    pub fn sample_pressure(&mut self) -> Option<PressureStatus> {
+        self.pressure.as_mut().map(PressureTracker::sample)
+    }
+
+    /// Returns the current typed pressure status without polling the meter.
+    pub fn pressure_status(&self) -> Option<PressureStatus> {
+        self.pressure.as_ref().map(PressureTracker::status)
+    }
+
+    /// Whether the attached pressure meter is currently failed (node unready per PR-11).
+    pub fn is_unready_due_to_pressure(&self) -> bool {
+        self.pressure
+            .as_ref()
+            .is_some_and(PressureTracker::is_meter_failed)
+    }
+
+    /// Commits a telemetry `ReserveAdmission` command gated by PR-11 disk pressure (`D12-2`,
+    /// `D12-15`, `D12-16`).
+    ///
+    /// * At `DenyLow` (90% or meter failure): refuses batches containing `replay_chunk`,
+    ///   `profile_chunk`, or `span` before any WAL write or quota charge; admits metrics, logs,
+    ///   and other standard signals.
+    /// * At `DenyAll` (95%): hard-denies all telemetry reservations before any WAL write or quota
+    ///   charge, preserving the consensus and audit reserve.
+    pub fn commit_telemetry_reservation(
+        &mut self,
+        command: Command,
+        signals: &[Signal],
+        admitted_at_ns: i64,
+        term: u64,
+    ) -> Result<(Outcome<CommandResult>, Option<ControlCutReport>), ControlStoreError> {
+        if !matches!(command.body, Body::ReserveAdmission { .. }) {
+            return Err(ControlStoreError::Command(CommandError::InvalidField(
+                "expected ReserveAdmission body",
+            )));
+        }
+        if signals.is_empty() {
+            return Err(ControlStoreError::Command(CommandError::InvalidField(
+                "reservation signals must be non-empty",
+            )));
+        }
+        if let Some(tracker) = self.pressure.as_mut() {
+            tracker.sample();
+            if let Err(refusal) = crate::reserve::check_reservation_pressure(tracker, signals) {
+                return Err(ControlStoreError::Pressure(refusal));
+            }
+        }
+        let next_seq = self.state.last_admission_seq().saturating_add(1);
+        let next_index = self.state.applied_index().saturating_add(1);
+        let entry = ControlEntry {
+            admission_seq: next_seq,
+            admitted_at_ns: admitted_at_ns.max(self.state.last_admitted_at_ns()),
+            term,
+            index: next_index,
+            command,
+        };
+        let (outcome, _effects, cut) = self.commit_entry_inner(entry, true)?;
+        Ok((outcome, cut))
     }
 
     /// Pins a `redb` read transaction on the current control database (`I-ctl-1`).
@@ -1824,8 +1916,29 @@ where
         &mut self,
         entry: ControlEntry,
     ) -> Result<CommitWithEffects, ControlStoreError> {
+        self.commit_entry_inner(entry, false)
+    }
+
+    fn commit_entry_inner(
+        &mut self,
+        entry: ControlEntry,
+        is_telemetry_reservation: bool,
+    ) -> Result<CommitWithEffects, ControlStoreError> {
         let payload = entry.encode().map_err(ControlStoreError::Command)?;
         let payload_len = payload.len() as u64;
+        if !is_telemetry_reservation && let Some(tracker) = self.pressure.as_mut() {
+            tracker.sample();
+            if matches!(entry.command.body, Body::ReserveAdmission { .. }) {
+                if tracker.class() == sp_storage::pressure::PressureClass::DenyAll
+                    && let AdmissionDecision::Deny(refusal) = tracker.evaluate_signals(&[])
+                {
+                    return Err(ControlStoreError::Pressure(refusal));
+                }
+            } else if let AdmissionDecision::Deny(refusal) = tracker.evaluate_reserved(payload_len)
+            {
+                return Err(ControlStoreError::Pressure(refusal));
+            }
+        }
         let wal = self.wal.as_mut().ok_or(ControlStoreError::Latched)?;
         wal.append(vec![Input::Entry {
             index: entry.index,
@@ -1901,6 +2014,27 @@ where
                 payload,
             });
             entries.push(entry);
+        }
+
+        if let Some(tracker) = self.pressure.as_mut() {
+            tracker.sample();
+            let has_telemetry_res = entries
+                .iter()
+                .any(|e| matches!(e.command.body, Body::ReserveAdmission { .. }));
+            let has_reserved_cmd = entries
+                .iter()
+                .any(|e| !matches!(e.command.body, Body::ReserveAdmission { .. }));
+            if has_telemetry_res
+                && tracker.class() == sp_storage::pressure::PressureClass::DenyAll
+                && let AdmissionDecision::Deny(refusal) = tracker.evaluate_signals(&[])
+            {
+                return Err(ControlStoreError::Pressure(refusal));
+            }
+            if has_reserved_cmd
+                && let AdmissionDecision::Deny(refusal) = tracker.evaluate_reserved(batch_bytes)
+            {
+                return Err(ControlStoreError::Pressure(refusal));
+            }
         }
 
         self.wal

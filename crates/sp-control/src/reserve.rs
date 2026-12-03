@@ -6,10 +6,12 @@
 //!
 //! Pure sans-IO core scanned by `cargo xtask lint-seams`.
 
+use core::fmt;
 use std::collections::{BTreeMap, BTreeSet};
 
 use sha2::{Digest, Sha256};
-use sp_model::{Cause, Fault, Id, InvalidReason, NormalizedBatch, Stage, sha256};
+use sp_model::{Cause, Fault, Id, InvalidReason, NormalizedBatch, Signal, Stage, sha256};
+use sp_storage::pressure::{AdmissionDecision, PressureClass, PressureRefusal, PressureTracker};
 use sp_storage::reservation::{CancelEvidence, CancelEvidenceOutcome};
 
 use crate::command::{CommandError, read_bool, read_id, read_u8, read_u16, read_u32, read_u64};
@@ -823,6 +825,78 @@ pub fn validate_reservation_for_proposal<'a>(
         return Err(Fault::at(Stage::NotCommitted, Cause::Conflict));
     }
     Ok(res)
+}
+
+/// Typed refusal returned by pressure-aware reservation admission validation (`D12-2`, `D12-16`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReservationPressureError {
+    /// Denied before proposal due to PR-11 disk pressure (`DenyLow` or `DenyAll`).
+    Pressure(PressureRefusal),
+    /// Denied by reservation / authority / binding validation.
+    Fault(Fault),
+}
+
+impl ReservationPressureError {
+    /// Converts this refusal to a public domain [`Fault`].
+    pub fn to_fault(self) -> Fault {
+        match self {
+            ReservationPressureError::Pressure(r) => r.to_fault(),
+            ReservationPressureError::Fault(f) => f,
+        }
+    }
+}
+
+impl fmt::Display for ReservationPressureError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ReservationPressureError::Pressure(r) => write!(f, "{r}"),
+            ReservationPressureError::Fault(fault) => write!(f, "{fault}"),
+        }
+    }
+}
+
+impl std::error::Error for ReservationPressureError {}
+
+/// Checks whether a telemetry reservation covering `signals` is permitted under PR-11 disk
+/// pressure (`D12-2`, `D12-15`, `D12-16`).
+///
+/// * At `Normal` and `Warn` (80%): allowed (capacity warning visible in [`PressureTracker::status`]).
+/// * At `DenyLow` (90% or meter failure): denies any batch containing `replay_chunk`,
+///   `profile_chunk`, or `span` with [`PressureRefusal::LowPriorityDenied`]; allows standard
+///   telemetry (`metric`, `log`, `error`, `job_attempt`, `capability`, `loss`, `condition`).
+/// * At `DenyAll` (95%): hard-denies all telemetry reservations with
+///   [`PressureRefusal::AllTelemetryDenied`] to protect the consensus and audit reserve.
+pub fn check_reservation_pressure(
+    tracker: &mut PressureTracker,
+    signals: &[Signal],
+) -> Result<PressureClass, PressureRefusal> {
+    match tracker.evaluate_signals(signals) {
+        AdmissionDecision::Allow { class, .. } => Ok(class),
+        AdmissionDecision::Deny(refusal) => Err(refusal),
+    }
+}
+
+/// Pressure-aware pre-proposal reservation validation (`D12-2`, `C03-8`, `C03-9`).
+///
+/// Evaluates PR-11 disk pressure against `batch`'s record signals BEFORE checking or proposing
+/// against the data slot, then runs [`validate_reservation_for_proposal`].
+pub fn validate_reservation_for_proposal_with_pressure<'a>(
+    state: &'a ControlState,
+    control_read_index: u64,
+    batch: &NormalizedBatch,
+    batch_new_canonical_series_ids: &[CanonicalSeriesId],
+    pressure: &mut PressureTracker,
+) -> Result<&'a ReservationRecord, ReservationPressureError> {
+    if let AdmissionDecision::Deny(refusal) = pressure.evaluate_batch(batch) {
+        return Err(ReservationPressureError::Pressure(refusal));
+    }
+    validate_reservation_for_proposal(
+        state,
+        control_read_index,
+        batch,
+        batch_new_canonical_series_ids,
+    )
+    .map_err(ReservationPressureError::Fault)
 }
 
 /// Validates owner-group cancellation evidence inside deterministic control apply (`C12-14`).

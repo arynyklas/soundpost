@@ -57,6 +57,9 @@ use sp_storage::group::{
     ReplicatedEntry,
 };
 use sp_storage::meta::{self, ReceiptKey};
+use sp_storage::pressure::{
+    AdmissionDecision, PressureClass, PressureRefusal, PressureStatus, PressureTracker,
+};
 use sp_storage::receipt::{self, ReceiptRequest};
 use sp_storage::segment::{decode_row, index_key};
 use sp_storage::snapshot::SnapshotConfState;
@@ -1966,6 +1969,8 @@ where
     hosted: HostedGroups,
     authority: Arc<AuthorityCell>,
     closing: bool,
+    pressure: Option<PressureTracker>,
+    last_pressure_refusal: Option<PressureRefusal>,
 }
 
 impl<X: DurableDisk + Send + 'static> ReplicatedNode<X>
@@ -1979,6 +1984,8 @@ where
             hosted: HostedGroups::new(),
             authority,
             closing: false,
+            pressure: None,
+            last_pressure_refusal: None,
         }
     }
 
@@ -2014,15 +2021,108 @@ where
         self.closing = true;
     }
 
+    /// Attaches a PR-11 [`PressureTracker`] to this replicated node (`D12-2`, `D12-15`, `D12-16`)
+    /// and performs an initial sample immediately.
+    pub fn attach_pressure_tracker(&mut self, mut tracker: PressureTracker) -> PressureStatus {
+        let status = tracker.sample();
+        self.pressure = Some(tracker);
+        status
+    }
+
+    /// Immediately samples the attached disk-pressure meter and returns the updated typed status.
+    pub fn sample_pressure(&mut self) -> Option<PressureStatus> {
+        self.pressure.as_mut().map(PressureTracker::sample)
+    }
+
+    /// Returns the current typed disk-pressure status without polling the meter.
+    pub fn pressure_status(&self) -> Option<PressureStatus> {
+        self.pressure.as_ref().map(PressureTracker::status)
+    }
+
+    /// Returns the most recent typed disk-pressure refusal recorded by this node, if any (`D12-16`).
+    pub fn last_pressure_refusal(&self) -> Option<PressureRefusal> {
+        self.last_pressure_refusal
+    }
+
+    /// Evaluates whether a telemetry batch is admitted under the node's current PR-11 disk pressure.
+    pub fn check_telemetry_admission(&mut self, batch: &NormalizedBatch) -> AdmissionDecision {
+        match self.pressure.as_mut() {
+            Some(tracker) => {
+                let decision = tracker.evaluate_batch(batch);
+                if let AdmissionDecision::Deny(refusal) = decision {
+                    self.last_pressure_refusal = Some(refusal);
+                }
+                decision
+            }
+            None => AdmissionDecision::Allow {
+                class: PressureClass::Normal,
+                warning: false,
+            },
+        }
+    }
+
+    /// Evaluates reserved consensus / control / receipt traffic against remaining reserved capacity (`D12-15`).
+    pub fn check_reserved_traffic(&mut self, required_bytes: u64) -> AdmissionDecision {
+        match self.pressure.as_mut() {
+            Some(tracker) => {
+                let decision = tracker.evaluate_reserved(required_bytes);
+                if let AdmissionDecision::Deny(refusal) = decision {
+                    self.last_pressure_refusal = Some(refusal);
+                }
+                decision
+            }
+            None => AdmissionDecision::Allow {
+                class: PressureClass::Normal,
+                warning: false,
+            },
+        }
+    }
+
+    /// Proposes a telemetry batch to the hosted voter group for `slot`, enforcing PR-11 disk
+    /// pressure before proposing to Raft or touching the WAL (`D12-2`, `D12-15`, `D12-16`).
+    pub fn propose_batch(
+        &mut self,
+        slot: RouteSlot,
+        token: u64,
+        scope: &Scope,
+        batch: &NormalizedBatch,
+        required_control_index: u64,
+        clock: Option<&dyn Clock>,
+    ) -> StepOutput {
+        let mut out = StepOutput::default();
+        if self.closing {
+            out.events.push(GroupOutEvent::Reply {
+                token,
+                outcome: Outcome::not_committed(Cause::Closing),
+            });
+            return out;
+        }
+        if let AdmissionDecision::Deny(refusal) = self.check_telemetry_admission(batch) {
+            out.events.push(GroupOutEvent::Reply {
+                token,
+                outcome: Outcome::not_committed(refusal.to_cause()),
+            });
+            return out;
+        }
+        let Some(group) = self.groups.get_mut(&slot) else {
+            out.events.push(GroupOutEvent::Reply {
+                token,
+                outcome: Outcome::not_committed(Cause::Invalid(InvalidReason::Route)),
+            });
+            return out;
+        };
+        group.propose_batch(token, scope, batch, required_control_index, clock)
+    }
+
     /// PR-10 check: returns typed non-retryable [`ReadError::UnsupportedSlot`] naming `slot` when
     /// this node hosts no voter for `slot`.
     pub fn check_slot_hosted(&self, slot: RouteSlot) -> Result<(), ReadError> {
         self.hosted.check_slot_hosted(slot.get())
     }
 
-    /// Node-level readiness (R-27 / `D7.1-21`): `Unready` naming every latched voter-group domain
-    /// whenever any hosted voter group's write domain or core is latched; healthy groups continue
-    /// serving unaffected.
+    /// Node-level readiness (R-27 / `D7.1-21` / PR-11): `Unready` naming every latched voter-group
+    /// domain whenever any hosted voter group's write domain or core is latched, or `Unready` with
+    /// [`UnreadyReason::PressureMeterFailed`] when the disk-pressure meter failed.
     pub fn readiness(&self) -> Readiness {
         if self.closing {
             return Readiness::Unready {
@@ -2035,14 +2135,23 @@ where
             .iter()
             .filter_map(|(&slot, g)| g.is_latched().then_some(slot))
             .collect();
-        if domains.is_empty() {
-            Readiness::Ready
-        } else {
-            Readiness::Unready {
+        if !domains.is_empty() {
+            return Readiness::Unready {
                 domains,
                 reason: UnreadyReason::Latched,
-            }
+            };
         }
+        if self
+            .pressure
+            .as_ref()
+            .is_some_and(PressureTracker::is_meter_failed)
+        {
+            return Readiness::Unready {
+                domains: Vec::new(),
+                reason: UnreadyReason::PressureMeterFailed,
+            };
+        }
+        Readiness::Ready
     }
 
     /// Voter-local fenced read of `slot` on this node, enforcing PR-10 (`UnsupportedSlot`) when

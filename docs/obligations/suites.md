@@ -69,6 +69,7 @@ Registration is bound to execution: a `sim` test runs its suite through `sp_sim:
 | ctl-effects-sim | sim | sp-control | 16 | 10000 |
 | ctl-cancel-sim | sim | sp-control | 16 | 10000 |
 | ctl-saga-sim | sim | sp-control | 16 | 10000 |
+| pressure-sim | sim | sp-control | 16 | 10000 |
 
 | suite | test |
 |---|---|
@@ -198,3 +199,5 @@ Registration is bound to execution: a `sim` test runs its suite through `sp_sim:
 | ctl-saga-sim | crates/sp-control/tests/saga_sim.rs::an_unavailable_group_blocks_completion_and_a_heal_lets_it_finish |
 | ctl-saga-sim | crates/sp-control/tests/saga_sim.rs::the_saga_commits_closing_epoch_barriers_and_cursors_in_order_and_reports_fencing_until_complete |
 | ctl-saga-sim | crates/sp-replica/tests/cluster_control_sim.rs::composed_three_voter_control_and_two_data_slots_end_to_end_reservation_cancel_and_saga_sim |
+| pressure-sim | crates/sp-control/tests/reserve_pressure.rs::at_95_telemetry_is_denied_and_control_audit_and_receipt_lookups_continue_until_the_reserve_is_exhausted |
+| pressure-sim | crates/sp-replica/tests/pressure_sim.rs::replicated_three_voter_pressure_reserve_and_full_disk_fsync_latch_sim |

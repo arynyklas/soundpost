@@ -43,6 +43,9 @@ use crate::erase_guard::EraseGuard;
 use crate::group::{CutSchedule, Dispatch, GroupCore, GroupCoreConfig, GroupRt, OpMeta};
 use crate::live::{Feed, SubscribeRequest};
 use crate::pool::{OrderedPool, Pool};
+use crate::pressure::{
+    AdmissionDecision, PressureMeter, PressureRefusal, PressureStatus, PressureTracker,
+};
 use crate::receipt::{self, ReceiptRequest};
 use crate::residual::{HeldReason, ResidualFile, ResidualReport};
 use crate::scan::{GroupRead, Hooks, ReadEnv, ReadLimits, ReadSite, Scan, ScanRequest};
@@ -141,6 +144,39 @@ struct PendingCut(Arc<AtomicUsize>);
 impl Drop for PendingCut {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Default interval between background disk-pressure samples on the engine clock (`plan2` Task 2.19).
+pub const DEFAULT_PRESSURE_POLL: Duration = Duration::from_secs(1);
+
+/// Disk-pressure metering configuration for [`Engine::open_with_pressure`] (`plan2` Task 2.19; PR-11).
+pub struct PressureConfig {
+    /// Disk-space meter (`sp_durablefs::LinuxPressureMeter` in production, `sp_sim::SimPressureMeter` in tests).
+    pub meter: Option<Arc<dyn PressureMeter>>,
+    /// Optional explicit reserved capacity in bytes (defaults to 5% of total filesystem capacity).
+    pub reserve_bytes: Option<u64>,
+    /// Minimum monotonic interval between automatic meter polls (`Duration::ZERO` samples on every check).
+    pub poll_interval: Duration,
+}
+
+impl PressureConfig {
+    /// No disk-pressure meter attached (legacy single-voter test default).
+    pub fn none() -> PressureConfig {
+        PressureConfig {
+            meter: None,
+            reserve_bytes: None,
+            poll_interval: DEFAULT_PRESSURE_POLL,
+        }
+    }
+
+    /// Configures a disk-pressure meter with default 5% reserve and 1 s poll interval.
+    pub fn new(meter: Arc<dyn PressureMeter>) -> PressureConfig {
+        PressureConfig {
+            meter: Some(meter),
+            reserve_bytes: None,
+            poll_interval: DEFAULT_PRESSURE_POLL,
+        }
     }
 }
 
@@ -344,6 +380,13 @@ struct Counts {
     bytes: u64,
 }
 
+struct EnginePressure {
+    tracker: PressureTracker,
+    poll_interval: Duration,
+    last_sampled: Mono,
+    last_refusal: Option<PressureRefusal>,
+}
+
 /// The most recent cut reports retained in memory for [`Engine::cuts`] (bounded to avoid unbounded RSS growth).
 const MAX_RETAINED_CUTS: usize = 4096;
 
@@ -377,6 +420,7 @@ where
     closing: Arc<AtomicBool>,
     cuts_pending: Arc<AtomicUsize>,
     cuts: Mutex<VecDeque<(RouteSlot, CutReport)>>,
+    pressure: Mutex<Option<EnginePressure>>,
     #[cfg(feature = "testing")]
     on_reply: Option<ReplyWitness>,
 }
@@ -1086,6 +1130,9 @@ pub enum UnreadyReason {
     /// A write domain is latched: a sync failed or the disk is full (rulings R-14 and R-15), or the group's owner failed
     /// closed. The latched domain refuses its operations; the others keep serving.
     Latched,
+    /// The disk-pressure meter failed: treated as the 90% deny class and marks the node unready
+    /// so a failing meter never persists a false safe reading (PR-11, `D12-2`, `D12-16`).
+    PressureMeterFailed,
     /// The engine is closing.
     Closing,
 }
@@ -1158,6 +1205,16 @@ where
     /// returned until every group's applied cut has reached its certified commit point and the superseded files that
     /// an interrupted erasure left behind are reclaimed (under [`EngineConfig::erase_guard`]).
     pub fn open(config: EngineConfig<X>) -> Result<Arc<Engine<X>>, Fault> {
+        Self::open_with_pressure(config, PressureConfig::none())
+    }
+
+    /// Opens the engine with PR-11 disk-pressure metering and reserved capacity tracking (`plan2` Task 2.19).
+    /// When `pressure.meter` is `Some`, an initial sample is taken before returning so a failing meter marks
+    /// the node unready immediately and never starts from a false safe reading.
+    pub fn open_with_pressure(
+        config: EngineConfig<X>,
+        pressure: PressureConfig,
+    ) -> Result<Arc<Engine<X>>, Fault> {
         let EngineConfig {
             dir,
             mut disks,
@@ -1308,6 +1365,20 @@ where
             ids: Arc::new(AtomicU64::new(1)),
             registry: Arc::new(Mutex::new(Vec::new())),
         };
+        let initial_pressure = pressure.meter.map(|meter| {
+            let mut tracker = match pressure.reserve_bytes {
+                Some(bytes) => PressureTracker::with_reserve_bytes(meter, bytes),
+                None => PressureTracker::new(meter),
+            };
+            tracker.sample();
+            EnginePressure {
+                tracker,
+                poll_interval: pressure.poll_interval,
+                last_sampled: clock.now_mono(),
+                last_refusal: None,
+            }
+        });
+        let has_pressure_meter = initial_pressure.is_some();
         let shared = Arc::new(Shared {
             slots: shared_slots,
             loops: senders,
@@ -1337,6 +1408,7 @@ where
             closing,
             cuts_pending: Arc::new(AtomicUsize::new(0)),
             cuts: Mutex::new(VecDeque::new()),
+            pressure: Mutex::new(initial_pressure),
             #[cfg(feature = "testing")]
             on_reply,
         });
@@ -1447,6 +1519,26 @@ where
                 })
                 .map_err(|_| Fault::from(Cause::Untyped))?,
         );
+        if has_pressure_meter && pressure.poll_interval > Duration::ZERO {
+            let pressure_shared = shared.clone();
+            threads.push(
+                std::thread::Builder::new()
+                    .name("sp-pressure".to_owned())
+                    .spawn(move || {
+                        while !pressure_shared.closing.load(Ordering::SeqCst) {
+                            let now = pressure_shared.clock.now_mono();
+                            if let Some(state) = lock(&pressure_shared.pressure).as_mut()
+                                && now.since(state.last_sampled) >= state.poll_interval
+                            {
+                                state.tracker.sample();
+                                state.last_sampled = now;
+                            }
+                            std::thread::sleep(POLL);
+                        }
+                    })
+                    .map_err(|_| Fault::from(Cause::Untyped))?,
+            );
+        }
         Ok(Arc::new(Engine {
             shared,
             threads: Mutex::new(threads),
@@ -1547,6 +1639,23 @@ where
         };
         // one fence for each open group, all proposed before any is awaited
         let bytes = payload.len() as u64;
+        // Control deletion fences use reserved capacity (`D12-15`): they continue under 80/90/95%
+        // disk pressure until the reserved capacity cannot fit the fence payloads.
+        let open_slots = shared.slots.iter().flatten().count() as u64;
+        let total_fence_bytes = bytes.saturating_mul(open_slots);
+        if let Some(state) = lock(&shared.pressure).as_mut() {
+            let now = shared.clock.now_mono();
+            if now.since(state.last_sampled) >= state.poll_interval {
+                state.tracker.sample();
+                state.last_sampled = now;
+            }
+            if let AdmissionDecision::Deny(refusal) =
+                state.tracker.evaluate_reserved(total_fence_bytes)
+            {
+                state.last_refusal = Some(refusal);
+                return Outcome::not_committed(refusal.to_cause());
+            }
+        }
         let mut pending: Vec<(Arc<Waiter>, Id)> = Vec::new();
         for slot in shared.slots.iter().flatten() {
             if let Err(cause) = shared.reserve(bytes) {
@@ -1680,6 +1789,17 @@ where
         if let Err(reason) = batch.check() {
             return Outcome::not_committed(Cause::Invalid(reason));
         }
+        if let Some(state) = lock(&shared.pressure).as_mut() {
+            let now = shared.clock.now_mono();
+            if now.since(state.last_sampled) >= state.poll_interval {
+                state.tracker.sample();
+                state.last_sampled = now;
+            }
+            if let AdmissionDecision::Deny(refusal) = state.tracker.evaluate_batch(batch) {
+                state.last_refusal = Some(refusal);
+                return Outcome::not_committed(refusal.to_cause());
+            }
+        }
         let payload = match encode_batch_checked(batch) {
             Ok(payload) => payload,
             Err(_) => return Outcome::not_committed(Cause::TooLarge),
@@ -1751,6 +1871,11 @@ where
             return Err(refusal(Cause::Forbidden));
         }
         let key = receipt::identity_of(org, request)?;
+        // Historical receipt lookups are read-only reserved traffic (`D12-15`): they continue while
+        // telemetry admissions are denied under disk pressure.
+        if let Some(state) = lock(&shared.pressure).as_mut() {
+            let _ = state.tracker.evaluate_reserved(0);
+        }
         let (tx, rx) = mpsc::sync_channel(1);
         let job_slot = slot.clone();
         shared
@@ -2238,10 +2363,58 @@ where
         ))
     }
 
-    /// The readiness of the node (design section 7.1, controller ruling R-27): `Ready`, or `Unready` naming the write
-    /// domains that are latched (a failed fsync or a full disk, or a group whose owner failed closed) and why. A closing
-    /// engine is unready, naming no domain. The state is read from the domains' own latches and never cleared by anything
-    /// but a recovery (a restart): it is explicit and never silent. The HTTP health surface that reports it is Phase 3.
+    /// Immediately samples the configured disk-pressure meter and returns the updated visible
+    /// typed status (`None` if the engine was opened without a pressure meter) (`D12-2`, `D12-16`).
+    pub fn sample_pressure(&self) -> Option<PressureStatus> {
+        let mut guard = lock(&self.shared.pressure);
+        let state = guard.as_mut()?;
+        let status = state.tracker.sample();
+        state.last_sampled = self.shared.clock.now_mono();
+        Some(status)
+    }
+
+    /// Returns the current visible typed disk-pressure status without triggering a new probe
+    /// (`D12-16`).
+    pub fn pressure_status(&self) -> Option<PressureStatus> {
+        lock(&self.shared.pressure)
+            .as_ref()
+            .map(|s| s.tracker.status())
+    }
+
+    /// Returns the most recent typed disk-pressure admission refusal, if any (`D12-16`).
+    pub fn last_pressure_refusal(&self) -> Option<PressureRefusal> {
+        lock(&self.shared.pressure)
+            .as_ref()
+            .and_then(|s| s.last_refusal)
+    }
+
+    /// Evaluates a telemetry batch against the current disk-pressure state without proposing it.
+    pub fn check_telemetry_admission(&self, batch: &NormalizedBatch) -> AdmissionDecision {
+        let mut guard = lock(&self.shared.pressure);
+        match guard.as_mut() {
+            Some(state) => {
+                let now = self.shared.clock.now_mono();
+                if now.since(state.last_sampled) >= state.poll_interval {
+                    state.tracker.sample();
+                    state.last_sampled = now;
+                }
+                let decision = state.tracker.evaluate_batch(batch);
+                if let AdmissionDecision::Deny(refusal) = decision {
+                    state.last_refusal = Some(refusal);
+                }
+                decision
+            }
+            None => AdmissionDecision::Allow {
+                class: crate::pressure::PressureClass::Normal,
+                warning: false,
+            },
+        }
+    }
+
+    /// The readiness of the node (design section 7.1, controller ruling R-27, PR-11): `Ready`, or
+    /// `Unready` naming the write domains that are latched (a failed fsync or a full disk, or a
+    /// group whose owner failed closed), or `Unready` with [`UnreadyReason::PressureMeterFailed`]
+    /// when the disk-pressure meter failed. A closing engine is unready, naming no domain.
     pub fn readiness(&self) -> Readiness {
         let shared = &self.shared;
         if shared.closing.load(Ordering::SeqCst) {
@@ -2259,14 +2432,22 @@ where
             })
             .map(|slot| slot.slot)
             .collect();
-        if domains.is_empty() {
-            Readiness::Ready
-        } else {
-            Readiness::Unready {
+        if !domains.is_empty() {
+            return Readiness::Unready {
                 domains,
                 reason: UnreadyReason::Latched,
-            }
+            };
         }
+        if lock(&shared.pressure)
+            .as_ref()
+            .is_some_and(|s| s.tracker.is_meter_failed())
+        {
+            return Readiness::Unready {
+                domains: Vec::new(),
+                reason: UnreadyReason::PressureMeterFailed,
+            };
+        }
+        Readiness::Ready
     }
 
     /// Waits until no operation is in flight.

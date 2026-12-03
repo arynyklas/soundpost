@@ -87,7 +87,7 @@ Locked at Task 0.4 for `xtask`, which parses `Cargo.lock` and the vendored manif
 
 | Crate | Version | License | Status | Purpose | Approver |
 |---|---|---|---|---|---|
-| `rustix` | 1.1.6 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | locked | `getrlimit`/`setrlimit` (features `process`, `std`) of the descriptor ceiling, `sp-durablefs` | controller under owner delegation, 2026-11-30, Task 1.9 R-34 |
+| `rustix` | 1.1.6 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | locked | `getrlimit`/`setrlimit` and `statvfs` (features `fs`, `process`, `std`) in `sp-durablefs` | controller under owner delegation, 2026-11-30, Task 1.9 R-34; Task 2.19 |
 | `bitflags` | 2.13.2 | MIT OR Apache-2.0 | locked | flag types under `rustix` | controller under owner delegation, 2026-11-30, Task 1.9 R-34 |
 | `linux-raw-sys` | 0.12.1 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | locked | Linux system call numbers and types under `rustix` | controller under owner delegation, 2026-11-30, Task 1.9 R-34 |
 | `errno` | 0.3.15 | MIT OR Apache-2.0 | locked | `errno` access under `rustix` | controller under owner delegation, 2026-11-30, Task 1.9 R-34 |

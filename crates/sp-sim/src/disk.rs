@@ -463,6 +463,9 @@ pub struct SimDisk {
     durable_names: BTreeMap<String, u64>,
     pending_names: Vec<PendingName>,
     submitted: u64,
+    /// Optional finite disk capacity in bytes: when set, writes/extensions that would push total
+    /// stored bytes above this ceiling fail with [`DiskError::DiskLost`] (modeling `ENOSPC`).
+    capacity_bytes: Option<u64>,
 }
 
 /// The normalized key of a path: its `/`-joined components. The empty key is the root directory.
@@ -515,6 +518,7 @@ impl SimDisk {
             durable_names: BTreeMap::new(),
             pending_names: Vec::new(),
             submitted: 0,
+            capacity_bytes: None,
         }
     }
 
@@ -713,6 +717,58 @@ impl SimDisk {
         );
         Ok(())
     }
+
+    /// Configures an optional finite capacity in bytes for full-disk (`ENOSPC`) fault simulation.
+    pub fn set_capacity(&mut self, capacity_bytes: Option<u64>) {
+        self.capacity_bytes = capacity_bytes;
+    }
+
+    /// Configured finite capacity in bytes, if any.
+    pub fn capacity(&self) -> Option<u64> {
+        self.capacity_bytes
+    }
+
+    /// Total bytes currently held across all live or durably-referenced inodes on this simulated
+    /// disk. Inodes unlinked or replaced by `rename` release their space once their directory
+    /// update is synced (`sync_dir`) or reclaimed on `crash`, while keeping open handles readable.
+    pub fn used_bytes(&self) -> u64 {
+        let mut live: BTreeSet<u64> = self.names.values().copied().collect();
+        live.extend(self.durable_names.values().copied());
+        live.into_iter().fold(0u64, |acc, id| {
+            let len = self.inodes.get(&id).map_or(0, |n| n.data.len() as u64);
+            acc.saturating_add(len)
+        })
+    }
+
+    /// Current [`crate::DiskSpace`] when a finite capacity is configured.
+    pub fn disk_space(&self) -> Option<crate::DiskSpace> {
+        let total = self.capacity_bytes?;
+        let used = self.used_bytes();
+        Some(crate::DiskSpace {
+            total_bytes: total,
+            available_bytes: total.saturating_sub(used),
+        })
+    }
+
+    fn check_capacity_growth(&self, growth: u64) -> DiskResult<()> {
+        if growth == 0 {
+            return Ok(());
+        }
+        if let Some(cap) = self.capacity_bytes
+            && self.used_bytes().saturating_add(growth) > cap
+        {
+            self.trace.event(
+                "disk",
+                format_args!(
+                    "enospc used={} growth={} cap={cap}",
+                    self.used_bytes(),
+                    growth
+                ),
+            );
+            return Err(DiskError::DiskLost);
+        }
+        Ok(())
+    }
 }
 
 impl Disk for SimDisk {
@@ -766,6 +822,8 @@ impl Disk for SimDisk {
         let id = self.inode_id(file)?;
         let ss = self.config.sector_size;
         let len = usize::try_from(len).map_err(|_| DiskError::InvalidPath)?;
+        let cur_len = self.inodes[&id].data.len();
+        self.check_capacity_growth(len.saturating_sub(cur_len) as u64)?;
         self.node(id).set_len(len, ss);
         self.trace
             .event("disk", format_args!("set_len inode={id} len={len}"));
@@ -828,6 +886,13 @@ impl Disk for SimDisk {
             self.rng.below(data.len() as u64) as usize
         };
         let random_slot = self.rng.next_u64();
+
+        let cur_len = self.inodes[&id].data.len();
+        let target_usize = usize::try_from(offset).map_err(|_| DiskError::UnexpectedEof)?;
+        let end_usize = target_usize
+            .checked_add(data.len())
+            .ok_or(DiskError::UnexpectedEof)?;
+        self.check_capacity_growth(end_usize.saturating_sub(cur_len) as u64)?;
 
         let node = self
             .inodes
@@ -968,5 +1033,73 @@ impl Disk for SimDisk {
 
     fn bytes_submitted(&self) -> u64 {
         self.submitted
+    }
+}
+
+#[cfg(test)]
+mod capacity_tests {
+    use super::*;
+
+    #[test]
+    fn capacity_accounts_for_overwrite_extend_shrink_remove_rename_and_crash() {
+        let mut disk = SimDisk::standalone(DiskConfig::default(), Seed(42));
+        disk.set_capacity(Some(1024));
+
+        // Write 800 bytes and sync.
+        let a = disk.create(Path::new("a")).expect("create a");
+        disk.write_all_at(a, 0, &[1u8; 800]).expect("write 800");
+        disk.sync_data(a).expect("sync a");
+        disk.sync_dir(Path::new("")).expect("sync root");
+        assert_eq!(disk.used_bytes(), 800);
+
+        // Overwrite in-place does not grow used_bytes and succeeds even with < 800 free.
+        disk.write_all_at(a, 100, &[2u8; 400])
+            .expect("in-place overwrite fits");
+        assert_eq!(disk.used_bytes(), 800);
+
+        // Extending past capacity fails with DiskLost (ENOSPC).
+        assert_eq!(
+            disk.write_all_at(a, 800, &[3u8; 300]),
+            Err(DiskError::DiskLost)
+        );
+        assert_eq!(disk.used_bytes(), 800);
+
+        // Shrinking via set_len frees space immediately so a new write fits.
+        disk.set_len(a, 200).expect("shrink a");
+        assert_eq!(disk.used_bytes(), 200);
+        disk.write_all_at(a, 200, &[4u8; 600])
+            .expect("extend after shrink fits");
+        disk.sync_data(a).expect("sync a");
+        assert_eq!(disk.used_bytes(), 800);
+
+        // Removing a durably-synced file frees its space once sync_dir commits the unlink.
+        disk.remove(Path::new("a")).expect("remove a");
+        assert_eq!(disk.used_bytes(), 800);
+        disk.sync_dir(Path::new("")).expect("sync unlink");
+        assert_eq!(disk.used_bytes(), 0);
+
+        // Space freed by remove+sync_dir can be reused by a new 800-byte file.
+        let b = disk.create(Path::new("b")).expect("create b");
+        disk.write_all_at(b, 0, &[5u8; 800])
+            .expect("write b after remove");
+        disk.sync_data(b).expect("sync b");
+        disk.sync_dir(Path::new("")).expect("sync root");
+        assert_eq!(disk.used_bytes(), 800);
+
+        // Atomic rename replacement frees the replaced inode after sync_dir.
+        for round in 0..4u8 {
+            let tmp = disk.create(Path::new("tmp")).expect("create tmp");
+            disk.write_all_at(tmp, 0, &[round; 200]).expect("write tmp");
+            disk.sync_data(tmp).expect("sync tmp");
+            disk.rename(Path::new("tmp"), Path::new("b"))
+                .expect("rename tmp -> b");
+            disk.sync_dir(Path::new("")).expect("sync rename");
+            assert_eq!(disk.used_bytes(), 200);
+        }
+
+        // Unsynced unlink before crash(Lose) keeps the durable file and its used_bytes intact.
+        disk.remove(Path::new("b")).expect("unsynced remove b");
+        disk.crash(CrashPolicy::Lose);
+        assert_eq!(disk.used_bytes(), 200);
     }
 }

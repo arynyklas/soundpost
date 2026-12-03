@@ -26,6 +26,7 @@ pub mod exec;
 mod harness;
 pub mod history;
 pub mod net;
+pub mod pressure;
 pub mod rng;
 pub mod schedule;
 pub mod seed;
@@ -40,6 +41,7 @@ pub use exec::{
     Completion, CompletionId, Event, Suite, TimerId, World, WorldConfig, valid_suite_name,
 };
 pub use net::{Delivery, NetConfig, NodeId, SimNet};
+pub use pressure::{DiskSpace, MeterError, PressureMeter, SimPressureMeter};
 pub use rng::{Rng, SimRng};
 pub use schedule::{
     EventOutcome, ReplayReport, Schedule, ScheduleClaim, ScheduleDriver, ScheduleError,

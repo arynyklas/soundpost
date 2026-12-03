@@ -39,6 +39,7 @@ pub(crate) mod lease;
 pub mod live;
 pub mod meta;
 pub mod pool;
+pub mod pressure;
 pub mod receipt;
 pub mod reservation;
 pub mod residual;
