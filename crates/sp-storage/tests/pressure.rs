@@ -15,7 +15,7 @@ use sp_durablefs::{LinuxPressureMeter, statvfs_space};
 use sp_model::{Code, NormalizedBatch, Outcome, Payload, Record, RouteSlot, Signal, Value};
 use sp_sim::{Clock, DiskSpace, MeterError, SimPressureMeter};
 use sp_storage::deny::DeletePredicate;
-use sp_storage::engine::{Engine, PressureConfig, Readiness, UnreadyReason};
+use sp_storage::engine::{DomainName, Engine, PressureConfig, Readiness, UnreadyReason};
 use sp_storage::pressure::{
     AdmissionDecision, AdmissionPriority, DENY_ALL_ENTER_PCT, DENY_ALL_EXIT_PCT,
     DENY_LOW_ENTER_PCT, DENY_LOW_EXIT_PCT, IntakeLoss, PressureClass, PressureRefusal,
@@ -688,7 +688,7 @@ fn a_full_disk_fsync_failure_still_returns_no_ack_and_latches() {
     assert_eq!(
         engine.readiness(),
         Readiness::Unready {
-            domains: vec![s2],
+            domains: vec![DomainName::slot(s2)],
             reason: UnreadyReason::Latched,
         }
     );
@@ -712,7 +712,7 @@ fn a_full_disk_fsync_failure_still_returns_no_ack_and_latches() {
     assert_eq!(
         engine.readiness(),
         Readiness::Unready {
-            domains: vec![s1, s2],
+            domains: vec![DomainName::slot(s1), DomainName::slot(s2)],
             reason: UnreadyReason::Latched,
         }
     );

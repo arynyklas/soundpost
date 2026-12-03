@@ -19,7 +19,7 @@ use sp_sim::{
     SimFile,
 };
 use sp_storage::deny::{DeletePredicate, DenyEpoch};
-use sp_storage::engine::{Engine, Readiness, UnreadyReason};
+use sp_storage::engine::{DomainName, Engine, Readiness, UnreadyReason};
 use sp_storage::erase_guard::NoGuard;
 use sp_storage::group::{CutSchedule, Dispatch, GroupCore, GroupCoreConfig, GroupRt};
 use sp_storage::live::SubscribeRequest;
@@ -402,7 +402,7 @@ fn h2_verify_bit_rot_makes_node_unready_stops_writes_and_stops_spinning() {
     assert_eq!(
         engine.readiness(),
         Readiness::Unready {
-            domains: vec![slot(S)],
+            domains: vec![DomainName::slot(slot(S))],
             reason: UnreadyReason::Latched,
         },
         "H-2: readiness must report Unready after sp-verify bit-rot"
@@ -1043,7 +1043,7 @@ fn review_bug_e_cut_sync_dir_exhausted_returns_non_retryable_latched() {
     assert_eq!(
         engine.readiness(),
         Readiness::Unready {
-            domains: vec![slot(S)],
+            domains: vec![DomainName::slot(slot(S))],
             reason: UnreadyReason::Latched,
         },
         "domain must be latched after post-mutation sync_dir Exhausted"

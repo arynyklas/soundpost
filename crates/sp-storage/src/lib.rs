@@ -59,4 +59,5 @@ pub mod snapshot_send;
 pub mod store;
 pub mod view;
 pub mod wal;
+pub mod watchdog;
 pub mod window;

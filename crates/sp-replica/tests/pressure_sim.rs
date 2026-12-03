@@ -29,7 +29,7 @@ use sp_sim::{
     Clock, DiskConfig, MeterError, Rng, Seed, SimClock, SimDisk, SimPressureMeter, Suite, Trace,
     Wall, World, sim,
 };
-use sp_storage::engine::{Readiness, UnreadyReason};
+use sp_storage::engine::{DomainName, Readiness, UnreadyReason};
 use sp_storage::pressure::{AdmissionDecision, PressureClass, PressureRefusal, PressureTracker};
 use sp_storage::receipt::ReceiptRequest;
 use sp_storage::sim_suite::{Probe, ProbeState, SharedDisk, SimDiskHandle};
@@ -652,7 +652,7 @@ fn sim_replicated_pressure(world: &mut World<()>) -> Result<(), String> {
     }
     if cluster.nodes[&leader].node.readiness()
         != (Readiness::Unready {
-            domains: vec![s],
+            domains: vec![DomainName::slot(s)],
             reason: UnreadyReason::Latched,
         })
     {
@@ -839,7 +839,7 @@ fn a_full_disk_fsync_failure_with_three_voters_returns_no_ack_and_latches() {
     assert_eq!(
         cluster.nodes[&leader].node.readiness(),
         Readiness::Unready {
-            domains: vec![s],
+            domains: vec![DomainName::slot(s)],
             reason: UnreadyReason::Latched,
         }
     );

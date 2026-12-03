@@ -24,7 +24,7 @@ use core::fmt;
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 
-use sp_model::{Cause, Ctx, Fault, ROUTE_SLOTS, Stage};
+use sp_model::{Cause, Ctx, Fault, ROUTE_SLOTS, Refusal, Stage};
 use sp_sim::{Clock, Mono};
 
 use crate::node::{Action, Event, ReplicaCore};
@@ -324,6 +324,12 @@ impl ReadIndexCoalescer {
                 Cause::Latched,
             )));
         }
+        if core.is_disk_hung() {
+            return Err(ReadError::Fault(Fault::at(
+                Stage::NotCommitted,
+                Cause::RetryableRefusal(Refusal::Overloaded),
+            )));
+        }
         if ctx.token().is_cancelled() {
             return Err(ReadError::Fault(Fault::at(
                 Stage::NotCommitted,
@@ -491,6 +497,28 @@ impl ReadIndexCoalescer {
     /// Resolves any `awaiting_apply` callers whose `effective_min_cursor <= applied_index`.
     pub fn on_applied(&mut self, applied_index: u64, clock: &dyn Clock) -> Vec<ResolvedRead> {
         self.drain_awaiting(applied_index, clock)
+    }
+
+    /// Fails all in-flight, awaiting-apply, and queued read waiters retryably (`Overloaded`,
+    /// never `Latched`) when this voter's write domain is marked hung by the watchdog (`D7.1-16`).
+    pub fn on_disk_hung(&mut self) -> Vec<ResolvedRead> {
+        let overloaded = ReadError::Fault(Fault::at(
+            Stage::NotCommitted,
+            Cause::RetryableRefusal(Refusal::Overloaded),
+        ));
+        let mut resolved = Vec::new();
+        if let Some(round) = self.in_flight.take() {
+            for w in round.waiters {
+                resolved.push((w.read_id, Err(overloaded)));
+            }
+        }
+        for (_, a) in core::mem::take(&mut self.awaiting_apply) {
+            resolved.push((a.read_id, Err(overloaded)));
+        }
+        for w in core::mem::take(&mut self.next_batch) {
+            resolved.push((w.read_id, Err(overloaded)));
+        }
+        resolved
     }
 
     /// Polls caller deadlines and cancellations across `awaiting_apply`, `in_flight`, and

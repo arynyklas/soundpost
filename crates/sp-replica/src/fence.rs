@@ -464,6 +464,25 @@ impl ReadIndexTracker {
             .map(|p| (p.token, Fault::at(Stage::NotCommitted, Cause::Latched)))
             .collect()
     }
+
+    /// Fails all pending reads retryably (`Overloaded`, never `Latched`) when this voter's write
+    /// domain is marked hung by the watchdog (`D7.1-16`, R-31), ensuring no pre-hang `ReadState`
+    /// survives across a disk stall.
+    pub fn on_disk_hung(&mut self) -> Vec<(u64, Fault)> {
+        let all = std::mem::take(&mut self.by_req);
+        self.token_to_req.clear();
+        all.into_values()
+            .map(|p| {
+                (
+                    p.token,
+                    Fault::at(
+                        Stage::NotCommitted,
+                        Cause::RetryableRefusal(Refusal::Overloaded),
+                    ),
+                )
+            })
+            .collect()
+    }
 }
 
 // ------------------------------------------------------------------------------------------------

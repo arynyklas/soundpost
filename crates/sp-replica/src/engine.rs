@@ -42,7 +42,7 @@ use sp_auth::{Permission, Scope, SourceName};
 use sp_durablefs::{CrashPoints, Domain, DomainDisk, DurableDisk, Member};
 use sp_model::{
     Cause, Ctx, Cursor, Fault, Id, InvalidReason, NormalizedBatch, Outcome, Receipt, Record,
-    RouteSlot, Signal, SourceClass, Stage,
+    Refusal, RouteSlot, Signal, SourceClass, Stage,
 };
 use sp_sim::{Clock, Completion, CompletionId, DiskError, Mono, Wall};
 use sp_storage::apply::{
@@ -55,7 +55,6 @@ use sp_storage::compact::{
 };
 use sp_storage::cut::CutDone;
 use sp_storage::deny::{DenyEpoch, DenySet};
-use sp_storage::engine::{Readiness, UnreadyReason};
 use sp_storage::entry::{
     MAX_ENTRY, decode_batch, decode_probe, encode_batch_checked, encoded_batch_len,
 };
@@ -91,6 +90,10 @@ use sp_storage::store::{
 use sp_storage::view::{AuthorityCell, RecordSource, View, ViewCell};
 use sp_storage::wal::{
     HardState as WalHardState, Locator, WalAction, WalIo, WalIoResult as IoResult,
+};
+pub use sp_storage::watchdog::{
+    DiskOpKind, DiskWatchdog, DomainName, NodeReadiness, OverdueOp, Readiness, UnreadyReason,
+    WatchdogConfig, WatchdogOpId, WatchdogStatus,
 };
 
 use crate::errors::{ApplyError, PersistError};
@@ -643,8 +646,46 @@ where
             || self.source.gate().is_err()
     }
 
+    /// Whether the hung-disk watchdog currently marks this group's write domain hung (transient;
+    /// never latched, `D7.1-16`, R-31).
+    pub fn is_disk_hung(&self) -> bool {
+        self.replica.is_disk_hung()
+    }
+
     pub fn is_serving(&self) -> bool {
-        !self.is_latched() && self.replica.is_serving()
+        !self.is_latched() && !self.is_disk_hung() && self.replica.is_serving()
+    }
+
+    /// Notifies this group's [`ReplicaCore`] whether its write domain is currently hung according
+    /// to the disk watchdog (`D7.1-16`, R-31). Never latches the domain.
+    pub fn set_disk_hung(&mut self, hung: bool, clock: Option<&dyn Clock>) -> StepOutput {
+        self.note_clock(clock);
+        let mut out = StepOutput::default();
+        self.sync_domain_latch(clock, &mut out);
+        if self.replica.is_disk_hung() != hung {
+            let actions = self.replica.on_event(ReplicaEvent::SetDiskHung { hung });
+            self.process_replica_actions(actions, clock, &mut out);
+            if hung {
+                for (read_id, res) in self.read_coalescer.on_disk_hung() {
+                    if let Err(error) = res {
+                        out.events
+                            .push(GroupOutEvent::ReadFailed { read_id, error });
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Synchronizes any write-domain or `GroupCore` latch into [`ReplicaCore`] immediately so a
+    /// latched voter ceases campaigning and emitting persistence-dependent responses (`D7.1-29`).
+    fn sync_domain_latch(&mut self, clock: Option<&dyn Clock>, out: &mut StepOutput) {
+        if self.is_latched() && !self.replica.is_latched() {
+            let actions = self.replica.on_event(ReplicaEvent::DomainLatched {
+                reason: "write domain latched".to_owned(),
+            });
+            self.process_replica_actions(actions, clock, out);
+        }
     }
 
     pub fn report(&self) -> &OpenReport {
@@ -743,6 +784,7 @@ where
     pub fn tick(&mut self, clock: Option<&dyn Clock>) -> StepOutput {
         self.note_clock(clock);
         let mut out = StepOutput::default();
+        self.sync_domain_latch(clock, &mut out);
         let actions = self.replica.on_event(ReplicaEvent::Tick);
         self.process_replica_actions(actions, clock, &mut out);
         out
@@ -752,6 +794,7 @@ where
     pub fn campaign(&mut self, clock: Option<&dyn Clock>) -> StepOutput {
         self.note_clock(clock);
         let mut out = StepOutput::default();
+        self.sync_domain_latch(clock, &mut out);
         let actions = self.replica.on_event(ReplicaEvent::Campaign);
         self.process_replica_actions(actions, clock, &mut out);
         out
@@ -761,6 +804,7 @@ where
     pub fn on_message(&mut self, msg: PeerMessage, clock: Option<&dyn Clock>) -> StepOutput {
         self.note_clock(clock);
         let mut out = StepOutput::default();
+        self.sync_domain_latch(clock, &mut out);
         let actions = self.replica.on_event(ReplicaEvent::Message(msg));
         self.process_replica_actions(actions, clock, &mut out);
         out
@@ -770,6 +814,7 @@ where
     pub fn on_unreachable(&mut self, peer: u64, clock: Option<&dyn Clock>) -> StepOutput {
         self.note_clock(clock);
         let mut out = StepOutput::default();
+        self.sync_domain_latch(clock, &mut out);
         let actions = self.replica.on_event(ReplicaEvent::Unreachable { peer });
         self.process_replica_actions(actions, clock, &mut out);
         out
@@ -779,6 +824,7 @@ where
     pub fn on_proposal_deadline(&mut self, token: u64, clock: Option<&dyn Clock>) -> StepOutput {
         self.note_clock(clock);
         let mut out = StepOutput::default();
+        self.sync_domain_latch(clock, &mut out);
         let actions = self
             .replica
             .on_event(ReplicaEvent::ProposalDeadline { token });
@@ -797,10 +843,18 @@ where
         clock: Option<&dyn Clock>,
     ) -> StepOutput {
         let mut out = StepOutput::default();
+        self.sync_domain_latch(clock, &mut out);
         if self.is_latched() {
             out.events.push(GroupOutEvent::Reply {
                 token,
                 outcome: Outcome::not_committed(Cause::Latched),
+            });
+            return out;
+        }
+        if self.is_disk_hung() {
+            out.events.push(GroupOutEvent::Reply {
+                token,
+                outcome: Outcome::not_committed(Cause::RetryableRefusal(Refusal::Overloaded)),
             });
             return out;
         }
@@ -874,10 +928,18 @@ where
         clock: Option<&dyn Clock>,
         out: &mut StepOutput,
     ) {
+        self.sync_domain_latch(clock, out);
         if self.is_latched() {
             out.events.push(GroupOutEvent::Reply {
                 token,
                 outcome: Outcome::not_committed(Cause::Latched),
+            });
+            return;
+        }
+        if self.is_disk_hung() {
+            out.events.push(GroupOutEvent::Reply {
+                token,
+                outcome: Outcome::not_committed(Cause::RetryableRefusal(Refusal::Overloaded)),
             });
             return;
         }
@@ -908,6 +970,7 @@ where
         clock: Option<&dyn Clock>,
     ) -> StepOutput {
         let mut out = StepOutput::default();
+        self.sync_domain_latch(clock, &mut out);
         let actions = self
             .replica
             .on_event(ReplicaEvent::ProposeConfChange { token, change });
@@ -937,7 +1000,7 @@ where
                 .disk()
                 .latch_domain("replicated group WAL failed closed");
         }
-        if self.group_rt.core().is_latched() {
+        if self.group_rt.core().is_latched() || self.source.gate().is_err() {
             if let Some(num) = self.pending_wal_readies.pop_front() {
                 let actions = self.replica.on_event(ReplicaEvent::Persisted {
                     generation: self.owner_generation,
@@ -947,6 +1010,9 @@ where
                 self.pending_wal_readies.clear();
                 self.process_replica_actions(actions, clock, &mut out);
             }
+            // Guarantee `ReplicaCore` latches even if `pending_wal_readies` was empty or held a
+            // ready number `<= certified_ready()` that `handle_persisted` dropped as stale.
+            self.sync_domain_latch(clock, &mut out);
             return out;
         }
         let certified = self.group_rt.take_certified_readies();
@@ -1000,7 +1066,7 @@ where
                 .latch_domain("replicated group metadata apply failed closed");
         }
         match applied_cut {
-            Some(cut) if !self.group_rt.core().is_latched() => {
+            Some(cut) if !self.is_latched() => {
                 let actions = self.replica.on_event(ReplicaEvent::Applied {
                     generation: self.owner_generation,
                     upto: cut,
@@ -1009,14 +1075,16 @@ where
                 self.process_replica_actions(actions, clock, &mut out);
                 let fallback = FixedMonoClock(self.last_mono);
                 let clk: &dyn Clock = clock.unwrap_or(&fallback);
-                for (read_id, res) in self.read_coalescer.on_applied(cut, clk) {
-                    match res {
-                        Ok(fence) => {
-                            out.events.push(GroupOutEvent::ReadReady { read_id, fence });
-                        }
-                        Err(error) => {
-                            out.events
-                                .push(GroupOutEvent::ReadFailed { read_id, error });
+                if !self.is_disk_hung() {
+                    for (read_id, res) in self.read_coalescer.on_applied(cut, clk) {
+                        match res {
+                            Ok(fence) => {
+                                out.events.push(GroupOutEvent::ReadReady { read_id, fence });
+                            }
+                            Err(error) => {
+                                out.events
+                                    .push(GroupOutEvent::ReadFailed { read_id, error });
+                            }
                         }
                     }
                 }
@@ -1051,6 +1119,7 @@ where
                 .disk()
                 .latch_domain("replicated group cut failed closed");
         }
+        self.sync_domain_latch(None, &mut out);
         out
     }
 
@@ -1188,6 +1257,7 @@ where
             result: Err(PersistError::Latched),
         });
         self.process_replica_actions(actions, clock, &mut out);
+        self.sync_domain_latch(clock, &mut out);
         out
     }
 
@@ -1201,6 +1271,8 @@ where
         clock: &dyn Clock,
     ) -> Result<(u64, StepOutput), ReadError> {
         self.last_mono = clock.now_mono();
+        let mut out = StepOutput::default();
+        self.sync_domain_latch(Some(clock), &mut out);
         let read_id = self.read_coalescer.enqueue_read(
             hosted,
             &self.replica,
@@ -1209,7 +1281,6 @@ where
             ctx,
             clock,
         )?;
-        let mut out = StepOutput::default();
         if let Some((_, actions)) = self.read_coalescer.dispatch_if_idle(&mut self.replica) {
             self.process_replica_actions(actions, Some(clock), &mut out);
         }
@@ -1220,6 +1291,7 @@ where
     pub fn poll_read_deadlines(&mut self, clock: &dyn Clock) -> StepOutput {
         self.last_mono = clock.now_mono();
         let mut out = StepOutput::default();
+        self.sync_domain_latch(Some(clock), &mut out);
         let (resolved, actions) = self
             .read_coalescer
             .poll_deadlines_with_core(&mut self.replica, clock);
@@ -1240,8 +1312,9 @@ where
         &mut self,
         clock: Option<&dyn Clock>,
     ) -> Result<(u64, StepOutput), crate::fence::FenceError> {
-        let (tok, actions) = self.fence_coord.begin_leadership(&mut self.replica)?;
         let mut out = StepOutput::default();
+        self.sync_domain_latch(clock, &mut out);
+        let (tok, actions) = self.fence_coord.begin_leadership(&mut self.replica)?;
         self.process_replica_actions(actions, clock, &mut out);
         Ok((tok, out))
     }
@@ -1252,10 +1325,11 @@ where
         token: FenceToken,
         clock: Option<&dyn Clock>,
     ) -> Result<(u64, StepOutput), crate::fence::FenceError> {
+        let mut out = StepOutput::default();
+        self.sync_domain_latch(clock, &mut out);
         let (tok, actions) = self
             .fence_coord
             .begin_validate_fence(&mut self.replica, token)?;
-        let mut out = StepOutput::default();
         self.process_replica_actions(actions, clock, &mut out);
         Ok((tok, out))
     }
@@ -1623,10 +1697,18 @@ where
         clock: Option<&dyn Clock>,
     ) -> StepOutput {
         let mut out = StepOutput::default();
+        self.sync_domain_latch(clock, &mut out);
         if self.is_latched() {
             out.events.push(GroupOutEvent::Reply {
                 token,
                 outcome: Outcome::not_committed(Cause::Latched),
+            });
+            return out;
+        }
+        if self.is_disk_hung() {
+            out.events.push(GroupOutEvent::Reply {
+                token,
+                outcome: Outcome::not_committed(Cause::RetryableRefusal(Refusal::Overloaded)),
             });
             return out;
         }
@@ -2063,6 +2145,16 @@ where
                 self.finish_release(req.token, req.term, req.applied, Err(Cause::Latched), out);
                 continue;
             }
+            if self.is_disk_hung() {
+                self.finish_release(
+                    req.token,
+                    req.term,
+                    req.applied,
+                    Err(Cause::RetryableRefusal(Refusal::Overloaded)),
+                    out,
+                );
+                continue;
+            }
             if self.replica.role() != StateRole::Leader || self.replica.term() != req.term {
                 self.finish_release(req.token, req.term, req.applied, Err(Cause::NoLeader), out);
                 continue;
@@ -2264,13 +2356,50 @@ where
                         out.events.push(GroupOutEvent::Point("release_ready"));
                         self.crash.hit("release_ready");
                         let ok = !self.is_latched()
+                            && !self.is_disk_hung()
                             && self.replica.role() == StateRole::Leader
                             && self.replica.term() == req.term
                             && term == req.term
                             && index >= req.index
                             && self.group_rt.core().published() >= req.applied;
-                        let decision = if ok { Ok(()) } else { Err(Cause::NoLeader) };
+                        let decision = if ok {
+                            Ok(())
+                        } else if self.is_disk_hung() {
+                            Err(Cause::RetryableRefusal(Refusal::Overloaded))
+                        } else {
+                            Err(Cause::NoLeader)
+                        };
                         self.finish_release(req.token, req.term, req.applied, decision, out);
+                    } else if self.is_disk_hung() {
+                        let overloaded = Fault::at(
+                            Stage::NotCommitted,
+                            Cause::RetryableRefusal(Refusal::Overloaded),
+                        );
+                        if let Some(outcome) =
+                            self.fence_coord
+                                .on_read_failed(token, overloaded, &self.replica)
+                        {
+                            out.events.push(GroupOutEvent::Fence(outcome));
+                        } else {
+                            let (resolved, more) = self.read_coalescer.on_read_failed(
+                                token,
+                                overloaded,
+                                &mut self.replica,
+                            );
+                            for (read_id, res) in resolved {
+                                match res {
+                                    Ok(fence) => {
+                                        out.events
+                                            .push(GroupOutEvent::ReadReady { read_id, fence });
+                                    }
+                                    Err(error) => {
+                                        out.events
+                                            .push(GroupOutEvent::ReadFailed { read_id, error });
+                                    }
+                                }
+                            }
+                            queue.extend(more);
+                        }
                     } else if let Some(outcome) =
                         self.fence_coord
                             .on_read_ready(token, index, term, &self.replica)
@@ -2306,6 +2435,8 @@ where
                     if let Some(req) = self.pending_release_reads.remove(&token) {
                         let cause = if fault.latched() || self.is_latched() {
                             Cause::Latched
+                        } else if self.is_disk_hung() {
+                            Cause::RetryableRefusal(Refusal::Overloaded)
                         } else {
                             Cause::NoLeader
                         };
@@ -2624,7 +2755,8 @@ where
 }
 
 /// Multi-group replicated node hosting a subset (or all 64) of data slots plus shared PR-5
-/// [`AuthorityCell`], enforcing R-27 node readiness (`D7.1-21`) and PR-10 non-voter refusal.
+/// [`AuthorityCell`], enforcing R-27 / R-31 node readiness (`D7.1-16`, `D7.1-21`, `D7.1-29`) and
+/// PR-10 non-voter refusal.
 pub struct ReplicatedNode<X: DurableDisk + Send + 'static>
 where
     X::File: Send + Sync + 'static,
@@ -2634,6 +2766,9 @@ where
     hosted: HostedGroups,
     authority: Arc<AuthorityCell>,
     closing: bool,
+    control_latched: bool,
+    watchdog: DiskWatchdog,
+    pending_watchdog_outputs: Vec<(RouteSlot, StepOutput)>,
     pressure: Option<PressureTracker>,
     last_pressure_refusal: Option<PressureRefusal>,
 }
@@ -2643,12 +2778,24 @@ where
     X::File: Send + Sync + 'static,
 {
     pub fn new(node_id: u64, authority: Arc<AuthorityCell>) -> ReplicatedNode<X> {
+        Self::with_watchdog(node_id, authority, WatchdogConfig::default())
+    }
+
+    /// Creates a replicated node with an explicit hung-disk watchdog configuration (`D7.1-16`, R-31).
+    pub fn with_watchdog(
+        node_id: u64,
+        authority: Arc<AuthorityCell>,
+        watchdog: WatchdogConfig,
+    ) -> ReplicatedNode<X> {
         ReplicatedNode {
             node_id,
             groups: BTreeMap::new(),
             hosted: HostedGroups::new(),
             authority,
             closing: false,
+            control_latched: false,
+            watchdog: DiskWatchdog::new(watchdog),
+            pending_watchdog_outputs: Vec::new(),
             pressure: None,
             last_pressure_refusal: None,
         }
@@ -2684,6 +2831,100 @@ where
 
     pub fn begin_close(&mut self) {
         self.closing = true;
+    }
+
+    /// Records whether this node's control write domain (`"control"`) is permanently latched.
+    pub fn set_control_latched(&mut self, latched: bool) {
+        self.control_latched = latched;
+    }
+
+    /// Returns whether this node's control write domain is permanently latched.
+    pub fn is_control_latched(&self) -> bool {
+        self.control_latched
+    }
+
+    /// Updates the node's hung-disk watchdog configuration.
+    pub fn set_watchdog_config(&mut self, config: WatchdogConfig) {
+        self.watchdog.set_config(config);
+    }
+
+    /// Returns read-only access to this node's [`DiskWatchdog`].
+    pub fn watchdog(&self) -> &DiskWatchdog {
+        &self.watchdog
+    }
+
+    /// Begins tracking an in-flight disk operation on `domain` (a data slot or `"control"`) at
+    /// monotonic timestamp `now_ns`.
+    pub fn begin_disk_op(
+        &mut self,
+        domain: DomainName,
+        kind: DiskOpKind,
+        now_ns: u64,
+    ) -> WatchdogOpId {
+        self.watchdog.begin(domain, kind, now_ns)
+    }
+
+    /// Completes ONLY the matching `op_id` on this node's [`DiskWatchdog`], re-evaluates all
+    /// remaining active ops at `now_ns`, synchronizes hung status into every hosted data group,
+    /// and returns `(completed, outputs)` so no failure/latch events are ever silently discarded.
+    pub fn complete_disk_op_steps(
+        &mut self,
+        op_id: WatchdogOpId,
+        now_ns: u64,
+    ) -> (bool, Vec<(RouteSlot, StepOutput)>) {
+        let completed = self.watchdog.complete_at(op_id, now_ns);
+        let status = self.watchdog.status();
+        let outputs = self.sync_watchdog_to_groups(&status);
+        (completed, outputs)
+    }
+
+    /// Completes ONLY the matching `op_id` on this node's [`DiskWatchdog`], refreshes watchdog
+    /// status at `now_ns`, and synchronizes hung status into every hosted data group (buffering
+    /// any emitted [`StepOutput`]s retrievable via [`Self::take_watchdog_outputs`]).
+    pub fn complete_disk_op(&mut self, op_id: WatchdogOpId, now_ns: u64) -> bool {
+        let (completed, outputs) = self.complete_disk_op_steps(op_id, now_ns);
+        self.pending_watchdog_outputs.extend(outputs);
+        completed
+    }
+
+    /// Polls this node's [`DiskWatchdog`] at monotonic timestamp `now_ns` (independent of any
+    /// worker queue), updates hung status on every hosted data group without latching anything,
+    /// and returns both the deterministic [`WatchdogStatus`] and any non-empty group [`StepOutput`]s
+    /// emitted (such as retryable `ReadFailed` / `Reply` on transition into hung).
+    pub fn poll_watchdog_steps(
+        &mut self,
+        now_ns: u64,
+    ) -> (WatchdogStatus, Vec<(RouteSlot, StepOutput)>) {
+        let status = self.watchdog.poll(now_ns);
+        let outputs = self.sync_watchdog_to_groups(&status);
+        (status, outputs)
+    }
+
+    /// Polls this node's [`DiskWatchdog`] at monotonic timestamp `now_ns` (independent of any
+    /// worker queue), updates hung status on every hosted data group without latching anything,
+    /// buffers any emitted [`StepOutput`]s (retrievable via [`Self::take_watchdog_outputs`]), and
+    /// returns the deterministic [`WatchdogStatus`].
+    pub fn poll_watchdog(&mut self, now_ns: u64) -> WatchdogStatus {
+        let (status, outputs) = self.poll_watchdog_steps(now_ns);
+        self.pending_watchdog_outputs.extend(outputs);
+        status
+    }
+
+    /// Drains any [`StepOutput`]s buffered by [`Self::poll_watchdog`] or [`Self::complete_disk_op`].
+    pub fn take_watchdog_outputs(&mut self) -> Vec<(RouteSlot, StepOutput)> {
+        core::mem::take(&mut self.pending_watchdog_outputs)
+    }
+
+    fn sync_watchdog_to_groups(&mut self, status: &WatchdogStatus) -> Vec<(RouteSlot, StepOutput)> {
+        let mut outputs = Vec::new();
+        for (&slot, group) in &mut self.groups {
+            let hung = status.is_domain_hung(&DomainName::slot(slot));
+            let step = group.set_disk_hung(hung, None);
+            if !step.io.is_empty() || !step.events.is_empty() {
+                outputs.push((slot, step));
+            }
+        }
+        outputs
     }
 
     /// Attaches a PR-11 [`PressureTracker`] to this replicated node (`D12-2`, `D12-15`, `D12-16`)
@@ -2785,38 +3026,47 @@ where
         self.hosted.check_slot_hosted(slot.get())
     }
 
-    /// Node-level readiness (R-27 / `D7.1-21` / PR-11): `Unready` naming every latched voter-group
-    /// domain whenever any hosted voter group's write domain or core is latched, or `Unready` with
-    /// [`UnreadyReason::PressureMeterFailed`] when the disk-pressure meter failed.
-    pub fn readiness(&self) -> Readiness {
-        if self.closing {
-            return Readiness::Unready {
-                domains: Vec::new(),
-                reason: UnreadyReason::Closing,
-            };
-        }
-        let domains: Vec<RouteSlot> = self
+    /// Detailed typed node-level readiness aggregating all hosted data domains and `"control"` by
+    /// canonical [`DomainName`] for the Phase 3 health surface (`D7.1-16`, `D7.1-29`, R-27, R-31).
+    pub fn node_readiness(&self) -> NodeReadiness {
+        let mut latched_domains: Vec<DomainName> = self
             .groups
             .iter()
-            .filter_map(|(&slot, g)| g.is_latched().then_some(slot))
+            .filter(|&(_, g)| g.is_latched())
+            .map(|(&slot, _)| DomainName::slot(slot))
             .collect();
-        if !domains.is_empty() {
-            return Readiness::Unready {
-                domains,
-                reason: UnreadyReason::Latched,
-            };
+        if self.control_latched {
+            latched_domains.push(DomainName::control());
         }
-        if self
+        let mut watchdog = self.watchdog.status();
+        // Also reflect any group whose `disk_hung` flag was toggled directly (even without going
+        // through `ReplicatedNode::poll_watchdog`).
+        for (&slot, g) in &self.groups {
+            if g.is_disk_hung() {
+                let name = DomainName::slot(slot);
+                if !watchdog.hung_domains.contains(&name) {
+                    watchdog.hung_domains.push(name);
+                }
+            }
+        }
+        let pressure_meter_failed = self
             .pressure
             .as_ref()
-            .is_some_and(PressureTracker::is_meter_failed)
-        {
-            return Readiness::Unready {
-                domains: Vec::new(),
-                reason: UnreadyReason::PressureMeterFailed,
-            };
-        }
-        Readiness::Ready
+            .is_some_and(PressureTracker::is_meter_failed);
+        NodeReadiness::compute(
+            self.closing,
+            latched_domains,
+            watchdog,
+            pressure_meter_failed,
+        )
+    }
+
+    /// Node-level readiness (R-27 / R-31 / `D7.1-16` / `D7.1-21` / `D7.1-29` / PR-11): `Ready`,
+    /// or `Unready` naming every latched or hung domain by [`DomainName`] (covering both data
+    /// slots and `"control"`), or `Unready` with [`UnreadyReason::PressureMeterFailed`] /
+    /// [`UnreadyReason::Closing`].
+    pub fn readiness(&self) -> Readiness {
+        self.node_readiness().summary
     }
 
     /// Voter-local fenced read of `slot` on this node, enforcing PR-10 (`UnsupportedSlot`) when

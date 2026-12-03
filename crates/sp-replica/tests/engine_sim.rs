@@ -36,7 +36,7 @@ use sp_sim::{
     Clock, Completion, CrashPolicy, Disk, DiskConfig, Rng, Seed, SimClock, SimDisk, Suite, Wall,
     World, sim,
 };
-use sp_storage::engine::{Readiness, UnreadyReason};
+use sp_storage::engine::{DomainName, Readiness, UnreadyReason};
 use sp_storage::group::{
     Action, Event, GroupCore, GroupCoreConfig, Milestone, ReleaseGate, ReplicatedEntry,
 };
@@ -1529,7 +1529,7 @@ fn three_voters_crash_sweep(world: &mut World<()>) -> Result<(), String> {
             Readiness::Unready {
                 domains,
                 reason: UnreadyReason::Latched,
-            } if domains == vec![s0] => {}
+            } if domains == vec![DomainName::slot(s0)] => {}
             other => {
                 return Err(format!(
                     "R-27: expected Unready([slot 10], Latched), got {other:?}"

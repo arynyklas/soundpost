@@ -23,7 +23,7 @@ use sp_durablefs::{CrashPoints, DurableDisk};
 use sp_model::{Code, Ctx, Fault, NormalizedBatch, Outcome};
 use sp_sim::Clock;
 use sp_storage::deny::DeletePredicate;
-use sp_storage::engine::{Engine, Readiness, UnreadyReason};
+use sp_storage::engine::{DomainName, Engine, Readiness, UnreadyReason};
 use sp_storage::erase::EraseReport;
 use sp_storage::erase_guard::NoGuard;
 use sp_storage::sim_suite::ProbeState;
@@ -793,7 +793,7 @@ fn sweep_full_disk(op: &Operation) {
         assert_eq!(
             engine.readiness(),
             Readiness::Unready {
-                domains: vec![slot(S)],
+                domains: vec![DomainName::slot(slot(S))],
                 reason: UnreadyReason::Latched,
             },
             "{what}: a create that failed for a full disk did not make the node unready"
@@ -879,7 +879,7 @@ fn a_full_disk_at_the_roll_of_a_wal_segment_makes_the_node_unready() {
     assert_eq!(
         engine.readiness(),
         Readiness::Unready {
-            domains: vec![slot(S)],
+            domains: vec![DomainName::slot(slot(S))],
             reason: UnreadyReason::Latched,
         }
     );

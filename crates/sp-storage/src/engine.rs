@@ -64,6 +64,11 @@ use crate::view::ViewHandle;
 use crate::view::{RecordSource, ViewCell};
 use crate::wal::core::{Action as WalAction, IoResult};
 use crate::wal::{RetainPolicy, WalIo};
+use crate::watchdog::DiskWatchdog;
+pub use crate::watchdog::{
+    DEFAULT_WATCHDOG_TIMEOUT, DiskOpKind, DomainName, NodeReadiness, OverdueOp, Readiness,
+    UnreadyReason, WatchdogConfig, WatchdogOpId, WatchdogStatus,
+};
 
 /// How often a thread that waits on a reply, a lookup or a view looks at its context.
 const POLL: Duration = Duration::from_millis(5);
@@ -181,6 +186,46 @@ impl PressureConfig {
             meter: Some(meter),
             reserve_bytes: None,
             poll_interval: DEFAULT_PRESSURE_POLL,
+        }
+    }
+}
+
+/// Default interval between independent background hung-disk watchdog polls (`D7.1-16`, R-31).
+pub const DEFAULT_WATCHDOG_POLL: Duration = Duration::from_millis(50);
+
+/// Hung-disk watchdog runtime configuration for [`Engine::open_with_watchdog`] (`D7.1-16`, R-31).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WatchdogRuntimeConfig {
+    /// Bound within which a disk write or sync must return before marking its domain hung.
+    pub op_timeout: Duration,
+    /// Monotonic interval between independent background watchdog polls (`Duration::ZERO` disables
+    /// the background monitor thread so tests can drive [`Engine::poll_watchdog`] deterministically).
+    pub poll_interval: Duration,
+}
+
+impl WatchdogRuntimeConfig {
+    /// Creates a watchdog runtime configuration with explicit timeout and background poll interval.
+    pub fn new(op_timeout: Duration, poll_interval: Duration) -> WatchdogRuntimeConfig {
+        WatchdogRuntimeConfig {
+            op_timeout,
+            poll_interval,
+        }
+    }
+
+    /// Creates a watchdog runtime configuration without a background monitor thread (`poll_interval == 0`).
+    pub fn manual(op_timeout: Duration) -> WatchdogRuntimeConfig {
+        WatchdogRuntimeConfig {
+            op_timeout,
+            poll_interval: Duration::ZERO,
+        }
+    }
+}
+
+impl Default for WatchdogRuntimeConfig {
+    fn default() -> WatchdogRuntimeConfig {
+        WatchdogRuntimeConfig {
+            op_timeout: DEFAULT_WATCHDOG_TIMEOUT,
+            poll_interval: DEFAULT_WATCHDOG_POLL,
         }
     }
 }
@@ -437,14 +482,54 @@ where
     cuts_pending: Arc<AtomicUsize>,
     cuts: Mutex<VecDeque<(RouteSlot, CutReport)>>,
     pressure: Mutex<Option<EnginePressure>>,
+    watchdog: Mutex<DiskWatchdog>,
+    watchdog_polls: AtomicU64,
     #[cfg(feature = "testing")]
     on_reply: Option<ReplyWitness>,
+}
+
+/// RAII guard for one in-flight disk operation tracked by the engine's [`DiskWatchdog`].
+/// Completing (dropping) this guard clears ONLY its own [`WatchdogOpId`].
+struct WatchdogGuard<X: DurableDisk + Send + 'static>
+where
+    X::File: Send + Sync + 'static,
+{
+    shared: Arc<Shared<X>>,
+    op_id: WatchdogOpId,
+}
+
+impl<X: DurableDisk + Send + 'static> Drop for WatchdogGuard<X>
+where
+    X::File: Send + Sync + 'static,
+{
+    fn drop(&mut self) {
+        let now_ns = self.shared.clock.now_mono().as_nanos();
+        lock(&self.shared.watchdog).complete_at(self.op_id, now_ns);
+    }
+}
+
+fn wal_action_kind(action: &WalAction) -> DiskOpKind {
+    match action {
+        WalAction::Write { .. } | WalAction::WriteFrontier { .. } => DiskOpKind::Write,
+        WalAction::Sync { .. } | WalAction::SyncFrontier { .. } | WalAction::Rotate { .. } => {
+            DiskOpKind::Sync
+        }
+    }
 }
 
 impl<X: DurableDisk + Send + 'static> Shared<X>
 where
     X::File: Send + Sync + 'static,
 {
+    fn begin_watchdog(self: &Arc<Self>, domain: DomainName, kind: DiskOpKind) -> WatchdogGuard<X> {
+        let now_ns = self.clock.now_mono().as_nanos();
+        let op_id = lock(&self.watchdog).begin(domain, kind, now_ns);
+        WatchdogGuard {
+            shared: self.clone(),
+            op_id,
+        }
+    }
+
     fn slot(&self, slot: RouteSlot) -> Option<&Arc<SlotShared<X>>> {
         self.slots.get(usize::from(slot.get()))?.as_ref()
     }
@@ -500,15 +585,21 @@ where
             self.shared.loops[self.slot.loop_ix].clone(),
             self.ix,
         );
+        let guard = self
+            .shared
+            .begin_watchdog(DomainName::slot(slot.slot), wal_action_kind(&action));
         self.shared.wal_pool.submit_internal(Box::new(move || {
-            let completion = match lock(&slot.wal).as_mut() {
-                Some(wal) => wal.execute(&action).ok(),
-                None => None,
-            }
-            .unwrap_or(Completion {
-                id: action.id(),
-                result: Err(DiskError::Latched),
-            });
+            let completion = {
+                let _guard = guard;
+                match lock(&slot.wal).as_mut() {
+                    Some(wal) => wal.execute(&action).ok(),
+                    None => None,
+                }
+                .unwrap_or(Completion {
+                    id: action.id(),
+                    result: Err(DiskError::Latched),
+                })
+            };
             let _ = tx.send(LoopMsg::Wal {
                 slot: ix,
                 completion,
@@ -522,12 +613,18 @@ where
             self.shared.loops[self.slot.loop_ix].clone(),
             self.ix,
         );
+        let guard = self
+            .shared
+            .begin_watchdog(DomainName::slot(slot.slot), DiskOpKind::Sync);
         self.shared.meta_pool.submit_internal(
             u16::try_from(ix).unwrap_or(u16::MAX),
             Box::new(move || {
-                let result = match lock(&slot.meta).as_mut() {
-                    Some(meta) => meta.apply(&entries),
-                    None => Err(Fault::from(Cause::Closing)),
+                let result = {
+                    let _guard = guard;
+                    match lock(&slot.meta).as_mut() {
+                        Some(meta) => meta.apply(&entries),
+                        None => Err(Fault::from(Cause::Closing)),
+                    }
                 };
                 let _ = tx.send(LoopMsg::Applied {
                     slot: ix,
@@ -544,12 +641,18 @@ where
             self.shared.loops[self.slot.loop_ix].clone(),
             self.ix,
         );
+        let guard = self
+            .shared
+            .begin_watchdog(DomainName::slot(slot.slot), DiskOpKind::Sync);
         self.shared.meta_pool.submit_internal(
             u16::try_from(ix).unwrap_or(u16::MAX),
             Box::new(move || {
-                let result = match lock(&slot.meta).as_mut() {
-                    Some(meta) => meta.cut_with_status(limit),
-                    None => Err(Fault::from(Cause::Closing)),
+                let result = {
+                    let _guard = guard;
+                    match lock(&slot.meta).as_mut() {
+                        Some(meta) => meta.cut_with_status(limit),
+                        None => Err(Fault::from(Cause::Closing)),
+                    }
                 };
                 let _ = tx.send(LoopMsg::Cut { slot: ix, result });
             }),
@@ -592,21 +695,25 @@ where
         + 'static,
 {
     let (job_slot, tx) = (slot.clone(), shared.loops[slot.loop_ix].clone());
+    let guard = shared.begin_watchdog(DomainName::slot(slot.slot), DiskOpKind::Sync);
     shared.meta_pool.submit_internal(
         u16::try_from(ix).unwrap_or(u16::MAX),
         Box::new(move || {
-            let result = (|| {
-                let mut meta = lock(&job_slot.meta);
-                let mut wal = lock(&job_slot.wal);
-                let (Some(meta), Some(wal)) = (meta.as_mut(), wal.as_mut()) else {
-                    return Err(Fault::from(Cause::Closing));
-                };
-                let done = work(&job_slot, meta, wal);
-                job_slot
-                    .unfinished
-                    .store(meta.install_pending(), Ordering::SeqCst);
-                done
-            })();
+            let result = {
+                let _guard = guard;
+                (|| {
+                    let mut meta = lock(&job_slot.meta);
+                    let mut wal = lock(&job_slot.wal);
+                    let (Some(meta), Some(wal)) = (meta.as_mut(), wal.as_mut()) else {
+                        return Err(Fault::from(Cause::Closing));
+                    };
+                    let done = work(&job_slot, meta, wal);
+                    job_slot
+                        .unfinished
+                        .store(meta.install_pending(), Ordering::SeqCst);
+                    done
+                })()
+            };
             *lock(&job_slot.erased) = Some(result);
             let _ = tx.send(LoopMsg::Erased { slot: ix });
         }),
@@ -793,27 +900,31 @@ where
     let live_last_index = wal_core.certified_last_index();
 
     let (job_slot, tx) = (slot.clone(), shared.loops[slot.loop_ix].clone());
+    let guard = shared.begin_watchdog(DomainName::slot(slot.slot), DiskOpKind::Sync);
     shared.meta_pool.submit_internal(
         u16::try_from(ix).unwrap_or(u16::MAX),
         Box::new(move || {
-            let result = (|| {
-                let mut meta = lock(&job_slot.meta);
-                let mut wal = lock(&job_slot.wal);
-                let (Some(meta), Some(wal)) = (meta.as_mut(), wal.as_mut()) else {
-                    return Err(Fault::from(Cause::Closing));
-                };
-                meta.cut_retained_inner(
-                    limit,
-                    wal,
-                    &job_slot.source,
-                    policy,
-                    &log_index,
-                    &summaries,
-                    unit,
-                    hard_state,
-                    live_last_index,
-                )
-            })();
+            let result = {
+                let _guard = guard;
+                (|| {
+                    let mut meta = lock(&job_slot.meta);
+                    let mut wal = lock(&job_slot.wal);
+                    let (Some(meta), Some(wal)) = (meta.as_mut(), wal.as_mut()) else {
+                        return Err(Fault::from(Cause::Closing));
+                    };
+                    meta.cut_retained_inner(
+                        limit,
+                        wal,
+                        &job_slot.source,
+                        policy,
+                        &log_index,
+                        &summaries,
+                        unit,
+                        hard_state,
+                        live_last_index,
+                    )
+                })()
+            };
             *lock(&job_slot.retained_cut_done) = Some(result);
             let _ = tx.send(LoopMsg::CutRetainedDone { slot: ix });
         }),
@@ -1141,30 +1252,6 @@ fn run_loop<X: DurableDisk + Send + 'static>(
     }
 }
 
-/// Whether the node serves (design section 7.1; controller ruling R-27).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Readiness {
-    Ready,
-    /// The node is not ready: the write domains that are latched (empty when the engine is closing) and the reason.
-    Unready {
-        domains: Vec<RouteSlot>,
-        reason: UnreadyReason,
-    },
-}
-
-/// Why the node is unready.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum UnreadyReason {
-    /// A write domain is latched: a sync failed or the disk is full (rulings R-14 and R-15), or the group's owner failed
-    /// closed. The latched domain refuses its operations; the others keep serving.
-    Latched,
-    /// The disk-pressure meter failed: treated as the 90% deny class and marks the node unready
-    /// so a failing meter never persists a false safe reading (PR-11, `D12-2`, `D12-16`).
-    PressureMeterFailed,
-    /// The engine is closing.
-    Closing,
-}
-
 /// The engine.
 pub struct Engine<X: DurableDisk + Send + 'static>
 where
@@ -1233,7 +1320,11 @@ where
     /// returned until every group's applied cut has reached its certified commit point and the superseded files that
     /// an interrupted erasure left behind are reclaimed (under [`EngineConfig::erase_guard`]).
     pub fn open(config: EngineConfig<X>) -> Result<Arc<Engine<X>>, Fault> {
-        Self::open_with_pressure(config, PressureConfig::none())
+        Self::open_with_pressure_and_watchdog(
+            config,
+            PressureConfig::none(),
+            WatchdogRuntimeConfig::default(),
+        )
     }
 
     /// Opens the engine with PR-11 disk-pressure metering and reserved capacity tracking (`plan2` Task 2.19).
@@ -1242,6 +1333,24 @@ where
     pub fn open_with_pressure(
         config: EngineConfig<X>,
         pressure: PressureConfig,
+    ) -> Result<Arc<Engine<X>>, Fault> {
+        Self::open_with_pressure_and_watchdog(config, pressure, WatchdogRuntimeConfig::default())
+    }
+
+    /// Opens the engine with an explicit hung-disk watchdog configuration (`plan2` Task 2.22; `D7.1-16`, R-31).
+    pub fn open_with_watchdog(
+        config: EngineConfig<X>,
+        watchdog: WatchdogRuntimeConfig,
+    ) -> Result<Arc<Engine<X>>, Fault> {
+        Self::open_with_pressure_and_watchdog(config, PressureConfig::none(), watchdog)
+    }
+
+    /// Opens the engine with both PR-11 disk-pressure metering and an explicit hung-disk watchdog
+    /// configuration (`plan2` Tasks 2.19 and 2.22).
+    pub fn open_with_pressure_and_watchdog(
+        config: EngineConfig<X>,
+        pressure: PressureConfig,
+        watchdog: WatchdogRuntimeConfig,
     ) -> Result<Arc<Engine<X>>, Fault> {
         let EngineConfig {
             dir,
@@ -1438,6 +1547,8 @@ where
             cuts_pending: Arc::new(AtomicUsize::new(0)),
             cuts: Mutex::new(VecDeque::new()),
             pressure: Mutex::new(initial_pressure),
+            watchdog: Mutex::new(DiskWatchdog::new(WatchdogConfig::new(watchdog.op_timeout))),
+            watchdog_polls: AtomicU64::new(0),
             #[cfg(feature = "testing")]
             on_reply,
         });
@@ -1563,6 +1674,32 @@ where
                                 state.last_sampled = now;
                             }
                             std::thread::sleep(POLL);
+                        }
+                    })
+                    .map_err(|_| Fault::from(Cause::Untyped))?,
+            );
+        }
+        // Dedicated hung-disk watchdog monitor thread (`D7.1-16`, R-31): runs completely
+        // independently of `wal_pool`, `meta_pool`, `read_pool`, and owner event loops so an
+        // exhausted or blocked worker pool never prevents the watchdog from detecting an overdue
+        // write or sync. Disabled when `poll_interval == Duration::ZERO` for manual/sim control.
+        if watchdog.poll_interval > Duration::ZERO {
+            let wd_shared = shared.clone();
+            let wd_interval = watchdog.poll_interval;
+            let sleep_step = wd_interval.clamp(Duration::from_millis(1), POLL);
+            let mut last_polled = wd_shared.clock.now_mono();
+            threads.push(
+                std::thread::Builder::new()
+                    .name("sp-watchdog".to_owned())
+                    .spawn(move || {
+                        while !wd_shared.closing.load(Ordering::SeqCst) {
+                            let now = wd_shared.clock.now_mono();
+                            if now.since(last_polled) >= wd_interval {
+                                let _ = lock(&wd_shared.watchdog).poll(now.as_nanos());
+                                wd_shared.watchdog_polls.fetch_add(1, Ordering::SeqCst);
+                                last_polled = now;
+                            }
+                            std::thread::sleep(sleep_step);
                         }
                     })
                     .map_err(|_| Fault::from(Cause::Untyped))?,
@@ -2166,6 +2303,7 @@ where
 
         // Phase 2: brief atomic publication under `group.meta`; swap the view BEFORE releasing
         // `group.meta` so any subsequent erasure sees the post-compaction segment set.
+        let _wd_guard = shared.begin_watchdog(DomainName::slot(slot), DiskOpKind::Sync);
         let mut meta_guard = lock(&group.meta);
         let Some(meta) = meta_guard.as_mut() else {
             return Err(refusal(Cause::Closing));
@@ -2175,6 +2313,7 @@ where
             CompactionOutcome::Superseded => return Ok(None),
             CompactionOutcome::Done(done) => *done,
         };
+        drop(_wd_guard);
         let (ack_tx, ack_rx) = mpsc::sync_channel(1);
         let sent = shared.loops[group.loop_ix].send(LoopMsg::Compacted {
             slot: usize::from(slot.get()),
@@ -2205,6 +2344,7 @@ where
         let Some(group) = shared.slot(slot) else {
             return Err(refusal(Cause::Invalid(InvalidReason::Route)));
         };
+        let _wd_guard = shared.begin_watchdog(DomainName::slot(slot), DiskOpKind::Sync);
         let mut meta_guard = lock(&group.meta);
         let Some(meta) = meta_guard.as_mut() else {
             return Err(refusal(Cause::Closing));
@@ -2429,7 +2569,12 @@ where
                     }
                 }
             }
-            let reclaimed = meta.reclaim(slot.slot, &leases, guard)?;
+            let reclaimed = {
+                let _wd_guard = self
+                    .shared
+                    .begin_watchdog(DomainName::slot(slot.slot), DiskOpKind::Sync);
+                meta.reclaim(slot.slot, &leases, guard)?
+            };
             let removed_set: BTreeSet<&str> =
                 reclaimed.removed.iter().map(|f| f.path.as_str()).collect();
             lock(&slot.compacted_superseded).retain(|entry| {
@@ -2575,43 +2720,67 @@ where
         }
     }
 
-    /// The readiness of the node (design section 7.1, controller ruling R-27, PR-11): `Ready`, or
-    /// `Unready` naming the write domains that are latched (a failed fsync or a full disk, or a
-    /// group whose owner failed closed), or `Unready` with [`UnreadyReason::PressureMeterFailed`]
-    /// when the disk-pressure meter failed. A closing engine is unready, naming no domain.
-    pub fn readiness(&self) -> Readiness {
+    /// Immediately evaluates the hung-disk watchdog against the engine's monotonic clock and
+    /// returns the deterministic [`WatchdogStatus`] (`D7.1-16`, R-31). Never latches any domain.
+    pub fn poll_watchdog(&self) -> WatchdogStatus {
+        let now_ns = self.shared.clock.now_mono().as_nanos();
+        lock(&self.shared.watchdog).poll(now_ns)
+    }
+
+    /// Returns the most recently observed [`WatchdogStatus`] (updated by the dedicated background
+    /// `sp-watchdog` thread, by [`Engine::poll_watchdog`], and on every operation completion).
+    pub fn watchdog_status(&self) -> WatchdogStatus {
+        lock(&self.shared.watchdog).status()
+    }
+
+    /// Number of polls completed by the independent `sp-watchdog` background thread.
+    pub fn watchdog_polls(&self) -> u64 {
+        self.shared.watchdog_polls.load(Ordering::SeqCst)
+    }
+
+    /// Begins tracking a disk operation on an external write domain (such as [`DomainName::control`])
+    /// in the node's hung-disk watchdog so control-domain hangs surface through [`Engine::readiness`]
+    /// and [`Engine::node_readiness`] (`D7.1-16`, R-31).
+    pub fn begin_external_disk_op(&self, domain: DomainName, kind: DiskOpKind) -> WatchdogOpId {
+        let now_ns = self.shared.clock.now_mono().as_nanos();
+        lock(&self.shared.watchdog).begin(domain, kind, now_ns)
+    }
+
+    /// Completes ONLY the matching external watchdog operation `op_id` and re-evaluates remaining
+    /// active operations on the engine's monotonic clock.
+    pub fn complete_external_disk_op(&self, op_id: WatchdogOpId) -> bool {
+        let now_ns = self.shared.clock.now_mono().as_nanos();
+        lock(&self.shared.watchdog).complete_at(op_id, now_ns)
+    }
+
+    /// Full typed node-level readiness snapshot aggregating closing state, latched domains,
+    /// hung-disk watchdog status (covering both data slots and `"control"`), and disk-pressure
+    /// meter status for the Phase 3 health surface (`D7.1-16`, `D7.1-29`, R-27, R-31, PR-11).
+    pub fn node_readiness(&self) -> NodeReadiness {
         let shared = &self.shared;
-        if shared.closing.load(Ordering::SeqCst) {
-            return Readiness::Unready {
-                domains: Vec::new(),
-                reason: UnreadyReason::Closing,
-            };
-        }
-        let domains: Vec<RouteSlot> = shared
+        let closing = shared.closing.load(Ordering::SeqCst);
+        let latched_domains: Vec<DomainName> = shared
             .slots
             .iter()
             .flatten()
             .filter(|slot| {
                 RecordSource::gate(&*slot.source).is_err() || lock(&slot.verify_fault).is_some()
             })
-            .map(|slot| slot.slot)
+            .map(|slot| DomainName::slot(slot.slot))
             .collect();
-        if !domains.is_empty() {
-            return Readiness::Unready {
-                domains,
-                reason: UnreadyReason::Latched,
-            };
-        }
-        if lock(&shared.pressure)
+        let watchdog = self.poll_watchdog();
+        let pressure_meter_failed = lock(&shared.pressure)
             .as_ref()
-            .is_some_and(|s| s.tracker.is_meter_failed())
-        {
-            return Readiness::Unready {
-                domains: Vec::new(),
-                reason: UnreadyReason::PressureMeterFailed,
-            };
-        }
-        Readiness::Ready
+            .is_some_and(|s| s.tracker.is_meter_failed());
+        NodeReadiness::compute(closing, latched_domains, watchdog, pressure_meter_failed)
+    }
+
+    /// The readiness of the node (design section 7.1, controller rulings R-27 and R-31, PR-11):
+    /// `Ready`, or `Unready` naming the affected write domains by [`DomainName`] (data slots and/or
+    /// `"control"`) when latched or hung, or `Unready` with [`UnreadyReason::PressureMeterFailed`]
+    /// when the disk-pressure meter failed. A closing engine is unready, naming no domain.
+    pub fn readiness(&self) -> Readiness {
+        self.node_readiness().summary
     }
 
     /// Waits until no operation is in flight.

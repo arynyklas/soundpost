@@ -215,6 +215,15 @@ pub enum Event {
     Campaign,
     /// Controller helper for leaving a stuck joint configuration (audit finding F4).
     LeaveJointIfStuck,
+    /// Watchdog notification toggling whether this voter's write domain currently has an overdue
+    /// disk write or sync (`D7.1-16`, R-31). Never latches the core; while `hung == true`, the
+    /// voter ceases campaigning and emitting heartbeats/votes/acknowledgements so healthy voters
+    /// can elect elsewhere, and resumes cleanly when `hung` clears.
+    SetDiskHung { hung: bool },
+    /// Write-domain latch notification (e.g., from a failed metadata/cut/background-verify sync)
+    /// so the voter immediately latches, discards held messages, and ceases all campaigning and
+    /// persistence-dependent responses (`D7.1-29`, R-27, R-42).
+    DomainLatched { reason: String },
 }
 
 /// Actions emitted by [`ReplicaCore::on_event`] for the driver to execute.
@@ -296,6 +305,7 @@ pub struct ReplicaCore {
     last_self_removal_target: Option<u64>,
     max_uncommitted_size: u64,
     latched: bool,
+    disk_hung: bool,
     dropped_completions: u64,
     dropped_fetches: u64,
     ignored_snapshots: u64,
@@ -449,6 +459,7 @@ impl ReplicaCore {
             last_self_removal_target: None,
             max_uncommitted_size: config.max_uncommitted_size,
             latched: false,
+            disk_hung: false,
             dropped_completions: 0,
             dropped_fetches: 0,
             ignored_snapshots: 0,
@@ -465,7 +476,7 @@ impl ReplicaCore {
         let mut out = Vec::new();
         match event {
             Event::Tick => {
-                if self.latched {
+                if self.latched || self.disk_hung {
                     return out;
                 }
                 self.sync_storage_meta();
@@ -502,7 +513,7 @@ impl ReplicaCore {
                 self.drain_ready(&mut out);
             }
             Event::Message(mut msg) => {
-                if self.latched {
+                if self.latched || self.disk_hung {
                     return out;
                 }
                 self.sync_storage_meta();
@@ -626,6 +637,9 @@ impl ReplicaCore {
                 }
                 self.storage.prepare_snapshot_for(to, snapshot);
                 self.drain_ready(&mut out);
+                if self.disk_hung {
+                    out.retain(|a| !matches!(a, Action::Send { .. } | Action::ReadReady { .. }));
+                }
             }
             Event::CompactLog { new_first_index } => {
                 if self.latched {
@@ -634,7 +648,7 @@ impl ReplicaCore {
                 self.storage.compact(new_first_index);
             }
             Event::Unreachable { peer } => {
-                if self.latched {
+                if self.latched || self.disk_hung {
                     return out;
                 }
                 self.sync_storage_meta();
@@ -654,9 +668,12 @@ impl ReplicaCore {
                 };
                 let _ = self.node.report_snapshot(peer, status);
                 self.drain_ready(&mut out);
+                if self.disk_hung {
+                    out.retain(|a| !matches!(a, Action::Send { .. } | Action::ReadReady { .. }));
+                }
             }
             Event::TransferLeader { transferee } => {
-                if self.latched {
+                if self.latched || self.disk_hung {
                     return out;
                 }
                 self.sync_storage_meta();
@@ -664,7 +681,7 @@ impl ReplicaCore {
                 self.drain_ready(&mut out);
             }
             Event::Campaign => {
-                if self.latched {
+                if self.latched || self.disk_hung {
                     return out;
                 }
                 self.sync_storage_meta();
@@ -672,13 +689,28 @@ impl ReplicaCore {
                 self.drain_ready(&mut out);
             }
             Event::LeaveJointIfStuck => {
-                if self.latched {
+                if self.latched || self.disk_hung {
                     return out;
                 }
                 self.sync_storage_meta();
                 if let Ok(JointLeave::Proposed) = self.node.leave_joint_if_stuck() {
                     self.drain_ready(&mut out);
                 }
+            }
+            Event::SetDiskHung { hung } => {
+                // Watchdog hung state is transient and never latches the core (R-31, `D7.1-16`).
+                // Invalidate any in-flight `ReadIndex` rounds on transition into hung so no
+                // pre-hang `ReadState` survives across a disk stall.
+                let was_hung = self.disk_hung;
+                self.disk_hung = hung;
+                if hung && !was_hung && !self.latched {
+                    for (token, fault) in self.reads.on_disk_hung() {
+                        out.push(Action::ReadFailed { token, fault });
+                    }
+                }
+            }
+            Event::DomainLatched { reason } => {
+                self.latch(reason, &mut out);
             }
         }
         out
@@ -689,6 +721,13 @@ impl ReplicaCore {
             out.push(Action::Reply {
                 token,
                 outcome: Outcome::not_committed(Cause::Latched),
+            });
+            return;
+        }
+        if self.disk_hung {
+            out.push(Action::Reply {
+                token,
+                outcome: Outcome::not_committed(Cause::RetryableRefusal(Refusal::Overloaded)),
             });
             return;
         }
@@ -774,6 +813,13 @@ impl ReplicaCore {
             out.push(Action::Reply {
                 token,
                 outcome: Outcome::not_committed(Cause::Latched),
+            });
+            return;
+        }
+        if self.disk_hung {
+            out.push(Action::Reply {
+                token,
+                outcome: Outcome::not_committed(Cause::RetryableRefusal(Refusal::Overloaded)),
             });
             return;
         }
@@ -865,6 +911,16 @@ impl ReplicaCore {
             });
             return;
         }
+        if self.disk_hung {
+            out.push(Action::ReadFailed {
+                token,
+                fault: Fault::at(
+                    Stage::NotCommitted,
+                    Cause::RetryableRefusal(Refusal::Overloaded),
+                ),
+            });
+            return;
+        }
         if !self.is_serving() {
             out.push(Action::ReadFailed {
                 token,
@@ -952,30 +1008,35 @@ impl ReplicaCore {
                     self.latch(format!("on_persist_ready failed: {err}"), out);
                     return;
                 }
-                // Release held outgoing messages strictly AFTER persistence certification (PR-2).
-                for msg in batch.messages {
-                    out.push(Action::Send {
-                        to: msg.to,
-                        message: msg,
-                    });
+                // Release held outgoing messages strictly AFTER persistence certification (PR-2),
+                // except while this voter's write domain is hung (`D7.1-16`, R-31).
+                if !self.disk_hung {
+                    for msg in batch.messages {
+                        out.push(Action::Send {
+                            to: msg.to,
+                            message: msg,
+                        });
+                    }
                 }
                 // Process held ReadStates strictly AFTER persistence certification.
                 let role = self.role();
                 let term = self.term();
-                for rs in batch.read_states {
-                    if let Some((token, index, rterm)) = self.reads.on_read_state_checked(
-                        &rs.request_ctx,
-                        rs.index,
-                        self.id,
-                        role,
-                        term,
-                        self.applied,
-                    ) {
-                        out.push(Action::ReadReady {
-                            token,
-                            index,
-                            term: rterm,
-                        });
+                if !self.disk_hung {
+                    for rs in batch.read_states {
+                        if let Some((token, index, rterm)) = self.reads.on_read_state_checked(
+                            &rs.request_ctx,
+                            rs.index,
+                            self.id,
+                            role,
+                            term,
+                            self.applied,
+                        ) {
+                            out.push(Action::ReadReady {
+                                token,
+                                index,
+                                term: rterm,
+                            });
+                        }
                     }
                 }
                 if let Some(snap_idx) = batch.installed_snapshot_index {
@@ -986,18 +1047,29 @@ impl ReplicaCore {
                     self.storage.set_applied_cut(self.applied);
                     self.conf_revision = self.conf_revision.saturating_add(1);
                     for (token, outcome) in self.proposals.on_applied(self.applied, role, term) {
+                        let outcome = if self.disk_hung && matches!(outcome, Outcome::Applied(_)) {
+                            Outcome::ambiguous(Cause::RetryableRefusal(Refusal::Overloaded))
+                        } else {
+                            outcome
+                        };
                         out.push(Action::Reply { token, outcome });
                     }
-                    for (token, index, rterm) in self.reads.on_applied(self.applied, role, term) {
-                        out.push(Action::ReadReady {
-                            token,
-                            index,
-                            term: rterm,
-                        });
+                    if !self.disk_hung {
+                        for (token, index, rterm) in self.reads.on_applied(self.applied, role, term)
+                        {
+                            out.push(Action::ReadReady {
+                                token,
+                                index,
+                                term: rterm,
+                            });
+                        }
                     }
                 }
                 // Pull the next Ready (newly committed-and-persisted entries become available here).
                 self.drain_ready(out);
+                if self.disk_hung {
+                    out.retain(|a| !matches!(a, Action::Send { .. } | Action::ReadReady { .. }));
+                }
             }
         }
     }
@@ -1080,7 +1152,9 @@ impl ReplicaCore {
             // removed itself when leaving a joint configuration. Proactively hand leadership via
             // `transfer_leader` to the best reachable active voter so the new voter set takes over
             // immediately without zombie-leader stall.
-            if let Some(best_voter) = self.best_self_removal_target(None) {
+            if !self.disk_hung
+                && let Some(best_voter) = self.best_self_removal_target(None)
+            {
                 self.last_self_removal_target = Some(best_voter);
                 let _ = self.node.transfer_leader(best_voter);
             }
@@ -1089,7 +1163,7 @@ impl ReplicaCore {
         // Complete deferred orphan-joint recovery (R-40 / F4): if `become_leader` saw an unapplied
         // `EnterJoint` or pending-conf horizon (`applied < last_index`), retry `leave_joint_if_stuck`
         // once entries apply, and also close any injected stuck `auto_leave` joint state.
-        if self.role() == StateRole::Leader {
+        if !self.disk_hung && self.role() == StateRole::Leader {
             if let Some(horizon) = self.orphan_joint_check_upto {
                 let leave_res = self.node.leave_joint_if_stuck();
                 if matches!(leave_res, Ok(JointLeave::Proposed)) || self.applied >= horizon {
@@ -1106,17 +1180,27 @@ impl ReplicaCore {
         let role = self.role();
         let term = self.term();
         for (token, outcome) in self.proposals.on_applied(upto, role, term) {
+            let outcome = if self.disk_hung && matches!(outcome, Outcome::Applied(_)) {
+                Outcome::ambiguous(Cause::RetryableRefusal(Refusal::Overloaded))
+            } else {
+                outcome
+            };
             out.push(Action::Reply { token, outcome });
         }
-        for (token, index, rterm) in self.reads.on_applied(upto, role, term) {
-            out.push(Action::ReadReady {
-                token,
-                index,
-                term: rterm,
-            });
+        if !self.disk_hung {
+            for (token, index, rterm) in self.reads.on_applied(upto, role, term) {
+                out.push(Action::ReadReady {
+                    token,
+                    index,
+                    term: rterm,
+                });
+            }
         }
         // Drain any follow-up Ready (e.g. paged committed entries or auto-leave conf change).
         self.drain_ready(out);
+        if self.disk_hung {
+            out.retain(|a| !matches!(a, Action::Send { .. } | Action::ReadReady { .. }));
+        }
     }
 
     fn handle_entries_fetched(
@@ -1141,6 +1225,9 @@ impl ReplicaCore {
         let _ = self.node.on_entries_fetched(ctx);
         self.storage.release_fetch_pins();
         self.drain_ready(out);
+        if self.disk_hung {
+            out.retain(|a| !matches!(a, Action::Send { .. } | Action::ReadReady { .. }));
+        }
     }
 
     fn sync_storage_meta(&self) {
@@ -1537,7 +1624,7 @@ impl ReplicaCore {
     /// resulting `Ready` actions.
     pub fn leave_joint_if_stuck(&mut self) -> Result<(JointLeave, Vec<Action>), CallError> {
         let mut out = Vec::new();
-        if self.latched {
+        if self.latched || self.disk_hung {
             return Ok((JointLeave::NotLeader, out));
         }
         self.sync_storage_meta();
@@ -1552,10 +1639,22 @@ impl ReplicaCore {
         self.latched
     }
 
+    /// Whether the hung-disk watchdog currently marks this voter's write domain hung (transient;
+    /// never latched, `D7.1-16`, R-31).
+    pub fn is_disk_hung(&self) -> bool {
+        self.disk_hung
+    }
+
+    /// Whether this voter is ready to participate in elections and persistence-dependent responses
+    /// (`!is_latched() && !is_disk_hung()`).
+    pub fn is_voter_ready(&self) -> bool {
+        !self.latched && !self.disk_hung
+    }
+
     /// Whether startup replay of committed-but-unapplied entries has completed so client proposals
     /// and reads may be served.
     pub fn is_serving(&self) -> bool {
-        !self.latched && self.applied >= self.replay_target
+        !self.latched && !self.disk_hung && self.applied >= self.replay_target
     }
 
     /// Current leadership [`FenceToken`] if this node is the live active-voter leader, `None`

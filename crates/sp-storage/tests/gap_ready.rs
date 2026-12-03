@@ -9,7 +9,7 @@ use std::path::Path;
 use group_support::*;
 use read_support::*;
 use sp_model::{Code, Outcome};
-use sp_storage::engine::{Readiness, UnreadyReason};
+use sp_storage::engine::{DomainName, Readiness, UnreadyReason};
 
 // obligation: D7.1-13 kind=production
 #[test]
@@ -40,7 +40,7 @@ fn a_latched_domain_makes_the_node_unready_and_the_other_groups_keep_serving() {
     assert_eq!(
         engine.readiness(),
         Readiness::Unready {
-            domains: vec![s2],
+            domains: vec![DomainName::slot(s2)],
             reason: UnreadyReason::Latched,
         }
     );
@@ -68,7 +68,7 @@ fn a_latched_domain_makes_the_node_unready_and_the_other_groups_keep_serving() {
     assert_eq!(
         engine.readiness(),
         Readiness::Unready {
-            domains: vec![s2],
+            domains: vec![DomainName::slot(s2)],
             reason: UnreadyReason::Latched,
         }
     );
@@ -113,7 +113,7 @@ fn readiness_is_unready_the_moment_a_caller_is_told_the_group_latched() {
                     assert_eq!(
                         engine.readiness(),
                         Readiness::Unready {
-                            domains: vec![s2],
+                            domains: vec![DomainName::slot(s2)],
                             reason: UnreadyReason::Latched,
                         },
                         "{member}: readiness lagged the latch"
