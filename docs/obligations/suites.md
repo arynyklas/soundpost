@@ -64,6 +64,8 @@ Registration is bound to execution: a `sim` test runs its suite through `sp_sim:
 | repl-engine-sim | sim | sp-replica | 16 | 10000 |
 | repl-fault-sim | sim | sp-replica | 16 | 10000 |
 | repl-engine-kill | process-kill | sp-replica | — | — |
+| ctl-starvation-sim | sim | sp-control | 16 | 10000 |
+| control-sim | sim | sp-control | 16 | 10000 |
 
 | suite | test |
 |---|---|
@@ -174,3 +176,8 @@ Registration is bound to execution: a `sim` test runs its suite through `sp_sim:
 | repl-fault-sim | crates/sp-replica/tests/engine_sim.rs::fault_injection_at_every_write_sync_apply_receipt_and_snapshot_step_never_acknowledges_before_durable_state |
 | repl-engine-kill | crates/sp-replica/tests/engine_kill.rs::a_crash_between_persist_and_send_or_ack_never_loses_an_acked_entry |
 | repl-engine-kill | crates/sp-replica/tests/engine_kill.rs::no_message_leaves_before_its_entries_are_durable |
+| ctl-starvation-sim | crates/sp-control/tests/starvation_sim.rs::a_control_write_completes_while_every_voters_intake_is_saturated_and_proposals_are_dropped |
+| ctl-starvation-sim | crates/sp-control/tests/starvation_sim.rs::control_commits_are_not_delayed_by_a_stalled_data_group_disk |
+| ctl-starvation-sim | crates/sp-control/tests/starvation_sim.rs::the_control_proposal_under_test_was_dropped_then_retried_within_the_bound_while_other_work_continued |
+| control-sim | crates/sp-control/tests/authority.rs::authority_view_publication_and_release_checks_under_restart_install_and_closing_epoch_sim |
+| control-sim | crates/sp-control/tests/determinism.rs::replicated_control_log_produces_identical_digests_under_sim_restarts_and_cuts |

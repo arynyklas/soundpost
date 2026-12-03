@@ -65,6 +65,17 @@ impl GroupKind {
         }
     }
 
+    /// Parses a numeric group ID (`1..=64` -> `Slot(0..64)`, `65` -> `Control`).
+    pub fn from_group_id(id: u64) -> Option<GroupKind> {
+        if id == CONTROL_GROUP_ID {
+            Some(GroupKind::Control)
+        } else if (1..=DATA_SLOTS as u64).contains(&id) {
+            RouteSlot::new((id - 1) as u16).ok().map(GroupKind::Slot)
+        } else {
+            None
+        }
+    }
+
     /// All 65 groups in canonical deterministic order (`Control`, then `Slot(0)..Slot(63)`).
     pub fn all() -> Vec<GroupKind> {
         let mut out = Vec::with_capacity(TOTAL_GROUPS);
@@ -312,15 +323,20 @@ impl fmt::Display for LayoutError {
 
 impl std::error::Error for LayoutError {}
 
-impl From<LayoutError> for Fault {
-    fn from(err: LayoutError) -> Fault {
-        let cause = match err {
+impl LayoutError {
+    pub fn to_cause(&self) -> Cause {
+        match self {
             LayoutError::DuplicateNodeId(_)
             | LayoutError::DuplicateStorageIdentity { .. }
             | LayoutError::IncarnationNotMonotonic { .. } => Cause::Conflict,
             _ => Cause::Invalid(InvalidReason::Route),
-        };
-        Fault::at(Stage::NotCommitted, cause)
+        }
+    }
+}
+
+impl From<LayoutError> for Fault {
+    fn from(err: LayoutError) -> Fault {
+        Fault::at(Stage::NotCommitted, err.to_cause())
     }
 }
 
@@ -981,6 +997,37 @@ impl LayoutTable {
 
     pub fn table_revision(&self) -> u64 {
         self.table_revision
+    }
+
+    pub fn is_raft_id_retired(&self, raft_id: RaftId) -> bool {
+        self.retired_raft_ids.contains(&raft_id)
+    }
+
+    /// Reconstructs a validated [`LayoutTable`] from durable per-record control storage or a
+    /// control snapshot.
+    pub fn from_parts(
+        next_raft_id: RaftId,
+        nodes: BTreeMap<NodeId, NodeRecord>,
+        allocated_raft_ids: BTreeMap<RaftId, (NodeId, Incarnation, GroupKind)>,
+        retired_raft_ids: BTreeSet<RaftId>,
+        groups: BTreeMap<GroupKind, GroupLayout>,
+        table_revision: u64,
+    ) -> Result<LayoutTable, LayoutError> {
+        let mut allocated_members = BTreeSet::new();
+        for &(nid, inc, gk) in allocated_raft_ids.values() {
+            allocated_members.insert((gk, nid, inc));
+        }
+        let table = LayoutTable {
+            next_raft_id,
+            nodes,
+            allocated_raft_ids,
+            allocated_members,
+            retired_raft_ids,
+            groups,
+            table_revision,
+        };
+        table.validate_invariants()?;
+        Ok(table)
     }
 
     /// Verifies every placement invariant across all 65 groups (`D3-1`, `D3-8`).

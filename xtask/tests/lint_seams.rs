@@ -721,3 +721,70 @@ fn raft_f12_forbids_bare_rawnode_raft_and_light_ready_outside_seam() {
         assert_fails(tree.lint(), needle);
     }
 }
+
+// obligation: I-rep-5
+#[test]
+fn sp_replica_and_sp_control_are_scanned_cores_and_pass_cleanly() {
+    // 1. Negative checks: ambient clock/fs/net/thread/rand in sp-replica or sp-control MUST fail.
+    for (krate, path, code, needle) in [
+        (
+            "replica-time",
+            "crates/sp-replica/src/lib.rs",
+            "pub fn bad() { let _ = std::time::Instant::now(); }\n",
+            "crates/sp-replica/src/lib.rs:1: std::time",
+        ),
+        (
+            "control-time",
+            "crates/sp-control/src/lib.rs",
+            "pub fn bad() { let _ = std::time::SystemTime::now(); }\n",
+            "crates/sp-control/src/lib.rs:1: std::time",
+        ),
+        (
+            "control-fs",
+            "crates/sp-control/src/apply.rs",
+            "pub fn bad() { let _ = std::fs::read(\"x\"); }\n",
+            "crates/sp-control/src/apply.rs:1: std::fs",
+        ),
+        (
+            "control-net",
+            "crates/sp-control/src/state.rs",
+            "pub fn bad() { let _ = std::net::TcpStream::connect(\"127.0.0.1:1\"); }\n",
+            "crates/sp-control/src/state.rs:1: std::net",
+        ),
+        (
+            "control-rand",
+            "crates/sp-control/src/retry.rs",
+            "pub fn bad() { let _ = rand::thread_rng(); }\n",
+            "crates/sp-control/src/retry.rs:1: rand::thread_rng",
+        ),
+        (
+            "control-thread",
+            "crates/sp-control/src/store.rs",
+            "pub fn bad() { let _ = std::thread::spawn(|| {}); }\n",
+            "crates/sp-control/src/store.rs:1: std::thread",
+        ),
+    ] {
+        let tree = Tree::new(&format!("rep5-{krate}"), "");
+        tree.write(path, code);
+        assert_fails(tree.lint(), needle);
+    }
+
+    // 2. Positive check: the real repository's sp-replica and sp-control cores pass lint-seams.
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..");
+    let out = Command::new(env!("CARGO_BIN_EXE_xtask"))
+        .arg("lint-seams")
+        .arg("--root")
+        .arg(&repo_root)
+        .output()
+        .expect("run xtask lint-seams on repo");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.status.success(), "real repo lint-seams failed: {text}");
+    assert!(
+        text.starts_with("ok 6 core crate(s)"),
+        "unexpected output: {text}"
+    );
+}

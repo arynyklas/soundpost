@@ -10,3 +10,9 @@ workspace = true
 
 [dependencies]
 sp-model = { version = "0.0.0", path = "../sp-model" }
+sp-auth = { version = "0.0.0", path = "../sp-auth" }
+sp-sim = { version = "0.0.0", path = "../sp-sim" }
+sp-durablefs = { version = "0.0.0", path = "../sp-durablefs" }
+sp-storage = { version = "0.0.0", path = "../sp-storage" }
+redb = "5.0.0"
+sha2 = { version = "0.11.2", default-features = false }

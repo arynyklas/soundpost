@@ -447,7 +447,13 @@ dependencies = [
 name = "sp-control"
 version = "0.0.0"
 dependencies = [
+ "redb",
+ "sha2",
+ "sp-auth",
+ "sp-durablefs",
  "sp-model",
+ "sp-sim",
+ "sp-storage",
 ]
 
 [[package]]
