@@ -957,3 +957,58 @@ where
     disk.close(file);
     VoterErasureState::decode(&bytes).map(Some)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_id(tag: u8, n: u64) -> Id {
+        let mut b = [0u8; 16];
+        b[0] = tag;
+        b[8..16].copy_from_slice(&n.to_be_bytes());
+        Id::from_bytes(b).expect("nonzero id")
+    }
+
+    #[test]
+    fn try_build_ack_refuses_while_switched_before_reclamation_or_with_debt_or_staged_dirs() {
+        let mut st = VoterErasureState::new(1, 1, 1);
+        let op = VoterErasureOp {
+            op_id: test_id(0xAA, 1),
+            coverage_epoch: 1,
+            deny_fence_index: 5,
+            deny_epoch: 2,
+            predicate: ErasureModePredicate::RetireProject {
+                org: test_id(0x01, 1),
+                project: test_id(0x02, 1),
+            },
+        };
+        st.on_deny_fence_applied(op, true).expect("begin op");
+        assert!(st.try_build_ack(10).is_none(), "no ack while Pending");
+
+        // Switch generation before reclaiming superseded files: local_debt is still true!
+        st.on_switched(2, 8);
+        assert_eq!(st.phase, ErasePhase::Switched);
+        assert!(st.local_debt);
+        assert!(
+            st.try_build_ack(10).is_none(),
+            "ack MUST NOT be emitted in Switched phase before reclamation completes"
+        );
+
+        // Even with a staged stale snapshot dir present, reclamation cannot clear debt or emit ack.
+        st.on_staged_stale_snapshot("staged-stale-0".to_owned());
+        assert!(st.try_build_ack(10).is_none());
+        let debt_epoch = st.debt_epoch;
+        assert!(!st.on_reclaimed(debt_epoch, 0, false, false));
+        assert!(st.try_build_ack(10).is_none());
+
+        // Clear staged dir, complete reclamation -> now and only now ack is emitted.
+        st.on_discard_staged_snapshot("staged-stale-0");
+        assert!(st.on_reclaimed(debt_epoch, 0, false, false));
+        assert_eq!(st.phase, ErasePhase::Reclaimed);
+        let ack = st
+            .try_build_ack(10)
+            .expect("ack emitted once Reclaimed with zero debt");
+        assert_eq!(ack.generation, 2);
+        assert_eq!(ack.cut, 8);
+    }
+}

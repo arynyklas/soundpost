@@ -20,6 +20,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
+sp-control = { version = "0.0.0", path = "../crates/sp-control" }
 sp-durablefs = { version = "0.0.0", path = "../crates/sp-durablefs", features = ["testing"] }
 sp-model = { version = "0.0.0", path = "../crates/sp-model" }
 sp-replica = { version = "0.0.0", path = "../crates/sp-replica" }
@@ -78,6 +79,34 @@ bench = false
 [[bin]]
 name = "peer_x509"
 path = "fuzz_targets/peer_x509.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "snapshot_chunk"
+path = "fuzz_targets/snapshot_chunk.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "control_decode"
+path = "fuzz_targets/control_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "entry_probe"
+path = "fuzz_targets/entry_probe.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "peer_handshake"
+path = "fuzz_targets/peer_handshake.rs"
 test = false
 doc = false
 bench = false

@@ -1216,3 +1216,84 @@ fn post_snapshot_install_erasure_reclaim_repeated_install_and_meta_rebuild_prese
     close_opened(sender);
     drop(s_dom);
 }
+
+#[test]
+fn a_snapshot_with_mismatched_manifest_digest_is_refused() {
+    let s = slot(SLOT);
+    let t = Tenant::new();
+
+    let sender_disk = SimDisk::standalone(DiskConfig::default(), Seed(741));
+    let (sender_dom, mut sender) = open_store(sender_disk, "sender/g11", "sender-digest", 1);
+    let mut sender_wal_core = WalCore::new(
+        CoreConfig {
+            incarnation: 1,
+            segment_bytes: 16 * 512,
+        },
+        &sender.proven,
+    );
+    let hs = HardState {
+        term: 2,
+        vote: 1,
+        commit: 2,
+    };
+    for i in 1..=2u64 {
+        let b = batch(
+            &t,
+            s,
+            i,
+            i,
+            vec![log_record(
+                &t,
+                s,
+                i as usize,
+                1_000 + i as i64,
+                b"digest-body",
+            )],
+        );
+        append_and_apply(&mut sender, &mut sender_wal_core, i, 2, encode_batch(&b));
+    }
+    let conf_state = SnapshotConfState {
+        voters: vec![1, 2, 3],
+        learners: vec![],
+        voters_outgoing: vec![],
+        learners_next: vec![],
+        auto_leave: false,
+    };
+    let pins = SnapshotPinTracker::new();
+    let captured = sender
+        .meta
+        .capture_snapshot_pin(2, 2, hs, conf_state, pins)
+        .expect("capture pin");
+    let plan = captured.build_plan(1).expect("build plan");
+    let mut chunks = plan.into_chunks(65536, 7).expect("chunk");
+    // Flip a byte in `transfer_id.digest` across all chunks while keeping every chunk CRC intact:
+    // the manifest decodes cleanly, so only the manifest-digest verification rejects it!
+    for ch in &mut chunks {
+        ch.transfer_id.digest[0] ^= 0xFF;
+    }
+
+    let recv_disk = SimDisk::standalone(DiskConfig::default(), Seed(742));
+    let (recv_dom, mut recv) = open_store(recv_disk, "recv/g11", "recv-digest", 7);
+    let mut receiver = SnapshotReceiver::new(group_id(s), 2, 7, 2, 0);
+    for ch in chunks {
+        let wire = ch.encode();
+        let decoded = SnapshotChunk::decode(&wire).expect("valid chunk wire");
+        receiver
+            .accept_chunk(decoded, &SharedCrash::none())
+            .expect("accept chunk");
+    }
+    assert!(receiver.is_complete());
+    let err = receiver
+        .stage_and_sync(&mut recv.meta, &SharedCrash::none())
+        .err()
+        .expect("mismatched manifest digest MUST be refused");
+    assert!(
+        matches!(err, SnapshotInstallError::DigestMismatch),
+        "expected DigestMismatch, got {err:?}"
+    );
+
+    close_opened(recv);
+    drop(recv_dom);
+    close_opened(sender);
+    drop(sender_dom);
+}

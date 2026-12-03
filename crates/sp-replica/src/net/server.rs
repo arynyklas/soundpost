@@ -702,12 +702,26 @@ async fn peer_lane_loop(inner: Arc<Inner>, peer_id: u64, addr: SocketAddr, lane:
             }
         }
 
+        // Detect peer FIN/RST/CloseNotify on an idle unidirectional outbound stream BEFORE popping
+        // the next frame so we never write a fresh frame into a half-closed socket.
+        if let Some(stream) = conn.as_ref() {
+            let mut probe = [0u8; 1];
+            match stream.get_ref().0.try_read(&mut probe) {
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                _ => {
+                    conn = None;
+                }
+            }
+        }
+
         // Ensure an authenticated, handshaked mTLS stream is open on this lane before popping.
+        let mut fresh_conn = false;
         if conn.is_none() {
             match connect_and_handshake(&inner, peer_id, addr, lane, client_cfg.clone()).await {
                 Ok(stream) => {
                     backoff.reset();
                     conn = Some(stream);
+                    fresh_conn = true;
                 }
                 Err(_) => {
                     let shut = inner.shutdown_notify.notified();
@@ -748,7 +762,7 @@ async fn peer_lane_loop(inner: Arc<Inner>, peer_id: u64, addr: SocketAddr, lane:
             }
         };
 
-        let write_ok = if let Some(stream) = conn.as_mut() {
+        let mut write_ok = if let Some(stream) = conn.as_mut() {
             let shut = inner.shutdown_notify.notified();
             tokio::pin!(shut);
             shut.as_mut().enable();
@@ -767,6 +781,33 @@ async fn peer_lane_loop(inner: Arc<Inner>, peer_id: u64, addr: SocketAddr, lane:
         } else {
             false
         };
+
+        // If a reused stream broke mid-write (raced with peer restart or relay drop), reconnect
+        // once and retry this frame before treating the lane as disconnected.
+        if !write_ok && !fresh_conn && !inner.is_shutdown() {
+            conn = None;
+            if let Ok(mut stream) =
+                connect_and_handshake(&inner, peer_id, addr, lane, client_cfg.clone()).await
+            {
+                backoff.reset();
+                let shut = inner.shutdown_notify.notified();
+                tokio::pin!(shut);
+                shut.as_mut().enable();
+                if !inner.is_shutdown() {
+                    let res = tokio::select! {
+                        _ = &mut shut => Err(()),
+                        r = async {
+                            stream.write_all(&encoded).await?;
+                            stream.flush().await
+                        } => r.map_err(|_| ()),
+                    };
+                    if res.is_ok() {
+                        write_ok = true;
+                        conn = Some(stream);
+                    }
+                }
+            }
+        }
 
         {
             let mut sched = inner.scheduler.lock().unwrap_or_else(|e| e.into_inner());

@@ -30,8 +30,14 @@ use crate::digest::{commit_source_digest, git, untracked_paths};
 use crate::models::{Value, parse_json};
 use crate::sha256;
 
-/// The directory of the evidence files, from the repository root.
+/// The directory of Phase 1 evidence files, from the repository root.
 pub const EVIDENCE_DIR: &str = "qualification/evidence/phase1";
+
+/// The directory of Phase 2 evidence files, from the repository root.
+pub const PHASE2_EVIDENCE_DIR: &str = "qualification/evidence/phase2";
+
+/// Directories searched for `<test name>.json` qualification evidence, in phase order.
+const EVIDENCE_DIRS: [&str; 2] = [EVIDENCE_DIR, PHASE2_EVIDENCE_DIR];
 
 /// Build inputs of every package: a change to one invalidates all evidence.
 const WORKSPACE_INPUTS: [&str; 5] = [
@@ -48,6 +54,7 @@ struct Rule {
     floors: &'static [(&'static str, i64)],
     ceilings: &'static [(&'static str, i64)],
     zeros: &'static [&'static str],
+    required_tools: &'static [&'static str],
 }
 
 fn rule(kind: &str) -> Option<Rule> {
@@ -57,31 +64,37 @@ fn rule(kind: &str) -> Option<Rule> {
             floors: &[("seeds", 1000)],
             ceilings: &[],
             zeros: &["failures"],
+            required_tools: &[],
         },
         "drill" => Rule {
             floors: &[("cycles", 10), ("acked", 1)],
             ceilings: &[],
             zeros: &["missing_acks", "failed_slots", "failed_cycles"],
+            required_tools: &[],
         },
         "mutation" => Rule {
             floors: &[("mutants", 1)],
             ceilings: &[],
             zeros: &["unexplained_survivors", "unclassified_timeouts", "hung"],
+            required_tools: &[],
         },
         "fuzz" => Rule {
             floors: &[("targets", 6), ("seconds_per_target", 600)],
             ceilings: &[],
             zeros: &["crashes"],
+            required_tools: &[],
         },
         "repeat" => Rule {
             floors: &[("runs", 3)],
             ceilings: &[],
             zeros: &["failures"],
+            required_tools: &[],
         },
         "sanitizer" => Rule {
             floors: &[("runs", 1), ("tests_passed", 1)],
             ceilings: &[],
             zeros: &["failures", "sanitizer_reports"],
+            required_tools: &[],
         },
         // Design §13 single-host gate: p95 durable ACK < 250 ms (250_000 us).
         "latency" => Rule {
@@ -95,14 +108,126 @@ fn rule(kind: &str) -> Option<Rule> {
                 ("p95_us_without_frontier", 250_000),
             ],
             zeros: &[],
+            required_tools: &[],
         },
         "inventory" => Rule {
             floors: &[("families", 83)],
             ceilings: &[],
             zeros: &["unmapped"],
+            required_tools: &[],
+        },
+        // Phase 2 Go replica + control inventory (`I-g2-6`, Task 2.2 / 2.23).
+        "inventory_p2" => Rule {
+            floors: &[("families", 58), ("tests", 871)],
+            ceilings: &[],
+            zeros: &["unmapped", "open_gaps"],
+            required_tools: &[],
+        },
+        // Phase 2 item (a) (`O103-2`): 200 proposers over 65 groups for >= 600 s, p99 tick lag < 20%.
+        "tick_lag" => Rule {
+            floors: &[
+                ("groups", 65),
+                ("proposers", 200),
+                ("duration_seconds", 600),
+                ("p99_tick_lag_pct_of_election", 0),
+            ],
+            ceilings: &[("p99_tick_lag_pct_of_election", 20)],
+            zeros: &["unexplained_leader_changes"],
+            required_tools: &[],
+        },
+        // Phase 2 items (b)-(h) (`D7.2-3`, `R11-5`, `D16-4`): distributed failover & receipt reconciliation.
+        "dist_failover" => Rule {
+            floors: &[
+                ("acked", 1),
+                ("healthy_p95_ack_us", 1),
+                ("resume_ms", 0),
+                ("reboot_cycles", 3),
+            ],
+            ceilings: &[("healthy_p95_ack_us", 500_000), ("resume_ms", 30_001)],
+            zeros: &[
+                "missing_acks",
+                "receipt_mismatches",
+                "dir_loss_missing_acks",
+                "reboot_missing_acks",
+            ],
+            required_tools: &[],
+        },
+        // Phase 2 items (i), (j), (k), (m) (`D7.1-30`, `C12-17`): distributed fsyncs, scaling ratios, open-to-ready.
+        "dist_perf" => Rule {
+            floors: &[
+                ("fsyncs_per_sec", 1),
+                ("healthy_p95_ack_us", 1),
+                ("ctl_ratio_x1000", 1),
+                ("storage_ratio_x1000", 1),
+                ("ctl_open_to_ready_ms", 0),
+                ("snapshot_bytes", 1),
+            ],
+            ceilings: &[
+                ("healthy_p95_ack_us", 500_000),
+                ("ctl_ratio_x1000", 1251),
+                ("storage_ratio_x1000", 1251),
+                ("ctl_open_to_ready_ms", 1001),
+            ],
+            zeros: &[],
+            required_tools: &[],
+        },
+        // Phase 2 item (n) (`I-g2-5`): multi-voter erasure qualifier.
+        "dist_erasure" => Rule {
+            floors: &[("voters", 3), ("offline_blocked_receipt", 1)],
+            ceilings: &[],
+            zeros: &[
+                "raw_canary_hits",
+                "format_canary_hits",
+                "logical_deny_blocked",
+            ],
+            required_tools: &[],
+        },
+        // Phase 2 aggregate 13-item qualification check (`I-g2-5`, PR-13 storage identity & NIC cap).
+        "dist_items" => Rule {
+            floors: &[("items_passed", 13)],
+            ceilings: &[],
+            zeros: &["items_failed"],
+            required_tools: &["storage_identity", "nic_cap"],
         },
         _ => return None,
     })
+}
+
+fn value_is_non_empty(val: &Value) -> bool {
+    match val {
+        Value::Str(s) => !s.trim().is_empty(),
+        Value::Rec(map) => !map.is_empty() && map.iter().all(|(_, v)| value_is_non_empty(v)),
+        Value::Seq(seq) => !seq.is_empty() && seq.iter().all(value_is_non_empty),
+        Value::Int(n) => *n > 0,
+        _ => false,
+    }
+}
+
+fn tool_is_present(tools: &Value, key: &str) -> bool {
+    tools.get(key).is_some_and(value_is_non_empty)
+}
+
+fn resolve_evidence_path(root: &Path, name: &str) -> Result<String, (&'static str, String)> {
+    let mut found = Vec::new();
+    for dir in EVIDENCE_DIRS {
+        let rel = format!("{dir}/{name}.json");
+        if root.join(&rel).is_file() {
+            found.push(rel);
+        }
+    }
+    match found.len() {
+        0 => Err((
+            "not run",
+            format!(
+                "no evidence file ({EVIDENCE_DIR}/{name}.json or {PHASE2_EVIDENCE_DIR}/{name}.json): run the lab pass and commit its record"
+            ),
+        )),
+        1 => Ok(found.remove(0)),
+        _ => fail(format!(
+            "duplicate evidence files for `{name}` across phases: {}",
+            found.join(", ")
+        )),
+    }
 }
 
 type Verdict = Result<(), (&'static str, String)>;
@@ -113,7 +238,7 @@ fn fail<T>(detail: String) -> Result<T, (&'static str, String)> {
 
 /// Judges the evidence file of one qualification test (`name` is the test function) against the gate's `digest`.
 pub fn judge(root: &Path, name: &str, digest: &str) -> Verdict {
-    let rel = format!("{EVIDENCE_DIR}/{name}.json");
+    let rel = resolve_evidence_path(root, name)?;
     let text = fs::read_to_string(root.join(&rel)).map_err(|e| {
         (
             "not run",
@@ -124,9 +249,11 @@ pub fn judge(root: &Path, name: &str, digest: &str) -> Verdict {
     if doc.get("version").and_then(Value::as_int) != Some(1) {
         return fail(format!("{rel} has another format version"));
     }
-    match doc.get("tools") {
-        Some(Value::Rec(tools)) if !tools.is_empty() => {}
-        _ => return fail(format!("{rel} records no tool versions")),
+    let Some(tools_val @ Value::Rec(tools_map)) = doc.get("tools") else {
+        return fail(format!("{rel} records no tool versions"));
+    };
+    if tools_map.is_empty() {
+        return fail(format!("{rel} records no tool versions"));
     }
     let Some(Value::Seq(records)) = doc.get("records") else {
         return fail(format!("{rel} has no records"));
@@ -141,14 +268,22 @@ pub fn judge(root: &Path, name: &str, digest: &str) -> Verdict {
             .get("id")
             .and_then(Value::as_str)
             .ok_or(("fail", format!("a record of {rel} has no id")))?;
-        judge_record(root, record, digest, &mut closures, &mut commit_digests)
-            .map_err(|(r, detail)| (r, format!("{rel}: record `{id}`: {detail}")))?;
+        judge_record(
+            root,
+            tools_val,
+            record,
+            digest,
+            &mut closures,
+            &mut commit_digests,
+        )
+        .map_err(|(r, detail)| (r, format!("{rel}: record `{id}`: {detail}")))?;
     }
     Ok(())
 }
 
 fn judge_record(
     root: &Path,
+    tools: &Value,
     record: &Value,
     digest: &str,
     closures: &mut BTreeMap<String, BTreeSet<String>>,
@@ -161,6 +296,13 @@ fn judge_record(
     let Some(rule) = rule(kind) else {
         return fail(format!("unknown kind `{kind}`"));
     };
+    for key in rule.required_tools {
+        if !tool_is_present(tools, key) {
+            return fail(format!(
+                "kind `{kind}` requires non-empty `{key}` metadata in `tools`"
+            ));
+        }
+    }
     match record.get("verdict").and_then(Value::as_str) {
         Some("PASS") => {}
         other => {
@@ -497,6 +639,13 @@ mod tests {
                 ),
             );
         }
+
+        fn evidence_p2(&self, name: &str, tools: &str, record: &str) {
+            self.put(
+                &format!("{PHASE2_EVIDENCE_DIR}/{name}.json"),
+                &format!("{{\"version\": 1, \"tools\": {tools}, \"records\": [{record}]}}"),
+            );
+        }
     }
 
     impl Drop for Tree {
@@ -753,5 +902,137 @@ mod tests {
             detail.contains("crates/sp-a/src/файл.rs"),
             "expected unquoted path in failure: {detail}"
         );
+    }
+
+    #[test]
+    fn phase2_evidence_lookup_supports_phase2_dir_and_refuses_duplicate_names() {
+        let tree = Tree::new();
+        let rec = campaign(1000, "PASS", DIGEST, "", "\"sp-a\"");
+        tree.evidence_p2("p2-only", "{\"rustc\": \"1.100.1\"}", &rec);
+        judge(&tree.0, "p2-only", DIGEST).expect("phase2 directory resolves cleanly");
+
+        // Duplicate name across phase1 and phase2 MUST be refused, never silently shadowed.
+        tree.evidence("dup-name", &rec);
+        tree.evidence_p2("dup-name", "{\"rustc\": \"1.100.1\"}", &rec);
+        let detail = err(judge(&tree.0, "dup-name", DIGEST));
+        assert!(
+            detail.contains("duplicate evidence files"),
+            "expected duplicate refusal, got: {detail}"
+        );
+    }
+
+    #[test]
+    fn phase2_rules_validate_inventory_tick_lag_failover_perf_erasure_and_items() {
+        let tree = Tree::new();
+        let basic_tools = "{\"rustc\": \"1.100.1\"}";
+        let full_tools = "{\"rustc\": \"1.100.1\", \"storage_identity\": \"ext4-virtio\", \"nic_cap\": \"10000 Mbps\"}";
+
+        // 1. inventory_p2
+        let inv = |f: i64, t: i64, u: i64, g: i64| {
+            format!(
+                "{{\"id\": \"inv\", \"kind\": \"inventory_p2\", \"verdict\": \"PASS\", \"digest\": \"{DIGEST}\", \"commit\": \"\", \"packages\": [\"sp-a\"], \"counts\": {{\"families\": {f}, \"tests\": {t}, \"unmapped\": {u}, \"open_gaps\": {g}}}}}"
+            )
+        };
+        tree.evidence_p2("inv-ok", basic_tools, &inv(58, 871, 0, 0));
+        judge(&tree.0, "inv-ok", DIGEST).expect("inventory_p2 exact boundary passes");
+        tree.evidence_p2("inv-low-f", basic_tools, &inv(57, 871, 0, 0));
+        assert!(judge(&tree.0, "inv-low-f", DIGEST).is_err());
+        tree.evidence_p2("inv-low-t", basic_tools, &inv(58, 870, 0, 0));
+        assert!(judge(&tree.0, "inv-low-t", DIGEST).is_err());
+        tree.evidence_p2("inv-gap", basic_tools, &inv(58, 871, 0, 1));
+        assert!(judge(&tree.0, "inv-gap", DIGEST).is_err());
+
+        // 2. tick_lag
+        let tl = |g: i64, p: i64, dur: i64, pct: i64, ulc: i64| {
+            format!(
+                "{{\"id\": \"tl\", \"kind\": \"tick_lag\", \"verdict\": \"PASS\", \"digest\": \"{DIGEST}\", \"commit\": \"\", \"packages\": [\"sp-a\"], \"counts\": {{\"groups\": {g}, \"proposers\": {p}, \"duration_seconds\": {dur}, \"p99_tick_lag_pct_of_election\": {pct}, \"unexplained_leader_changes\": {ulc}}}}}"
+            )
+        };
+        tree.evidence_p2("tl-ok", basic_tools, &tl(65, 200, 600, 19, 0));
+        judge(&tree.0, "tl-ok", DIGEST).expect("tick_lag boundary passes");
+        tree.evidence_p2("tl-high", basic_tools, &tl(65, 200, 600, 20, 0));
+        assert!(judge(&tree.0, "tl-high", DIGEST).is_err());
+        tree.evidence_p2("tl-short", basic_tools, &tl(65, 200, 599, 5, 0));
+        assert!(judge(&tree.0, "tl-short", DIGEST).is_err());
+        tree.evidence_p2("tl-ulc", basic_tools, &tl(65, 200, 600, 5, 1));
+        assert!(judge(&tree.0, "tl-ulc", DIGEST).is_err());
+
+        // 3. dist_failover
+        let df = |p95: i64, res: i64, acked: i64, miss: i64, rc: i64| {
+            format!(
+                "{{\"id\": \"df\", \"kind\": \"dist_failover\", \"verdict\": \"PASS\", \"digest\": \"{DIGEST}\", \"commit\": \"\", \"packages\": [\"sp-a\"], \"counts\": {{\"healthy_p95_ack_us\": {p95}, \"resume_ms\": {res}, \"acked\": {acked}, \"missing_acks\": {miss}, \"receipt_mismatches\": 0, \"dir_loss_missing_acks\": 0, \"reboot_cycles\": {rc}, \"reboot_missing_acks\": 0}}}}"
+            )
+        };
+        tree.evidence_p2("df-ok", basic_tools, &df(499_999, 30_000, 1, 0, 3));
+        judge(&tree.0, "df-ok", DIGEST).expect("dist_failover exact boundary passes");
+        tree.evidence_p2("df-p95", basic_tools, &df(500_000, 1000, 10, 0, 3));
+        assert!(judge(&tree.0, "df-p95", DIGEST).is_err());
+        tree.evidence_p2("df-res", basic_tools, &df(50_000, 30_001, 10, 0, 3));
+        assert!(judge(&tree.0, "df-res", DIGEST).is_err());
+        tree.evidence_p2("df-miss", basic_tools, &df(50_000, 1000, 10, 1, 3));
+        assert!(judge(&tree.0, "df-miss", DIGEST).is_err());
+        tree.evidence_p2("df-reb", basic_tools, &df(50_000, 1000, 10, 0, 2));
+        assert!(judge(&tree.0, "df-reb", DIGEST).is_err());
+
+        // 4. dist_perf
+        let dp = |fsyncs: i64, p95: i64, cr: i64, sr: i64, otr: i64, sb: i64| {
+            format!(
+                "{{\"id\": \"dp\", \"kind\": \"dist_perf\", \"verdict\": \"PASS\", \"digest\": \"{DIGEST}\", \"commit\": \"\", \"packages\": [\"sp-a\"], \"counts\": {{\"fsyncs_per_sec\": {fsyncs}, \"healthy_p95_ack_us\": {p95}, \"ctl_ratio_x1000\": {cr}, \"storage_ratio_x1000\": {sr}, \"ctl_open_to_ready_ms\": {otr}, \"snapshot_bytes\": {sb}}}}}"
+            )
+        };
+        tree.evidence_p2("dp-ok", basic_tools, &dp(1, 499_999, 1250, 1250, 1000, 1));
+        judge(&tree.0, "dp-ok", DIGEST).expect("dist_perf exact boundary passes");
+        tree.evidence_p2("dp-cr", basic_tools, &dp(10, 10_000, 1251, 1000, 100, 100));
+        assert!(judge(&tree.0, "dp-cr", DIGEST).is_err());
+        tree.evidence_p2("dp-sr", basic_tools, &dp(10, 10_000, 1000, 1251, 100, 100));
+        assert!(judge(&tree.0, "dp-sr", DIGEST).is_err());
+        tree.evidence_p2(
+            "dp-otr",
+            basic_tools,
+            &dp(10, 10_000, 1000, 1000, 1001, 100),
+        );
+        assert!(judge(&tree.0, "dp-otr", DIGEST).is_err());
+        tree.evidence_p2("dp-fs", basic_tools, &dp(0, 10_000, 1000, 1000, 100, 100));
+        assert!(judge(&tree.0, "dp-fs", DIGEST).is_err());
+
+        // 5. dist_erasure
+        let de = |v: i64, raw: i64, fmt: i64, obr: i64, ldb: i64| {
+            format!(
+                "{{\"id\": \"de\", \"kind\": \"dist_erasure\", \"verdict\": \"PASS\", \"digest\": \"{DIGEST}\", \"commit\": \"\", \"packages\": [\"sp-a\"], \"counts\": {{\"voters\": {v}, \"raw_canary_hits\": {raw}, \"format_canary_hits\": {fmt}, \"offline_blocked_receipt\": {obr}, \"logical_deny_blocked\": {ldb}}}}}"
+            )
+        };
+        tree.evidence_p2("de-ok", basic_tools, &de(3, 0, 0, 1, 0));
+        judge(&tree.0, "de-ok", DIGEST).expect("dist_erasure passes");
+        tree.evidence_p2("de-v", basic_tools, &de(2, 0, 0, 1, 0));
+        assert!(judge(&tree.0, "de-v", DIGEST).is_err());
+        tree.evidence_p2("de-raw", basic_tools, &de(3, 1, 0, 1, 0));
+        assert!(judge(&tree.0, "de-raw", DIGEST).is_err());
+        tree.evidence_p2("de-fmt", basic_tools, &de(3, 0, 1, 1, 0));
+        assert!(judge(&tree.0, "de-fmt", DIGEST).is_err());
+        tree.evidence_p2("de-deny", basic_tools, &de(3, 0, 0, 1, 1));
+        assert!(judge(&tree.0, "de-deny", DIGEST).is_err());
+
+        // 6. dist_items (including PR-13 storage_identity & nic_cap metadata checks)
+        let di = |passed: i64, failed: i64| {
+            format!(
+                "{{\"id\": \"di\", \"kind\": \"dist_items\", \"verdict\": \"PASS\", \"digest\": \"{DIGEST}\", \"commit\": \"\", \"packages\": [\"sp-a\"], \"counts\": {{\"items_passed\": {passed}, \"items_failed\": {failed}}}}}"
+            )
+        };
+        tree.evidence_p2("di-ok", full_tools, &di(13, 0));
+        judge(&tree.0, "di-ok", DIGEST).expect("dist_items with metadata passes");
+        tree.evidence_p2("di-no-meta", basic_tools, &di(13, 0));
+        let meta_err = err(judge(&tree.0, "di-no-meta", DIGEST));
+        assert!(meta_err.contains("storage_identity"), "{meta_err}");
+        tree.evidence_p2(
+            "di-empty-nic",
+            "{\"rustc\": \"1.100.1\", \"storage_identity\": \"ext4\", \"nic_cap\": \"   \"}",
+            &di(13, 0),
+        );
+        let nic_err = err(judge(&tree.0, "di-empty-nic", DIGEST));
+        assert!(nic_err.contains("nic_cap"), "{nic_err}");
+        tree.evidence_p2("di-short", full_tools, &di(12, 0));
+        assert!(judge(&tree.0, "di-short", DIGEST).is_err());
+        tree.evidence_p2("di-fail", full_tools, &di(13, 1));
+        assert!(judge(&tree.0, "di-fail", DIGEST).is_err());
     }
 }

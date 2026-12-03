@@ -916,3 +916,40 @@ impl FenceCoordinator {
         out
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn proposal_applied_after_step_down_or_term_change_never_acknowledges_as_applied() {
+        // Global Constraint 5: a committed proposal whose owner was deposed or whose term advanced
+        // before durable apply completes MUST resolve as Ambiguous(NoLeader), NEVER Applied!
+        let mut tracker = ProposalTracker::new();
+        tracker.track(1, 5, 10);
+        tracker.track(2, 5, 11);
+        tracker.track(3, 5, 12);
+
+        // All three entries commit in their original term 5.
+        assert!(tracker.on_committed_entry(10, 5).is_empty());
+        assert!(tracker.on_committed_entry(11, 5).is_empty());
+        assert!(tracker.on_committed_entry(12, 5).is_empty());
+
+        // Entry 10 applies while still leader in term 5 -> Applied.
+        let r1 = tracker.on_applied(10, StateRole::Leader, 5);
+        let expected = Outcome::Applied(CommittedPosition { term: 5, index: 10 });
+        assert_eq!(r1, vec![(1, expected)]);
+
+        // Leader is deposed (steps down to Follower in term 6) before entries 11 and 12 apply.
+        tracker.on_role_or_term_change(StateRole::Follower, 6);
+
+        // Entry 11 applies while Follower in term 6 -> MUST be Ambiguous(NoLeader), never Applied.
+        let r2 = tracker.on_applied(11, StateRole::Follower, 6);
+        assert_eq!(r2, vec![(2, Outcome::ambiguous(Cause::NoLeader))]);
+
+        // Even if the node later becomes Leader again in term 7, entry 12 (from term 5, deposed)
+        // MUST resolve as Ambiguous(NoLeader), never Applied.
+        let r3 = tracker.on_applied(12, StateRole::Leader, 7);
+        assert_eq!(r3, vec![(3, Outcome::ambiguous(Cause::NoLeader))]);
+    }
+}

@@ -463,6 +463,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "sp-control"
+version = "0.0.0"
+dependencies = [
+ "redb",
+ "sha2",
+ "sp-auth",
+ "sp-durablefs",
+ "sp-model",
+ "sp-sim",
+ "sp-storage",
+]
+
+[[package]]
 name = "sp-durablefs"
 version = "0.0.0"
 dependencies = [
@@ -476,6 +489,7 @@ name = "sp-fuzz"
 version = "0.0.0"
 dependencies = [
  "libfuzzer-sys",
+ "sp-control",
  "sp-durablefs",
  "sp-model",
  "sp-replica",
