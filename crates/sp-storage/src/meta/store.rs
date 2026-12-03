@@ -47,11 +47,15 @@ use sp_sim::DiskError;
 
 use super::backend::{Backend, Shared, sync_dir_chain};
 use super::tables::{
-    APPLIED, APPLIED_KEY_LEN, APPLIED_LEN, Applied, Corrupt, DENY, DENY_KEY_LEN, DENY_LEN, Deny,
-    DenyKey, ORG_EPOCH_KEY_LEN, ORG_EPOCH_LEN, ORG_EPOCHS, OUTCOME_KEY_LEN, OUTCOME_LEN, OUTCOMES,
-    OrgEpoch, Outcome, RECEIPT_KEY_LEN, RECEIPT_LEN, RECEIPTS, Receipt, ReceiptKey,
-    TOMBSTONE_KEY_LEN, TOMBSTONE_LEN, TOMBSTONES, Tombstone, TombstoneKey, applied_key,
-    org_epoch_org, outcome_key,
+    APPLIED, APPLIED_KEY_LEN, APPLIED_LEN, Applied, CANCEL_FENCE_KEY_LEN, CANCEL_FENCE_VAL_LEN,
+    CANCEL_FENCES, CONSUMED_KEY_LEN, CONSUMED_LEN, CONSUMED_RESERVATIONS, Corrupt, DENY,
+    DENY_KEY_LEN, DENY_LEN, Deny, DenyKey, EFFECT_CURSOR_KEY_LEN, EFFECT_CURSOR_VAL_LEN,
+    EFFECT_CURSORS, ORG_EPOCH_KEY_LEN, ORG_EPOCH_LEN, ORG_EPOCHS, OUTCOME_KEY_LEN, OUTCOME_LEN,
+    OUTCOMES, OrgEpoch, Outcome, RECEIPT_KEY_LEN, RECEIPT_LEN, RECEIPTS, Receipt, ReceiptKey,
+    SLOT_BARRIER_KEY_LEN, SLOT_BARRIER_VAL_LEN, SLOT_BARRIERS, TOMBSTONE_KEY_LEN, TOMBSTONE_LEN,
+    TOMBSTONES, Tombstone, TombstoneKey, applied_key, decode_cancel_fence_val, decode_consumed,
+    decode_slot_barrier, encode_cancel_fence_val, encode_consumed, encode_slot_barrier_key,
+    encode_slot_barrier_val, org_epoch_org, outcome_key,
 };
 
 /// The database file of a store, in its child directory.
@@ -481,6 +485,13 @@ type TombstonesT<'a> = Table<'a, &'static [u8; TOMBSTONE_KEY_LEN], &'static [u8;
 type DenyT<'a> = Table<'a, &'static [u8; DENY_KEY_LEN], &'static [u8; DENY_LEN]>;
 type OrgEpochsT<'a> = Table<'a, &'static [u8; ORG_EPOCH_KEY_LEN], &'static [u8; ORG_EPOCH_LEN]>;
 type OutcomesT<'a> = Table<'a, &'static [u8; OUTCOME_KEY_LEN], &'static [u8; OUTCOME_LEN]>;
+type ConsumedT<'a> = Table<'a, &'static [u8; CONSUMED_KEY_LEN], &'static [u8; CONSUMED_LEN]>;
+type CancelFenceT<'a> =
+    Table<'a, &'static [u8; CANCEL_FENCE_KEY_LEN], &'static [u8; CANCEL_FENCE_VAL_LEN]>;
+type SlotBarrierT<'a> =
+    Table<'a, &'static [u8; SLOT_BARRIER_KEY_LEN], &'static [u8; SLOT_BARRIER_VAL_LEN]>;
+type EffectCursorT<'a> =
+    Table<'a, &'static [u8; EFFECT_CURSOR_KEY_LEN], &'static [u8; EFFECT_CURSOR_VAL_LEN]>;
 
 /// The key of a receipt, where a sweep over the receipts goes on.
 pub type ReceiptCursor = [u8; RECEIPT_KEY_LEN];
@@ -496,6 +507,10 @@ pub struct Tx<'a> {
     deny: Option<DenyT<'a>>,
     org_epochs: Option<OrgEpochsT<'a>>,
     outcomes: Option<OutcomesT<'a>>,
+    consumed: Option<ConsumedT<'a>>,
+    cancel_fences: Option<CancelFenceT<'a>>,
+    slot_barriers: Option<SlotBarrierT<'a>>,
+    effect_cursors: Option<EffectCursorT<'a>>,
 }
 
 /// The table `$field` of `$tx`, opened on first use.
@@ -526,6 +541,10 @@ impl<'a> Tx<'a> {
             deny: None,
             org_epochs: None,
             outcomes: None,
+            consumed: None,
+            cancel_fences: None,
+            slot_barriers: None,
+            effect_cursors: None,
         }
     }
 
@@ -761,6 +780,63 @@ impl<'a> Tx<'a> {
             .retain_in(&low..=&high, |_, _| false)
             .map_err(|e| fault(latch, Stage::NotCommitted, e))
     }
+
+    /// Persists a consumed quota reservation atomically in the apply transaction (`C03-8`, `C12-2`).
+    pub(crate) fn put_consumed_reservation(
+        &mut self,
+        rec: &crate::reservation::ConsumedRecord,
+    ) -> Result<(), Fault> {
+        let key = *rec.reservation_id.as_bytes();
+        let value = encode_consumed(rec);
+        let latch = self.latch;
+        let table = table!(self, consumed, CONSUMED_RESERVATIONS);
+        table
+            .insert(&key, &value)
+            .map_err(|e| fault(latch, Stage::NotCommitted, e))?;
+        Ok(())
+    }
+
+    /// Persists a committed cancellation fence atomically in the apply transaction (`C12-14`).
+    pub(crate) fn put_cancel_fence(
+        &mut self,
+        rec: &crate::reservation::CancelFenceRecord,
+    ) -> Result<(), Fault> {
+        let key = *rec.reservation_id.as_bytes();
+        let value = encode_cancel_fence_val(rec);
+        let latch = self.latch;
+        let table = table!(self, cancel_fences, CANCEL_FENCES);
+        table
+            .insert(&key, &value)
+            .map_err(|e| fault(latch, Stage::NotCommitted, e))?;
+        Ok(())
+    }
+
+    /// Persists a committed slot epoch barrier atomically in the apply transaction (`C12-8`, `C12-12`).
+    pub(crate) fn put_slot_barrier(
+        &mut self,
+        rec: &crate::fence_entry::SlotBarrierRecord,
+    ) -> Result<(), Fault> {
+        let key = encode_slot_barrier_key(&rec.scope);
+        let value = encode_slot_barrier_val(rec);
+        let latch = self.latch;
+        let table = table!(self, slot_barriers, SLOT_BARRIERS);
+        table
+            .insert(&key, &value)
+            .map_err(|e| fault(latch, Stage::NotCommitted, e))?;
+        Ok(())
+    }
+
+    /// Persists the data-to-control effect pump checkpoint cursor for `group` (`C05-17`).
+    pub(crate) fn set_effect_cursor(&mut self, group: &Id, cursor: u64) -> Result<(), Fault> {
+        let key = *group.as_bytes();
+        let value = cursor.to_le_bytes();
+        let latch = self.latch;
+        let table = table!(self, effect_cursors, EFFECT_CURSORS);
+        table
+            .insert(&key, &value)
+            .map_err(|e| fault(latch, Stage::NotCommitted, e))?;
+        Ok(())
+    }
 }
 
 /// What one table holds, as `redb` accounts for it: how many entries, the bytes of their keys and values (no indexing
@@ -921,6 +997,72 @@ where
                 Some(guard) => Outcome::decode(guard.value()).map(Some).map_err(corrupted),
                 None => Ok(None),
             }
+        })
+    }
+
+    /// Calls `each` with every persisted consumed reservation (empty when table not yet created).
+    pub(crate) fn each_consumed_reservation(
+        &self,
+        mut each: impl FnMut(crate::reservation::ConsumedRecord),
+    ) -> Result<(), Fault> {
+        self.read(|txn| match txn.open_table(CONSUMED_RESERVATIONS) {
+            Ok(table) => {
+                for entry in table.iter()? {
+                    let (key, value) = entry?;
+                    each(decode_consumed(key.value(), value.value()).map_err(corrupted)?);
+                }
+                Ok(())
+            }
+            Err(redb::TableError::TableDoesNotExist(_)) => Ok(()),
+            Err(e) => Err(e.into()),
+        })
+    }
+
+    /// Calls `each` with every persisted cancellation fence (empty when table not yet created).
+    pub(crate) fn each_cancel_fence(
+        &self,
+        mut each: impl FnMut(crate::reservation::CancelFenceRecord),
+    ) -> Result<(), Fault> {
+        self.read(|txn| match txn.open_table(CANCEL_FENCES) {
+            Ok(table) => {
+                for entry in table.iter()? {
+                    let (key, value) = entry?;
+                    each(decode_cancel_fence_val(key.value(), value.value()).map_err(corrupted)?);
+                }
+                Ok(())
+            }
+            Err(redb::TableError::TableDoesNotExist(_)) => Ok(()),
+            Err(e) => Err(e.into()),
+        })
+    }
+
+    /// Calls `each` with every persisted slot epoch barrier (empty when table not yet created).
+    pub(crate) fn each_slot_barrier(
+        &self,
+        mut each: impl FnMut(crate::fence_entry::SlotBarrierRecord),
+    ) -> Result<(), Fault> {
+        self.read(|txn| match txn.open_table(SLOT_BARRIERS) {
+            Ok(table) => {
+                for entry in table.iter()? {
+                    let (key, value) = entry?;
+                    each(decode_slot_barrier(key.value(), value.value()).map_err(corrupted)?);
+                }
+                Ok(())
+            }
+            Err(redb::TableError::TableDoesNotExist(_)) => Ok(()),
+            Err(e) => Err(e.into()),
+        })
+    }
+
+    /// Reads the persisted data-to-control effect pump checkpoint cursor for `group` (`0` if unset).
+    pub(crate) fn effect_cursor(&self, group: &Id) -> Result<u64, Fault> {
+        let key = *group.as_bytes();
+        self.read(|txn| match txn.open_table(EFFECT_CURSORS) {
+            Ok(table) => Ok(table
+                .get(&key)?
+                .map_or(0, |guard| u64::from_le_bytes(*guard.value()))),
+            Err(redb::TableError::TableDoesNotExist(_)) => Ok(0),
+            Err(e) => Err(e.into()),
         })
     }
 

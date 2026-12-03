@@ -634,6 +634,8 @@ where
     pub(crate) meta_generation: u64,
     /// The snapshot file of the live generation (`None` until an erasure made one).
     pub(crate) snapshot_path: Option<String>,
+    /// The reservation/barrier snapshot file of the live generation (`None` when absent).
+    pub(crate) reservation_snapshot_path: Option<String>,
     /// The Raft `ConfState` file of the live generation (`None` until a snapshot install wrote one).
     pub(crate) conf_state_path: Option<String>,
     /// Decoded Raft `ConfState` of the live generation, if present.
@@ -806,6 +808,36 @@ where
     let bytes = read_file(&mut loader, &base.join(&file.path)).map_err(read_fault)?;
     let cs = SnapshotConfState::decode(&bytes)?;
     Ok(Some((file.path.clone(), cs)))
+}
+
+/// Loads `gen-<n>/reservations.sprl` from the live generation if present (`C12-10`, `C12-14`).
+fn load_reservation_snapshot<X>(
+    disk: &DomainDisk<X>,
+    generation: &Generation,
+    group: &Id,
+) -> Result<Option<(String, crate::reservation::ReservationSnapshot)>, Fault>
+where
+    X: DurableDisk + Send + 'static,
+{
+    let suffix = format!("/{}", crate::reservation::RESERVATION_SNAPSHOT_FILE);
+    let mut found = generation
+        .sealed
+        .iter()
+        .filter(|file| file.path.ends_with(&suffix));
+    let Some(file) = found.next() else {
+        return Ok(None);
+    };
+    if found.next().is_some() {
+        return Err(Fault::from(Cause::Corrupt));
+    }
+    let mut loader = disk.clone();
+    let base = loader.root();
+    let bytes = read_file(&mut loader, &base.join(&file.path)).map_err(read_fault)?;
+    let snap = crate::reservation::ReservationSnapshot::decode(&bytes)?;
+    if snap.group != *group {
+        return Err(Fault::from(Cause::Corrupt));
+    }
+    Ok(Some((file.path.clone(), snap)))
 }
 
 /// Whether a sealed file path is an adopted read-only WAL segment from a superseded WAL generation.
@@ -1101,6 +1133,10 @@ impl GroupStore {
             Some(opened) => load_conf_state(&disk, &opened.generation)?,
             None => None,
         };
+        let reservation_snapshot = match &opened {
+            Some(opened) => load_reservation_snapshot(&disk, &opened.generation, &config.group)?,
+            None => None,
+        };
         let meta_dir = meta_child(meta_generation);
         // The metadata store is derived state (rulings R-20 and R-22): an open that finds it damaged, or older than the
         // log's available base (nothing can replay what the log no longer holds), rebuilds it only from a complete
@@ -1134,6 +1170,23 @@ impl GroupStore {
                 let mut fresh = MetaStore::open_with_crash(disk.clone(), &meta_dir, crash.clone())
                     .map_err(meta_fault)?;
                 snapshot.restore(&mut fresh)?;
+                if let Some((_, rs)) = &reservation_snapshot {
+                    fresh.commit(|tx| {
+                        for rec in &rs.consumed {
+                            tx.put_consumed_reservation(rec)?;
+                        }
+                        for rec in &rs.cancelled {
+                            tx.put_cancel_fence(rec)?;
+                        }
+                        for rec in &rs.barriers {
+                            tx.put_slot_barrier(rec)?;
+                        }
+                        if rs.effect_cursor > 0 {
+                            tx.set_effect_cursor(&config.group, rs.effect_cursor)?;
+                        }
+                        Ok(())
+                    })?;
+                }
                 fresh.close()?;
             }
             let (store, snapshot, applied) =
@@ -1183,6 +1236,24 @@ impl GroupStore {
         meta_snapshot.each_tombstone(|key, tombstone| tombstones.push((key, tombstone)))?;
         meta_snapshot.each_org_epoch(|org, epoch| epochs.push((org, epoch)))?;
         apply.load_deny(DenySet::from_stored(&denies, &tombstones, &epochs));
+        meta_snapshot.each_consumed_reservation(|rec| apply.load_consumed_reservation(rec))?;
+        meta_snapshot.each_cancel_fence(|rec| apply.load_cancel_fence(rec))?;
+        meta_snapshot.each_slot_barrier(|rec| apply.load_slot_barrier(rec))?;
+        let persisted_effect_cursor = meta_snapshot.effect_cursor(&config.group)?;
+        apply
+            .reservations_mut()
+            .set_effect_cursor(persisted_effect_cursor);
+        let reservation_snapshot_path = if let Some((path, res_snap)) = reservation_snapshot {
+            apply.load_reservation_snapshot(&res_snap);
+            Some(path)
+        } else {
+            None
+        };
+        // If this group previously persisted consumed quota reservations, keep single-use
+        // reservation enforcement active automatically across reopens (`C03-8`, `C12-2`).
+        if !apply.reservations().consumed_map().is_empty() {
+            apply.set_enforce_reservations(true);
+        }
         let mut segments = Vec::new();
         let mut loader = disk.clone();
         let base = loader.root();
@@ -1269,6 +1340,7 @@ impl GroupStore {
             wal_generation,
             meta_generation,
             snapshot_path: snapshot.map(|(path, _)| path),
+            reservation_snapshot_path,
             conf_state_path,
             conf_state: conf_state_val.clone(),
             retained_path,
@@ -1447,6 +1519,31 @@ where
         self.applied = staged.cut;
         self.admitted_high = self.admitted_high.max(staged.admitted_ns);
         Ok(staged)
+    }
+
+    /// Read-only view of the group's deterministic [`ApplyState`] (reservations, cancel fences,
+    /// slot barriers, and pending data-to-control effects).
+    pub fn apply_state(&self) -> &ApplyState {
+        &self.apply
+    }
+
+    /// Mutable view of the group's [`ApplyState`] (e.g. enabling strict reservation enforcement or
+    /// setting deterministic per-project series/field caps).
+    pub fn apply_state_mut(&mut self) -> &mut ApplyState {
+        &mut self.apply
+    }
+
+    /// Durably checkpoints the data-to-control effect pump cursor in `MetaStore` (`C05-17`).
+    pub fn persist_effect_cursor(&mut self, cursor: u64) -> Result<(), Fault> {
+        self.ensure_store()?;
+        let group = self.group;
+        let store = self
+            .store
+            .as_mut()
+            .ok_or_else(|| Fault::from(Cause::Closing))?;
+        store.commit(|tx| tx.set_effect_cursor(&group, cursor))?;
+        self.apply.reservations_mut().set_effect_cursor(cursor);
+        Ok(())
     }
 
     /// Removes the outcomes of the entries up to `limit` (the entries a cut sealed: an open serves the entries above the

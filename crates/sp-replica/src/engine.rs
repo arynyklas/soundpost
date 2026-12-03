@@ -629,6 +629,10 @@ where
         &self.group_rt
     }
 
+    pub fn meta(&self) -> &MetaSide<X> {
+        &self.meta
+    }
+
     pub fn meta_mut(&mut self) -> &mut MetaSide<X> {
         &mut self.meta
     }

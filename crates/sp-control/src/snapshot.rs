@@ -19,13 +19,18 @@ use core::fmt;
 use sha2::{Digest, Sha256};
 use sp_model::Id;
 
+use crate::audit::AuditRecord;
 use crate::command::{read_i64, read_id, read_u8, read_u16, read_u32, read_u64};
 use crate::effects::OutboxRecord;
+use crate::fence::BarrierSagaRecord;
+use crate::policy::SourcePolicyRecord;
+use crate::pump::GroupEffectHwmRecord;
+use crate::reserve::{ProjectSeriesRecord, QuotaRecord, ReservationRecord};
 use crate::retry::{RetryConfig, RetryRecord};
 use crate::state::ControlState;
 use crate::table::{
-    AdmissionRecord, BookRecord, InstanceRecord, LayoutLedger, LoginRecord, SettlementRecord,
-    TableKind,
+    AdmissionRecord, BookRecord, EvaluationRecord, InstanceRecord, LayoutLedger, LoginRecord,
+    PlanRecord, SettlementRecord, TableKind,
 };
 
 /// Magic prefix of an encoded [`ControlSnapshotManifest`] (`"SPCS"`).
@@ -433,6 +438,46 @@ pub fn build_control_snapshot(
     for (seq, rec) in state.outbox().iter() {
         push_record(TableKind::Outbox, &seq.to_be_bytes(), &rec.encode())?;
     }
+    for (rid, rec) in state.reservations().iter() {
+        let v = rec
+            .encode()
+            .map_err(|e| SnapshotError::CorruptRecord(e.to_string()))?;
+        push_record(TableKind::Reservation, rid.as_bytes(), &v)?;
+    }
+    for (target, rec) in state.quotas().iter() {
+        push_record(TableKind::Quota, &target.key_bytes(), &rec.encode())?;
+    }
+    for (&(org, project, sid), rec) in state.series().iter() {
+        let k = ProjectSeriesRecord::key_bytes(org, project, sid);
+        push_record(TableKind::Series, &k, &rec.encode())?;
+    }
+    for (op_id, rec) in state.sagas().iter() {
+        let v = rec
+            .encode()
+            .map_err(|e| SnapshotError::CorruptRecord(e.to_string()))?;
+        push_record(TableKind::Saga, op_id.as_bytes(), &v)?;
+    }
+    for (&(org, project, source), rec) in state.policies().iter() {
+        let k = SourcePolicyRecord::key_bytes(org, project, source);
+        push_record(TableKind::Policy, &k, &rec.encode())?;
+    }
+    for (seq, rec) in state.audits().iter() {
+        let v = rec
+            .encode()
+            .map_err(|e| SnapshotError::CorruptRecord(e.to_string()))?;
+        push_record(TableKind::Audit, &AuditRecord::key_bytes(*seq), &v)?;
+    }
+    for (group, rec) in state.effect_hwms().iter() {
+        push_record(TableKind::EffectHwm, group.as_bytes(), &rec.encode())?;
+    }
+    for (&(org, pid), rec) in state.plans().iter() {
+        let k = PlanRecord::key_bytes(org, pid);
+        push_record(TableKind::Plan, &k, &rec.encode())?;
+    }
+    for (&(org, rid, ts), rec) in state.evaluations().iter() {
+        let k = EvaluationRecord::key_bytes(org, rid, ts);
+        push_record(TableKind::Evaluation, &k, &rec.encode())?;
+    }
 
     if !cur.is_empty() || packed_chunks.is_empty() {
         packed_chunks.push(cur);
@@ -646,6 +691,94 @@ pub fn verify_and_restore_snapshot(
                         ));
                     }
                     state.outbox.load(rec);
+                }
+                TableKind::Reservation => {
+                    let rec = ReservationRecord::decode(val)
+                        .map_err(|e| SnapshotError::CorruptRecord(e.to_string()))?;
+                    if key != rec.reservation_id.as_bytes() {
+                        return Err(SnapshotError::CorruptRecord(
+                            "reservation key mismatch".to_owned(),
+                        ));
+                    }
+                    state.reservations.load(rec);
+                }
+                TableKind::Quota => {
+                    let rec = QuotaRecord::decode(val)
+                        .map_err(|e| SnapshotError::CorruptRecord(e.to_string()))?;
+                    if key != rec.target.key_bytes().as_slice() {
+                        return Err(SnapshotError::CorruptRecord(
+                            "quota key mismatch".to_owned(),
+                        ));
+                    }
+                    state.quotas.load(rec);
+                }
+                TableKind::Series => {
+                    let rec = ProjectSeriesRecord::decode(val)
+                        .map_err(|e| SnapshotError::CorruptRecord(e.to_string()))?;
+                    if key
+                        != ProjectSeriesRecord::key_bytes(rec.org, rec.project, rec.series_id)
+                            .as_slice()
+                    {
+                        return Err(SnapshotError::CorruptRecord(
+                            "series key mismatch".to_owned(),
+                        ));
+                    }
+                    state.series.load(rec);
+                }
+                TableKind::Saga => {
+                    let rec = BarrierSagaRecord::decode(val)
+                        .map_err(|e| SnapshotError::CorruptRecord(e.to_string()))?;
+                    if key != rec.operation_id.as_bytes() {
+                        return Err(SnapshotError::CorruptRecord("saga key mismatch".to_owned()));
+                    }
+                    state.sagas.load(rec);
+                }
+                TableKind::Policy => {
+                    let rec = SourcePolicyRecord::decode(val)
+                        .map_err(|e| SnapshotError::CorruptRecord(e.to_string()))?;
+                    if key
+                        != SourcePolicyRecord::key_bytes(rec.org, rec.project, rec.source)
+                            .as_slice()
+                    {
+                        return Err(SnapshotError::CorruptRecord(
+                            "policy key mismatch".to_owned(),
+                        ));
+                    }
+                    state.policies.load(rec);
+                }
+                TableKind::Audit => {
+                    let rec = AuditRecord::decode(val)
+                        .map_err(|e| SnapshotError::CorruptRecord(e.to_string()))?;
+                    if key != AuditRecord::key_bytes(rec.seq).as_slice() {
+                        return Err(SnapshotError::CorruptRecord(
+                            "audit key mismatch".to_owned(),
+                        ));
+                    }
+                    state.audits.load(rec);
+                }
+                TableKind::EffectHwm => {
+                    let rec = GroupEffectHwmRecord::decode(val)
+                        .map_err(|e| SnapshotError::CorruptRecord(e.to_string()))?;
+                    if key != rec.group.as_bytes() {
+                        return Err(SnapshotError::CorruptRecord(
+                            "effect_hwm key mismatch".to_owned(),
+                        ));
+                    }
+                    state.effect_hwms.load(rec);
+                }
+                TableKind::Plan => {
+                    let (org, pid) = PlanRecord::decode_key(key)
+                        .map_err(|e| SnapshotError::CorruptRecord(e.to_string()))?;
+                    let rec = PlanRecord::decode_with_key(org, pid, val)
+                        .map_err(|e| SnapshotError::CorruptRecord(e.to_string()))?;
+                    state.plans.load(rec);
+                }
+                TableKind::Evaluation => {
+                    let (org, rid, ts) = EvaluationRecord::decode_key(key)
+                        .map_err(|e| SnapshotError::CorruptRecord(e.to_string()))?;
+                    let rec = EvaluationRecord::decode_with_key(org, rid, ts, val)
+                        .map_err(|e| SnapshotError::CorruptRecord(e.to_string()))?;
+                    state.evaluations.load(rec);
                 }
             }
             seen_records += 1;

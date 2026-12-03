@@ -42,6 +42,7 @@ use crate::meta::{
     RECEIPT_KEY_LEN, RECEIPT_LEN, Receipt, ReceiptKey, TOMBSTONE_KEY_LEN, TOMBSTONE_LEN, Tombstone,
     TombstoneKey,
 };
+use crate::reservation::{RESERVATION_SNAPSHOT_FILE, ReservationSnapshot};
 use crate::segment::{Segment, SegmentSet};
 use crate::snapshot::{
     CONF_STATE_FILE, GenerationSnapshot, SNAPSHOT_FILE, SnapshotConfState, SnapshotSegment,
@@ -86,6 +87,8 @@ pub const TABLE_TOMBSTONES: u16 = 1 << 2;
 pub const TABLE_DENIES: u16 = 1 << 3;
 pub const TABLE_ORG_EPOCHS: u16 = 1 << 4;
 pub const TABLE_CONF_STATE: u16 = 1 << 5;
+/// Optional table flag carrying consumed reservations, cancel fences, and slot barriers (`C12-10`, `C12-14`).
+pub const TABLE_RESERVATIONS: u16 = 1 << 6;
 
 /// Bitmask requiring every metadata table (`D7.1-26`).
 pub const REQUIRED_TABLES_MASK: u16 = TABLE_APPLIED_CUT
@@ -94,6 +97,9 @@ pub const REQUIRED_TABLES_MASK: u16 = TABLE_APPLIED_CUT
     | TABLE_DENIES
     | TABLE_ORG_EPOCHS
     | TABLE_CONF_STATE;
+
+/// Bitmask of all recognized table flags (required + optional `TABLE_RESERVATIONS`).
+pub const ALLOWED_TABLES_MASK: u16 = REQUIRED_TABLES_MASK | TABLE_RESERVATIONS;
 
 /// Which required metadata table was absent from a snapshot (`D7.1-26`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -147,6 +153,8 @@ pub struct SnapshotManifestPayload {
     pub org_epochs: Option<Vec<(Id, OrgEpoch)>>,
     /// Required (`TABLE_CONF_STATE`).
     pub conf_state: Option<SnapshotConfState>,
+    /// Optional (`TABLE_RESERVATIONS`): consumed reservations, cancel fences, and slot barriers (`C12-10`, `C12-14`).
+    pub reservation_snapshot: Option<ReservationSnapshot>,
     pub segments: Vec<SnapshotSegmentDescriptor>,
 }
 
@@ -265,6 +273,14 @@ impl SnapshotManifestPayload {
             w.u32(count_u32(cs_bytes.len()));
             w.raw(&cs_bytes);
         }
+        if self.present_tables & TABLE_RESERVATIONS != 0 {
+            let rs_bytes = self
+                .reservation_snapshot
+                .as_ref()
+                .map_or_else(Vec::new, ReservationSnapshot::encode);
+            w.u32(count_u32(rs_bytes.len()));
+            w.raw(&rs_bytes);
+        }
 
         let mut segs = self.segments.clone();
         segs.sort_by(|a, b| a.name.cmp(&b.name));
@@ -313,7 +329,7 @@ impl SnapshotManifestPayload {
             ));
         }
         let present_tables = r.u16().map_err(map_c)?;
-        if present_tables & !REQUIRED_TABLES_MASK != 0 {
+        if present_tables & !ALLOWED_TABLES_MASK != 0 {
             return Err(SnapshotInstallError::Corrupt(
                 "unknown table flag bits in manifest".to_owned(),
             ));
@@ -445,6 +461,23 @@ impl SnapshotManifestPayload {
             None
         };
 
+        let reservation_snapshot = if present_tables & TABLE_RESERVATIONS != 0 {
+            let len = r.u32().map_err(map_c)? as usize;
+            if len > r.left() {
+                return Err(SnapshotInstallError::Corrupt(
+                    "reservation_snapshot len".to_owned(),
+                ));
+            }
+            let raw = r.raw(len).map_err(map_c)?;
+            if raw.is_empty() {
+                None
+            } else {
+                Some(ReservationSnapshot::decode(raw).map_err(map_c)?)
+            }
+        } else {
+            None
+        };
+
         let seg_count = r.u32().map_err(map_c)? as usize;
         // Minimum width of one segment entry: 2 + 8 + 32 + 24 = 66 bytes.
         if seg_count.saturating_mul(66) > r.left() {
@@ -495,6 +528,7 @@ impl SnapshotManifestPayload {
             tombstones,
             org_epochs,
             conf_state,
+            reservation_snapshot,
             segments,
         })
     }
@@ -959,8 +993,35 @@ impl SnapshotReceiver {
         let denies = manifest.denies.clone().expect("validated");
         let tombstones = manifest.tombstones.clone().expect("validated");
         let org_epochs = manifest.org_epochs.clone().expect("validated");
+        let reservation_snapshot = manifest.reservation_snapshot.clone();
 
         // Enforce no metadata table entry exceeds `cut` (`D7.1-28`).
+        if let Some(rs) = &reservation_snapshot {
+            for rec in &rs.consumed {
+                if rec.index > cut {
+                    return Err(SnapshotInstallError::BeyondCut {
+                        cut,
+                        found: rec.index,
+                    });
+                }
+            }
+            for rec in &rs.cancelled {
+                if rec.fence_index > cut {
+                    return Err(SnapshotInstallError::BeyondCut {
+                        cut,
+                        found: rec.fence_index,
+                    });
+                }
+            }
+            for rec in &rs.barriers {
+                if rec.barrier_index > cut {
+                    return Err(SnapshotInstallError::BeyondCut {
+                        cut,
+                        found: rec.barrier_index,
+                    });
+                }
+            }
+        }
         for (_, r) in &receipts {
             if r.cursor.index > cut {
                 return Err(SnapshotInstallError::BeyondCut {
@@ -1154,6 +1215,9 @@ impl SnapshotReceiver {
         let conf_bytes = conf_state.encode();
         staged_files.push((SNAPSHOT_FILE.to_owned(), snapshot_bytes));
         staged_files.push((CONF_STATE_FILE.to_owned(), conf_bytes));
+        if let Some(rs) = &reservation_snapshot {
+            staged_files.push((RESERVATION_SNAPSHOT_FILE.to_owned(), rs.encode()));
+        }
 
         // 6. Stage every file into receiver's fresh `gen-<local_gen>/` and verify read-back (R-2).
         let stage_res: Result<(), Fault> = (|| {
@@ -1229,6 +1293,23 @@ impl SnapshotReceiver {
             let mut store = MetaStore::open_with_crash(meta.disk.clone(), &meta_dir, crash.clone())
                 .map_err(meta_fault)?;
             gen_snapshot.restore(&mut store)?;
+            if let Some(rs) = &reservation_snapshot {
+                store.commit(|tx| {
+                    for rec in &rs.consumed {
+                        tx.put_consumed_reservation(rec)?;
+                    }
+                    for rec in &rs.cancelled {
+                        tx.put_cancel_fence(rec)?;
+                    }
+                    for rec in &rs.barriers {
+                        tx.put_slot_barrier(rec)?;
+                    }
+                    if rs.effect_cursor > 0 {
+                        tx.set_effect_cursor(&self.local_group, rs.effect_cursor)?;
+                    }
+                    Ok(())
+                })?;
+            }
             Ok(store)
         })();
         let new_store = match new_store_res {
@@ -1274,6 +1355,7 @@ impl SnapshotReceiver {
             hard_state,
             conf_state,
             gen_snapshot,
+            reservation_snapshot,
             segments: opened_segments,
             wal: new_wal,
             proven,
@@ -1299,6 +1381,7 @@ where
     pub hard_state: HardState,
     pub conf_state: SnapshotConfState,
     pub(crate) gen_snapshot: GenerationSnapshot,
+    pub(crate) reservation_snapshot: Option<ReservationSnapshot>,
     pub(crate) segments: Vec<Arc<Segment>>,
     pub(crate) wal: WalIo<DomainDisk<X>, SharedCrash>,
     pub(crate) proven: Proven,
@@ -1372,15 +1455,22 @@ where
         }
         crash.hit("selected");
 
-        // Rebuild in-memory ApplyState from the installed snapshot's denies/tombstones/org_epochs
-        // and sealed metric samples so post-install writes evaluate equal-time & deny rules identically.
+        // Rebuild in-memory ApplyState from the installed snapshot's denies/tombstones/org_epochs,
+        // reservations/cancel-fences/slot-barriers (`C12-10`, `C12-14`), and sealed metric samples.
         let mut new_apply = ApplyState::new(self.group, staged.file_generation);
+        new_apply.set_enforce_reservations(self.apply.enforce_reservations());
         new_apply.set_sealed_cut(staged.applied_cut);
         new_apply.load_deny(DenySet::from_stored(
             &staged.gen_snapshot.denies,
             &staged.gen_snapshot.tombstones,
             &staged.gen_snapshot.org_epochs,
         ));
+        if let Some(rs) = &staged.reservation_snapshot {
+            new_apply.load_reservation_snapshot(rs);
+            if !rs.consumed.is_empty() {
+                new_apply.set_enforce_reservations(true);
+            }
+        }
         let mut loader = self.disk.clone();
         let base = loader.root();
         for seg in &staged.segments {
@@ -1409,6 +1499,7 @@ where
             wal_base_term,
             hard_state,
             conf_state,
+            reservation_snapshot,
             segments,
             wal: new_wal,
             proven,
@@ -1427,6 +1518,8 @@ where
         self.wal_generation = file_generation;
         self.meta_generation = file_generation;
         self.snapshot_path = Some(sealed_path(generation, SNAPSHOT_FILE));
+        self.reservation_snapshot_path =
+            reservation_snapshot.map(|_| sealed_path(generation, RESERVATION_SNAPSHOT_FILE));
         self.conf_state_path = Some(sealed_path(generation, CONF_STATE_FILE));
         self.conf_state = Some(conf_state.clone());
         self.retained_path = None;

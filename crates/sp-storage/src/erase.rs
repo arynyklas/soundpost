@@ -63,6 +63,7 @@ use crate::deny::DenySet;
 use crate::entry::{ErasureModePredicate, decode_batch};
 use crate::erase_guard::EraseGuard;
 use crate::meta::MetaStore;
+use crate::reservation::{RESERVATION_SNAPSHOT_FILE, ReservationSnapshot};
 use crate::residual::{FileClass, HeldReason, ResidualFile};
 use crate::segment::{self, Segment, SegmentKey, SegmentSet, day_of, encode, file_name, index_key};
 use crate::snapshot::{CONF_STATE_FILE, GenerationSnapshot, SNAPSHOT_FILE, SnapshotSegment};
@@ -240,6 +241,7 @@ where
     file_generation: u64,
     cut: u64,
     snapshot_path: String,
+    reservation_snapshot_path: Option<String>,
     /// The keys of the metric samples the erasure dropped from the apply state.
     dropped_samples: Vec<Vec<u8>>,
     /// The sealed segments of the new generation.
@@ -375,7 +377,8 @@ where
         // 1. what outlives the rows
         let (mut receipts, mut denies, mut tombstones, mut org_epochs) =
             (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-        let applied_term = {
+        let (mut consumed, mut cancelled, mut barriers) = (Vec::new(), Vec::new(), Vec::new());
+        let (applied_term, effect_cursor) = {
             let snapshot = self
                 .store
                 .as_ref()
@@ -385,7 +388,28 @@ where
             snapshot.each_deny(|key, value| denies.push((key, value)))?;
             snapshot.each_tombstone(|key, value| tombstones.push((key, value)))?;
             snapshot.each_org_epoch(|org, value| org_epochs.push((org, value)))?;
-            snapshot.applied(&self.group)?.map_or(0, |a| a.term)
+            snapshot.each_consumed_reservation(|rec| consumed.push(rec))?;
+            snapshot.each_cancel_fence(|rec| cancelled.push(rec))?;
+            snapshot.each_slot_barrier(|rec| barriers.push(rec))?;
+            let term = snapshot.applied(&self.group)?.map_or(0, |a| a.term);
+            let eff_cursor = snapshot.effect_cursor(&self.group)?;
+            (term, eff_cursor)
+        };
+        let reservation_snapshot = if consumed.is_empty()
+            && cancelled.is_empty()
+            && barriers.is_empty()
+            && effect_cursor == 0
+        {
+            None
+        } else {
+            Some(ReservationSnapshot {
+                group: self.group,
+                cut,
+                effect_cursor,
+                consumed,
+                cancelled,
+                barriers,
+            })
         };
         let base_term = if cut == 0 {
             0
@@ -542,8 +566,14 @@ where
                 .collect(),
         };
         let snapshot_bytes = snapshot.encode();
+        let reservation_snapshot_bytes = reservation_snapshot
+            .as_ref()
+            .map(ReservationSnapshot::encode);
         if let Some(old) = &self.snapshot_path {
             removed_paths.push(old.clone());
+        }
+        if let Some(old_res) = &self.reservation_snapshot_path {
+            removed_paths.push(old_res.clone());
         }
         // Erasure MUST drop all payload-bearing retained read-only WAL segments and their manifest (PR-7, D7.1-24).
         if let Some(old_retained_path) = &self.retained_path {
@@ -567,6 +597,8 @@ where
             &files,
             &snapshot_bytes,
             &snapshot,
+            reservation_snapshot_bytes.as_deref(),
+            reservation_snapshot.as_ref(),
             config,
             hard_state,
             check,
@@ -600,6 +632,11 @@ where
         let mut expected: BTreeSet<String> = segments.iter().map(|s| s.path.clone()).collect();
         let snapshot_path = sealed_path(generation, SNAPSHOT_FILE);
         expected.insert(snapshot_path.clone());
+        let reservation_snapshot_path = reservation_snapshot.as_ref().map(|_| {
+            let p = sealed_path(generation, RESERVATION_SNAPSHOT_FILE);
+            expected.insert(p.clone());
+            p
+        });
         if let Some(conf_path) = &self.conf_state_path {
             expected.insert(conf_path.clone());
         }
@@ -610,6 +647,7 @@ where
             expected,
             removed_paths,
             snapshot_path,
+            reservation_snapshot_path,
             dropped_samples,
             segments,
             staged,
@@ -664,6 +702,7 @@ where
             cut,
             removed_paths,
             snapshot_path,
+            reservation_snapshot_path,
             dropped_samples,
             segments,
             staged,
@@ -683,6 +722,7 @@ where
         self.wal_generation = next;
         self.meta_generation = next;
         self.snapshot_path = Some(snapshot_path);
+        self.reservation_snapshot_path = reservation_snapshot_path;
         self.retained_path = None;
         self.retained = None;
         self.apply.set_sealed_cut(cut);
@@ -751,6 +791,8 @@ where
         files: &[Built],
         snapshot_bytes: &[u8],
         snapshot: &GenerationSnapshot,
+        reservation_snapshot_bytes: Option<&[u8]>,
+        reservation_snapshot: Option<&ReservationSnapshot>,
         wal_config: GroupConfig,
         hard_state: HardState,
         check: &dyn Fn() -> Result<(), Fault>,
@@ -761,6 +803,9 @@ where
             .map(|file| (file.name.as_str(), file.bytes.as_slice()))
             .collect();
         staged_files.push((SNAPSHOT_FILE, snapshot_bytes));
+        if let Some(rs_bytes) = reservation_snapshot_bytes {
+            staged_files.push((RESERVATION_SNAPSHOT_FILE, rs_bytes));
+        }
         for (name, bytes) in &staged_files {
             self.root
                 .stage_file(generation, name, bytes)
@@ -803,6 +848,24 @@ where
             MetaStore::open_with_crash(self.disk.clone(), &meta_child(next), self.crash.clone())
                 .map_err(meta_fault)?;
         snapshot.restore(&mut store)?;
+        if let Some(rs) = reservation_snapshot {
+            let group = self.group;
+            store.commit(|tx| {
+                for rec in &rs.consumed {
+                    tx.put_consumed_reservation(rec)?;
+                }
+                for rec in &rs.cancelled {
+                    tx.put_cancel_fence(rec)?;
+                }
+                for rec in &rs.barriers {
+                    tx.put_slot_barrier(rec)?;
+                }
+                if rs.effect_cursor > 0 {
+                    tx.set_effect_cursor(&group, rs.effect_cursor)?;
+                }
+                Ok(())
+            })?;
+        }
         self.crash.hit("generation_staged");
         Ok(Staged {
             wal,
@@ -887,7 +950,10 @@ where
                     let in_live = live.sealed.contains(&path) || live.manifest.contains(&path);
                     let class = if name == MANIFEST_FILE || name == RETAINED_FILE {
                         FileClass::Manifest
-                    } else if name == SNAPSHOT_FILE || name == CONF_STATE_FILE {
+                    } else if name == SNAPSHOT_FILE
+                        || name == CONF_STATE_FILE
+                        || name == RESERVATION_SNAPSHOT_FILE
+                    {
                         FileClass::Snapshot
                     } else if name.ends_with(".seg") {
                         FileClass::Segment

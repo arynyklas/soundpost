@@ -66,6 +66,9 @@ Registration is bound to execution: a `sim` test runs its suite through `sp_sim:
 | repl-engine-kill | process-kill | sp-replica | — | — |
 | ctl-starvation-sim | sim | sp-control | 16 | 10000 |
 | control-sim | sim | sp-control | 16 | 10000 |
+| ctl-effects-sim | sim | sp-control | 16 | 10000 |
+| ctl-cancel-sim | sim | sp-control | 16 | 10000 |
+| ctl-saga-sim | sim | sp-control | 16 | 10000 |
 
 | suite | test |
 |---|---|
@@ -181,3 +184,17 @@ Registration is bound to execution: a `sim` test runs its suite through `sp_sim:
 | ctl-starvation-sim | crates/sp-control/tests/starvation_sim.rs::the_control_proposal_under_test_was_dropped_then_retried_within_the_bound_while_other_work_continued |
 | control-sim | crates/sp-control/tests/authority.rs::authority_view_publication_and_release_checks_under_restart_install_and_closing_epoch_sim |
 | control-sim | crates/sp-control/tests/determinism.rs::replicated_control_log_produces_identical_digests_under_sim_restarts_and_cuts |
+| ctl-effects-sim | crates/sp-control/tests/effects.rs::a_data_to_control_effect_applies_once_under_duplicate_delivery_and_a_crash_at_every_pump_step |
+| ctl-effects-sim | crates/sp-control/tests/effects.rs::finalization_is_idempotent_by_reservation_and_batch_id |
+| ctl-cancel-sim | crates/sp-control/tests/saga_sim.rs::a_batch_committing_between_the_negative_read_and_the_fence_is_consumed_not_refunded |
+| ctl-cancel-sim | crates/sp-control/tests/saga_sim.rs::a_cancel_racing_a_committed_but_unapplied_append_resolves_as_consumed_or_rejected_by_the_fence_never_both_or_neither |
+| ctl-cancel-sim | crates/sp-control/tests/saga_sim.rs::an_ambiguous_proposal_keeps_its_charge_and_ttl_router_death_and_crash_never_refund |
+| ctl-cancel-sim | crates/sp-control/tests/saga_sim.rs::replays_composed_cancel_schedules_evidence_from_applied_state_and_release_without_fence |
+| ctl-cancel-sim | crates/sp-replica/tests/cluster_control_sim.rs::a_503_after_a_committed_receipt_is_retried_and_returns_the_original_receipt_without_a_second_charge |
+| ctl-saga-sim | crates/sp-control/tests/saga_sim.rs::a_replica_joined_after_a_barrier_inherits_it_before_readiness |
+| ctl-saga-sim | crates/sp-control/tests/saga_sim.rs::a_restart_or_leader_change_at_each_saga_step_resumes_before_intake_opens |
+| ctl-saga-sim | crates/sp-control/tests/saga_sim.rs::a_stale_epoch_recording_intent_is_rejected_at_the_slot |
+| ctl-saga-sim | crates/sp-control/tests/saga_sim.rs::an_old_epoch_write_ordered_after_its_barrier_is_rejected_and_none_commits_after_completion |
+| ctl-saga-sim | crates/sp-control/tests/saga_sim.rs::an_unavailable_group_blocks_completion_and_a_heal_lets_it_finish |
+| ctl-saga-sim | crates/sp-control/tests/saga_sim.rs::the_saga_commits_closing_epoch_barriers_and_cursors_in_order_and_reports_fencing_until_complete |
+| ctl-saga-sim | crates/sp-replica/tests/cluster_control_sim.rs::composed_three_voter_control_and_two_data_slots_end_to_end_reservation_cancel_and_saga_sim |

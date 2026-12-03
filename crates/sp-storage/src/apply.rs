@@ -34,10 +34,14 @@ use sp_model::{
 
 use crate::deny::{self, DeletePredicate, DenySet};
 use crate::entry::{self, decode_batch};
+use crate::fence_entry::{self, SlotBarrierLedger, SlotBarrierRecord};
 use crate::meta::{
     self, Deny, DenyKey, OrgEpoch, OutcomeKind, ReceiptKey, Snapshot, Tombstone, TombstoneKey, Tx,
 };
 use crate::receipt;
+use crate::reservation::{
+    CancelFenceRecord, ConsumedRecord, DataControlEffect, ReservationLedger, ReservationSnapshot,
+};
 use crate::segment::index_key;
 use crate::wal::Locator;
 use crate::window::Row;
@@ -103,8 +107,13 @@ pub struct Staged {
     /// The deny set after the cohort, when the cohort held a fence: the owner publishes it in the step that learns of the
     /// commit.
     pub deny: Option<Arc<DenySet>>,
+    /// Data-to-control consumption effects emitted by admitted batches of this cohort (`C05-17`).
+    pub effects: Vec<DataControlEffect>,
     series: Vec<(Vec<u8>, (u8, u64))>,
-    cancelled: Vec<Id>,
+    consumed: Vec<ConsumedRecord>,
+    cancel_fences: Vec<CancelFenceRecord>,
+    barriers: Vec<SlotBarrierRecord>,
+    fields: Vec<((Id, Id), Vec<u8>)>,
 }
 
 /// The series identity prefix of a metric sample index key (`org || project || kind || owner_key`),
@@ -181,7 +190,12 @@ pub struct ApplyState {
     sealed_cut: u64,
     series: BTreeMap<Vec<u8>, (u8, u64)>,
     known_series: BTreeMap<Vec<u8>, usize>,
-    cancelled_reservations: BTreeSet<Id>,
+    known_fields: BTreeMap<(Id, Id), BTreeSet<Vec<u8>>>,
+    reservations: ReservationLedger,
+    barriers: SlotBarrierLedger,
+    enforce_reservations: bool,
+    project_series_caps: BTreeMap<(Id, Id), u64>,
+    project_field_caps: BTreeMap<(Id, Id), u64>,
     deny: Arc<DenySet>,
 }
 
@@ -193,9 +207,114 @@ impl ApplyState {
             sealed_cut: 0,
             series: BTreeMap::new(),
             known_series: BTreeMap::new(),
-            cancelled_reservations: BTreeSet::new(),
+            known_fields: BTreeMap::new(),
+            reservations: ReservationLedger::new(),
+            barriers: SlotBarrierLedger::new(),
+            enforce_reservations: false,
+            project_series_caps: BTreeMap::new(),
+            project_field_caps: BTreeMap::new(),
             deny: Arc::new(DenySet::default()),
         }
+    }
+
+    /// Enables strict single-use quota reservation consumption enforcement and durable
+    /// `consumed_reservations` persistence at ordered apply (`C03-8`, `C12-2`).
+    pub fn set_enforce_reservations(&mut self, enforce: bool) {
+        self.enforce_reservations = enforce;
+    }
+
+    /// Whether strict single-use quota reservation consumption enforcement is enabled.
+    pub fn enforce_reservations(&self) -> bool {
+        self.enforce_reservations
+    }
+
+    /// Configures deterministic per-project metric series and field cardinality caps enforced
+    /// at ordered apply (`D7.3-4`, `D7.3-9`).
+    pub fn set_project_caps(
+        &mut self,
+        org: Id,
+        project: Id,
+        series_cap: Option<u64>,
+        field_cap: Option<u64>,
+    ) {
+        match series_cap {
+            Some(c) => {
+                self.project_series_caps.insert((org, project), c);
+            }
+            None => {
+                self.project_series_caps.remove(&(org, project));
+            }
+        }
+        match field_cap {
+            Some(c) => {
+                self.project_field_caps.insert((org, project), c);
+            }
+            None => {
+                self.project_field_caps.remove(&(org, project));
+            }
+        }
+    }
+
+    /// Returns the number of canonical metric series currently indexed for `(org, project)`.
+    pub fn project_series_count(&self, org: Id, project: Id) -> usize {
+        let mut prefix = Vec::with_capacity(33);
+        prefix.extend_from_slice(org.as_bytes());
+        prefix.extend_from_slice(project.as_bytes());
+        prefix.push(Signal::Metric.code());
+        self.known_series
+            .keys()
+            .filter(|k| k.starts_with(&prefix))
+            .count()
+    }
+
+    /// Returns the number of distinct field keys currently indexed for `(org, project)`.
+    pub fn project_field_count(&self, org: Id, project: Id) -> usize {
+        self.known_fields
+            .get(&(org, project))
+            .map_or(0, BTreeSet::len)
+    }
+
+    /// Read-only view of the data-side reservation consumption & effect ledger.
+    pub fn reservations(&self) -> &ReservationLedger {
+        &self.reservations
+    }
+
+    /// Mutable view of the data-side reservation consumption & effect ledger (e.g. effect cursor).
+    pub fn reservations_mut(&mut self) -> &mut ReservationLedger {
+        &mut self.reservations
+    }
+
+    /// Read-only view of the data-slot epoch barrier ledger.
+    pub fn barriers(&self) -> &SlotBarrierLedger {
+        &self.barriers
+    }
+
+    /// Captures a persistent `reservations.sprl` snapshot at `cut`.
+    pub fn capture_reservation_snapshot(&self, cut: u64) -> ReservationSnapshot {
+        ReservationSnapshot::capture(self.group, cut, &self.reservations, &self.barriers)
+    }
+
+    /// Restores reservation and barrier ledgers from a `reservations.sprl` snapshot (`C12-10`, `C12-14`).
+    pub fn load_reservation_snapshot(&mut self, snap: &ReservationSnapshot) {
+        self.reservations.load_snapshot(snap);
+        for rec in &snap.barriers {
+            self.barriers.load(*rec);
+        }
+    }
+
+    /// Loads a persisted consumed reservation record (used on open).
+    pub(crate) fn load_consumed_reservation(&mut self, rec: ConsumedRecord) {
+        self.reservations.record_consumed(rec);
+    }
+
+    /// Loads a persisted cancellation fence record (used on open).
+    pub(crate) fn load_cancel_fence(&mut self, rec: CancelFenceRecord) {
+        self.reservations.record_cancelled(rec);
+    }
+
+    /// Loads a persisted slot epoch barrier record (used on open).
+    pub(crate) fn load_slot_barrier(&mut self, rec: SlotBarrierRecord) {
+        self.barriers.load(rec);
     }
 
     /// The cut the sealed segments cover: rows of entries at or below it are not added to the window.
@@ -263,7 +382,12 @@ impl ApplyState {
     pub fn run(&self, tx: &mut Tx<'_>, entries: &[EntryRef]) -> Result<Staged, Fault> {
         let mut staged_series: BTreeMap<Vec<u8>, (u8, u64)> = BTreeMap::new();
         let mut staged_known_series: BTreeSet<Vec<u8>> = BTreeSet::new();
-        let mut staged_cancelled: BTreeSet<Id> = BTreeSet::new();
+        let mut staged_fields: BTreeMap<(Id, Id), BTreeSet<Vec<u8>>> = BTreeMap::new();
+        let mut staged_consumed: BTreeMap<Id, ConsumedRecord> = BTreeMap::new();
+        let mut staged_cancelled: BTreeMap<Id, CancelFenceRecord> = BTreeMap::new();
+        let mut staged_barriers = self.barriers.clone();
+        let mut new_barriers: Vec<SlotBarrierRecord> = Vec::new();
+        let mut staged_effects: Vec<DataControlEffect> = Vec::new();
         let mut staged_receipts: BTreeMap<ReceiptKey, meta::Receipt> = BTreeMap::new();
         let mut results = Vec::with_capacity(entries.len());
         let mut outcomes = Vec::with_capacity(entries.len());
@@ -287,7 +411,17 @@ impl ApplyState {
             }
             if entry::is_cancel_fence(&entry.payload) {
                 let cancel = entry::decode_cancel_fence(&entry.payload)?;
-                staged_cancelled.insert(cancel.reservation);
+                let rec = CancelFenceRecord {
+                    reservation_id: cancel.reservation,
+                    fence_index: entry.index,
+                    term: entry.term,
+                };
+                if !self.reservations.is_cancelled(&cancel.reservation)
+                    && !staged_cancelled.contains_key(&cancel.reservation)
+                {
+                    tx.put_cancel_fence(&rec)?;
+                    staged_cancelled.insert(cancel.reservation, rec);
+                }
                 let decided = meta::Outcome::new(
                     OutcomeKind::Fenced,
                     entry.locator.segment,
@@ -296,6 +430,68 @@ impl ApplyState {
                     Some(fence_receipt(self.group, entry.index)),
                 )?;
                 results.push((entry.index, entry_outcome(&decided, cancel.reservation)?));
+                outcomes.push((entry.index, decided));
+                continue;
+            }
+            if fence_entry::is_epoch_barrier(&entry.payload) {
+                let barrier = fence_entry::decode_epoch_barrier(&entry.payload)?;
+                let (rec, answer) = staged_barriers.record(&barrier, entry.index);
+                tx.put_slot_barrier(&rec)?;
+                new_barriers.push(rec);
+                if barrier.project.is_none() && barrier.source.is_none() {
+                    let next_epoch = barrier.closing_epoch.saturating_add(1);
+                    let held = tx.org_epoch(&barrier.org)?;
+                    if held.is_none_or(|h| h.epoch < next_epoch) {
+                        tx.put_org_epoch(
+                            &barrier.org,
+                            &OrgEpoch {
+                                epoch: next_epoch,
+                                fence_index: entry.index,
+                            },
+                        )?;
+                        current = Arc::new(current.with_org_epoch(barrier.org, next_epoch));
+                        fenced = true;
+                    }
+                }
+                let decided = meta::Outcome::new(
+                    OutcomeKind::Fenced,
+                    entry.locator.segment,
+                    entry.locator.offset,
+                    entry.locator.term,
+                    Some(fence_receipt(self.group, answer)),
+                )?;
+                results.push((entry.index, entry_outcome(&decided, barrier.operation)?));
+                outcomes.push((entry.index, decided));
+                continue;
+            }
+            if fence_entry::is_recording_intent(&entry.payload) {
+                let intent = fence_entry::decode_recording_intent(&entry.payload)?;
+                let frame = (
+                    entry.locator.segment,
+                    entry.locator.offset,
+                    entry.locator.term,
+                );
+                let stale = staged_barriers.rejects_epoch(
+                    intent.org,
+                    Some(intent.project),
+                    intent.source,
+                    intent.policy_epoch,
+                ) || current
+                    .org_epoch(intent.org)
+                    .is_some_and(|e| intent.policy_epoch < e)
+                    || current.denies_project(intent.org, intent.project);
+                let decided = if stale {
+                    meta::Outcome::new(OutcomeKind::Denied, frame.0, frame.1, frame.2, None)?
+                } else {
+                    meta::Outcome::new(
+                        OutcomeKind::Fenced,
+                        frame.0,
+                        frame.1,
+                        frame.2,
+                        Some(fence_receipt(self.group, entry.index)),
+                    )?
+                };
+                results.push((entry.index, entry_outcome(&decided, intent.intent_id)?));
                 outcomes.push((entry.index, decided));
                 continue;
             }
@@ -427,22 +623,42 @@ impl ApplyState {
                         break 'entry rejected(OutcomeKind::Conflict)?;
                     }
                 }
-                // a reservation cancellation fence ordered before this batch rejects its token durably (`D6-18`)
+                // a reservation cancellation fence ordered before this batch rejects its token durably (`D6-18`, `C12-14`)
                 if self
-                    .cancelled_reservations
-                    .contains(&batch.consumption.reservation_id)
-                    || staged_cancelled.contains(&batch.consumption.reservation_id)
+                    .reservations
+                    .is_cancelled(&batch.consumption.reservation_id)
+                    || staged_cancelled.contains_key(&batch.consumption.reservation_id)
                 {
                     break 'entry rejected(OutcomeKind::Denied)?;
                 }
-                // a fence ordered before this batch denies what it covers: an ordered, durable rejection (a replay of
-                // an admitted batch was answered above, with its original receipt, until its dedup_until)
-                if current.rejects(&batch) {
+                // single-use reservation consumption check (`C03-8`, `C12-2`): a reservation consumed by
+                // another batch cannot be consumed a second time.
+                if self.enforce_reservations
+                    && (self
+                        .reservations
+                        .is_consumed(&batch.consumption.reservation_id)
+                        || staged_consumed.contains_key(&batch.consumption.reservation_id))
+                {
+                    break 'entry rejected(OutcomeKind::Denied)?;
+                }
+                // a fence or epoch barrier ordered before this batch denies what it covers (`C12-8`, `D12-4`)
+                if current.rejects(&batch)
+                    || staged_barriers.rejects_epoch(
+                        batch.org,
+                        Some(batch.project),
+                        Some(batch.source),
+                        batch.policy_epoch,
+                    )
+                {
                     break 'entry rejected(OutcomeKind::Denied)?;
                 }
                 // stateful consumption verification at ordered apply: unseen metric series introduced by this batch
                 // cannot exceed `consumption.new_series_count` (mismatch is applied-rejected, never WAL corruption)
                 let mut unseen_series: BTreeSet<Vec<u8>> = BTreeSet::new();
+                let mut unseen_fields: BTreeSet<Vec<u8>> = BTreeSet::new();
+                let proj_key = (batch.org, batch.project);
+                let existing_fields = self.known_fields.get(&proj_key);
+                let staged_proj_fields = staged_fields.get(&proj_key);
                 for record in &batch.records {
                     if record.kind == Signal::Metric {
                         let k = index_key(
@@ -459,9 +675,41 @@ impl ApplyState {
                             unseen_series.insert(prefix.to_vec());
                         }
                     }
+                    let mut fk = Vec::with_capacity(1 + record.owner_key.len());
+                    fk.push(record.kind.code());
+                    fk.extend_from_slice(&record.owner_key);
+                    if existing_fields.is_none_or(|s| !s.contains(&fk))
+                        && staged_proj_fields.is_none_or(|s| !s.contains(&fk))
+                    {
+                        unseen_fields.insert(fk);
+                    }
                 }
                 if (unseen_series.len() as u64) > batch.consumption.new_series_count {
                     break 'entry rejected(OutcomeKind::InvalidBatch)?;
+                }
+                // Deterministic per-project series and field cardinality cap enforcement (`D7.3-4`, `D7.3-9`):
+                // new series/fields above the cap are rejected explicitly before ACK without growing any index.
+                if let Some(&cap) = self.project_series_caps.get(&proj_key) {
+                    let mut proj_prefix = Vec::with_capacity(33);
+                    proj_prefix.extend_from_slice(batch.org.as_bytes());
+                    proj_prefix.extend_from_slice(batch.project.as_bytes());
+                    proj_prefix.push(Signal::Metric.code());
+                    let staged_proj_series = staged_known_series
+                        .iter()
+                        .filter(|k| k.starts_with(&proj_prefix))
+                        .count();
+                    let cur_series =
+                        self.project_series_count(batch.org, batch.project) + staged_proj_series;
+                    if (cur_series as u64).saturating_add(unseen_series.len() as u64) > cap {
+                        break 'entry rejected(OutcomeKind::Denied)?;
+                    }
+                }
+                if let Some(&cap) = self.project_field_caps.get(&proj_key) {
+                    let cur_fields = existing_fields.map_or(0, BTreeSet::len)
+                        + staged_proj_fields.map_or(0, BTreeSet::len);
+                    if (cur_fields as u64).saturating_add(unseen_fields.len() as u64) > cap {
+                        break 'entry rejected(OutcomeKind::Denied)?;
+                    }
                 }
                 let admitted_receipt = receipt::to_stored(&receipt::build(
                     &batch,
@@ -508,17 +756,54 @@ impl ApplyState {
                 }
                 staged_known_series.extend(unseen_series);
                 staged_series.extend(entry_series);
+                if !unseen_fields.is_empty() {
+                    staged_fields
+                        .entry(proj_key)
+                        .or_default()
+                        .extend(unseen_fields);
+                }
                 if entry.index > self.sealed_cut {
                     rows.extend(entry_rows);
                 }
                 staged_receipts.insert(key, admitted_receipt);
                 receipts.push((key, admitted_receipt));
+                let consumed_rec = ConsumedRecord {
+                    reservation_id: batch.consumption.reservation_id,
+                    batch_id: batch.batch,
+                    index: entry.index,
+                    term: entry.term,
+                    admitted_bytes: batch.consumption.admitted_bytes,
+                    new_series_count: batch.consumption.new_series_count,
+                };
+                if self.enforce_reservations {
+                    tx.put_consumed_reservation(&consumed_rec)?;
+                }
+                staged_consumed
+                    .entry(consumed_rec.reservation_id)
+                    .or_insert(consumed_rec);
+                staged_effects.push(DataControlEffect {
+                    group: self.group,
+                    slot: batch.slot.get(),
+                    index: entry.index,
+                    term: entry.term,
+                    reservation_id: batch.consumption.reservation_id,
+                    batch_id: batch.batch,
+                    org: batch.org,
+                    project: batch.project,
+                    source: batch.source,
+                    admitted_bytes: batch.consumption.admitted_bytes,
+                    new_series_count: batch.consumption.new_series_count,
+                });
                 admitted
             };
             results.push((entry.index, entry_outcome(&decided, batch.batch)?));
             outcomes.push((entry.index, decided));
         }
         let last = entries.last();
+        let flat_fields: Vec<((Id, Id), Vec<u8>)> = staged_fields
+            .into_iter()
+            .flat_map(|(pk, set)| set.into_iter().map(move |fk| (pk, fk)))
+            .collect();
         Ok(Staged {
             cut: last.map_or(0, |e| e.index),
             term: last.map_or(0, |e| e.term),
@@ -526,8 +811,12 @@ impl ApplyState {
             rows,
             receipts,
             outcomes,
+            effects: staged_effects,
             series: staged_series.into_iter().collect(),
-            cancelled: staged_cancelled.into_iter().collect(),
+            consumed: staged_consumed.into_values().collect(),
+            cancel_fences: staged_cancelled.into_values().collect(),
+            barriers: new_barriers,
+            fields: flat_fields,
             admitted_ns,
             deny: fenced.then_some(current),
         })
@@ -544,7 +833,12 @@ impl ApplyState {
         M::File: Send + 'static,
     {
         let mut staged_series: BTreeMap<Vec<u8>, (u8, u64)> = BTreeMap::new();
-        let mut staged_cancelled: BTreeSet<Id> = BTreeSet::new();
+        let mut staged_consumed: BTreeMap<Id, ConsumedRecord> = BTreeMap::new();
+        let mut staged_cancelled: BTreeMap<Id, CancelFenceRecord> = BTreeMap::new();
+        let mut staged_barriers = self.barriers.clone();
+        let mut new_barriers: Vec<SlotBarrierRecord> = Vec::new();
+        let mut staged_effects: Vec<DataControlEffect> = Vec::new();
+        let mut staged_fields: Vec<((Id, Id), Vec<u8>)> = Vec::new();
         let mut results = Vec::with_capacity(entries.len());
         let mut rows = Vec::new();
         let mut admitted_ns = 0u64;
@@ -582,8 +876,58 @@ impl ApplyState {
                 {
                     return Err(corrupt());
                 }
-                staged_cancelled.insert(cancel.reservation);
+                staged_cancelled
+                    .entry(cancel.reservation)
+                    .or_insert(CancelFenceRecord {
+                        reservation_id: cancel.reservation,
+                        fence_index: entry.index,
+                        term: entry.term,
+                    });
                 results.push((entry.index, entry_outcome(&stored, cancel.reservation)?));
+                continue;
+            }
+            if fence_entry::is_epoch_barrier(&entry.payload) {
+                let barrier = fence_entry::decode_epoch_barrier(&entry.payload)?;
+                let Some(stored) = store.outcome(&self.group, entry.index)? else {
+                    return Err(corrupt());
+                };
+                let frame = (
+                    entry.locator.segment,
+                    entry.locator.offset,
+                    entry.locator.term,
+                );
+                let answered = stored
+                    .receipt
+                    .map(|held| held.cursor.index)
+                    .filter(|at| *at <= entry.index && *at != 0);
+                if (stored.segment, stored.offset, stored.term) != frame
+                    || stored.kind != OutcomeKind::Fenced
+                    || answered
+                        .is_none_or(|at| stored.receipt != Some(fence_receipt(self.group, at)))
+                {
+                    return Err(corrupt());
+                }
+                let (rec, _) = staged_barriers.record(&barrier, answered.unwrap_or(entry.index));
+                new_barriers.push(rec);
+                results.push((entry.index, entry_outcome(&stored, barrier.operation)?));
+                continue;
+            }
+            if fence_entry::is_recording_intent(&entry.payload) {
+                let intent = fence_entry::decode_recording_intent(&entry.payload)?;
+                let Some(stored) = store.outcome(&self.group, entry.index)? else {
+                    return Err(corrupt());
+                };
+                let frame = (
+                    entry.locator.segment,
+                    entry.locator.offset,
+                    entry.locator.term,
+                );
+                if (stored.segment, stored.offset, stored.term) != frame
+                    || !matches!(stored.kind, OutcomeKind::Fenced | OutcomeKind::Denied)
+                {
+                    return Err(corrupt());
+                }
+                results.push((entry.index, entry_outcome(&stored, intent.intent_id)?));
                 continue;
             }
             if deny::is_fence(&entry.payload) {
@@ -706,10 +1050,37 @@ impl ApplyState {
                             );
                             staged_series.insert(k, sample);
                         }
+                        let mut fk = Vec::with_capacity(1 + record.owner_key.len());
+                        fk.push(record.kind.code());
+                        fk.extend_from_slice(&record.owner_key);
+                        staged_fields.push(((batch.org, batch.project), fk));
                         if entry.index > self.sealed_cut {
                             rows.push(row_of(entry, &batch, record, ordinal));
                         }
                     }
+                    staged_consumed
+                        .entry(batch.consumption.reservation_id)
+                        .or_insert(ConsumedRecord {
+                            reservation_id: batch.consumption.reservation_id,
+                            batch_id: batch.batch,
+                            index: entry.index,
+                            term: entry.term,
+                            admitted_bytes: batch.consumption.admitted_bytes,
+                            new_series_count: batch.consumption.new_series_count,
+                        });
+                    staged_effects.push(DataControlEffect {
+                        group: self.group,
+                        slot: batch.slot.get(),
+                        index: entry.index,
+                        term: entry.term,
+                        reservation_id: batch.consumption.reservation_id,
+                        batch_id: batch.batch,
+                        org: batch.org,
+                        project: batch.project,
+                        source: batch.source,
+                        admitted_bytes: batch.consumption.admitted_bytes,
+                        new_series_count: batch.consumption.new_series_count,
+                    });
                 }
                 OutcomeKind::Replayed => {
                     let Some(held) = stored.receipt else {
@@ -737,8 +1108,12 @@ impl ApplyState {
             rows,
             receipts: Vec::new(),
             outcomes: Vec::new(),
+            effects: staged_effects,
             series: staged_series.into_iter().collect(),
-            cancelled: staged_cancelled.into_iter().collect(),
+            consumed: staged_consumed.into_values().collect(),
+            cancel_fences: staged_cancelled.into_values().collect(),
+            barriers: new_barriers,
+            fields: staged_fields,
             admitted_ns,
             deny: None,
         })
@@ -750,8 +1125,20 @@ impl ApplyState {
         for (key, sample) in &staged.series {
             self.load_sample(key.clone(), *sample);
         }
-        for reservation in &staged.cancelled {
-            self.cancelled_reservations.insert(*reservation);
+        for (pk, fk) in &staged.fields {
+            self.known_fields.entry(*pk).or_default().insert(fk.clone());
+        }
+        for rec in &staged.consumed {
+            self.reservations.record_consumed(*rec);
+        }
+        for rec in &staged.cancel_fences {
+            self.reservations.record_cancelled(*rec);
+        }
+        for rec in &staged.barriers {
+            self.barriers.load(*rec);
+        }
+        for eff in &staged.effects {
+            self.reservations.record_effect(*eff);
         }
         if let Some(set) = &staged.deny {
             self.deny = set.clone();

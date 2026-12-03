@@ -51,10 +51,19 @@ pub enum TableKind {
     Layout = 7,
     Authority = 8,
     Outbox = 9,
+    Reservation = 10,
+    Quota = 11,
+    Series = 12,
+    Saga = 13,
+    Policy = 14,
+    Audit = 15,
+    EffectHwm = 16,
+    Plan = 17,
+    Evaluation = 18,
 }
 
 impl TableKind {
-    pub const ALL: [TableKind; 9] = [
+    pub const ALL: [TableKind; 18] = [
         TableKind::Admission,
         TableKind::Settlement,
         TableKind::Retry,
@@ -64,6 +73,15 @@ impl TableKind {
         TableKind::Layout,
         TableKind::Authority,
         TableKind::Outbox,
+        TableKind::Reservation,
+        TableKind::Quota,
+        TableKind::Series,
+        TableKind::Saga,
+        TableKind::Policy,
+        TableKind::Audit,
+        TableKind::EffectHwm,
+        TableKind::Plan,
+        TableKind::Evaluation,
     ];
 
     pub const fn from_u8(v: u8) -> Option<TableKind> {
@@ -77,6 +95,15 @@ impl TableKind {
             7 => Some(TableKind::Layout),
             8 => Some(TableKind::Authority),
             9 => Some(TableKind::Outbox),
+            10 => Some(TableKind::Reservation),
+            11 => Some(TableKind::Quota),
+            12 => Some(TableKind::Series),
+            13 => Some(TableKind::Saga),
+            14 => Some(TableKind::Policy),
+            15 => Some(TableKind::Audit),
+            16 => Some(TableKind::EffectHwm),
+            17 => Some(TableKind::Plan),
+            18 => Some(TableKind::Evaluation),
             _ => None,
         }
     }
@@ -92,6 +119,15 @@ impl TableKind {
             TableKind::Layout => LayoutLedger::NAME,
             TableKind::Authority => AuthorityLedger::NAME,
             TableKind::Outbox => OutboxLedger::NAME,
+            TableKind::Reservation => crate::reserve::ReservationLedger::NAME,
+            TableKind::Quota => crate::reserve::QuotaLedger::NAME,
+            TableKind::Series => crate::reserve::ProjectSeriesLedger::NAME,
+            TableKind::Saga => crate::fence::SagaLedger::NAME,
+            TableKind::Policy => crate::policy::PolicyLedger::NAME,
+            TableKind::Audit => crate::audit::AuditLedger::NAME,
+            TableKind::EffectHwm => crate::pump::EffectHwmLedger::NAME,
+            TableKind::Plan => PlanLedger::NAME,
+            TableKind::Evaluation => EvaluationLedger::NAME,
         }
     }
 }
@@ -1543,6 +1579,279 @@ impl LedgerTable for OutboxLedger {
         for (seq, rec) in &self.records {
             let v = rec.encode();
             h.update(seq.to_be_bytes());
+            h.update((v.len() as u32).to_le_bytes());
+            h.update(&v);
+        }
+        h.finalize().into()
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// 9. PlanLedger (per-record plan table for I-ctl-3 / O85-1)
+// ------------------------------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlanRecord {
+    pub org: Id,
+    pub plan_id: Id,
+    pub payload_hash: [u8; 32],
+    pub cost_units: u64,
+    pub version: u64,
+}
+
+impl PlanRecord {
+    pub fn key_bytes(org: Id, plan_id: Id) -> Vec<u8> {
+        let mut k = Vec::with_capacity(32);
+        k.extend_from_slice(org.as_bytes());
+        k.extend_from_slice(plan_id.as_bytes());
+        k
+    }
+
+    pub fn decode_key(key: &[u8]) -> Result<(Id, Id), CommandError> {
+        let mut pos = 0usize;
+        let org = read_id(key, &mut pos)?;
+        let plan_id = read_id(key, &mut pos)?;
+        if pos != key.len() {
+            return Err(CommandError::TrailingBytes);
+        }
+        Ok((org, plan_id))
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(48);
+        out.extend_from_slice(&self.payload_hash);
+        out.extend_from_slice(&self.cost_units.to_le_bytes());
+        out.extend_from_slice(&self.version.to_le_bytes());
+        out
+    }
+
+    pub fn decode_with_key(org: Id, plan_id: Id, src: &[u8]) -> Result<PlanRecord, CommandError> {
+        if src.len() != 48 {
+            return Err(CommandError::Truncated);
+        }
+        let mut payload_hash = [0u8; 32];
+        payload_hash.copy_from_slice(&src[0..32]);
+        let mut pos = 32usize;
+        let cost_units = read_u64(src, &mut pos)?;
+        let version = read_u64(src, &mut pos)?;
+        Ok(PlanRecord {
+            org,
+            plan_id,
+            payload_hash,
+            cost_units,
+            version,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PlanLedger {
+    records: BTreeMap<(Id, Id), PlanRecord>,
+    bytes_written: u64,
+    touched_keys: usize,
+}
+
+impl PlanLedger {
+    pub fn get(&self, org: Id, plan_id: Id) -> Option<&PlanRecord> {
+        self.records.get(&(org, plan_id))
+    }
+
+    pub fn version(&self, org: Id, plan_id: Id) -> u64 {
+        self.records.get(&(org, plan_id)).map_or(0, |r| r.version)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&(Id, Id), &PlanRecord)> {
+        self.records.iter()
+    }
+
+    pub(crate) fn reset_txn_counters(&mut self) {
+        self.touched_keys = 0;
+    }
+
+    pub(crate) fn put(&mut self, rec: PlanRecord) -> (Vec<u8>, Vec<u8>) {
+        let k = PlanRecord::key_bytes(rec.org, rec.plan_id);
+        let v = rec.encode();
+        self.records.insert((rec.org, rec.plan_id), rec);
+        self.bytes_written = self
+            .bytes_written
+            .saturating_add((k.len() + v.len()) as u64);
+        self.touched_keys += 1;
+        (k, v)
+    }
+
+    pub(crate) fn load(&mut self, rec: PlanRecord) {
+        self.records.insert((rec.org, rec.plan_id), rec);
+    }
+}
+
+impl LedgerTable for PlanLedger {
+    const NAME: &'static str = "plan_ledger";
+    const MAX_KEY_BYTES: usize = 32;
+    const MAX_VALUE_BYTES: usize = 64;
+
+    fn record_count(&self) -> usize {
+        self.records.len()
+    }
+
+    fn bytes_written(&self) -> u64 {
+        self.bytes_written
+    }
+
+    fn touched_keys(&self) -> usize {
+        self.touched_keys
+    }
+
+    fn table_digest(&self) -> [u8; 32] {
+        let mut h = Sha256::new();
+        h.update(Self::NAME.as_bytes());
+        h.update((self.records.len() as u64).to_le_bytes());
+        for ((org, pid), rec) in &self.records {
+            let v = rec.encode();
+            h.update(org.as_bytes());
+            h.update(pid.as_bytes());
+            h.update((v.len() as u32).to_le_bytes());
+            h.update(&v);
+        }
+        h.finalize().into()
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// 10. EvaluationLedger (per-record rule evaluation table for I-ctl-3 / O85-1)
+// ------------------------------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EvaluationRecord {
+    pub org: Id,
+    pub rule_id: Id,
+    pub eval_at_ns: i64,
+    pub state_tag: u8,
+    pub value_bits: u64,
+    pub version: u64,
+}
+
+impl EvaluationRecord {
+    pub fn key_bytes(org: Id, rule_id: Id, eval_at_ns: i64) -> Vec<u8> {
+        let mut k = Vec::with_capacity(40);
+        k.extend_from_slice(org.as_bytes());
+        k.extend_from_slice(rule_id.as_bytes());
+        k.extend_from_slice(&eval_at_ns.to_be_bytes());
+        k
+    }
+
+    pub fn decode_key(key: &[u8]) -> Result<(Id, Id, i64), CommandError> {
+        let mut pos = 0usize;
+        let org = read_id(key, &mut pos)?;
+        let rule_id = read_id(key, &mut pos)?;
+        if pos + 8 != key.len() {
+            return Err(CommandError::Truncated);
+        }
+        let eval_at_ns = i64::from_be_bytes(key[pos..pos + 8].try_into().expect("8 bytes"));
+        Ok((org, rule_id, eval_at_ns))
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(17);
+        out.push(self.state_tag);
+        out.extend_from_slice(&self.value_bits.to_le_bytes());
+        out.extend_from_slice(&self.version.to_le_bytes());
+        out
+    }
+
+    pub fn decode_with_key(
+        org: Id,
+        rule_id: Id,
+        eval_at_ns: i64,
+        src: &[u8],
+    ) -> Result<EvaluationRecord, CommandError> {
+        if src.len() != 17 {
+            return Err(CommandError::Truncated);
+        }
+        let mut pos = 0usize;
+        let state_tag = read_u8(src, &mut pos)?;
+        let value_bits = read_u64(src, &mut pos)?;
+        let version = read_u64(src, &mut pos)?;
+        Ok(EvaluationRecord {
+            org,
+            rule_id,
+            eval_at_ns,
+            state_tag,
+            value_bits,
+            version,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EvaluationLedger {
+    records: BTreeMap<(Id, Id, i64), EvaluationRecord>,
+    bytes_written: u64,
+    touched_keys: usize,
+}
+
+impl EvaluationLedger {
+    pub fn get(&self, org: Id, rule_id: Id, eval_at_ns: i64) -> Option<&EvaluationRecord> {
+        self.records.get(&(org, rule_id, eval_at_ns))
+    }
+
+    pub fn version(&self, org: Id, rule_id: Id, eval_at_ns: i64) -> u64 {
+        self.records
+            .get(&(org, rule_id, eval_at_ns))
+            .map_or(0, |r| r.version)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&(Id, Id, i64), &EvaluationRecord)> {
+        self.records.iter()
+    }
+
+    pub(crate) fn reset_txn_counters(&mut self) {
+        self.touched_keys = 0;
+    }
+
+    pub(crate) fn put(&mut self, rec: EvaluationRecord) -> (Vec<u8>, Vec<u8>) {
+        let k = EvaluationRecord::key_bytes(rec.org, rec.rule_id, rec.eval_at_ns);
+        let v = rec.encode();
+        self.records
+            .insert((rec.org, rec.rule_id, rec.eval_at_ns), rec);
+        self.bytes_written = self
+            .bytes_written
+            .saturating_add((k.len() + v.len()) as u64);
+        self.touched_keys += 1;
+        (k, v)
+    }
+
+    pub(crate) fn load(&mut self, rec: EvaluationRecord) {
+        self.records
+            .insert((rec.org, rec.rule_id, rec.eval_at_ns), rec);
+    }
+}
+
+impl LedgerTable for EvaluationLedger {
+    const NAME: &'static str = "evaluation_ledger";
+    const MAX_KEY_BYTES: usize = 40;
+    const MAX_VALUE_BYTES: usize = 32;
+
+    fn record_count(&self) -> usize {
+        self.records.len()
+    }
+
+    fn bytes_written(&self) -> u64 {
+        self.bytes_written
+    }
+
+    fn touched_keys(&self) -> usize {
+        self.touched_keys
+    }
+
+    fn table_digest(&self) -> [u8; 32] {
+        let mut h = Sha256::new();
+        h.update(Self::NAME.as_bytes());
+        h.update((self.records.len() as u64).to_le_bytes());
+        for ((org, rid, ts), rec) in &self.records {
+            let v = rec.encode();
+            h.update(org.as_bytes());
+            h.update(rid.as_bytes());
+            h.update(ts.to_be_bytes());
             h.update((v.len() as u32).to_le_bytes());
             h.update(&v);
         }

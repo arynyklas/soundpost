@@ -141,6 +141,15 @@ impl DenySet {
         *newest = (*newest).max(epoch);
     }
 
+    /// Returns a cloned [`DenySet`] with `org`'s monotonic policy epoch advanced to at least
+    /// `epoch`, keeping live `ApplyState::deny` identical to reopened `DenySet::from_stored`.
+    #[must_use]
+    pub(crate) fn with_org_epoch(&self, org: Id, epoch: u64) -> DenySet {
+        let mut set = self.clone();
+        set.add_org_epoch(org, epoch);
+        set
+    }
+
     fn add_project(&mut self, org: Id, project: Id, epoch: u64, fence: u64) {
         // an epoch never moves backwards: a fence of an older capability keeps the newer epoch of the project, and the
         // fence that put the project at its epoch stays the one that did

@@ -88,12 +88,52 @@ pub(crate) type OrgEpochTable =
 pub(crate) type OutcomeTable =
     TableDefinition<'static, &'static [u8; OUTCOME_KEY_LEN], &'static [u8; OUTCOME_LEN]>;
 
+/// Key of `consumed_reservations`: reservation ID.
+pub const CONSUMED_KEY_LEN: usize = ID_LEN;
+/// Value of `consumed_reservations`: batch ID (16), index (8), term (8), admitted_bytes (8), new_series_count (8).
+pub const CONSUMED_LEN: usize = ID_LEN + 32;
+/// Key of `cancel_fences`: reservation ID.
+pub const CANCEL_FENCE_KEY_LEN: usize = ID_LEN;
+/// Value of `cancel_fences`: fence_index (8), term (8).
+pub const CANCEL_FENCE_VAL_LEN: usize = 16;
+/// Key of `slot_barriers`: org (16), has_project (1), project (16), has_source (1), source (16).
+pub const SLOT_BARRIER_KEY_LEN: usize = 50;
+/// Value of `slot_barriers`: closing_epoch (8), barrier_index (8), kind (1), operation (16).
+pub const SLOT_BARRIER_VAL_LEN: usize = 33;
+/// Key of `effect_cursors`: group ID.
+pub const EFFECT_CURSOR_KEY_LEN: usize = ID_LEN;
+/// Value of `effect_cursors`: checkpoint_index (8).
+pub const EFFECT_CURSOR_VAL_LEN: usize = 8;
+
+pub(crate) type ConsumedTable =
+    TableDefinition<'static, &'static [u8; CONSUMED_KEY_LEN], &'static [u8; CONSUMED_LEN]>;
+pub(crate) type CancelFenceTable = TableDefinition<
+    'static,
+    &'static [u8; CANCEL_FENCE_KEY_LEN],
+    &'static [u8; CANCEL_FENCE_VAL_LEN],
+>;
+pub(crate) type SlotBarrierTable = TableDefinition<
+    'static,
+    &'static [u8; SLOT_BARRIER_KEY_LEN],
+    &'static [u8; SLOT_BARRIER_VAL_LEN],
+>;
+pub(crate) type EffectCursorTable = TableDefinition<
+    'static,
+    &'static [u8; EFFECT_CURSOR_KEY_LEN],
+    &'static [u8; EFFECT_CURSOR_VAL_LEN],
+>;
+
 pub(crate) const APPLIED: AppliedTable = TableDefinition::new("applied");
 pub(crate) const RECEIPTS: ReceiptTable = TableDefinition::new("receipts");
 pub(crate) const TOMBSTONES: TombstoneTable = TableDefinition::new("tombstones");
 pub(crate) const DENY: DenyTable = TableDefinition::new("deny");
 pub(crate) const ORG_EPOCHS: OrgEpochTable = TableDefinition::new("org_epochs");
 pub(crate) const OUTCOMES: OutcomeTable = TableDefinition::new("outcomes");
+pub(crate) const CONSUMED_RESERVATIONS: ConsumedTable =
+    TableDefinition::new("consumed_reservations");
+pub(crate) const CANCEL_FENCES: CancelFenceTable = TableDefinition::new("cancel_fences");
+pub(crate) const SLOT_BARRIERS: SlotBarrierTable = TableDefinition::new("slot_barriers");
+pub(crate) const EFFECT_CURSORS: EffectCursorTable = TableDefinition::new("effect_cursors");
 
 fn id_at(bytes: &[u8], at: usize, what: &'static str) -> Result<Id, Corrupt> {
     let mut raw = [0u8; ID_LEN];
@@ -600,6 +640,110 @@ pub(crate) fn outcome_key(group: &Id, index: u64) -> [u8; OUTCOME_KEY_LEN] {
 /// The group of an `applied` key.
 pub(crate) fn applied_key(group: &Id) -> [u8; APPLIED_KEY_LEN] {
     *group.as_bytes()
+}
+
+/// Fixed-width encoding of [`crate::reservation::ConsumedRecord`] for `consumed_reservations`.
+pub(crate) fn encode_consumed(rec: &crate::reservation::ConsumedRecord) -> [u8; CONSUMED_LEN] {
+    let mut out = [0u8; CONSUMED_LEN];
+    put_id(&mut out, 0, &rec.batch_id);
+    put_u64(&mut out, 16, rec.index);
+    put_u64(&mut out, 24, rec.term);
+    put_u64(&mut out, 32, rec.admitted_bytes);
+    put_u64(&mut out, 40, rec.new_series_count);
+    out
+}
+
+pub(crate) fn decode_consumed(
+    key: &[u8; CONSUMED_KEY_LEN],
+    val: &[u8; CONSUMED_LEN],
+) -> Result<crate::reservation::ConsumedRecord, Corrupt> {
+    Ok(crate::reservation::ConsumedRecord {
+        reservation_id: id_at(key, 0, "consumed key holds zero reservation id")?,
+        batch_id: id_at(val, 0, "consumed value holds zero batch id")?,
+        index: u64_le(val, 16),
+        term: u64_le(val, 24),
+        admitted_bytes: u64_le(val, 32),
+        new_series_count: u64_le(val, 40),
+    })
+}
+
+/// Fixed-width encoding of [`crate::reservation::CancelFenceRecord`] for `cancel_fences`.
+pub(crate) fn encode_cancel_fence_val(
+    rec: &crate::reservation::CancelFenceRecord,
+) -> [u8; CANCEL_FENCE_VAL_LEN] {
+    let mut out = [0u8; CANCEL_FENCE_VAL_LEN];
+    put_u64(&mut out, 0, rec.fence_index);
+    put_u64(&mut out, 8, rec.term);
+    out
+}
+
+pub(crate) fn decode_cancel_fence_val(
+    key: &[u8; CANCEL_FENCE_KEY_LEN],
+    val: &[u8; CANCEL_FENCE_VAL_LEN],
+) -> Result<crate::reservation::CancelFenceRecord, Corrupt> {
+    Ok(crate::reservation::CancelFenceRecord {
+        reservation_id: id_at(key, 0, "cancel fence key holds zero reservation id")?,
+        fence_index: u64_le(val, 0),
+        term: u64_le(val, 8),
+    })
+}
+
+/// Fixed-width key/value encoding of [`crate::fence_entry::SlotBarrierRecord`] for `slot_barriers`.
+pub(crate) fn encode_slot_barrier_key(
+    scope: &crate::fence_entry::BarrierScopeKey,
+) -> [u8; SLOT_BARRIER_KEY_LEN] {
+    let mut out = [0u8; SLOT_BARRIER_KEY_LEN];
+    put_id(&mut out, 0, &scope.org);
+    if let Some(p) = &scope.project {
+        out[16] = 1;
+        put_id(&mut out, 17, p);
+    }
+    if let Some(s) = &scope.source {
+        out[33] = 1;
+        put_id(&mut out, 34, s);
+    }
+    out
+}
+
+pub(crate) fn encode_slot_barrier_val(
+    rec: &crate::fence_entry::SlotBarrierRecord,
+) -> [u8; SLOT_BARRIER_VAL_LEN] {
+    let mut out = [0u8; SLOT_BARRIER_VAL_LEN];
+    put_u64(&mut out, 0, rec.closing_epoch);
+    put_u64(&mut out, 8, rec.barrier_index);
+    out[16] = rec.kind.code();
+    put_id(&mut out, 17, &rec.operation);
+    out
+}
+
+pub(crate) fn decode_slot_barrier(
+    key: &[u8; SLOT_BARRIER_KEY_LEN],
+    val: &[u8; SLOT_BARRIER_VAL_LEN],
+) -> Result<crate::fence_entry::SlotBarrierRecord, Corrupt> {
+    let org = id_at(key, 0, "slot barrier key holds zero org")?;
+    let project = match key[16] {
+        0 => None,
+        1 => Some(id_at(key, 17, "slot barrier key holds zero project")?),
+        _ => return Err(Corrupt("slot barrier key has invalid project flag")),
+    };
+    let source = match key[33] {
+        0 => None,
+        1 => Some(id_at(key, 34, "slot barrier key holds zero source")?),
+        _ => return Err(Corrupt("slot barrier key has invalid source flag")),
+    };
+    let kind = crate::fence_entry::BarrierKind::from_code(val[16])
+        .ok_or(Corrupt("slot barrier value has unknown kind"))?;
+    Ok(crate::fence_entry::SlotBarrierRecord {
+        scope: crate::fence_entry::BarrierScopeKey {
+            org,
+            project,
+            source,
+        },
+        closing_epoch: u64_le(val, 0),
+        barrier_index: u64_le(val, 8),
+        kind,
+        operation: id_at(val, 17, "slot barrier value holds zero operation")?,
+    })
 }
 
 #[cfg(test)]

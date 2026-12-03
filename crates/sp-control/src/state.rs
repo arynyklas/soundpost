@@ -4,12 +4,17 @@
 use sha2::{Digest, Sha256};
 use sp_model::Id;
 
+use crate::audit::AuditLedger;
 use crate::command::{Precondition, RecordKey};
+use crate::fence::SagaLedger;
 use crate::layout::LayoutTable;
+use crate::policy::PolicyLedger;
+use crate::pump::EffectHwmLedger;
+use crate::reserve::{ProjectSeriesLedger, QuotaLedger, ReservationLedger};
 use crate::retry::{RetryConfig, RetryTable};
 use crate::table::{
-    AdmissionLedger, AuthorityLedger, BookLedger, InstanceLedger, LayoutLedger, LedgerTable,
-    LoginLedger, OutboxLedger, SettlementLedger,
+    AdmissionLedger, AuthorityLedger, BookLedger, EvaluationLedger, InstanceLedger, LayoutLedger,
+    LedgerTable, LoginLedger, OutboxLedger, PlanLedger, SettlementLedger,
 };
 
 /// Per-table and overall deterministic SHA-256 digests of [`ControlState`] (`C05-16`).
@@ -28,6 +33,15 @@ pub struct ControlDigests {
     pub layout: [u8; 32],
     pub authority: [u8; 32],
     pub outbox: [u8; 32],
+    pub reservation: [u8; 32],
+    pub quota: [u8; 32],
+    pub series: [u8; 32],
+    pub saga: [u8; 32],
+    pub policy: [u8; 32],
+    pub audit: [u8; 32],
+    pub effect_hwm: [u8; 32],
+    pub plan: [u8; 32],
+    pub evaluation: [u8; 32],
     pub overall: [u8; 32],
 }
 
@@ -51,6 +65,15 @@ pub struct ControlState {
     pub(crate) layout: LayoutLedger,
     pub(crate) authority: AuthorityLedger,
     pub(crate) outbox: OutboxLedger,
+    pub(crate) reservations: ReservationLedger,
+    pub(crate) quotas: QuotaLedger,
+    pub(crate) series: ProjectSeriesLedger,
+    pub(crate) sagas: SagaLedger,
+    pub(crate) policies: PolicyLedger,
+    pub(crate) audits: AuditLedger,
+    pub(crate) effect_hwms: EffectHwmLedger,
+    pub(crate) plans: PlanLedger,
+    pub(crate) evaluations: EvaluationLedger,
 }
 
 impl ControlState {
@@ -72,6 +95,15 @@ impl ControlState {
             layout: LayoutLedger::default(),
             authority: AuthorityLedger::default(),
             outbox: OutboxLedger::default(),
+            reservations: ReservationLedger::default(),
+            quotas: QuotaLedger::default(),
+            series: ProjectSeriesLedger::default(),
+            sagas: SagaLedger::default(),
+            policies: PolicyLedger::default(),
+            audits: AuditLedger::default(),
+            effect_hwms: EffectHwmLedger::default(),
+            plans: PlanLedger::default(),
+            evaluations: EvaluationLedger::default(),
         }
     }
 
@@ -145,6 +177,42 @@ impl ControlState {
         &self.outbox
     }
 
+    pub fn reservations(&self) -> &ReservationLedger {
+        &self.reservations
+    }
+
+    pub fn quotas(&self) -> &QuotaLedger {
+        &self.quotas
+    }
+
+    pub fn series(&self) -> &ProjectSeriesLedger {
+        &self.series
+    }
+
+    pub fn sagas(&self) -> &SagaLedger {
+        &self.sagas
+    }
+
+    pub fn policies(&self) -> &PolicyLedger {
+        &self.policies
+    }
+
+    pub fn audits(&self) -> &AuditLedger {
+        &self.audits
+    }
+
+    pub fn effect_hwms(&self) -> &EffectHwmLedger {
+        &self.effect_hwms
+    }
+
+    pub fn plans(&self) -> &PlanLedger {
+        &self.plans
+    }
+
+    pub fn evaluations(&self) -> &EvaluationLedger {
+        &self.evaluations
+    }
+
     /// Returns the current per-record version of `key` (`0` if absent).
     pub fn record_version(&self, key: &RecordKey) -> u64 {
         match key {
@@ -160,10 +228,34 @@ impl ControlState {
             RecordKey::ProjectAuthority { org, project } => {
                 self.authority.project_version(*org, *project)
             }
-            RecordKey::Admission { reservation_id } => self.admissions.version(*reservation_id),
+            RecordKey::Admission { reservation_id } => {
+                let v = self.reservations.version(*reservation_id);
+                if v > 0 {
+                    v
+                } else {
+                    self.admissions.version(*reservation_id)
+                }
+            }
             RecordKey::Settlement { window_id, scope } => {
                 self.settlements.version(*window_id, *scope)
             }
+            RecordKey::Quota { target } => self.quotas.version(*target),
+            RecordKey::SourcePolicy {
+                org,
+                project,
+                source,
+            } => self.policies.version(*org, *project, *source),
+            RecordKey::Saga { operation_id } => self.sagas.version(*operation_id),
+            RecordKey::Audit { seq } => u64::from(self.audits.get(*seq).is_some()),
+            RecordKey::GroupEffectHwm { group } => {
+                self.effect_hwms.get(*group).map_or(0, |r| r.version)
+            }
+            RecordKey::Plan { org, plan_id } => self.plans.version(*org, *plan_id),
+            RecordKey::Evaluation {
+                org,
+                rule_id,
+                eval_at_ns,
+            } => self.evaluations.version(*org, *rule_id, *eval_at_ns),
         }
     }
 
@@ -190,6 +282,15 @@ impl ControlState {
         let layout = self.layout.table_digest();
         let authority = self.authority.table_digest();
         let outbox = self.outbox.table_digest();
+        let reservation = self.reservations.table_digest();
+        let quota = self.quotas.table_digest();
+        let series = self.series.table_digest();
+        let saga = self.sagas.table_digest();
+        let policy = self.policies.table_digest();
+        let audit = self.audits.table_digest();
+        let effect_hwm = self.effect_hwms.table_digest();
+        let plan = self.plans.table_digest();
+        let evaluation = self.evaluations.table_digest();
 
         let mut h = Sha256::new();
         h.update(b"sp-control-state-v1");
@@ -208,6 +309,15 @@ impl ControlState {
             &layout,
             &authority,
             &outbox,
+            &reservation,
+            &quota,
+            &series,
+            &saga,
+            &policy,
+            &audit,
+            &effect_hwm,
+            &plan,
+            &evaluation,
         ] {
             h.update(d);
         }
@@ -227,6 +337,15 @@ impl ControlState {
             layout,
             authority,
             outbox,
+            reservation,
+            quota,
+            series,
+            saga,
+            policy,
+            audit,
+            effect_hwm,
+            plan,
+            evaluation,
             overall,
         }
     }
@@ -246,5 +365,14 @@ impl ControlState {
         self.layout.reset_txn_counters();
         self.authority.reset_txn_counters();
         self.outbox.reset_txn_counters();
+        self.reservations.reset_txn_counters();
+        self.quotas.reset_txn_counters();
+        self.series.reset_txn_counters();
+        self.sagas.reset_txn_counters();
+        self.policies.reset_txn_counters();
+        self.audits.reset_txn_counters();
+        self.effect_hwms.reset_txn_counters();
+        self.plans.reset_txn_counters();
+        self.evaluations.reset_txn_counters();
     }
 }

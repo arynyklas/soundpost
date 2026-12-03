@@ -16,3 +16,6 @@ sp-durablefs = { version = "0.0.0", path = "../sp-durablefs" }
 sp-storage = { version = "0.0.0", path = "../sp-storage" }
 redb = "5.0.0"
 sha2 = { version = "0.11.2", default-features = false }
+
+[dev-dependencies]
+sp-storage = { version = "0.0.0", path = "../sp-storage", features = ["testing"] }

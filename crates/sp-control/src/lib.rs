@@ -30,10 +30,15 @@
 //! * [`sim_suite`]: deterministic simulation suites (`ctl-starvation-sim`, `control-sim`).
 
 pub mod apply;
+pub mod audit;
 pub mod authority;
 pub mod command;
 pub mod effects;
+pub mod fence;
 pub mod layout;
+pub mod policy;
+pub mod pump;
+pub mod reserve;
 pub mod retry;
 pub mod sim_suite;
 pub mod snapshot;

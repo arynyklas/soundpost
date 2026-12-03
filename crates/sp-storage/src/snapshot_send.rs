@@ -28,12 +28,13 @@ use crate::cut;
 use crate::entry::decode_batch;
 use crate::erase_guard::EraseGuard;
 use crate::meta::Snapshot as MetaSnapshot;
+use crate::reservation::ReservationSnapshot;
 use crate::residual::FileClass;
 use crate::segment::Segment;
 use crate::snapshot::SnapshotConfState;
 use crate::snapshot_install::{
     MAX_SNAPSHOT_CHUNK_PAYLOAD, REQUIRED_TABLES_MASK, SnapshotChunk, SnapshotChunkKind,
-    SnapshotManifestPayload, SnapshotSegmentDescriptor, SnapshotTransferId,
+    SnapshotManifestPayload, SnapshotSegmentDescriptor, SnapshotTransferId, TABLE_RESERVATIONS,
 };
 use crate::store::{MetaSide, read_fault, wal_child, wal_fault};
 use crate::wal::{HardState, WalReader};
@@ -302,6 +303,57 @@ where
             }
         }
 
+        let mut consumed = Vec::new();
+        meta_snapshot.each_consumed_reservation(|r| consumed.push(r))?;
+        for r in &consumed {
+            if r.index > cut {
+                return Err(SnapshotBuildError::BeyondCapturedCut {
+                    captured: cut,
+                    found: r.index,
+                });
+            }
+        }
+        let mut cancelled = Vec::new();
+        meta_snapshot.each_cancel_fence(|r| cancelled.push(r))?;
+        for r in &cancelled {
+            if r.fence_index > cut {
+                return Err(SnapshotBuildError::BeyondCapturedCut {
+                    captured: cut,
+                    found: r.fence_index,
+                });
+            }
+        }
+        let mut barriers = Vec::new();
+        meta_snapshot.each_slot_barrier(|r| barriers.push(r))?;
+        for r in &barriers {
+            if r.barrier_index > cut {
+                return Err(SnapshotBuildError::BeyondCapturedCut {
+                    captured: cut,
+                    found: r.barrier_index,
+                });
+            }
+        }
+        let effect_cursor = meta_snapshot.effect_cursor(&group)?;
+        let (present_tables, reservation_snapshot) = if consumed.is_empty()
+            && cancelled.is_empty()
+            && barriers.is_empty()
+            && effect_cursor == 0
+        {
+            (REQUIRED_TABLES_MASK, None)
+        } else {
+            (
+                REQUIRED_TABLES_MASK | TABLE_RESERVATIONS,
+                Some(ReservationSnapshot {
+                    group,
+                    cut,
+                    effect_cursor,
+                    consumed,
+                    cancelled,
+                    barriers,
+                }),
+            )
+        };
+
         // 2. Read and validate every pinned sealed `.seg` file from disk (off owner loop).
         let base = disk.root();
         let mut used_names = BTreeSet::new();
@@ -364,7 +416,7 @@ where
 
         let manifest = SnapshotManifestPayload {
             group,
-            present_tables: REQUIRED_TABLES_MASK,
+            present_tables,
             applied_cut: Some((cut, cut_term)),
             hard_state,
             receipts: Some(receipts),
@@ -372,6 +424,7 @@ where
             tombstones: Some(tombstones),
             org_epochs: Some(org_epochs),
             conf_state: Some(conf_state),
+            reservation_snapshot,
             segments: segments.iter().map(|s| s.descriptor.clone()).collect(),
         };
         let manifest_bytes = manifest.encode_raw();

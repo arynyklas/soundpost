@@ -13,8 +13,12 @@
 use core::fmt;
 
 use sp_model::{Cause, Cursor, Fault, Id, InvalidReason, ROUTE_SLOTS, RouteSlot, Stage, sha256};
+use sp_storage::reservation::{CancelEvidence, CancelEvidenceOutcome};
 
+use crate::audit::{AuditAction, MAX_AUDIT_REASON_BYTES};
+use crate::fence::{MAX_SAGA_SLOTS, SagaKind};
 use crate::layout::{GroupKind, Incarnation, NodeId, NodeRecord};
+use crate::reserve::{CancelPhase, CanonicalSeriesId, MAX_RESERVATION_SERIES_IDS, QuotaTarget};
 
 /// Magic prefix of an encoded [`Command`] (`"SPCC"`).
 pub const CONTROL_COMMAND_MAGIC: [u8; 4] = *b"SPCC";
@@ -123,15 +127,63 @@ impl std::error::Error for CommandError {}
 /// affected-key reporting.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum RecordKey {
-    Book { org: Id, book_id: Id },
-    InstanceRecord { key: String },
-    LoginSession { principal: Id, session_id: Id },
-    Node { node_id: NodeId },
-    GroupLayout { group: GroupKind },
-    OrgAuthority { org: Id },
-    ProjectAuthority { org: Id, project: Id },
-    Admission { reservation_id: Id },
-    Settlement { window_id: u64, scope: Id },
+    Book {
+        org: Id,
+        book_id: Id,
+    },
+    InstanceRecord {
+        key: String,
+    },
+    LoginSession {
+        principal: Id,
+        session_id: Id,
+    },
+    Node {
+        node_id: NodeId,
+    },
+    GroupLayout {
+        group: GroupKind,
+    },
+    OrgAuthority {
+        org: Id,
+    },
+    ProjectAuthority {
+        org: Id,
+        project: Id,
+    },
+    Admission {
+        reservation_id: Id,
+    },
+    Settlement {
+        window_id: u64,
+        scope: Id,
+    },
+    Quota {
+        target: QuotaTarget,
+    },
+    SourcePolicy {
+        org: Id,
+        project: Id,
+        source: Id,
+    },
+    Saga {
+        operation_id: Id,
+    },
+    Audit {
+        seq: u64,
+    },
+    GroupEffectHwm {
+        group: Id,
+    },
+    Plan {
+        org: Id,
+        plan_id: Id,
+    },
+    Evaluation {
+        org: Id,
+        rule_id: Id,
+        eval_at_ns: i64,
+    },
 }
 
 impl RecordKey {
@@ -203,6 +255,47 @@ impl RecordKey {
                 out.extend_from_slice(&window_id.to_le_bytes());
                 out.extend_from_slice(scope.as_bytes());
             }
+            RecordKey::Quota { target } => {
+                out.push(10);
+                target.encode(out);
+            }
+            RecordKey::SourcePolicy {
+                org,
+                project,
+                source,
+            } => {
+                out.push(11);
+                out.extend_from_slice(org.as_bytes());
+                out.extend_from_slice(project.as_bytes());
+                out.extend_from_slice(source.as_bytes());
+            }
+            RecordKey::Saga { operation_id } => {
+                out.push(12);
+                out.extend_from_slice(operation_id.as_bytes());
+            }
+            RecordKey::Audit { seq } => {
+                out.push(13);
+                out.extend_from_slice(&seq.to_le_bytes());
+            }
+            RecordKey::GroupEffectHwm { group } => {
+                out.push(14);
+                out.extend_from_slice(group.as_bytes());
+            }
+            RecordKey::Plan { org, plan_id } => {
+                out.push(15);
+                out.extend_from_slice(org.as_bytes());
+                out.extend_from_slice(plan_id.as_bytes());
+            }
+            RecordKey::Evaluation {
+                org,
+                rule_id,
+                eval_at_ns,
+            } => {
+                out.push(16);
+                out.extend_from_slice(org.as_bytes());
+                out.extend_from_slice(rule_id.as_bytes());
+                out.extend_from_slice(&eval_at_ns.to_le_bytes());
+            }
         }
         Ok(())
     }
@@ -244,6 +337,32 @@ impl RecordKey {
             9 => Ok(RecordKey::Settlement {
                 window_id: read_u64(src, pos)?,
                 scope: read_id(src, pos)?,
+            }),
+            10 => Ok(RecordKey::Quota {
+                target: QuotaTarget::decode(src, pos)?,
+            }),
+            11 => Ok(RecordKey::SourcePolicy {
+                org: read_id(src, pos)?,
+                project: read_id(src, pos)?,
+                source: read_id(src, pos)?,
+            }),
+            12 => Ok(RecordKey::Saga {
+                operation_id: read_id(src, pos)?,
+            }),
+            13 => Ok(RecordKey::Audit {
+                seq: read_u64(src, pos)?,
+            }),
+            14 => Ok(RecordKey::GroupEffectHwm {
+                group: read_id(src, pos)?,
+            }),
+            15 => Ok(RecordKey::Plan {
+                org: read_id(src, pos)?,
+                plan_id: read_id(src, pos)?,
+            }),
+            16 => Ok(RecordKey::Evaluation {
+                org: read_id(src, pos)?,
+                rule_id: read_id(src, pos)?,
+                eval_at_ns: read_i64(src, pos)?,
             }),
             other => Err(CommandError::UnknownRecordKey(other)),
         }
@@ -468,6 +587,123 @@ pub enum Body {
         settled_bytes: u64,
         record_count: u64,
     },
+
+    // Task 2.18 commands: reservations, quotas, policy, barrier saga, scope deletion, audit, cost
+    ReserveAdmission {
+        reservation_id: Id,
+        org: Id,
+        project: Id,
+        source: Id,
+        batch_id: Id,
+        batch_hash: [u8; 32],
+        slot: u16,
+        policy_epoch: u64,
+        admitted_bytes: u64,
+        new_canonical_series_ids: Vec<CanonicalSeriesId>,
+        new_fields_count: u32,
+    },
+    FinalizeAdmission {
+        group: Id,
+        slot: u16,
+        index: u64,
+        reservation_id: Id,
+        batch_id: Id,
+        org: Id,
+    },
+    /// PR-9 `CancelReservation` (`C05-21`, `C12-14`): closed scope, command-ID idempotent, per-object precondition.
+    CancelReservation {
+        reservation_id: Id,
+        org: Id,
+        phase: CancelPhase,
+    },
+    /// PR-9 `SetQuota` (`C05-21`, `C12-3`, `C12-16`): audited, per-object precondition on quota object.
+    SetQuota {
+        target: QuotaTarget,
+        byte_cap: u64,
+        series_cap: u64,
+        field_cap: u64,
+        principal: Id,
+        audit_id: Id,
+        request_id: Id,
+        reason: String,
+    },
+    /// Policy epoch advance + cap tightening + optional fenced source-policy saga (`C12-3`, `C12-12`, `C12-16`, `P-ingest-12`, `O82-1`).
+    PolicyChange {
+        org: Id,
+        project: Id,
+        source: Id,
+        policy_revision: u64,
+        policy_hash: [u8; 32],
+        tier: u8,
+        byte_cap: u64,
+        series_cap: u64,
+        field_cap: u64,
+        operation_id: Option<Id>,
+        target_slots: Vec<u16>,
+    },
+    /// Starts a durable barrier saga (`C12-1`, `C12-12`, `D6-14`).
+    BeginFence {
+        operation_id: Id,
+        kind: SagaKind,
+        org: Id,
+        project: Option<Id>,
+        source: Option<Id>,
+        target_slots: Vec<u16>,
+    },
+    /// PR-9 `RecordBarrier` (`C05-21`, `C12-1`): records exact slot barrier cursor, per-object precondition.
+    RecordBarrier {
+        operation_id: Id,
+        org: Id,
+        slot: u16,
+        barrier_index: u64,
+    },
+    /// Completes a barrier saga iff every target slot recorded its barrier (`C12-1`, `C12-9`).
+    CompleteFence {
+        operation_id: Id,
+        org: Id,
+    },
+    /// Scope deletion (`O82-1`, `C12-1`): STRICTLY requires `Precondition::Global(_)`.
+    DeleteScope {
+        operation_id: Id,
+        org: Id,
+        project: Option<Id>,
+        target_slots: Vec<u16>,
+    },
+    /// Append-only per-record audit delta (`O49-1`).
+    Audit {
+        audit_id: Id,
+        principal: Id,
+        org: Id,
+        action: AuditAction,
+        target_id: Id,
+        policy_epoch: u64,
+        outcome_code: u8,
+        request_id: Id,
+        reason: String,
+    },
+    /// Per-window settlement accumulation (`O46-1`, `I-ctl-3`): cost grows per window, not per command.
+    SettleWindow {
+        window_id: u64,
+        scope: Id,
+        add_admitted_bytes: u64,
+        add_settled_bytes: u64,
+        add_record_count: u64,
+    },
+    /// Per-record plan commit (`I-ctl-3`, `O85-1`).
+    PutPlanRecord {
+        org: Id,
+        plan_id: Id,
+        payload_hash: [u8; 32],
+        cost_units: u64,
+    },
+    /// Per-record rule evaluation commit (`I-ctl-3`, `O85-1`).
+    PutEvaluationRecord {
+        org: Id,
+        rule_id: Id,
+        eval_at_ns: i64,
+        state_tag: u8,
+        value_bits: u64,
+    },
 }
 
 const TAG_ADD_NODE: u16 = 0x0001;
@@ -484,6 +720,19 @@ const TAG_PUT_INSTANCE: u16 = 0x0030;
 const TAG_RECORD_LOGIN: u16 = 0x0031;
 const TAG_PUT_ADMISSION: u16 = 0x0040;
 const TAG_PUT_SETTLEMENT: u16 = 0x0041;
+const TAG_RESERVE_ADMISSION: u16 = 0x0050;
+const TAG_FINALIZE_ADMISSION: u16 = 0x0051;
+const TAG_CANCEL_RESERVATION: u16 = 0x0052;
+const TAG_SET_QUOTA: u16 = 0x0053;
+const TAG_POLICY_CHANGE: u16 = 0x0054;
+const TAG_BEGIN_FENCE: u16 = 0x0055;
+const TAG_RECORD_BARRIER: u16 = 0x0056;
+const TAG_COMPLETE_FENCE: u16 = 0x0057;
+const TAG_DELETE_SCOPE: u16 = 0x0058;
+const TAG_AUDIT: u16 = 0x0059;
+const TAG_SETTLE_WINDOW: u16 = 0x005A;
+const TAG_PUT_PLAN: u16 = 0x005B;
+const TAG_PUT_EVALUATION: u16 = 0x005C;
 
 fn looks_like_local_path(s: &str) -> bool {
     let lower = s.to_ascii_lowercase();
@@ -721,6 +970,311 @@ impl Body {
                 out.extend_from_slice(&settled_bytes.to_le_bytes());
                 out.extend_from_slice(&record_count.to_le_bytes());
             }
+            Body::ReserveAdmission {
+                reservation_id,
+                org,
+                project,
+                source,
+                batch_id,
+                batch_hash,
+                slot,
+                policy_epoch,
+                admitted_bytes,
+                new_canonical_series_ids,
+                new_fields_count,
+            } => {
+                if new_canonical_series_ids.len() > MAX_RESERVATION_SERIES_IDS {
+                    return Err(CommandError::Oversized {
+                        kind: "reservation_series_ids",
+                        len: new_canonical_series_ids.len(),
+                        limit: MAX_RESERVATION_SERIES_IDS,
+                    });
+                }
+                out.extend_from_slice(&TAG_RESERVE_ADMISSION.to_le_bytes());
+                out.extend_from_slice(reservation_id.as_bytes());
+                out.extend_from_slice(org.as_bytes());
+                out.extend_from_slice(project.as_bytes());
+                out.extend_from_slice(source.as_bytes());
+                out.extend_from_slice(batch_id.as_bytes());
+                out.extend_from_slice(batch_hash);
+                out.extend_from_slice(&slot.to_le_bytes());
+                out.extend_from_slice(&policy_epoch.to_le_bytes());
+                out.extend_from_slice(&admitted_bytes.to_le_bytes());
+                out.extend_from_slice(&(new_canonical_series_ids.len() as u16).to_le_bytes());
+                for sid in new_canonical_series_ids {
+                    out.extend_from_slice(sid);
+                }
+                out.extend_from_slice(&new_fields_count.to_le_bytes());
+            }
+            Body::FinalizeAdmission {
+                group,
+                slot,
+                index,
+                reservation_id,
+                batch_id,
+                org,
+            } => {
+                out.extend_from_slice(&TAG_FINALIZE_ADMISSION.to_le_bytes());
+                out.extend_from_slice(group.as_bytes());
+                out.extend_from_slice(&slot.to_le_bytes());
+                out.extend_from_slice(&index.to_le_bytes());
+                out.extend_from_slice(reservation_id.as_bytes());
+                out.extend_from_slice(batch_id.as_bytes());
+                out.extend_from_slice(org.as_bytes());
+            }
+            Body::CancelReservation {
+                reservation_id,
+                org,
+                phase,
+            } => {
+                out.extend_from_slice(&TAG_CANCEL_RESERVATION.to_le_bytes());
+                out.extend_from_slice(reservation_id.as_bytes());
+                out.extend_from_slice(org.as_bytes());
+                match phase {
+                    CancelPhase::Begin => out.push(0),
+                    CancelPhase::Complete { evidence } => {
+                        out.push(1);
+                        out.extend_from_slice(evidence.reservation_id.as_bytes());
+                        out.extend_from_slice(evidence.group.as_bytes());
+                        out.extend_from_slice(&evidence.slot.to_le_bytes());
+                        out.extend_from_slice(&evidence.fence_index.to_le_bytes());
+                        out.extend_from_slice(&evidence.read_index.to_le_bytes());
+                        out.push(u8::from(evidence.linearizable));
+                        match evidence.outcome {
+                            CancelEvidenceOutcome::FenceWon => out.push(0),
+                            CancelEvidenceOutcome::BatchWon {
+                                batch_id,
+                                batch_index,
+                            } => {
+                                out.push(1);
+                                out.extend_from_slice(batch_id.as_bytes());
+                                out.extend_from_slice(&batch_index.to_le_bytes());
+                            }
+                        }
+                    }
+                }
+            }
+            Body::SetQuota {
+                target,
+                byte_cap,
+                series_cap,
+                field_cap,
+                principal,
+                audit_id,
+                request_id,
+                reason,
+            } => {
+                if reason.len() > MAX_AUDIT_REASON_BYTES {
+                    return Err(CommandError::Oversized {
+                        kind: "audit_reason",
+                        len: reason.len(),
+                        limit: MAX_AUDIT_REASON_BYTES,
+                    });
+                }
+                out.extend_from_slice(&TAG_SET_QUOTA.to_le_bytes());
+                target.encode(out);
+                out.extend_from_slice(&byte_cap.to_le_bytes());
+                out.extend_from_slice(&series_cap.to_le_bytes());
+                out.extend_from_slice(&field_cap.to_le_bytes());
+                out.extend_from_slice(principal.as_bytes());
+                out.extend_from_slice(audit_id.as_bytes());
+                out.extend_from_slice(request_id.as_bytes());
+                push_str(out, reason);
+            }
+            Body::PolicyChange {
+                org,
+                project,
+                source,
+                policy_revision,
+                policy_hash,
+                tier,
+                byte_cap,
+                series_cap,
+                field_cap,
+                operation_id,
+                target_slots,
+            } => {
+                if target_slots.len() > MAX_SAGA_SLOTS {
+                    return Err(CommandError::Oversized {
+                        kind: "saga_target_slots",
+                        len: target_slots.len(),
+                        limit: MAX_SAGA_SLOTS,
+                    });
+                }
+                out.extend_from_slice(&TAG_POLICY_CHANGE.to_le_bytes());
+                out.extend_from_slice(org.as_bytes());
+                out.extend_from_slice(project.as_bytes());
+                out.extend_from_slice(source.as_bytes());
+                out.extend_from_slice(&policy_revision.to_le_bytes());
+                out.extend_from_slice(policy_hash);
+                out.push(*tier);
+                out.extend_from_slice(&byte_cap.to_le_bytes());
+                out.extend_from_slice(&series_cap.to_le_bytes());
+                out.extend_from_slice(&field_cap.to_le_bytes());
+                match operation_id {
+                    Some(op) => {
+                        out.push(1);
+                        out.extend_from_slice(op.as_bytes());
+                    }
+                    None => out.push(0),
+                }
+                out.extend_from_slice(&(target_slots.len() as u16).to_le_bytes());
+                for &s in target_slots {
+                    out.extend_from_slice(&s.to_le_bytes());
+                }
+            }
+            Body::BeginFence {
+                operation_id,
+                kind,
+                org,
+                project,
+                source,
+                target_slots,
+            } => {
+                if target_slots.len() > MAX_SAGA_SLOTS {
+                    return Err(CommandError::Oversized {
+                        kind: "saga_target_slots",
+                        len: target_slots.len(),
+                        limit: MAX_SAGA_SLOTS,
+                    });
+                }
+                out.extend_from_slice(&TAG_BEGIN_FENCE.to_le_bytes());
+                out.extend_from_slice(operation_id.as_bytes());
+                out.push(kind.code());
+                out.extend_from_slice(org.as_bytes());
+                match project {
+                    Some(p) => {
+                        out.push(1);
+                        out.extend_from_slice(p.as_bytes());
+                    }
+                    None => out.push(0),
+                }
+                match source {
+                    Some(s) => {
+                        out.push(1);
+                        out.extend_from_slice(s.as_bytes());
+                    }
+                    None => out.push(0),
+                }
+                out.extend_from_slice(&(target_slots.len() as u16).to_le_bytes());
+                for &s in target_slots {
+                    out.extend_from_slice(&s.to_le_bytes());
+                }
+            }
+            Body::RecordBarrier {
+                operation_id,
+                org,
+                slot,
+                barrier_index,
+            } => {
+                out.extend_from_slice(&TAG_RECORD_BARRIER.to_le_bytes());
+                out.extend_from_slice(operation_id.as_bytes());
+                out.extend_from_slice(org.as_bytes());
+                out.extend_from_slice(&slot.to_le_bytes());
+                out.extend_from_slice(&barrier_index.to_le_bytes());
+            }
+            Body::CompleteFence { operation_id, org } => {
+                out.extend_from_slice(&TAG_COMPLETE_FENCE.to_le_bytes());
+                out.extend_from_slice(operation_id.as_bytes());
+                out.extend_from_slice(org.as_bytes());
+            }
+            Body::DeleteScope {
+                operation_id,
+                org,
+                project,
+                target_slots,
+            } => {
+                if target_slots.len() > MAX_SAGA_SLOTS {
+                    return Err(CommandError::Oversized {
+                        kind: "saga_target_slots",
+                        len: target_slots.len(),
+                        limit: MAX_SAGA_SLOTS,
+                    });
+                }
+                out.extend_from_slice(&TAG_DELETE_SCOPE.to_le_bytes());
+                out.extend_from_slice(operation_id.as_bytes());
+                out.extend_from_slice(org.as_bytes());
+                match project {
+                    Some(p) => {
+                        out.push(1);
+                        out.extend_from_slice(p.as_bytes());
+                    }
+                    None => out.push(0),
+                }
+                out.extend_from_slice(&(target_slots.len() as u16).to_le_bytes());
+                for &s in target_slots {
+                    out.extend_from_slice(&s.to_le_bytes());
+                }
+            }
+            Body::Audit {
+                audit_id,
+                principal,
+                org,
+                action,
+                target_id,
+                policy_epoch,
+                outcome_code,
+                request_id,
+                reason,
+            } => {
+                if reason.len() > MAX_AUDIT_REASON_BYTES {
+                    return Err(CommandError::Oversized {
+                        kind: "audit_reason",
+                        len: reason.len(),
+                        limit: MAX_AUDIT_REASON_BYTES,
+                    });
+                }
+                out.extend_from_slice(&TAG_AUDIT.to_le_bytes());
+                out.extend_from_slice(audit_id.as_bytes());
+                out.extend_from_slice(principal.as_bytes());
+                out.extend_from_slice(org.as_bytes());
+                out.push(action.code());
+                out.extend_from_slice(target_id.as_bytes());
+                out.extend_from_slice(&policy_epoch.to_le_bytes());
+                out.push(*outcome_code);
+                out.extend_from_slice(request_id.as_bytes());
+                push_str(out, reason);
+            }
+            Body::SettleWindow {
+                window_id,
+                scope,
+                add_admitted_bytes,
+                add_settled_bytes,
+                add_record_count,
+            } => {
+                out.extend_from_slice(&TAG_SETTLE_WINDOW.to_le_bytes());
+                out.extend_from_slice(&window_id.to_le_bytes());
+                out.extend_from_slice(scope.as_bytes());
+                out.extend_from_slice(&add_admitted_bytes.to_le_bytes());
+                out.extend_from_slice(&add_settled_bytes.to_le_bytes());
+                out.extend_from_slice(&add_record_count.to_le_bytes());
+            }
+            Body::PutPlanRecord {
+                org,
+                plan_id,
+                payload_hash,
+                cost_units,
+            } => {
+                out.extend_from_slice(&TAG_PUT_PLAN.to_le_bytes());
+                out.extend_from_slice(org.as_bytes());
+                out.extend_from_slice(plan_id.as_bytes());
+                out.extend_from_slice(payload_hash);
+                out.extend_from_slice(&cost_units.to_le_bytes());
+            }
+            Body::PutEvaluationRecord {
+                org,
+                rule_id,
+                eval_at_ns,
+                state_tag,
+                value_bits,
+            } => {
+                out.extend_from_slice(&TAG_PUT_EVALUATION.to_le_bytes());
+                out.extend_from_slice(org.as_bytes());
+                out.extend_from_slice(rule_id.as_bytes());
+                out.extend_from_slice(&eval_at_ns.to_le_bytes());
+                out.push(*state_tag);
+                out.extend_from_slice(&value_bits.to_le_bytes());
+            }
         }
         Ok(())
     }
@@ -844,6 +1398,253 @@ impl Body {
                 settled_bytes: read_u64(src, pos)?,
                 record_count: read_u64(src, pos)?,
             }),
+            TAG_RESERVE_ADMISSION => {
+                let reservation_id = read_id(src, pos)?;
+                let org = read_id(src, pos)?;
+                let project = read_id(src, pos)?;
+                let source = read_id(src, pos)?;
+                let batch_id = read_id(src, pos)?;
+                let batch_hash = read_fixed_32(src, pos)?;
+                let slot = read_u16(src, pos)?;
+                let policy_epoch = read_u64(src, pos)?;
+                let admitted_bytes = read_u64(src, pos)?;
+                let n = read_u16(src, pos)? as usize;
+                if n > MAX_RESERVATION_SERIES_IDS {
+                    return Err(CommandError::Oversized {
+                        kind: "reservation_series_ids",
+                        len: n,
+                        limit: MAX_RESERVATION_SERIES_IDS,
+                    });
+                }
+                if *pos + n * 16 > src.len() {
+                    return Err(CommandError::Truncated);
+                }
+                let mut new_canonical_series_ids = Vec::with_capacity(n);
+                for _ in 0..n {
+                    let mut sid = [0u8; 16];
+                    sid.copy_from_slice(&src[*pos..*pos + 16]);
+                    *pos += 16;
+                    new_canonical_series_ids.push(sid);
+                }
+                let new_fields_count = read_u32(src, pos)?;
+                Ok(Body::ReserveAdmission {
+                    reservation_id,
+                    org,
+                    project,
+                    source,
+                    batch_id,
+                    batch_hash,
+                    slot,
+                    policy_epoch,
+                    admitted_bytes,
+                    new_canonical_series_ids,
+                    new_fields_count,
+                })
+            }
+            TAG_FINALIZE_ADMISSION => Ok(Body::FinalizeAdmission {
+                group: read_id(src, pos)?,
+                slot: read_u16(src, pos)?,
+                index: read_u64(src, pos)?,
+                reservation_id: read_id(src, pos)?,
+                batch_id: read_id(src, pos)?,
+                org: read_id(src, pos)?,
+            }),
+            TAG_CANCEL_RESERVATION => {
+                let reservation_id = read_id(src, pos)?;
+                let org = read_id(src, pos)?;
+                let phase = match read_u8(src, pos)? {
+                    0 => CancelPhase::Begin,
+                    1 => {
+                        let ev_res = read_id(src, pos)?;
+                        let group = read_id(src, pos)?;
+                        let slot = read_u16(src, pos)?;
+                        let fence_index = read_u64(src, pos)?;
+                        let read_index = read_u64(src, pos)?;
+                        let linearizable = read_bool(src, pos)?;
+                        let outcome = match read_u8(src, pos)? {
+                            0 => CancelEvidenceOutcome::FenceWon,
+                            1 => CancelEvidenceOutcome::BatchWon {
+                                batch_id: read_id(src, pos)?,
+                                batch_index: read_u64(src, pos)?,
+                            },
+                            _ => return Err(CommandError::InvalidField("cancel_evidence_outcome")),
+                        };
+                        CancelPhase::Complete {
+                            evidence: CancelEvidence {
+                                reservation_id: ev_res,
+                                group,
+                                slot,
+                                fence_index,
+                                read_index,
+                                outcome,
+                                linearizable,
+                            },
+                        }
+                    }
+                    _ => return Err(CommandError::InvalidField("cancel_phase")),
+                };
+                Ok(Body::CancelReservation {
+                    reservation_id,
+                    org,
+                    phase,
+                })
+            }
+            TAG_SET_QUOTA => Ok(Body::SetQuota {
+                target: QuotaTarget::decode(src, pos)?,
+                byte_cap: read_u64(src, pos)?,
+                series_cap: read_u64(src, pos)?,
+                field_cap: read_u64(src, pos)?,
+                principal: read_id(src, pos)?,
+                audit_id: read_id(src, pos)?,
+                request_id: read_id(src, pos)?,
+                reason: read_str(src, pos, MAX_AUDIT_REASON_BYTES, "audit_reason")?,
+            }),
+            TAG_POLICY_CHANGE => {
+                let org = read_id(src, pos)?;
+                let project = read_id(src, pos)?;
+                let source = read_id(src, pos)?;
+                let policy_revision = read_u64(src, pos)?;
+                let policy_hash = read_fixed_32(src, pos)?;
+                let tier = read_u8(src, pos)?;
+                let byte_cap = read_u64(src, pos)?;
+                let series_cap = read_u64(src, pos)?;
+                let field_cap = read_u64(src, pos)?;
+                let operation_id = if read_bool(src, pos)? {
+                    Some(read_id(src, pos)?)
+                } else {
+                    None
+                };
+                let n_slots = read_u16(src, pos)? as usize;
+                if n_slots > MAX_SAGA_SLOTS {
+                    return Err(CommandError::Oversized {
+                        kind: "saga_target_slots",
+                        len: n_slots,
+                        limit: MAX_SAGA_SLOTS,
+                    });
+                }
+                let mut target_slots = Vec::with_capacity(n_slots);
+                for _ in 0..n_slots {
+                    target_slots.push(read_u16(src, pos)?);
+                }
+                Ok(Body::PolicyChange {
+                    org,
+                    project,
+                    source,
+                    policy_revision,
+                    policy_hash,
+                    tier,
+                    byte_cap,
+                    series_cap,
+                    field_cap,
+                    operation_id,
+                    target_slots,
+                })
+            }
+            TAG_BEGIN_FENCE => {
+                let operation_id = read_id(src, pos)?;
+                let kind = SagaKind::from_code(read_u8(src, pos)?)
+                    .ok_or(CommandError::InvalidField("saga_kind"))?;
+                let org = read_id(src, pos)?;
+                let project = if read_bool(src, pos)? {
+                    Some(read_id(src, pos)?)
+                } else {
+                    None
+                };
+                let source = if read_bool(src, pos)? {
+                    Some(read_id(src, pos)?)
+                } else {
+                    None
+                };
+                let n_slots = read_u16(src, pos)? as usize;
+                if n_slots > MAX_SAGA_SLOTS {
+                    return Err(CommandError::Oversized {
+                        kind: "saga_target_slots",
+                        len: n_slots,
+                        limit: MAX_SAGA_SLOTS,
+                    });
+                }
+                let mut target_slots = Vec::with_capacity(n_slots);
+                for _ in 0..n_slots {
+                    target_slots.push(read_u16(src, pos)?);
+                }
+                Ok(Body::BeginFence {
+                    operation_id,
+                    kind,
+                    org,
+                    project,
+                    source,
+                    target_slots,
+                })
+            }
+            TAG_RECORD_BARRIER => Ok(Body::RecordBarrier {
+                operation_id: read_id(src, pos)?,
+                org: read_id(src, pos)?,
+                slot: read_u16(src, pos)?,
+                barrier_index: read_u64(src, pos)?,
+            }),
+            TAG_COMPLETE_FENCE => Ok(Body::CompleteFence {
+                operation_id: read_id(src, pos)?,
+                org: read_id(src, pos)?,
+            }),
+            TAG_DELETE_SCOPE => {
+                let operation_id = read_id(src, pos)?;
+                let org = read_id(src, pos)?;
+                let project = if read_bool(src, pos)? {
+                    Some(read_id(src, pos)?)
+                } else {
+                    None
+                };
+                let n_slots = read_u16(src, pos)? as usize;
+                if n_slots > MAX_SAGA_SLOTS {
+                    return Err(CommandError::Oversized {
+                        kind: "saga_target_slots",
+                        len: n_slots,
+                        limit: MAX_SAGA_SLOTS,
+                    });
+                }
+                let mut target_slots = Vec::with_capacity(n_slots);
+                for _ in 0..n_slots {
+                    target_slots.push(read_u16(src, pos)?);
+                }
+                Ok(Body::DeleteScope {
+                    operation_id,
+                    org,
+                    project,
+                    target_slots,
+                })
+            }
+            TAG_AUDIT => Ok(Body::Audit {
+                audit_id: read_id(src, pos)?,
+                principal: read_id(src, pos)?,
+                org: read_id(src, pos)?,
+                action: AuditAction::from_code(read_u8(src, pos)?)
+                    .ok_or(CommandError::InvalidField("audit_action"))?,
+                target_id: read_id(src, pos)?,
+                policy_epoch: read_u64(src, pos)?,
+                outcome_code: read_u8(src, pos)?,
+                request_id: read_id(src, pos)?,
+                reason: read_str(src, pos, MAX_AUDIT_REASON_BYTES, "audit_reason")?,
+            }),
+            TAG_SETTLE_WINDOW => Ok(Body::SettleWindow {
+                window_id: read_u64(src, pos)?,
+                scope: read_id(src, pos)?,
+                add_admitted_bytes: read_u64(src, pos)?,
+                add_settled_bytes: read_u64(src, pos)?,
+                add_record_count: read_u64(src, pos)?,
+            }),
+            TAG_PUT_PLAN => Ok(Body::PutPlanRecord {
+                org: read_id(src, pos)?,
+                plan_id: read_id(src, pos)?,
+                payload_hash: read_fixed_32(src, pos)?,
+                cost_units: read_u64(src, pos)?,
+            }),
+            TAG_PUT_EVALUATION => Ok(Body::PutEvaluationRecord {
+                org: read_id(src, pos)?,
+                rule_id: read_id(src, pos)?,
+                eval_at_ns: read_i64(src, pos)?,
+                state_tag: read_u8(src, pos)?,
+                value_bits: read_u64(src, pos)?,
+            }),
             unknown => Err(CommandError::UnknownCommand(unknown)),
         }
     }
@@ -931,6 +1732,9 @@ impl Command {
                 if self.scope != (CommandScope::OrgScoped { org: *org }) {
                     return Err(CommandError::ScopeMismatch);
                 }
+                if matches!(self.precondition, Precondition::Global(_)) {
+                    return Err(CommandError::GlobalPreconditionForbidden);
+                }
                 if value.len() > MAX_BOOK_VALUE_BYTES {
                     return Err(CommandError::Oversized {
                         kind: "book_value",
@@ -942,6 +1746,9 @@ impl Command {
             Body::DeleteBookRecord { org, .. } => {
                 if self.scope != (CommandScope::OrgScoped { org: *org }) {
                     return Err(CommandError::ScopeMismatch);
+                }
+                if matches!(self.precondition, Precondition::Global(_)) {
+                    return Err(CommandError::GlobalPreconditionForbidden);
                 }
             }
             Body::PutInstanceRecord { key, value } => {
@@ -986,8 +1793,159 @@ impl Command {
                     return Err(CommandError::InvalidField("slot"));
                 }
             }
-            Body::PutSettlementWindow { scope, .. } => {
+            Body::PutSettlementWindow { scope, .. } | Body::SettleWindow { scope, .. } => {
                 if self.scope != (CommandScope::OrgScoped { org: *scope }) {
+                    return Err(CommandError::ScopeMismatch);
+                }
+            }
+            Body::ReserveAdmission {
+                org,
+                slot,
+                policy_epoch,
+                new_canonical_series_ids,
+                ..
+            } => {
+                if self.scope != (CommandScope::OrgScoped { org: *org }) {
+                    return Err(CommandError::ScopeMismatch);
+                }
+                if *slot >= ROUTE_SLOTS {
+                    return Err(CommandError::InvalidField("slot"));
+                }
+                if *policy_epoch == 0 {
+                    return Err(CommandError::InvalidField("policy_epoch"));
+                }
+                if new_canonical_series_ids.len() > MAX_RESERVATION_SERIES_IDS {
+                    return Err(CommandError::Oversized {
+                        kind: "reservation_series_ids",
+                        len: new_canonical_series_ids.len(),
+                        limit: MAX_RESERVATION_SERIES_IDS,
+                    });
+                }
+            }
+            Body::FinalizeAdmission {
+                org, slot, index, ..
+            } => {
+                if self.scope != (CommandScope::OrgScoped { org: *org }) {
+                    return Err(CommandError::ScopeMismatch);
+                }
+                if *slot >= ROUTE_SLOTS {
+                    return Err(CommandError::InvalidField("slot"));
+                }
+                if *index == 0 {
+                    return Err(CommandError::InvalidField("index"));
+                }
+            }
+            Body::CancelReservation { org, .. } => {
+                if self.scope != (CommandScope::OrgScoped { org: *org }) {
+                    return Err(CommandError::ScopeMismatch);
+                }
+                if matches!(self.precondition, Precondition::Global(_)) {
+                    return Err(CommandError::GlobalPreconditionForbidden);
+                }
+            }
+            Body::SetQuota { target, reason, .. } => {
+                if self.scope != (CommandScope::OrgScoped { org: target.org() }) {
+                    return Err(CommandError::ScopeMismatch);
+                }
+                if matches!(self.precondition, Precondition::Global(_)) {
+                    return Err(CommandError::GlobalPreconditionForbidden);
+                }
+                if reason.is_empty() || reason.len() > MAX_AUDIT_REASON_BYTES {
+                    return Err(CommandError::InvalidField("audit_reason"));
+                }
+            }
+            Body::PolicyChange {
+                org,
+                policy_revision,
+                operation_id,
+                target_slots,
+                ..
+            } => {
+                if self.scope != (CommandScope::OrgScoped { org: *org }) {
+                    return Err(CommandError::ScopeMismatch);
+                }
+                if matches!(self.precondition, Precondition::Global(_)) {
+                    return Err(CommandError::GlobalPreconditionForbidden);
+                }
+                if *policy_revision == 0 {
+                    return Err(CommandError::InvalidField("policy_revision"));
+                }
+                if operation_id.is_some()
+                    && (target_slots.is_empty()
+                        || target_slots.len() > MAX_SAGA_SLOTS
+                        || target_slots.iter().any(|&s| s >= ROUTE_SLOTS))
+                {
+                    return Err(CommandError::InvalidField("target_slots"));
+                }
+            }
+            Body::BeginFence {
+                org, target_slots, ..
+            } => {
+                if self.scope != (CommandScope::OrgScoped { org: *org }) {
+                    return Err(CommandError::ScopeMismatch);
+                }
+                if target_slots.is_empty()
+                    || target_slots.len() > MAX_SAGA_SLOTS
+                    || target_slots.iter().any(|&s| s >= ROUTE_SLOTS)
+                {
+                    return Err(CommandError::InvalidField("target_slots"));
+                }
+            }
+            Body::RecordBarrier {
+                org,
+                slot,
+                barrier_index,
+                ..
+            } => {
+                if self.scope != (CommandScope::OrgScoped { org: *org }) {
+                    return Err(CommandError::ScopeMismatch);
+                }
+                if matches!(self.precondition, Precondition::Global(_)) {
+                    return Err(CommandError::GlobalPreconditionForbidden);
+                }
+                if *slot >= ROUTE_SLOTS {
+                    return Err(CommandError::InvalidField("slot"));
+                }
+                if *barrier_index == 0 {
+                    return Err(CommandError::InvalidField("barrier_index"));
+                }
+            }
+            Body::CompleteFence { org, .. } => {
+                if self.scope != (CommandScope::OrgScoped { org: *org }) {
+                    return Err(CommandError::ScopeMismatch);
+                }
+            }
+            Body::DeleteScope {
+                org, target_slots, ..
+            } => {
+                if self.scope != (CommandScope::OrgScoped { org: *org }) {
+                    return Err(CommandError::ScopeMismatch);
+                }
+                // O82-1: scope deletion keeps the global control revision as its precondition.
+                if !matches!(self.precondition, Precondition::Global(_)) {
+                    return Err(CommandError::InvalidField(
+                        "delete_scope_requires_global_precondition",
+                    ));
+                }
+                if target_slots.is_empty()
+                    || target_slots.len() > MAX_SAGA_SLOTS
+                    || target_slots.iter().any(|&s| s >= ROUTE_SLOTS)
+                {
+                    return Err(CommandError::InvalidField("target_slots"));
+                }
+            }
+            Body::Audit { org, reason, .. } => {
+                if self.scope != (CommandScope::OrgScoped { org: *org })
+                    && self.scope != CommandScope::InstanceAdmin
+                {
+                    return Err(CommandError::ScopeMismatch);
+                }
+                if reason.is_empty() || reason.len() > MAX_AUDIT_REASON_BYTES {
+                    return Err(CommandError::InvalidField("audit_reason"));
+                }
+            }
+            Body::PutPlanRecord { org, .. } | Body::PutEvaluationRecord { org, .. } => {
+                if self.scope != (CommandScope::OrgScoped { org: *org }) {
                     return Err(CommandError::ScopeMismatch);
                 }
             }
@@ -1314,6 +2272,16 @@ pub(crate) fn read_id(src: &[u8], pos: &mut usize) -> Result<Id, CommandError> {
     b.copy_from_slice(&src[*pos..*pos + 16]);
     *pos += 16;
     Id::from_bytes(b).map_err(|_| CommandError::InvalidField("zero_id"))
+}
+
+pub(crate) fn read_fixed_32(src: &[u8], pos: &mut usize) -> Result<[u8; 32], CommandError> {
+    if *pos + 32 > src.len() {
+        return Err(CommandError::Truncated);
+    }
+    let mut b = [0u8; 32];
+    b.copy_from_slice(&src[*pos..*pos + 32]);
+    *pos += 32;
+    Ok(b)
 }
 
 pub(crate) fn read_bytes(

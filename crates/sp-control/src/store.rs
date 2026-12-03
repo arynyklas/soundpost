@@ -28,21 +28,26 @@ use sp_storage::pool::{Job, OrderedPool, Pool, Refused};
 use sp_storage::wal::{GroupConfig, GroupWal, HardState, Input};
 
 use crate::apply::apply_entry;
+use crate::audit::{AuditAction, AuditRecord};
 use crate::authority::AuthorityPublisher;
 use crate::command::{
     Body, Command, CommandError, CommandResult, CommandScope, ControlEntry, Precondition, read_i64,
     read_id, read_u16, read_u64,
 };
-use crate::effects::OutboxRecord;
+use crate::effects::{ControlEffect, OutboxRecord};
+use crate::fence::BarrierSagaRecord;
 use crate::layout::{CONTROL_GROUP_ID, Incarnation, LayoutTable, NodeId};
+use crate::policy::SourcePolicyRecord;
+use crate::pump::GroupEffectHwmRecord;
+use crate::reserve::{ProjectSeriesRecord, QuotaRecord, ReservationRecord};
 use crate::retry::{RetryConfig, RetryRecord};
 use crate::snapshot::{
     ControlSnapshot, SnapshotError, build_control_snapshot, verify_and_restore_snapshot,
 };
 use crate::state::ControlState;
 use crate::table::{
-    AdmissionRecord, BookRecord, InstanceRecord, LayoutLedger, LoginRecord, SettlementRecord,
-    TableKind, WriteDelta,
+    AdmissionRecord, BookRecord, EvaluationRecord, InstanceRecord, LayoutLedger, LoginRecord,
+    PlanRecord, SettlementRecord, TableKind, WriteDelta,
 };
 
 /// Default PR-4 control cut cadence: command count threshold (`docs/storage/control-v1.md`).
@@ -76,6 +81,15 @@ const TBL_LOGIN: TableDefinition<&[u8], &[u8]> = TableDefinition::new("login_led
 const TBL_LAYOUT: TableDefinition<&[u8], &[u8]> = TableDefinition::new("layout_ledger");
 const TBL_AUTHORITY: TableDefinition<&[u8], &[u8]> = TableDefinition::new("authority_ledger");
 const TBL_OUTBOX: TableDefinition<&[u8], &[u8]> = TableDefinition::new("outbox_ledger");
+const TBL_RESERVATION: TableDefinition<&[u8], &[u8]> = TableDefinition::new("reservation_ledger");
+const TBL_QUOTA: TableDefinition<&[u8], &[u8]> = TableDefinition::new("quota_ledger");
+const TBL_SERIES: TableDefinition<&[u8], &[u8]> = TableDefinition::new("series_ledger");
+const TBL_SAGA: TableDefinition<&[u8], &[u8]> = TableDefinition::new("saga_ledger");
+const TBL_POLICY: TableDefinition<&[u8], &[u8]> = TableDefinition::new("policy_ledger");
+const TBL_AUDIT: TableDefinition<&[u8], &[u8]> = TableDefinition::new("audit_ledger");
+const TBL_EFFECT_HWM: TableDefinition<&[u8], &[u8]> = TableDefinition::new("effect_hwm_ledger");
+const TBL_PLAN: TableDefinition<&[u8], &[u8]> = TableDefinition::new("plan_ledger");
+const TBL_EVALUATION: TableDefinition<&[u8], &[u8]> = TableDefinition::new("evaluation_ledger");
 const META_HEADER_KEY: &[u8] = b"header";
 
 // ------------------------------------------------------------------------------------------------
@@ -705,6 +719,33 @@ where
             let _ = tx
                 .open_table(TBL_OUTBOX)
                 .map_err(|e| ControlStoreError::Redb(e.to_string()))?;
+            let _ = tx
+                .open_table(TBL_RESERVATION)
+                .map_err(|e| ControlStoreError::Redb(e.to_string()))?;
+            let _ = tx
+                .open_table(TBL_QUOTA)
+                .map_err(|e| ControlStoreError::Redb(e.to_string()))?;
+            let _ = tx
+                .open_table(TBL_SERIES)
+                .map_err(|e| ControlStoreError::Redb(e.to_string()))?;
+            let _ = tx
+                .open_table(TBL_SAGA)
+                .map_err(|e| ControlStoreError::Redb(e.to_string()))?;
+            let _ = tx
+                .open_table(TBL_POLICY)
+                .map_err(|e| ControlStoreError::Redb(e.to_string()))?;
+            let _ = tx
+                .open_table(TBL_AUDIT)
+                .map_err(|e| ControlStoreError::Redb(e.to_string()))?;
+            let _ = tx
+                .open_table(TBL_EFFECT_HWM)
+                .map_err(|e| ControlStoreError::Redb(e.to_string()))?;
+            let _ = tx
+                .open_table(TBL_PLAN)
+                .map_err(|e| ControlStoreError::Redb(e.to_string()))?;
+            let _ = tx
+                .open_table(TBL_EVALUATION)
+                .map_err(|e| ControlStoreError::Redb(e.to_string()))?;
             tx.commit()
                 .map_err(|e| ControlStoreError::Redb(e.to_string()))?;
         }
@@ -781,6 +822,15 @@ where
                 TableKind::Layout => TBL_LAYOUT,
                 TableKind::Authority => TBL_AUTHORITY,
                 TableKind::Outbox => TBL_OUTBOX,
+                TableKind::Reservation => TBL_RESERVATION,
+                TableKind::Quota => TBL_QUOTA,
+                TableKind::Series => TBL_SERIES,
+                TableKind::Saga => TBL_SAGA,
+                TableKind::Policy => TBL_POLICY,
+                TableKind::Audit => TBL_AUDIT,
+                TableKind::EffectHwm => TBL_EFFECT_HWM,
+                TableKind::Plan => TBL_PLAN,
+                TableKind::Evaluation => TBL_EVALUATION,
             };
             let mut tbl = tx
                 .open_table(def)
@@ -908,6 +958,96 @@ where
                 .map_err(|e| ControlStoreError::Redb(e.to_string()))?;
             for (seq, rec) in state.outbox().iter() {
                 t.insert(seq.to_be_bytes().as_slice(), rec.encode().as_slice())
+                    .map_err(|e| ControlStoreError::Redb(e.to_string()))?;
+            }
+        }
+        {
+            let mut t = tx
+                .open_table(TBL_RESERVATION)
+                .map_err(|e| ControlStoreError::Redb(e.to_string()))?;
+            for (rid, rec) in state.reservations().iter() {
+                let v = rec.encode().map_err(ControlStoreError::Command)?;
+                t.insert(rid.as_bytes().as_slice(), v.as_slice())
+                    .map_err(|e| ControlStoreError::Redb(e.to_string()))?;
+            }
+        }
+        {
+            let mut t = tx
+                .open_table(TBL_QUOTA)
+                .map_err(|e| ControlStoreError::Redb(e.to_string()))?;
+            for (target, rec) in state.quotas().iter() {
+                let k = target.key_bytes();
+                t.insert(k.as_slice(), rec.encode().as_slice())
+                    .map_err(|e| ControlStoreError::Redb(e.to_string()))?;
+            }
+        }
+        {
+            let mut t = tx
+                .open_table(TBL_SERIES)
+                .map_err(|e| ControlStoreError::Redb(e.to_string()))?;
+            for (&(org, project, sid), rec) in state.series().iter() {
+                let k = ProjectSeriesRecord::key_bytes(org, project, sid);
+                t.insert(k.as_slice(), rec.encode().as_slice())
+                    .map_err(|e| ControlStoreError::Redb(e.to_string()))?;
+            }
+        }
+        {
+            let mut t = tx
+                .open_table(TBL_SAGA)
+                .map_err(|e| ControlStoreError::Redb(e.to_string()))?;
+            for (op_id, rec) in state.sagas().iter() {
+                let v = rec.encode().map_err(ControlStoreError::Command)?;
+                t.insert(op_id.as_bytes().as_slice(), v.as_slice())
+                    .map_err(|e| ControlStoreError::Redb(e.to_string()))?;
+            }
+        }
+        {
+            let mut t = tx
+                .open_table(TBL_POLICY)
+                .map_err(|e| ControlStoreError::Redb(e.to_string()))?;
+            for (&(org, project, source), rec) in state.policies().iter() {
+                let k = SourcePolicyRecord::key_bytes(org, project, source);
+                t.insert(k.as_slice(), rec.encode().as_slice())
+                    .map_err(|e| ControlStoreError::Redb(e.to_string()))?;
+            }
+        }
+        {
+            let mut t = tx
+                .open_table(TBL_AUDIT)
+                .map_err(|e| ControlStoreError::Redb(e.to_string()))?;
+            for (seq, rec) in state.audits().iter() {
+                let k = AuditRecord::key_bytes(*seq);
+                let v = rec.encode().map_err(ControlStoreError::Command)?;
+                t.insert(k.as_slice(), v.as_slice())
+                    .map_err(|e| ControlStoreError::Redb(e.to_string()))?;
+            }
+        }
+        {
+            let mut t = tx
+                .open_table(TBL_EFFECT_HWM)
+                .map_err(|e| ControlStoreError::Redb(e.to_string()))?;
+            for (group, rec) in state.effect_hwms().iter() {
+                t.insert(group.as_bytes().as_slice(), rec.encode().as_slice())
+                    .map_err(|e| ControlStoreError::Redb(e.to_string()))?;
+            }
+        }
+        {
+            let mut t = tx
+                .open_table(TBL_PLAN)
+                .map_err(|e| ControlStoreError::Redb(e.to_string()))?;
+            for (&(org, pid), rec) in state.plans().iter() {
+                let k = PlanRecord::key_bytes(org, pid);
+                t.insert(k.as_slice(), rec.encode().as_slice())
+                    .map_err(|e| ControlStoreError::Redb(e.to_string()))?;
+            }
+        }
+        {
+            let mut t = tx
+                .open_table(TBL_EVALUATION)
+                .map_err(|e| ControlStoreError::Redb(e.to_string()))?;
+            for (&(org, rid, ts), rec) in state.evaluations().iter() {
+                let k = EvaluationRecord::key_bytes(org, rid, ts);
+                t.insert(k.as_slice(), rec.encode().as_slice())
                     .map_err(|e| ControlStoreError::Redb(e.to_string()))?;
             }
         }
@@ -1069,6 +1209,118 @@ where
                     .map_err(|e| ControlStoreError::Corrupt(e.to_string()))?,
             );
         }
+        for row in tx
+            .open_table(TBL_RESERVATION)
+            .map_err(|e| ControlStoreError::Redb(e.to_string()))?
+            .iter()
+            .map_err(|e| ControlStoreError::Redb(e.to_string()))?
+        {
+            let (_, v) = row.map_err(|e| ControlStoreError::Redb(e.to_string()))?;
+            state.reservations.load(
+                ReservationRecord::decode(v.value())
+                    .map_err(|e| ControlStoreError::Corrupt(e.to_string()))?,
+            );
+        }
+        for row in tx
+            .open_table(TBL_QUOTA)
+            .map_err(|e| ControlStoreError::Redb(e.to_string()))?
+            .iter()
+            .map_err(|e| ControlStoreError::Redb(e.to_string()))?
+        {
+            let (_, v) = row.map_err(|e| ControlStoreError::Redb(e.to_string()))?;
+            state.quotas.load(
+                QuotaRecord::decode(v.value())
+                    .map_err(|e| ControlStoreError::Corrupt(e.to_string()))?,
+            );
+        }
+        for row in tx
+            .open_table(TBL_SERIES)
+            .map_err(|e| ControlStoreError::Redb(e.to_string()))?
+            .iter()
+            .map_err(|e| ControlStoreError::Redb(e.to_string()))?
+        {
+            let (_, v) = row.map_err(|e| ControlStoreError::Redb(e.to_string()))?;
+            state.series.load(
+                ProjectSeriesRecord::decode(v.value())
+                    .map_err(|e| ControlStoreError::Corrupt(e.to_string()))?,
+            );
+        }
+        for row in tx
+            .open_table(TBL_SAGA)
+            .map_err(|e| ControlStoreError::Redb(e.to_string()))?
+            .iter()
+            .map_err(|e| ControlStoreError::Redb(e.to_string()))?
+        {
+            let (_, v) = row.map_err(|e| ControlStoreError::Redb(e.to_string()))?;
+            state.sagas.load(
+                BarrierSagaRecord::decode(v.value())
+                    .map_err(|e| ControlStoreError::Corrupt(e.to_string()))?,
+            );
+        }
+        for row in tx
+            .open_table(TBL_POLICY)
+            .map_err(|e| ControlStoreError::Redb(e.to_string()))?
+            .iter()
+            .map_err(|e| ControlStoreError::Redb(e.to_string()))?
+        {
+            let (_, v) = row.map_err(|e| ControlStoreError::Redb(e.to_string()))?;
+            state.policies.load(
+                SourcePolicyRecord::decode(v.value())
+                    .map_err(|e| ControlStoreError::Corrupt(e.to_string()))?,
+            );
+        }
+        for row in tx
+            .open_table(TBL_AUDIT)
+            .map_err(|e| ControlStoreError::Redb(e.to_string()))?
+            .iter()
+            .map_err(|e| ControlStoreError::Redb(e.to_string()))?
+        {
+            let (_, v) = row.map_err(|e| ControlStoreError::Redb(e.to_string()))?;
+            state.audits.load(
+                AuditRecord::decode(v.value())
+                    .map_err(|e| ControlStoreError::Corrupt(e.to_string()))?,
+            );
+        }
+        for row in tx
+            .open_table(TBL_EFFECT_HWM)
+            .map_err(|e| ControlStoreError::Redb(e.to_string()))?
+            .iter()
+            .map_err(|e| ControlStoreError::Redb(e.to_string()))?
+        {
+            let (_, v) = row.map_err(|e| ControlStoreError::Redb(e.to_string()))?;
+            state.effect_hwms.load(
+                GroupEffectHwmRecord::decode(v.value())
+                    .map_err(|e| ControlStoreError::Corrupt(e.to_string()))?,
+            );
+        }
+        for row in tx
+            .open_table(TBL_PLAN)
+            .map_err(|e| ControlStoreError::Redb(e.to_string()))?
+            .iter()
+            .map_err(|e| ControlStoreError::Redb(e.to_string()))?
+        {
+            let (k, v) = row.map_err(|e| ControlStoreError::Redb(e.to_string()))?;
+            let (org, pid) = PlanRecord::decode_key(k.value())
+                .map_err(|e| ControlStoreError::Corrupt(e.to_string()))?;
+            state.plans.load(
+                PlanRecord::decode_with_key(org, pid, v.value())
+                    .map_err(|e| ControlStoreError::Corrupt(e.to_string()))?,
+            );
+        }
+        for row in tx
+            .open_table(TBL_EVALUATION)
+            .map_err(|e| ControlStoreError::Redb(e.to_string()))?
+            .iter()
+            .map_err(|e| ControlStoreError::Redb(e.to_string()))?
+        {
+            let (k, v) = row.map_err(|e| ControlStoreError::Redb(e.to_string()))?;
+            let (org, rid, ts) = EvaluationRecord::decode_key(k.value())
+                .map_err(|e| ControlStoreError::Corrupt(e.to_string()))?;
+            state.evaluations.load(
+                EvaluationRecord::decode_with_key(org, rid, ts, v.value())
+                    .map_err(|e| ControlStoreError::Corrupt(e.to_string()))?,
+            );
+        }
 
         Ok((state, header))
     }
@@ -1172,6 +1424,14 @@ where
     tail_commands: u64,
     tail_bytes: u64,
 }
+
+/// Return tuple for [`ControlDomain::commit_command_with_effects`] and
+/// [`ControlDomain::commit_entry_with_effects`].
+pub type CommitWithEffects = (
+    Outcome<CommandResult>,
+    Vec<ControlEffect>,
+    Option<ControlCutReport>,
+);
 
 impl<D> ControlDomain<D>
 where
@@ -1525,15 +1785,14 @@ where
             .pin_reader()
     }
 
-    /// Commits a brand-new `command` by assigning the next monotonic `admission_seq` and log
-    /// `index`, appending to the control WAL, applying purely, persisting the per-record delta in
-    /// `redb` (2PC), publishing `AuthorityView`, and running a PR-4 cut when due.
-    pub fn commit_command(
+    /// Commits a brand-new `command` and returns its outcome, emitted control effects, and any
+    /// triggered PR-4 cut report.
+    pub fn commit_command_with_effects(
         &mut self,
         command: Command,
         admitted_at_ns: i64,
         term: u64,
-    ) -> Result<(Outcome<CommandResult>, Option<ControlCutReport>), ControlStoreError> {
+    ) -> Result<CommitWithEffects, ControlStoreError> {
         let next_seq = self.state.last_admission_seq().saturating_add(1);
         let next_index = self.state.applied_index().saturating_add(1);
         let entry = ControlEntry {
@@ -1543,14 +1802,28 @@ where
             index: next_index,
             command,
         };
-        self.commit_entry(entry)
+        self.commit_entry_with_effects(entry)
     }
 
-    /// Commits a pre-stamped [`ControlEntry`] (used for deterministic replay and retries).
-    pub fn commit_entry(
+    /// Commits a brand-new `command` by assigning the next monotonic `admission_seq` and log
+    /// `index`, appending to the control WAL, applying purely, persisting the per-record delta in
+    /// `redb` (2PC), publishing `AuthorityView`, and running a PR-4 cut when due.
+    pub fn commit_command(
+        &mut self,
+        command: Command,
+        admitted_at_ns: i64,
+        term: u64,
+    ) -> Result<(Outcome<CommandResult>, Option<ControlCutReport>), ControlStoreError> {
+        let (outcome, _effects, cut) =
+            self.commit_command_with_effects(command, admitted_at_ns, term)?;
+        Ok((outcome, cut))
+    }
+
+    /// Commits a pre-stamped [`ControlEntry`] and returns emitted effects.
+    pub fn commit_entry_with_effects(
         &mut self,
         entry: ControlEntry,
-    ) -> Result<(Outcome<CommandResult>, Option<ControlCutReport>), ControlStoreError> {
+    ) -> Result<CommitWithEffects, ControlStoreError> {
         let payload = entry.encode().map_err(ControlStoreError::Command)?;
         let payload_len = payload.len() as u64;
         let wal = self.wal.as_mut().ok_or(ControlStoreError::Latched)?;
@@ -1561,7 +1834,7 @@ where
         }])
         .map_err(|e| ControlStoreError::Wal(e.to_string()))?;
 
-        let (outcome, delta, _effects) = apply_entry(&mut self.state, &entry);
+        let (outcome, delta, effects) = apply_entry(&mut self.state, &entry);
         let new_tail_bytes = self.tail_bytes.saturating_add(payload_len);
         let header =
             MetaHeader::from_state(&self.state, self.cut_term, self.cut_index, new_tail_bytes);
@@ -1583,6 +1856,15 @@ where
         } else {
             None
         };
+        Ok((outcome, effects, cut))
+    }
+
+    /// Commits a pre-stamped [`ControlEntry`] (used for deterministic replay and retries).
+    pub fn commit_entry(
+        &mut self,
+        entry: ControlEntry,
+    ) -> Result<(Outcome<CommandResult>, Option<ControlCutReport>), ControlStoreError> {
+        let (outcome, _effects, cut) = self.commit_entry_with_effects(entry)?;
         Ok((outcome, cut))
     }
 
@@ -1704,6 +1986,271 @@ where
                             org,
                             book_id,
                             value: vec![0x2Au8; 64],
+                        },
+                    },
+                };
+                let (_, d, _) = apply_entry(&mut self.state, &entry);
+                delta.mutations.extend(d.mutations);
+            }
+            let header = MetaHeader::from_state(&self.state, self.cut_term, self.cut_index, 0);
+            self.db
+                .as_ref()
+                .ok_or(ControlStoreError::Latched)?
+                .commit_delta(&delta, &header)?;
+        }
+        let _ = self.cut_now()?;
+        Ok(())
+    }
+
+    /// Bulk-seeds `count` prior reservation/admission records for `I-ctl-3` / `O46-1` / `O85-1`
+    /// cost-scaling tests, finishing with a clean cut so the WAL tail starts empty.
+    pub fn seed_reservation_fixture(
+        &mut self,
+        org: Id,
+        project: Id,
+        source: Id,
+        count: usize,
+    ) -> Result<(), ControlStoreError> {
+        let mut rng = sp_sim::Seed(0x5EED_AD01u64).rng();
+        let mut loaded = 0usize;
+        let mut seq = self.state.last_admission_seq();
+        let mut idx = self.state.applied_index();
+        while loaded < count {
+            let n = (count - loaded).min(500);
+            let mut delta = WriteDelta::default();
+            for _ in 0..n {
+                loaded += 1;
+                seq += 1;
+                idx += 1;
+                let res_id = Id::random(&mut rng);
+                let batch_id = Id::random(&mut rng);
+                let cmd_id = Id::random(&mut rng);
+                let entry = ControlEntry {
+                    admission_seq: seq,
+                    admitted_at_ns: 1_000 + seq as i64,
+                    term: 1,
+                    index: idx,
+                    command: Command {
+                        id: cmd_id,
+                        issued_at_ns: 1_000 + seq as i64,
+                        scope: CommandScope::OrgScoped { org },
+                        precondition: Precondition::None,
+                        body: Body::ReserveAdmission {
+                            reservation_id: res_id,
+                            org,
+                            project,
+                            source,
+                            batch_id,
+                            batch_hash: [0x11; 32],
+                            slot: 0,
+                            policy_epoch: 1,
+                            admitted_bytes: 64,
+                            new_canonical_series_ids: Vec::new(),
+                            new_fields_count: 0,
+                        },
+                    },
+                };
+                let (_, d, _) = apply_entry(&mut self.state, &entry);
+                delta.mutations.extend(d.mutations);
+            }
+            let header = MetaHeader::from_state(&self.state, self.cut_term, self.cut_index, 0);
+            self.db
+                .as_ref()
+                .ok_or(ControlStoreError::Latched)?
+                .commit_delta(&delta, &header)?;
+        }
+        let _ = self.cut_now()?;
+        Ok(())
+    }
+
+    /// Bulk-seeds `count` prior settlement records for `I-ctl-3` / `O46-1` cost-scaling tests.
+    pub fn seed_settlement_fixture(
+        &mut self,
+        org: Id,
+        count: usize,
+    ) -> Result<(), ControlStoreError> {
+        let mut rng = sp_sim::Seed(0x5EED_5E77u64).rng();
+        let mut loaded = 0usize;
+        let mut seq = self.state.last_admission_seq();
+        let mut idx = self.state.applied_index();
+        while loaded < count {
+            let n = (count - loaded).min(500);
+            let mut delta = WriteDelta::default();
+            for _ in 0..n {
+                loaded += 1;
+                seq += 1;
+                idx += 1;
+                let scope = Id::random(&mut rng);
+                let cmd_id = Id::random(&mut rng);
+                let entry = ControlEntry {
+                    admission_seq: seq,
+                    admitted_at_ns: 1_000 + seq as i64,
+                    term: 1,
+                    index: idx,
+                    command: Command {
+                        id: cmd_id,
+                        issued_at_ns: 1_000 + seq as i64,
+                        scope: CommandScope::OrgScoped { org },
+                        precondition: Precondition::None,
+                        body: Body::PutSettlementWindow {
+                            window_id: loaded as u64,
+                            scope,
+                            admitted_bytes: 1024,
+                            settled_bytes: 1024,
+                            record_count: 10,
+                        },
+                    },
+                };
+                let (_, d, _) = apply_entry(&mut self.state, &entry);
+                delta.mutations.extend(d.mutations);
+            }
+            let header = MetaHeader::from_state(&self.state, self.cut_term, self.cut_index, 0);
+            self.db
+                .as_ref()
+                .ok_or(ControlStoreError::Latched)?
+                .commit_delta(&delta, &header)?;
+        }
+        let _ = self.cut_now()?;
+        Ok(())
+    }
+
+    /// Bulk-seeds `count` prior plan records for `I-ctl-3` / `O46-1` cost-scaling tests.
+    pub fn seed_plan_fixture(&mut self, org: Id, count: usize) -> Result<(), ControlStoreError> {
+        let mut rng = sp_sim::Seed(0x5EED_91A0u64).rng();
+        let mut loaded = 0usize;
+        let mut seq = self.state.last_admission_seq();
+        let mut idx = self.state.applied_index();
+        while loaded < count {
+            let n = (count - loaded).min(500);
+            let mut delta = WriteDelta::default();
+            for _ in 0..n {
+                loaded += 1;
+                seq += 1;
+                idx += 1;
+                let plan_id = Id::random(&mut rng);
+                let cmd_id = Id::random(&mut rng);
+                let entry = ControlEntry {
+                    admission_seq: seq,
+                    admitted_at_ns: 1_000 + seq as i64,
+                    term: 1,
+                    index: idx,
+                    command: Command {
+                        id: cmd_id,
+                        issued_at_ns: 1_000 + seq as i64,
+                        scope: CommandScope::OrgScoped { org },
+                        precondition: Precondition::None,
+                        body: Body::PutPlanRecord {
+                            org,
+                            plan_id,
+                            payload_hash: [0x22; 32],
+                            cost_units: 100,
+                        },
+                    },
+                };
+                let (_, d, _) = apply_entry(&mut self.state, &entry);
+                delta.mutations.extend(d.mutations);
+            }
+            let header = MetaHeader::from_state(&self.state, self.cut_term, self.cut_index, 0);
+            self.db
+                .as_ref()
+                .ok_or(ControlStoreError::Latched)?
+                .commit_delta(&delta, &header)?;
+        }
+        let _ = self.cut_now()?;
+        Ok(())
+    }
+
+    /// Bulk-seeds `count` prior rule evaluation records for `I-ctl-3` / `O46-1` cost-scaling tests.
+    pub fn seed_evaluation_fixture(
+        &mut self,
+        org: Id,
+        count: usize,
+    ) -> Result<(), ControlStoreError> {
+        let mut rng = sp_sim::Seed(0x5EED_E7A1u64).rng();
+        let mut loaded = 0usize;
+        let mut seq = self.state.last_admission_seq();
+        let mut idx = self.state.applied_index();
+        while loaded < count {
+            let n = (count - loaded).min(500);
+            let mut delta = WriteDelta::default();
+            for _ in 0..n {
+                loaded += 1;
+                seq += 1;
+                idx += 1;
+                let rule_id = Id::random(&mut rng);
+                let cmd_id = Id::random(&mut rng);
+                let entry = ControlEntry {
+                    admission_seq: seq,
+                    admitted_at_ns: 1_000 + seq as i64,
+                    term: 1,
+                    index: idx,
+                    command: Command {
+                        id: cmd_id,
+                        issued_at_ns: 1_000 + seq as i64,
+                        scope: CommandScope::OrgScoped { org },
+                        precondition: Precondition::None,
+                        body: Body::PutEvaluationRecord {
+                            org,
+                            rule_id,
+                            eval_at_ns: 1_000 + seq as i64,
+                            state_tag: 1,
+                            value_bits: 42,
+                        },
+                    },
+                };
+                let (_, d, _) = apply_entry(&mut self.state, &entry);
+                delta.mutations.extend(d.mutations);
+            }
+            let header = MetaHeader::from_state(&self.state, self.cut_term, self.cut_index, 0);
+            self.db
+                .as_ref()
+                .ok_or(ControlStoreError::Latched)?
+                .commit_delta(&delta, &header)?;
+        }
+        let _ = self.cut_now()?;
+        Ok(())
+    }
+
+    /// Bulk-seeds `count` prior audit records for `O49-1` append-only delta tests.
+    pub fn seed_audit_fixture(
+        &mut self,
+        org: Id,
+        principal: Id,
+        count: usize,
+    ) -> Result<(), ControlStoreError> {
+        let mut rng = sp_sim::Seed(0x5EED_A0D7u64).rng();
+        let mut loaded = 0usize;
+        let mut seq = self.state.last_admission_seq();
+        let mut idx = self.state.applied_index();
+        while loaded < count {
+            let n = (count - loaded).min(500);
+            let mut delta = WriteDelta::default();
+            for _ in 0..n {
+                loaded += 1;
+                seq += 1;
+                idx += 1;
+                let audit_id = Id::random(&mut rng);
+                let cmd_id = Id::random(&mut rng);
+                let entry = ControlEntry {
+                    admission_seq: seq,
+                    admitted_at_ns: 1_000 + seq as i64,
+                    term: 1,
+                    index: idx,
+                    command: Command {
+                        id: cmd_id,
+                        issued_at_ns: 1_000 + seq as i64,
+                        scope: CommandScope::OrgScoped { org },
+                        precondition: Precondition::None,
+                        body: Body::Audit {
+                            audit_id,
+                            principal,
+                            org,
+                            action: AuditAction::ElevatedRead,
+                            target_id: org,
+                            policy_epoch: 1,
+                            outcome_code: 0,
+                            request_id: cmd_id,
+                            reason: "seed-elevated-read".to_owned(),
                         },
                     },
                 };

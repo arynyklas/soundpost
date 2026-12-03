@@ -12,14 +12,24 @@
 use std::collections::{BTreeMap, VecDeque};
 
 use sp_model::{Cause, Cursor, Id, InvalidReason, Outcome};
+use sp_storage::reservation::CancelEvidenceOutcome;
 
+use crate::audit::{AuditAction, AuditRecord};
 use crate::command::{Body, Command, CommandResult, ControlEntry, RecordKey};
 use crate::effects::{ControlEffect, OutboxRecord};
+use crate::fence::{BarrierSagaRecord, SagaKind, SagaPhase};
+use crate::policy::SourcePolicyRecord;
+use crate::pump::GroupEffectHwmRecord;
+use crate::reserve::{
+    CancelPhase, CanonicalSeriesId, ProjectSeriesRecord, QuotaRecord, QuotaTarget, ReleaseReason,
+    ReservationRecord, ReservationState, validate_cancel_evidence,
+};
 use crate::retry::{CompactOutcome, RetryRecord};
 use crate::state::ControlState;
 use crate::table::{
-    AdmissionRecord, AuthorityBarrierRecord, BookRecord, InstanceRecord, LoginRecord,
-    OrgAuthorityRecord, ProjectAuthorityRecord, SettlementRecord, TableKind, WriteDelta,
+    AdmissionRecord, AuthorityBarrierRecord, BookRecord, EvaluationRecord, InstanceRecord,
+    LoginRecord, OrgAuthorityRecord, PlanRecord, ProjectAuthorityRecord, SettlementRecord,
+    TableKind, WriteDelta,
 };
 
 /// Transactional pure apply context over [`ControlState`] collecting exact per-record mutations
@@ -505,6 +515,928 @@ pub fn apply(txn: &mut Txn<'_>, entry: &ControlEntry) -> Outcome<CommandResult> 
                 scope: *scope,
             }])
         }
+        Body::ReserveAdmission {
+            reservation_id,
+            org,
+            project,
+            source,
+            batch_id,
+            batch_hash,
+            slot,
+            policy_epoch,
+            admitted_bytes,
+            new_canonical_series_ids,
+            new_fields_count,
+        } => {
+            if txn.state.reservations.get(*reservation_id).is_some() {
+                Err(Cause::Conflict)
+            } else if txn
+                .state
+                .authority
+                .org(*org)
+                .is_some_and(|a| a.closing || *policy_epoch < a.policy_epoch)
+                || txn
+                    .state
+                    .authority
+                    .projects()
+                    .get(&(*org, *project))
+                    .is_some_and(|p| p.closing)
+                || txn.state.sagas.iter().any(|(_, s)| {
+                    s.org == *org
+                        && (s.project.is_none() || s.project == Some(*project))
+                        && (s.source.is_none() || s.source == Some(*source))
+                        && (s.kind == SagaKind::Deletion || *policy_epoch <= s.closing_epoch)
+                })
+            {
+                // Closing epoch / retired scope / revoked source denies new grants immediately (`C12-1`).
+                Err(Cause::Forbidden)
+            } else {
+                // Canonical per-project series deduplication (`C12-15`): only series not yet
+                // present for `(org, project)` count against cardinality. If another active
+                // unfinalized reservation owns a matching series, bump its `ref_count` so
+                // cancelling the first owner cannot drop a series still referenced by this batch.
+                let mut actually_new: Vec<CanonicalSeriesId> = Vec::new();
+                let mut shared_unfinalized: Vec<CanonicalSeriesId> = Vec::new();
+                for &sid in new_canonical_series_ids {
+                    if let Some(existing) = txn.state.series.get(*org, *project, sid) {
+                        if !existing.finalized && !shared_unfinalized.contains(&sid) {
+                            shared_unfinalized.push(sid);
+                        }
+                    } else if !actually_new.contains(&sid) {
+                        actually_new.push(sid);
+                    }
+                }
+                let charged_series = actually_new.len() as u64;
+                let charged_fields = u64::from(*new_fields_count);
+
+                let targets = [
+                    QuotaTarget::Org { org: *org },
+                    QuotaTarget::Project {
+                        org: *org,
+                        project: *project,
+                    },
+                    QuotaTarget::Source {
+                        org: *org,
+                        project: *project,
+                        source: *source,
+                    },
+                ];
+                let mut updated_quotas = Vec::with_capacity(3);
+                let mut quota_ok = true;
+                for target in targets {
+                    let mut q = txn
+                        .state
+                        .quotas
+                        .get(target)
+                        .copied()
+                        .unwrap_or_else(|| QuotaRecord::default_unlimited(target));
+                    if !q.can_charge(*admitted_bytes, charged_series, charged_fields) {
+                        quota_ok = false;
+                        break;
+                    }
+                    q.bytes_used = q.bytes_used.saturating_add(*admitted_bytes);
+                    q.series_used = q.series_used.saturating_add(charged_series);
+                    q.fields_used = q.fields_used.saturating_add(charged_fields);
+                    q.version = q.version.saturating_add(1);
+                    updated_quotas.push(q);
+                }
+
+                if !quota_ok {
+                    Err(Cause::QuotaExceeded)
+                } else {
+                    for q in updated_quotas {
+                        let (k, v) = txn.state.quotas.put(q);
+                        txn.delta.push_put(TableKind::Quota, k, v);
+                    }
+                    for &sid in &shared_unfinalized {
+                        if let Some(mut sr) = txn.state.series.get(*org, *project, sid).copied() {
+                            sr.ref_count = sr.ref_count.saturating_add(1);
+                            let (k, v) = txn.state.series.put(sr);
+                            txn.delta.push_put(TableKind::Series, k, v);
+                        }
+                    }
+                    for &sid in &actually_new {
+                        let (k, v) = txn.state.series.put(ProjectSeriesRecord {
+                            org: *org,
+                            project: *project,
+                            series_id: sid,
+                            owner_reservation: *reservation_id,
+                            finalized: false,
+                            ref_count: 1,
+                        });
+                        txn.delta.push_put(TableKind::Series, k, v);
+                    }
+                    let rec = ReservationRecord {
+                        reservation_id: *reservation_id,
+                        org: *org,
+                        project: *project,
+                        source: *source,
+                        batch_id: *batch_id,
+                        batch_hash: *batch_hash,
+                        slot: *slot,
+                        policy_epoch: *policy_epoch,
+                        admitted_bytes: *admitted_bytes,
+                        new_canonical_series_ids: actually_new,
+                        charged_series,
+                        charged_fields,
+                        state: ReservationState::Reserved,
+                        release_reason: ReleaseReason::None,
+                        commit_index: txn.state.applied_index,
+                        finalized_group: None,
+                        finalized_index: 0,
+                        finalize_count: 0,
+                        cancel_fence_index: 0,
+                        cancel_read_index: 0,
+                        version: 1,
+                    };
+                    match txn.state.reservations.put(rec) {
+                        Ok((k, v)) => {
+                            txn.delta.push_put(TableKind::Reservation, k, v);
+                            Ok(vec![RecordKey::Admission {
+                                reservation_id: *reservation_id,
+                            }])
+                        }
+                        Err(e) => Err(e.to_cause()),
+                    }
+                }
+            }
+        }
+        Body::FinalizeAdmission {
+            group,
+            slot,
+            index,
+            reservation_id,
+            batch_id,
+            org,
+        } => {
+            let Some(mut res) = txn.state.reservations.get(*reservation_id).cloned() else {
+                return finalize_rejected(txn, entry, content_digest, Cause::NotFound);
+            };
+            if res.org != *org || res.batch_id != *batch_id || res.slot != *slot {
+                Err(Cause::Conflict)
+            } else if res.state == ReservationState::Released {
+                // Invariant NoCommitAfterRelease: a released reservation cannot be finalized.
+                Err(Cause::Conflict)
+            } else {
+                let hwm = txn.state.effect_hwms.high_water(*group);
+                if *index <= hwm || res.state == ReservationState::Consumed {
+                    // C05-17 / C12-2: idempotent no-op under duplicate delivery or re-pumped crash.
+                    Ok(vec![RecordKey::Admission {
+                        reservation_id: *reservation_id,
+                    }])
+                } else {
+                    let hwm_ver = txn
+                        .state
+                        .effect_hwms
+                        .get(*group)
+                        .map_or(0, |r| r.version)
+                        .saturating_add(1);
+                    let (hk, hv) = txn.state.effect_hwms.put(GroupEffectHwmRecord {
+                        group: *group,
+                        high_water_index: *index,
+                        version: hwm_ver,
+                    });
+                    txn.delta.push_put(TableKind::EffectHwm, hk, hv);
+
+                    res.state = ReservationState::Consumed;
+                    res.finalized_group = Some(*group);
+                    res.finalized_index = *index;
+                    res.finalize_count = res.finalize_count.saturating_add(1);
+                    res.version = res.version.saturating_add(1);
+                    let sids = res.new_canonical_series_ids.clone();
+                    let res_org = res.org;
+                    let res_proj = res.project;
+                    for sid in sids {
+                        if let Some(mut sr) = txn.state.series.get(res_org, res_proj, sid).copied()
+                            && !sr.finalized
+                        {
+                            sr.finalized = true;
+                            let (sk, sv) = txn.state.series.put(sr);
+                            txn.delta.push_put(TableKind::Series, sk, sv);
+                        }
+                    }
+                    match txn.state.reservations.put(res) {
+                        Ok((k, v)) => {
+                            txn.delta.push_put(TableKind::Reservation, k, v);
+                            Ok(vec![
+                                RecordKey::Admission {
+                                    reservation_id: *reservation_id,
+                                },
+                                RecordKey::GroupEffectHwm { group: *group },
+                            ])
+                        }
+                        Err(e) => Err(e.to_cause()),
+                    }
+                }
+            }
+        }
+        Body::CancelReservation {
+            reservation_id,
+            org,
+            phase,
+        } => {
+            let Some(mut res) = txn.state.reservations.get(*reservation_id).cloned() else {
+                return finalize_rejected(txn, entry, content_digest, Cause::NotFound);
+            };
+            if res.org != *org {
+                Err(Cause::Forbidden)
+            } else {
+                match phase {
+                    CancelPhase::Begin => match res.state {
+                        ReservationState::Reserved => {
+                            res.state = ReservationState::Cancelling;
+                            res.version = res.version.saturating_add(1);
+                            let slot = res.slot;
+                            match txn.state.reservations.put(res) {
+                                Ok((k, v)) => {
+                                    txn.delta.push_put(TableKind::Reservation, k, v);
+                                    txn.emit_effect(ControlEffect::CancelFenceRequested {
+                                        reservation_id: *reservation_id,
+                                        slot,
+                                    });
+                                    Ok(vec![RecordKey::Admission {
+                                        reservation_id: *reservation_id,
+                                    }])
+                                }
+                                Err(e) => Err(e.to_cause()),
+                            }
+                        }
+                        ReservationState::Cancelling => {
+                            txn.emit_effect(ControlEffect::CancelFenceRequested {
+                                reservation_id: *reservation_id,
+                                slot: res.slot,
+                            });
+                            Ok(vec![RecordKey::Admission {
+                                reservation_id: *reservation_id,
+                            }])
+                        }
+                        ReservationState::Consumed | ReservationState::Released => {
+                            Err(Cause::Conflict)
+                        }
+                    },
+                    CancelPhase::Complete { evidence } => {
+                        match validate_cancel_evidence(&res, evidence) {
+                            Err(cause) => Err(cause),
+                            Ok(CancelEvidenceOutcome::FenceWon) => {
+                                // Only remove & refund canonical series not referenced by another
+                                // active or finalized reservation (`C12-15`).
+                                let mut refunded_series = 0u64;
+                                for &sid in &res.new_canonical_series_ids {
+                                    if let Some(mut sr) =
+                                        txn.state.series.get(res.org, res.project, sid).copied()
+                                        && sr.owner_reservation == res.reservation_id
+                                        && !sr.finalized
+                                    {
+                                        if sr.ref_count <= 1 {
+                                            if let Some(dk) =
+                                                txn.state.series.remove(res.org, res.project, sid)
+                                            {
+                                                txn.delta.push_delete(TableKind::Series, dk);
+                                                refunded_series = refunded_series.saturating_add(1);
+                                            }
+                                        } else {
+                                            sr.ref_count -= 1;
+                                            let (sk, sv) = txn.state.series.put(sr);
+                                            txn.delta.push_put(TableKind::Series, sk, sv);
+                                        }
+                                    }
+                                }
+                                // Refund org, project, and source charges ONLY after fence won under
+                                // linearizable post-fence owner-group ReadIndex evidence (`C12-14`).
+                                let targets = [
+                                    QuotaTarget::Org { org: res.org },
+                                    QuotaTarget::Project {
+                                        org: res.org,
+                                        project: res.project,
+                                    },
+                                    QuotaTarget::Source {
+                                        org: res.org,
+                                        project: res.project,
+                                        source: res.source,
+                                    },
+                                ];
+                                for target in targets {
+                                    if let Some(mut q) = txn.state.quotas.get(target).copied() {
+                                        q.bytes_used =
+                                            q.bytes_used.saturating_sub(res.admitted_bytes);
+                                        q.series_used =
+                                            q.series_used.saturating_sub(refunded_series);
+                                        q.fields_used =
+                                            q.fields_used.saturating_sub(res.charged_fields);
+                                        q.version = q.version.saturating_add(1);
+                                        let (k, v) = txn.state.quotas.put(q);
+                                        txn.delta.push_put(TableKind::Quota, k, v);
+                                    }
+                                }
+                                res.state = ReservationState::Released;
+                                res.release_reason = ReleaseReason::FenceEvidence;
+                                res.cancel_fence_index = evidence.fence_index;
+                                res.cancel_read_index = evidence.read_index;
+                                res.version = res.version.saturating_add(1);
+                                match txn.state.reservations.put(res) {
+                                    Ok((k, v)) => {
+                                        txn.delta.push_put(TableKind::Reservation, k, v);
+                                        Ok(vec![RecordKey::Admission {
+                                            reservation_id: *reservation_id,
+                                        }])
+                                    }
+                                    Err(e) => Err(e.to_cause()),
+                                }
+                            }
+                            Ok(CancelEvidenceOutcome::BatchWon {
+                                batch_id,
+                                batch_index,
+                            }) => {
+                                if batch_id != res.batch_id {
+                                    Err(Cause::Conflict)
+                                } else {
+                                    res.state = ReservationState::Consumed;
+                                    res.finalized_group = Some(evidence.group);
+                                    res.finalized_index = batch_index;
+                                    if res.finalize_count == 0 {
+                                        res.finalize_count = 1;
+                                    }
+                                    res.cancel_fence_index = evidence.fence_index;
+                                    res.cancel_read_index = evidence.read_index;
+                                    res.version = res.version.saturating_add(1);
+                                    for &sid in &res.new_canonical_series_ids {
+                                        if let Some(mut sr) =
+                                            txn.state.series.get(res.org, res.project, sid).copied()
+                                            && !sr.finalized
+                                        {
+                                            sr.finalized = true;
+                                            let (sk, sv) = txn.state.series.put(sr);
+                                            txn.delta.push_put(TableKind::Series, sk, sv);
+                                        }
+                                    }
+                                    match txn.state.reservations.put(res) {
+                                        Ok((k, v)) => {
+                                            txn.delta.push_put(TableKind::Reservation, k, v);
+                                            Ok(vec![RecordKey::Admission {
+                                                reservation_id: *reservation_id,
+                                            }])
+                                        }
+                                        Err(e) => Err(e.to_cause()),
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Body::SetQuota {
+            target,
+            byte_cap,
+            series_cap,
+            field_cap,
+            principal,
+            audit_id,
+            request_id,
+            reason,
+        } => {
+            let mut q = txn
+                .state
+                .quotas
+                .get(*target)
+                .copied()
+                .unwrap_or_else(|| QuotaRecord::default_unlimited(*target));
+            // Lowering a cap NEVER refunds or erases existing acknowledged usage (`C12-16`);
+            // raising a cap is allowed only through this authorized audited command (`C12-3`, `C05-21`).
+            q.byte_cap = *byte_cap;
+            q.series_cap = *series_cap;
+            q.field_cap = *field_cap;
+            q.explicit_configured = true;
+            q.version = q.version.saturating_add(1);
+            let (qk, qv) = txn.state.quotas.put(q);
+            txn.delta.push_put(TableKind::Quota, qk, qv);
+
+            let org = target.org();
+            let policy_epoch = txn
+                .state
+                .authority
+                .org(org)
+                .map_or(1, |a| a.policy_epoch.max(1));
+            let audit_seq = txn.state.audits.next_seq();
+            let audit = AuditRecord {
+                seq: audit_seq,
+                audit_id: *audit_id,
+                principal: *principal,
+                org,
+                action: AuditAction::QuotaChange,
+                target_id: match target {
+                    QuotaTarget::Org { org } => *org,
+                    QuotaTarget::Project { project, .. } => *project,
+                    QuotaTarget::Source { source, .. } => *source,
+                },
+                policy_epoch,
+                outcome_code: 0,
+                request_id: *request_id,
+                at_ns: entry.admitted_at_ns,
+                reason: reason.clone(),
+            };
+            match txn.state.audits.append(audit) {
+                Ok((ak, av)) => {
+                    txn.delta.push_put(TableKind::Audit, ak, av);
+                    Ok(vec![
+                        RecordKey::Quota { target: *target },
+                        RecordKey::Audit { seq: audit_seq },
+                    ])
+                }
+                Err(e) => Err(e.to_cause()),
+            }
+        }
+        Body::PolicyChange {
+            org,
+            project,
+            source,
+            policy_revision,
+            policy_hash,
+            tier,
+            byte_cap,
+            series_cap,
+            field_cap,
+            operation_id,
+            target_slots,
+        } => {
+            // Validate saga preconditions BEFORE mutating any state (`C05-6`: atomic reject).
+            if let Some(op) = operation_id {
+                if txn.state.sagas.get(*op).is_some() {
+                    return finalize_rejected(txn, entry, content_digest, Cause::Conflict);
+                }
+                if target_slots.len() > crate::fence::MAX_SAGA_SLOTS {
+                    return finalize_rejected(txn, entry, content_digest, Cause::TooLarge);
+                }
+            }
+            let cur_org = txn.state.authority.org(*org).cloned();
+            let closing_epoch = cur_org.as_ref().map_or(1, |r| r.policy_epoch.max(1));
+            let new_epoch = closing_epoch.saturating_add(1);
+            let org_rec = OrgAuthorityRecord {
+                org: *org,
+                policy_epoch: new_epoch,
+                closing: cur_org.as_ref().is_some_and(|r| r.closing),
+                version: cur_org.as_ref().map_or(0, |r| r.version) + 1,
+            };
+            let (ok, ov) = txn.state.authority.put_org(org_rec);
+            txn.delta.push_put(TableKind::Authority, ok, ov);
+
+            let pol_ver = txn.state.policies.version(*org, *project, *source) + 1;
+            let pol_rec = SourcePolicyRecord {
+                org: *org,
+                project: *project,
+                source: *source,
+                policy_epoch: new_epoch,
+                policy_revision: *policy_revision,
+                policy_hash: *policy_hash,
+                tier: *tier,
+                byte_cap: *byte_cap,
+                series_cap: *series_cap,
+                field_cap: *field_cap,
+                version: pol_ver,
+            };
+            let (pk, pv) = txn.state.policies.put(pol_rec);
+            txn.delta.push_put(TableKind::Policy, pk, pv);
+
+            // C12-3: Until explicitly configured via audited `SetQuota`, shared Org/Project caps
+            // derive from the first admitted source policy and tighten to the minimum (never raised
+            // by a policy increase alone). Explicit Org/Project quotas remain authoritative.
+            for target in [
+                QuotaTarget::Org { org: *org },
+                QuotaTarget::Project {
+                    org: *org,
+                    project: *project,
+                },
+            ] {
+                let mut q = txn
+                    .state
+                    .quotas
+                    .get(target)
+                    .copied()
+                    .unwrap_or_else(|| QuotaRecord::default_unlimited(target));
+                if !q.explicit_configured {
+                    q.apply_policy_caps(*byte_cap, *series_cap, *field_cap, *tier);
+                    q.version = q.version.saturating_add(1);
+                    let (qk, qv) = txn.state.quotas.put(q);
+                    txn.delta.push_put(TableKind::Quota, qk, qv);
+                }
+            }
+            // C12-16: The source tier follows its current fenced source policy, including
+            // authorized increases, while preserving all existing charges.
+            let src_target = QuotaTarget::Source {
+                org: *org,
+                project: *project,
+                source: *source,
+            };
+            let mut src_q = txn
+                .state
+                .quotas
+                .get(src_target)
+                .copied()
+                .unwrap_or_else(|| QuotaRecord::default_unlimited(src_target));
+            src_q.apply_source_policy(*byte_cap, *series_cap, *field_cap, *tier);
+            src_q.version = src_q.version.saturating_add(1);
+            let (qk, qv) = txn.state.quotas.put(src_q);
+            txn.delta.push_put(TableKind::Quota, qk, qv);
+
+            let mut affected = vec![
+                RecordKey::SourcePolicy {
+                    org: *org,
+                    project: *project,
+                    source: *source,
+                },
+                RecordKey::OrgAuthority { org: *org },
+            ];
+            if let Some(op) = operation_id {
+                let saga = BarrierSagaRecord {
+                    operation_id: *op,
+                    kind: SagaKind::SourcePolicyChange,
+                    org: *org,
+                    project: Some(*project),
+                    source: Some(*source),
+                    closing_epoch,
+                    target_slots: target_slots.clone(),
+                    recorded_barriers: BTreeMap::new(),
+                    phase: SagaPhase::Fencing,
+                    derived_effects_paused: true,
+                    deleted_origin_suppressed: false,
+                    version: 1,
+                };
+                let (sk, sv) = txn
+                    .state
+                    .sagas
+                    .put(saga)
+                    .expect("target_slots pre-validated against MAX_SAGA_SLOTS");
+                txn.delta.push_put(TableKind::Saga, sk, sv);
+                txn.emit_effect(ControlEffect::SagaBarrierRequested {
+                    operation_id: *op,
+                    org: *org,
+                    project: Some(*project),
+                    source: Some(*source),
+                    closing_epoch,
+                    slots: target_slots.clone(),
+                });
+                affected.push(RecordKey::Saga { operation_id: *op });
+            }
+            txn.emit_effect(ControlEffect::PublishAuthority {
+                term: txn.state.applied_term,
+                applied_index: txn.state.applied_index,
+            });
+            Ok(affected)
+        }
+        Body::BeginFence {
+            operation_id,
+            kind,
+            org,
+            project,
+            source,
+            target_slots,
+        } => {
+            if txn.state.sagas.get(*operation_id).is_some() {
+                Err(Cause::Conflict)
+            } else {
+                let cur_org = txn.state.authority.org(*org).cloned();
+                let closing_epoch = cur_org.as_ref().map_or(1, |r| r.policy_epoch.max(1));
+                let new_epoch = closing_epoch.saturating_add(1);
+                let mark_org_closing =
+                    *kind == SagaKind::Deletion && project.is_none() && source.is_none();
+                let org_rec = OrgAuthorityRecord {
+                    org: *org,
+                    policy_epoch: new_epoch,
+                    closing: cur_org.as_ref().is_some_and(|r| r.closing) || mark_org_closing,
+                    version: cur_org.as_ref().map_or(0, |r| r.version) + 1,
+                };
+                let (ok, ov) = txn.state.authority.put_org(org_rec);
+                txn.delta.push_put(TableKind::Authority, ok, ov);
+
+                if *kind == SagaKind::Deletion
+                    && source.is_none()
+                    && let Some(p) = project
+                {
+                    let pv = txn.state.authority.project_version(*org, *p) + 1;
+                    let (pk, pval) = txn.state.authority.put_project(ProjectAuthorityRecord {
+                        org: *org,
+                        project: *p,
+                        closing: true,
+                        version: pv,
+                    });
+                    txn.delta.push_put(TableKind::Authority, pk, pval);
+                }
+
+                let saga = BarrierSagaRecord {
+                    operation_id: *operation_id,
+                    kind: *kind,
+                    org: *org,
+                    project: *project,
+                    source: *source,
+                    closing_epoch,
+                    target_slots: target_slots.clone(),
+                    recorded_barriers: BTreeMap::new(),
+                    phase: SagaPhase::Fencing,
+                    derived_effects_paused: true,
+                    deleted_origin_suppressed: false,
+                    version: 1,
+                };
+                match txn.state.sagas.put(saga) {
+                    Ok((sk, sv)) => {
+                        txn.delta.push_put(TableKind::Saga, sk, sv);
+                        txn.emit_effect(ControlEffect::PublishAuthority {
+                            term: txn.state.applied_term,
+                            applied_index: txn.state.applied_index,
+                        });
+                        txn.emit_effect(ControlEffect::SagaBarrierRequested {
+                            operation_id: *operation_id,
+                            org: *org,
+                            project: *project,
+                            source: *source,
+                            closing_epoch,
+                            slots: target_slots.clone(),
+                        });
+                        Ok(vec![
+                            RecordKey::Saga {
+                                operation_id: *operation_id,
+                            },
+                            RecordKey::OrgAuthority { org: *org },
+                        ])
+                    }
+                    Err(e) => Err(e.to_cause()),
+                }
+            }
+        }
+        Body::DeleteScope {
+            operation_id,
+            org,
+            project,
+            target_slots,
+        } => {
+            if txn.state.sagas.get(*operation_id).is_some() {
+                Err(Cause::Conflict)
+            } else {
+                let cur_org = txn.state.authority.org(*org).cloned();
+                let closing_epoch = cur_org.as_ref().map_or(1, |r| r.policy_epoch.max(1));
+                let new_epoch = closing_epoch.saturating_add(1);
+                let org_rec = OrgAuthorityRecord {
+                    org: *org,
+                    policy_epoch: new_epoch,
+                    closing: cur_org.as_ref().is_some_and(|r| r.closing) || project.is_none(),
+                    version: cur_org.as_ref().map_or(0, |r| r.version) + 1,
+                };
+                let (ok, ov) = txn.state.authority.put_org(org_rec);
+                txn.delta.push_put(TableKind::Authority, ok, ov);
+
+                if let Some(p) = project {
+                    let pv = txn.state.authority.project_version(*org, *p) + 1;
+                    let (pk, pval) = txn.state.authority.put_project(ProjectAuthorityRecord {
+                        org: *org,
+                        project: *p,
+                        closing: true,
+                        version: pv,
+                    });
+                    txn.delta.push_put(TableKind::Authority, pk, pval);
+                }
+
+                let saga = BarrierSagaRecord {
+                    operation_id: *operation_id,
+                    kind: SagaKind::Deletion,
+                    org: *org,
+                    project: *project,
+                    source: None,
+                    closing_epoch,
+                    target_slots: target_slots.clone(),
+                    recorded_barriers: BTreeMap::new(),
+                    phase: SagaPhase::Fencing,
+                    derived_effects_paused: true,
+                    deleted_origin_suppressed: false,
+                    version: 1,
+                };
+                match txn.state.sagas.put(saga) {
+                    Ok((sk, sv)) => {
+                        txn.delta.push_put(TableKind::Saga, sk, sv);
+                        txn.emit_effect(ControlEffect::PublishAuthority {
+                            term: txn.state.applied_term,
+                            applied_index: txn.state.applied_index,
+                        });
+                        txn.emit_effect(ControlEffect::SagaBarrierRequested {
+                            operation_id: *operation_id,
+                            org: *org,
+                            project: *project,
+                            source: None,
+                            closing_epoch,
+                            slots: target_slots.clone(),
+                        });
+                        Ok(vec![
+                            RecordKey::Saga {
+                                operation_id: *operation_id,
+                            },
+                            RecordKey::OrgAuthority { org: *org },
+                        ])
+                    }
+                    Err(e) => Err(e.to_cause()),
+                }
+            }
+        }
+        Body::RecordBarrier {
+            operation_id,
+            org,
+            slot,
+            barrier_index,
+        } => {
+            let Some(mut saga) = txn.state.sagas.get(*operation_id).cloned() else {
+                return finalize_rejected(txn, entry, content_digest, Cause::NotFound);
+            };
+            if saga.org != *org {
+                Err(Cause::Forbidden)
+            } else if saga.phase != SagaPhase::Fencing || !saga.target_slots.contains(slot) {
+                Err(Cause::Conflict)
+            } else if let Some(&existing) = saga.recorded_barriers.get(slot) {
+                if existing == *barrier_index {
+                    Ok(vec![RecordKey::Saga {
+                        operation_id: *operation_id,
+                    }])
+                } else {
+                    Err(Cause::Conflict)
+                }
+            } else {
+                saga.recorded_barriers.insert(*slot, *barrier_index);
+                saga.version = saga.version.saturating_add(1);
+                match txn.state.sagas.put(saga) {
+                    Ok((sk, sv)) => {
+                        txn.delta.push_put(TableKind::Saga, sk, sv);
+                        Ok(vec![RecordKey::Saga {
+                            operation_id: *operation_id,
+                        }])
+                    }
+                    Err(e) => Err(e.to_cause()),
+                }
+            }
+        }
+        Body::CompleteFence { operation_id, org } => {
+            let Some(mut saga) = txn.state.sagas.get(*operation_id).cloned() else {
+                return finalize_rejected(txn, entry, content_digest, Cause::NotFound);
+            };
+            if saga.org != *org {
+                Err(Cause::Forbidden)
+            } else if saga.phase == SagaPhase::Complete {
+                Ok(vec![RecordKey::Saga {
+                    operation_id: *operation_id,
+                }])
+            } else if saga.phase != SagaPhase::Fencing || !saga.all_barriers_recorded() {
+                // C12-9: unavailable slot / missing barrier blocks completion, never silently skips!
+                Err(Cause::Conflict)
+            } else {
+                saga.phase = SagaPhase::Complete;
+                saga.deleted_origin_suppressed = saga.kind == SagaKind::Deletion;
+                saga.version = saga.version.saturating_add(1);
+                let barrier_project = if saga.source.is_some() {
+                    None
+                } else {
+                    saga.project
+                };
+                let existing_barrier = txn
+                    .state
+                    .authority
+                    .barriers()
+                    .get(&(saga.org, barrier_project))
+                    .cloned();
+                let next_epoch = saga.closing_epoch.saturating_add(1);
+                let barrier_rec = AuthorityBarrierRecord {
+                    org: saga.org,
+                    project: barrier_project,
+                    barrier_epoch: existing_barrier
+                        .as_ref()
+                        .map_or(next_epoch, |b| b.barrier_epoch.max(next_epoch)),
+                    tombstone: existing_barrier.as_ref().is_some_and(|b| b.tombstone)
+                        || (saga.kind == SagaKind::Deletion && saga.source.is_none()),
+                    control_index: txn.state.applied_index,
+                };
+                let (bk, bv) = txn.state.authority.put_barrier(barrier_rec);
+                txn.delta.push_put(TableKind::Authority, bk, bv);
+                match txn.state.sagas.put(saga) {
+                    Ok((sk, sv)) => {
+                        txn.delta.push_put(TableKind::Saga, sk, sv);
+                        txn.emit_effect(ControlEffect::PublishAuthority {
+                            term: txn.state.applied_term,
+                            applied_index: txn.state.applied_index,
+                        });
+                        Ok(vec![RecordKey::Saga {
+                            operation_id: *operation_id,
+                        }])
+                    }
+                    Err(e) => Err(e.to_cause()),
+                }
+            }
+        }
+        Body::Audit {
+            audit_id,
+            principal,
+            org,
+            action,
+            target_id,
+            policy_epoch,
+            outcome_code,
+            request_id,
+            reason,
+        } => {
+            // O49-1: append-only per-record delta touching ONLY this new audit record key.
+            let seq = txn.state.audits.next_seq();
+            let rec = AuditRecord {
+                seq,
+                audit_id: *audit_id,
+                principal: *principal,
+                org: *org,
+                action: *action,
+                target_id: *target_id,
+                policy_epoch: *policy_epoch,
+                outcome_code: *outcome_code,
+                request_id: *request_id,
+                at_ns: entry.admitted_at_ns,
+                reason: reason.clone(),
+            };
+            match txn.state.audits.append(rec) {
+                Ok((k, v)) => {
+                    txn.delta.push_put(TableKind::Audit, k, v);
+                    Ok(vec![RecordKey::Audit { seq }])
+                }
+                Err(e) => Err(e.to_cause()),
+            }
+        }
+        Body::SettleWindow {
+            window_id,
+            scope,
+            add_admitted_bytes,
+            add_settled_bytes,
+            add_record_count,
+        } => {
+            // O46-1: accumulates per window so table cost grows per window, not per command.
+            let prev = txn.state.settlements.get(*window_id, *scope).cloned();
+            let rec = SettlementRecord {
+                window_id: *window_id,
+                scope: *scope,
+                admitted_bytes: prev
+                    .as_ref()
+                    .map_or(0, |r| r.admitted_bytes)
+                    .saturating_add(*add_admitted_bytes),
+                settled_bytes: prev
+                    .as_ref()
+                    .map_or(0, |r| r.settled_bytes)
+                    .saturating_add(*add_settled_bytes),
+                record_count: prev
+                    .as_ref()
+                    .map_or(0, |r| r.record_count)
+                    .saturating_add(*add_record_count),
+                version: prev.as_ref().map_or(0, |r| r.version).saturating_add(1),
+            };
+            let (k, v) = txn.state.settlements.put(rec);
+            txn.delta.push_put(TableKind::Settlement, k, v);
+            Ok(vec![RecordKey::Settlement {
+                window_id: *window_id,
+                scope: *scope,
+            }])
+        }
+        Body::PutPlanRecord {
+            org,
+            plan_id,
+            payload_hash,
+            cost_units,
+        } => {
+            let ver = txn.state.plans.version(*org, *plan_id) + 1;
+            let rec = PlanRecord {
+                org: *org,
+                plan_id: *plan_id,
+                payload_hash: *payload_hash,
+                cost_units: *cost_units,
+                version: ver,
+            };
+            let (k, v) = txn.state.plans.put(rec);
+            txn.delta.push_put(TableKind::Plan, k, v);
+            Ok(vec![RecordKey::Plan {
+                org: *org,
+                plan_id: *plan_id,
+            }])
+        }
+        Body::PutEvaluationRecord {
+            org,
+            rule_id,
+            eval_at_ns,
+            state_tag,
+            value_bits,
+        } => {
+            let ver = txn.state.evaluations.version(*org, *rule_id, *eval_at_ns) + 1;
+            let rec = EvaluationRecord {
+                org: *org,
+                rule_id: *rule_id,
+                eval_at_ns: *eval_at_ns,
+                state_tag: *state_tag,
+                value_bits: *value_bits,
+                version: ver,
+            };
+            let (k, v) = txn.state.evaluations.put(rec);
+            txn.delta.push_put(TableKind::Evaluation, k, v);
+            Ok(vec![RecordKey::Evaluation {
+                org: *org,
+                rule_id: *rule_id,
+                eval_at_ns: *eval_at_ns,
+            }])
+        }
     };
 
     match applied_result {
@@ -537,6 +1469,16 @@ pub fn apply_entry(
     let outcome = apply(&mut txn, entry);
     let (delta, effects) = txn.into_parts();
     (outcome, delta, effects)
+}
+
+fn finalize_rejected(
+    txn: &mut Txn<'_>,
+    entry: &ControlEntry,
+    content_digest: [u8; 32],
+    cause: Cause,
+) -> Outcome<CommandResult> {
+    txn.record_retry(entry, content_digest, CompactOutcome::Rejected(cause));
+    Outcome::applied_rejected(cause)
 }
 
 // ------------------------------------------------------------------------------------------------
