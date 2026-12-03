@@ -754,7 +754,7 @@ mod qual {
         let mut last_leader = group.leader_id();
 
         let drain = |g: &mut ReplicatedGroup<Probe<LinuxDisk>>,
-                     initial: StepOutput,
+                     initials: Vec<StepOutput>,
                      pending_replies: &mut HashMap<
             u64,
             (Sender<String>, Instant, u64, Id, String),
@@ -763,8 +763,7 @@ mod qual {
                      pending_fences: &mut HashMap<u64, (Sender<String>, Instant, u64)>,
                      leader_changes: &mut u64,
                      last_leader: &mut u64| {
-            let mut queue = VecDeque::new();
-            queue.push_back(initial);
+            let mut queue = VecDeque::from(initials);
             while let Some(step) = queue.pop_front() {
                 for ev in step.events {
                     match ev {
@@ -884,7 +883,7 @@ mod qual {
 
         drain(
             &mut group,
-            init_out,
+            vec![init_out],
             &mut pending_replies,
             &mut pending_cc,
             &mut pending_fences,
@@ -893,39 +892,32 @@ mod qual {
         );
 
         let mut next_tick = Instant::now() + TICK_INTERVAL;
+        let mut backlog: VecDeque<GroupMsg> = VecDeque::new();
 
         loop {
             let now = Instant::now();
-            let wait = next_tick.saturating_duration_since(now);
-            match rx.recv_timeout(wait) {
-                Ok(GroupMsg::Shutdown) | Err(RecvTimeoutError::Disconnected) => break,
-                Err(RecvTimeoutError::Timeout) => {
-                    let fired = Instant::now();
-                    let lag_us = fired.saturating_duration_since(next_tick).as_micros() as u64;
-                    if tick_lags.len() == 4096 {
-                        tick_lags.pop_front();
-                    }
-                    tick_lags.push_back(lag_us);
-                    if lag_us > max_tick_lag_us {
-                        max_tick_lag_us = lag_us;
-                    }
-                    tick_count += 1;
-                    // Advance next_tick cleanly without accumulating runaway drift.
-                    next_tick = fired + TICK_INTERVAL;
-                    if awaiting_snapshot {
-                        continue;
-                    }
+            if now >= next_tick {
+                let lag_us = now.saturating_duration_since(next_tick).as_micros() as u64;
+                if tick_lags.len() == 4096 {
+                    tick_lags.pop_front();
+                }
+                tick_lags.push_back(lag_us);
+                if lag_us > max_tick_lag_us {
+                    max_tick_lag_us = lag_us;
+                }
+                tick_count += 1;
+                next_tick = now + TICK_INTERVAL;
+                if !awaiting_snapshot {
                     let step = group.tick(Some(&clock));
                     drain(
                         &mut group,
-                        step,
+                        vec![step],
                         &mut pending_replies,
                         &mut pending_cc,
                         &mut pending_fences,
                         &mut leader_changes,
                         &mut last_leader,
                     );
-                    // Expire any stale pending proposals after 10 s so callers never hang.
                     let stale_tokens: Vec<u64> = pending_replies
                         .iter()
                         .filter(|(_, (_, st, _, _, _))| st.elapsed() > Duration::from_secs(10))
@@ -935,7 +927,7 @@ mod qual {
                         let step = group.on_proposal_deadline(tok, Some(&clock));
                         drain(
                             &mut group,
-                            step,
+                            vec![step],
                             &mut pending_replies,
                             &mut pending_cc,
                             &mut pending_fences,
@@ -944,14 +936,42 @@ mod qual {
                         );
                     }
                 }
-                Ok(GroupMsg::Raft(msg)) => {
+                continue;
+            }
+            let msg = if let Some(m) = backlog.pop_front() {
+                m
+            } else {
+                let wait = next_tick.saturating_duration_since(now);
+                match rx.recv_timeout(wait) {
+                    Ok(m) => m,
+                    Err(RecvTimeoutError::Timeout) => continue,
+                    Err(RecvTimeoutError::Disconnected) => break,
+                }
+            };
+            match msg {
+                GroupMsg::Shutdown => break,
+                GroupMsg::Raft(msg) => {
                     if awaiting_snapshot {
                         continue;
                     }
-                    let step = group.on_message(*msg, Some(&clock));
+                    let mut steps = vec![group.on_message(*msg, Some(&clock))];
+                    let mut coalesced = 1usize;
+                    while coalesced < 32 {
+                        match rx.try_recv() {
+                            Ok(GroupMsg::Raft(m2)) => {
+                                steps.push(group.on_message(*m2, Some(&clock)));
+                                coalesced += 1;
+                            }
+                            Ok(other) => {
+                                backlog.push_back(other);
+                                break;
+                            }
+                            Err(_) => break,
+                        }
+                    }
                     drain(
                         &mut group,
-                        step,
+                        steps,
                         &mut pending_replies,
                         &mut pending_cc,
                         &mut pending_fences,
@@ -959,7 +979,7 @@ mod qual {
                         &mut last_leader,
                     );
                 }
-                Ok(GroupMsg::SnapshotChunk(payload)) => match SnapshotChunk::decode(&payload) {
+                GroupMsg::SnapshotChunk(payload) => match SnapshotChunk::decode(&payload) {
                     Ok(chunk) => {
                         let accepted = {
                             let rx_state =
@@ -1028,7 +1048,7 @@ mod qual {
                                                     group = reopened;
                                                     drain(
                                                         &mut group,
-                                                        init_step,
+                                                        vec![init_step],
                                                         &mut pending_replies,
                                                         &mut pending_cc,
                                                         &mut pending_fences,
@@ -1056,7 +1076,7 @@ mod qual {
                         snap_install_errors += 1;
                     }
                 },
-                Ok(GroupMsg::LeaderCall { from, payload }) => {
+                GroupMsg::LeaderCall { from, payload } => {
                     if let Ok(req) = decode_leader_call(&payload) {
                         let peer = AuthenticatedPeer {
                             installation: ctx.installation.clone(),
@@ -1155,7 +1175,7 @@ mod qual {
                         }
                     }
                 }
-                Ok(GroupMsg::LeaderReply(payload)) => {
+                GroupMsg::LeaderReply(payload) => {
                     if let Ok(reply) = decode_leader_reply(&payload)
                         && let Some(tx) = pending_client_calls.remove(&reply.call_id)
                     {
@@ -1175,12 +1195,12 @@ mod qual {
                         let _ = tx.send(resp);
                     }
                 }
-                Ok(GroupMsg::SendLeaderCall {
+                GroupMsg::SendLeaderCall {
                     kind,
                     id_no,
                     target_leader,
                     reply,
-                }) => {
+                } => {
                     let call_kind = match kind.as_str() {
                         "admission" => LeaderCallKind::Admission,
                         "finalization" => LeaderCallKind::Finalization,
@@ -1242,7 +1262,7 @@ mod qual {
                         }
                     }
                 }
-                Ok(GroupMsg::Status(reply)) => {
+                GroupMsg::Status(reply) => {
                     let _ = reply.send(GroupStatus {
                         slot: ctx.slot_num,
                         role: role_str(group.role()),
@@ -1257,13 +1277,13 @@ mod qual {
                         leader_changes,
                     });
                 }
-                Ok(GroupMsg::ResetMetrics) => {
+                GroupMsg::ResetMetrics => {
                     tick_lags.clear();
                     max_tick_lag_us = 0;
                     tick_count = 0;
                     leader_changes = 0;
                 }
-                Ok(GroupMsg::Append {
+                GroupMsg::Append {
                     batch_no,
                     key_seed,
                     org_no,
@@ -1271,49 +1291,91 @@ mod qual {
                     canary,
                     record_count,
                     reply,
-                }) => {
-                    if group.role() != StateRole::Leader {
-                        let _ = reply.send(format!(
-                            "{{\"ok\":false,\"error\":\"no_leader\",\"leader\":{}}}",
-                            group.leader_id()
-                        ));
-                        continue;
-                    }
-                    let slot = RouteSlot::new(ctx.slot_num.min(63)).expect("slot");
-                    let (scope, batch) = make_batch(
-                        slot,
-                        org_no,
-                        proj_no,
+                } => {
+                    let mut appends = vec![(
                         batch_no,
                         key_seed,
-                        canary.as_deref(),
+                        org_no,
+                        proj_no,
+                        canary,
                         record_count,
-                    );
-                    let token = next_token;
-                    next_token += 1;
-                    let hash_hex = hex_encode(batch.hash.as_bytes());
-                    let batch_id = batch.batch;
-                    pending_replies
-                        .insert(token, (reply, Instant::now(), batch_no, batch_id, hash_hex));
-                    let step = group.propose_batch(token, &scope, &batch, 0, Some(&clock));
-                    drain(
-                        &mut group,
-                        step,
-                        &mut pending_replies,
-                        &mut pending_cc,
-                        &mut pending_fences,
-                        &mut leader_changes,
-                        &mut last_leader,
-                    );
+                        reply,
+                    )];
+                    while appends.len() < 64 {
+                        match rx.try_recv() {
+                            Ok(GroupMsg::Append {
+                                batch_no,
+                                key_seed,
+                                org_no,
+                                proj_no,
+                                canary,
+                                record_count,
+                                reply,
+                            }) => appends.push((
+                                batch_no,
+                                key_seed,
+                                org_no,
+                                proj_no,
+                                canary,
+                                record_count,
+                                reply,
+                            )),
+                            Ok(other) => {
+                                backlog.push_back(other);
+                                break;
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    let slot = RouteSlot::new(ctx.slot_num.min(63)).expect("slot");
+                    let mut steps = Vec::with_capacity(appends.len());
+                    for (batch_no, key_seed, org_no, proj_no, canary, record_count, reply) in
+                        appends
+                    {
+                        if group.role() != StateRole::Leader {
+                            let _ = reply.send(format!(
+                                "{{\"ok\":false,\"error\":\"no_leader\",\"leader\":{}}}",
+                                group.leader_id()
+                            ));
+                            continue;
+                        }
+                        let (scope, batch) = make_batch(
+                            slot,
+                            org_no,
+                            proj_no,
+                            batch_no,
+                            key_seed,
+                            canary.as_deref(),
+                            record_count,
+                        );
+                        let token = next_token;
+                        next_token += 1;
+                        let hash_hex = hex_encode(batch.hash.as_bytes());
+                        let batch_id = batch.batch;
+                        pending_replies
+                            .insert(token, (reply, Instant::now(), batch_no, batch_id, hash_hex));
+                        steps.push(group.propose_batch(token, &scope, &batch, 0, Some(&clock)));
+                    }
+                    if !steps.is_empty() {
+                        drain(
+                            &mut group,
+                            steps,
+                            &mut pending_replies,
+                            &mut pending_cc,
+                            &mut pending_fences,
+                            &mut leader_changes,
+                            &mut last_leader,
+                        );
+                    }
                 }
-                Ok(GroupMsg::ReadBack {
+                GroupMsg::ReadBack {
                     batch_no,
                     key_seed,
                     org_no,
                     proj_no,
                     canary,
                     reply,
-                }) => {
+                } => {
                     let slot = RouteSlot::new(ctx.slot_num.min(63)).expect("slot");
                     let (scope, batch) = make_batch(
                         slot,
@@ -1372,12 +1434,12 @@ mod qual {
                         "{{\"ok\":true,\"receipt_ok\":{receipt_ok},\"cursor_index\":{cursor_index},\"rows_found\":{rows_found},\"canary_found\":{canary_found},\"applied\":{applied}}}"
                     ));
                 }
-                Ok(GroupMsg::ScanErasure {
+                GroupMsg::ScanErasure {
                     org_no,
                     proj_no,
                     canary,
                     reply,
-                }) => {
+                } => {
                     let (raw_hits, files_scanned) =
                         scan_dir_raw_bytes(&ctx.group_dir, canary.as_bytes());
                     let org = id_of(0x01, org_no);
@@ -1412,13 +1474,13 @@ mod qual {
                         ctx.node_id, ctx.slot_num
                     ));
                 }
-                Ok(GroupMsg::DenyAndErase {
+                GroupMsg::DenyAndErase {
                     op_id_no,
                     org_no,
                     proj_no,
                     phase,
                     reply,
-                }) => {
+                } => {
                     let org = id_of(0x01, org_no);
                     let project = id_of(0x02, proj_no);
                     let op_id = id_of(0x55, op_id_no);
@@ -1457,7 +1519,7 @@ mod qual {
                             let step = group.propose_deny_fence(token, payload, Some(&clock));
                             drain(
                                 &mut group,
-                                step,
+                                vec![step],
                                 &mut pending_replies,
                                 &mut pending_cc,
                                 &mut pending_fences,
@@ -1532,12 +1594,12 @@ mod qual {
                         }
                     }
                 }
-                Ok(GroupMsg::SendSnapshot {
+                GroupMsg::SendSnapshot {
                     target_id,
                     target_incarnation,
                     chunk_bytes,
                     reply,
-                }) => {
+                } => {
                     let started = Instant::now();
                     let tid = next_transfer_id;
                     next_transfer_id += 1;
@@ -1586,18 +1648,18 @@ mod qual {
                         }
                     }
                 }
-                Ok(GroupMsg::SnapshotStatus(reply)) => {
+                GroupMsg::SnapshotStatus(reply) => {
                     let _ = reply.send(format!(
                         "{{\"ok\":true,\"chunks_received\":{snap_chunks_received},\"installed_cut\":{snap_installed_cut},\"install_errors\":{snap_install_errors},\"applied\":{}}}",
                         group.applied_index()
                     ));
                 }
-                Ok(GroupMsg::ConfChange {
+                GroupMsg::ConfChange {
                     op,
                     target_id,
                     old_id,
                     reply,
-                }) => {
+                } => {
                     let change = match op.as_str() {
                         "add_learner" => ConfChangeV2 {
                             transition: ConfChangeTransition::Auto as i32,
@@ -1650,7 +1712,7 @@ mod qual {
                     let step = group.propose_conf_change(token, change, Some(&clock));
                     drain(
                         &mut group,
-                        step,
+                        vec![step],
                         &mut pending_replies,
                         &mut pending_cc,
                         &mut pending_fences,

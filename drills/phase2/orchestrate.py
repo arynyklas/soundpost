@@ -1390,7 +1390,7 @@ class RemoteCluster:
             f"{prep} || exit 1; ulimit -n 65536 2>/dev/null || true; "
             f"nohup {self.binary} --node-id {node_id} --incarnation {self.incarnations[node_id]} "
             f"--data-dir {ddir} --peer-bind {self.peer_addrs[node_id]} --ctrl-bind {self.ctrl_addrs[node_id]} "
-            f"--peers {peers_arg} --slots {self.slots} --cut-every 64 {extra_flags}"
+            f"--peers {peers_arg} --slots {self.slots} --cut-every 256 {extra_flags}"
             f">> {self.work_dir}/node-{node_id}.log 2>&1 < /dev/null & echo $! > {self.work_dir}/node-{node_id}.pid"
         )
         run_host(host, cmd, timeout=30)
