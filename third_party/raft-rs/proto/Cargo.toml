@@ -1,0 +1,24 @@
+[package]
+name = "raft-proto"
+version = "0.7.0"
+authors = ["The TiKV Project Developers"]
+edition = "2021"
+license = "Apache-2.0"
+keywords = ["raft", "distributed-systems", "ha"]
+repository = "https://github.com/pingcap/raft-rs"
+homepage = "https://github.com/pingcap/raft-rs"
+documentation = "https://docs.rs/raft-proto"
+description = "Protocol definitions for the rust language implementation of the Raft algorithm."
+categories = ["algorithms", "database-implementations"]
+
+# Soundpost patch P1 (third_party/raft-rs/PATCHES.md): no build script, no `protobuf-build`, no `protobuf`, no
+# `protoc`. The generated code is checked in under src/generated/ and reproduced by third_party/raft-rs/regen/.
+# `prost-codec` is the only codec and is a no-op marker kept so that feature names written against upstream still
+# resolve; the protobuf codec does not exist in this tree.
+[features]
+default = ["prost-codec"]
+prost-codec = []
+
+[dependencies]
+lazy_static = "1"
+prost = "0.11"

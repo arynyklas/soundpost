@@ -1,0 +1,15 @@
+{
+  "version": 2,
+  "name": "InstallInPlace",
+  "model": "models/replica/SnapshotInstall.tla",
+  "config": "InstallInPlace",
+  "violates": "InstallIsAllOrNothing",
+  "constants": {"GroupId": "g1", "ForeignGroup": "g2", "MaxIdx": 1, "MaxTerms": 1, "NumChunks": 2},
+  "events": [
+    {"ev": "commit_entry", "idx": 1, "term": 1},
+    {"ev": "leader_cut", "cut": 1, "retain_tail": false},
+    {"ev": "deliver_chunk", "chunk": 1, "cut": 1, "group": "g1", "id": 1, "term": 1},
+    {"ev": "crash", "node": "follower", "survive": [{"kept": "unsynced", "sector": {"file": "live_gen", "n": 0}}]},
+    {"ev": "restart", "node": "follower"}
+  ]
+}

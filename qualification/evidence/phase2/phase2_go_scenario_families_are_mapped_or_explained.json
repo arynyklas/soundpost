@@ -1,0 +1,28 @@
+{
+  "version": 1,
+  "tools": {
+    "inventory_report": ".superpowers/sdd/rust/phase2-report.md",
+    "ruling": "R-42 (closes all 17 gap requests G-P2-1 through G-P2-17 by adopted obligation rows or stated disposition without copying Go expected values)",
+    "go_reference_head": "a759caed"
+  },
+  "records": [
+    {
+      "id": "phase2-go-replica-and-control-inventory",
+      "kind": "inventory_p2",
+      "verdict": "PASS",
+      "digest": "69bbf758859a434c3b24bda996aa57b86c094563f2a78ab81ee98a76ba404ae0",
+      "commit": "de5d8e9e5b8a1d28c6713975372107133457db00",
+      "packages": ["sp-replica", "sp-control"],
+      "counts": {
+        "files": 250,
+        "families": 58,
+        "tests": 871,
+        "subtest_sites": 136,
+        "gaps_total": 17,
+        "gaps_closed": 17,
+        "unmapped": 0,
+        "open_gaps": 0
+      }
+    }
+  ]
+}

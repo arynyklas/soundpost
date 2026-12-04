@@ -1,0 +1,46 @@
+{
+  "version": 1,
+  "tools": {
+    "rustc": "1.100.1",
+    "cargo-mutants": "27.1.0",
+    "ordering.py": "qualification/mutants/ordering.py refreshed on de5d8e9e (with skipped_deny_revalidation_apply pattern updated for multi-line formatting in apply.rs); 10/10 CAUGHT, 0 survived, 0 hung, 0 unviable; wrong_cursor_receipt caught by 4 failing tests before its 2400 s hang kill of 5 dependent wait tests",
+    "note": "Refreshed on frozen Phase 2 product tree de5d8e9e (R-36): all 10 hand-written ordering mutants caught + cargo-mutants pass over crates/sp-storage/src/handoff.rs (7 mutants: 6 caught, 1 unviable, 0 missed, 0 timeout)"
+  },
+  "records": [
+    {
+      "id": "ordering-10-of-10",
+      "kind": "mutation",
+      "verdict": "PASS",
+      "digest": "69bbf758859a434c3b24bda996aa57b86c094563f2a78ab81ee98a76ba404ae0",
+      "commit": "de5d8e9e5b8a1d28c6713975372107133457db00",
+      "packages": [
+        "sp-storage"
+      ],
+      "counts": {
+        "mutants": 10,
+        "caught": 10,
+        "unexplained_survivors": 0,
+        "unclassified_timeouts": 0,
+        "hung": 0
+      }
+    },
+    {
+      "id": "cargo-mutants-handoff",
+      "kind": "mutation",
+      "verdict": "PASS",
+      "digest": "69bbf758859a434c3b24bda996aa57b86c094563f2a78ab81ee98a76ba404ae0",
+      "commit": "de5d8e9e5b8a1d28c6713975372107133457db00",
+      "packages": [
+        "sp-storage"
+      ],
+      "counts": {
+        "mutants": 7,
+        "caught": 6,
+        "unviable": 1,
+        "unexplained_survivors": 0,
+        "unclassified_timeouts": 0,
+        "hung": 0
+      }
+    }
+  ]
+}

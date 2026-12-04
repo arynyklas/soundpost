@@ -1,0 +1,23 @@
+[workspace]
+resolver = "3"
+members = ["xtask", "crates/*"]
+# The vendored raft-rs tree is a path dependency of `sp-replica` (raft/, proto/) and its own lab workspace
+# (third_party/raft-rs/Cargo.toml: upstream's test suites); none of its manifests belong to this workspace.
+exclude = ["third_party/raft-rs"]
+
+[workspace.package]
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 1
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }

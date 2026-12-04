@@ -1,0 +1,34 @@
+{
+  "version": 1,
+  "tools": {
+    "harness": "crates/sp-storage/examples/drill.rs bench at de5d8e9e5b8a1d28c6713975372107133457db00 (release builds: with frontier sync sha256 b32434f5853e8416f107574ce014d5f0c69a8f212c7f9df5aea1352d916412a1, measure-no-frontier-sync sha256 b63a948b51417f35582fa8b9b63759669e2066752489bea467094b892d18202c)",
+    "load": "2,000 batches/s (80,000 records/s), 64 groups, open loop, 8-vCPU Linux lab VM ext4, 30 s per run with 10 s warm-up excluded (40,143 / 40,201 post-warmup samples)",
+    "gated-tree-digest": "69bbf758859a434c3b24bda996aa57b86c094563f2a78ab81ee98a76ba404ae0"
+  },
+  "records": [
+    {
+      "id": "ack-latency-2000rps-final-tree",
+      "kind": "latency",
+      "verdict": "PASS",
+      "digest": "69bbf758859a434c3b24bda996aa57b86c094563f2a78ab81ee98a76ba404ae0",
+      "commit": "de5d8e9e5b8a1d28c6713975372107133457db00",
+      "packages": [
+        "sp-storage",
+        "sp-durablefs"
+      ],
+      "counts": {
+        "samples": 40143,
+        "p95_us_with_frontier": 121940,
+        "p95_us_without_frontier": 157470,
+        "p50_us_with_frontier": 76890,
+        "p99_us_with_frontier": 277330,
+        "p50_us_without_frontier": 88180,
+        "p99_us_without_frontier": 187460
+      }
+    }
+  ],
+  "supporting": {
+    "note": "Earlier Phase 1 exit measurement at 905273d8adb5ed30c2ed8a0651d38908fec27b64: p95 11.04 ms with frontier sync and 9.54 ms without frontier sync (22,000 samples).",
+    "commit": "905273d8adb5ed30c2ed8a0651d38908fec27b64"
+  }
+}

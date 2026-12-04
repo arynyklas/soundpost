@@ -1,0 +1,11 @@
+{
+  "version": 2,
+  "name": "RemoveBeforePromote",
+  "model": "models/replica/Membership.tla",
+  "config": "RemoveBeforePromote",
+  "violates": "NoRemoveBeforeCaughtUp",
+  "constants": {"Nodes": ["n1", "n2", "n3", "n4"], "PrimarySlot": "s0", "OtherSlot": "s1", "MaxTerms": 1, "MaxLog": 1, "MaxChanges": 0},
+  "events": [
+    {"ev": "propose_remove", "old_id": 2}
+  ]
+}

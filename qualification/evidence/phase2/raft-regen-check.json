@@ -1,0 +1,22 @@
+{
+  "version": 1,
+  "tools": {
+    "protoc": "libprotoc 36.2",
+    "archive": "121f6c7afe1d4d0e3ea6aab9432038599250134cbf4474cb1167d2c7decd4278 (equals the support document)",
+    "generator": "protobuf-build, locked by third_party/raft-rs/regen/Cargo.lock",
+    "command": "cargo xtask raft regen-check"
+  },
+  "records": [
+    {
+      "id": "raft-regen-check",
+      "kind": "regen",
+      "verdict": "PASS",
+      "tree_sha256": "8e4f0e0a77b4043be7c831f3e9d1cafc4930f7c16d71843a9592a28614c5da07",
+      "generated": {
+        "eraftpb.rs": "e304c57de1767b77241e1e880c3cccbefc3cdc71df96d22f2519012f268ae36b",
+        "wrapper_eraftpb.rs": "978e6195c11e812ea4550f8b9cfc65f61b5ab39e841644ee5351eb82ff552757",
+        "mod.rs": "7cda43dea9a215159360b2eb338d488e911a677833a6dc4025074d1dbf12e225"
+      }
+    }
+  ]
+}

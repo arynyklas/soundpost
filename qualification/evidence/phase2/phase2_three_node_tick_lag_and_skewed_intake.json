@@ -1,0 +1,41 @@
+{
+  "version": 1,
+  "tools": {
+    "rustc": "1.100.1",
+    "harness": "drills/phase2/orchestrate.py + crates/sp-replica/examples/qual_node.rs (release sha256 05d88f6f52d0c29769f8fbf72fc9748a50de441afa01bdd10179f45e0e7a7c15)",
+    "topology": "3 independent Linux lab VMs (8 vCPU each) + 1 dedicated user-space TCP relay VM (PR-13: single hypervisor, not independent physical failure domains)",
+    "storage_identity": {
+      "node-1": "/ /dev/sda1 ext4 rw,relatime,discard,errors=remount-ro (60G QEMU HARDDISK)",
+      "node-2": "/ /dev/sda1 ext4 rw,relatime,discard,errors=remount-ro (60G QEMU HARDDISK)",
+      "node-3": "/ /dev/sda1 ext4 rw,relatime,discard,errors=remount-ro (60G QEMU HARDDISK)"
+    },
+    "nic_cap": {
+      "node-1": "eth0:virtio (measured-cross-vm-tcp:108Mbps)",
+      "node-2": "eth0:virtio (measured-cross-vm-tcp:105Mbps)",
+      "node-3": "eth0:virtio (measured-cross-vm-tcp:106Mbps)"
+    },
+    "workload": "200 concurrent persistent proposers skewed 70% across 3 hot slots and 30% across all 64 data slots (+ 1 control group = 65 groups) for 600 s; election timeout 1,000 ms (10 x 100 ms ticks)"
+  },
+  "records": [
+    {
+      "id": "phase2-item-a-tick-lag-600s",
+      "kind": "tick_lag",
+      "verdict": "PASS",
+      "digest": "69bbf758859a434c3b24bda996aa57b86c094563f2a78ab81ee98a76ba404ae0",
+      "commit": "de5d8e9e5b8a1d28c6713975372107133457db00",
+      "packages": ["sp-replica", "sp-control", "sp-storage"],
+      "counts": {
+        "groups": 65,
+        "proposers": 200,
+        "active_proposers": 200,
+        "duration_seconds": 600,
+        "acked": 427718,
+        "max_p99_tick_lag_us": 54073,
+        "p99_tick_lag_pct_of_election": 5,
+        "unexplained_leader_changes": 0,
+        "saturated_p95_ack_us": 582744,
+        "peak_fsyncs_per_sec": 2592
+      }
+    }
+  ]
+}

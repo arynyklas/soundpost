@@ -1,0 +1,15 @@
+[alias]
+xtask = "run -p xtask --"
+
+# Dependencies come from the committed vendor-rust/ directory (cargo vendor, docs/support/rust-dependencies.md); no
+# build touches a registry. It is not named vendor/: Go treats a root vendor/ as its own vendor mode.
+[source.crates-io]
+replace-with = "vendored-sources"
+
+[source.vendored-sources]
+directory = "vendor-rust"
+
+# D111 (`ring` 0.17.14): compile C/asm objects for static `x86_64-unknown-linux-musl` builds using
+# the host `cc` unless the caller explicitly sets `CC_x86_64_unknown_linux_musl`.
+[env]
+CC_x86_64_unknown_linux_musl = "cc"

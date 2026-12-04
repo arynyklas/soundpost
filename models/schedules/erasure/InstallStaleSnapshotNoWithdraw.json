@@ -1,0 +1,18 @@
+{
+  "version": 2,
+  "name": "InstallStaleSnapshotNoWithdraw",
+  "model": "models/erasure/ErasureVoters.tla",
+  "config": "InstallStaleSnapshotNoWithdraw",
+  "violates": "InstallWithdrawsAck",
+  "constants": {"Voters": ["v1", "v2", "v3"], "EraseModes": ["retire_org"], "MaxLog": 2, "MaxGens": 2, "MaxSnaps": 1, "MaxInstalls": 1},
+  "events": [
+    {"ev": "append_entry", "idx": 2, "kind": "deny_fence", "mode": "retire_org"},
+    {"ev": "replicate", "idx": 2, "voter": "v1"},
+    {"ev": "apply", "idx": 2, "voter": "v1"},
+    {"ev": "switch_gen", "cut": 2, "gen": 1, "voter": "v1"},
+    {"ev": "reclaim", "gen": 1, "voter": "v1"},
+    {"ev": "voter_ack", "cut": 2, "gen": 1, "inc": 1, "voter": "v1"},
+    {"ev": "build_snap", "cut": 1, "deny_epoch": 0, "id": 1, "voter": "v2"},
+    {"ev": "install_snap", "cut": 1, "id": 1, "voter": "v1"}
+  ]
+}

@@ -1,0 +1,23 @@
+# Copyright 2026 Aryn Yklas
+# SPDX-License-Identifier: Apache-2.0
+#
+# Installs the one stable toolchain that rust-toolchain.toml pins (exact x.y.z, components and targets from the file)
+# and makes it the toolchain of every later step, also for commands run outside the checkout (RUSTUP_TOOLCHAIN).
+# Nothing here names a version: a new pin is a change of rust-toolchain.toml alone. Run it after actions/checkout.
+name: rust-toolchain
+description: Install the toolchain pinned by rust-toolchain.toml and verify rustc reports exactly that version.
+runs:
+  using: composite
+  steps:
+    - name: Install the pinned toolchain
+      shell: bash
+      run: |
+        set -euo pipefail
+        pinned=$(sed -n 's/^channel = "\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)"$/\1/p' rust-toolchain.toml)
+        test -n "$pinned" || { echo "rust-toolchain.toml does not pin an exact x.y.z channel"; exit 1; }
+        rustup toolchain install   # no argument: the toolchain, profile, components and targets of rust-toolchain.toml
+        echo "RUSTUP_TOOLCHAIN=$pinned" >> "$GITHUB_ENV"
+        reported=$(RUSTUP_TOOLCHAIN=$pinned rustc --version | cut -d' ' -f2)
+        test "$reported" = "$pinned" || { echo "rustc reports $reported, rust-toolchain.toml pins $pinned"; exit 1; }
+        RUSTUP_TOOLCHAIN=$pinned rustc --version
+        RUSTUP_TOOLCHAIN=$pinned cargo --version

@@ -1,0 +1,48 @@
+{
+  "version": 1,
+  "tools": {
+    "rustc": "1.100.1",
+    "harness": "drills/phase2/orchestrate.py + crates/sp-replica/examples/qual_node.rs (release sha256 05d88f6f52d0c29769f8fbf72fc9748a50de441afa01bdd10179f45e0e7a7c15)",
+    "storage_identity": {
+      "node-1": "/ /dev/sda1 ext4 rw,relatime,discard,errors=remount-ro (60G QEMU HARDDISK)",
+      "node-2": "/ /dev/sda1 ext4 rw,relatime,discard,errors=remount-ro (60G QEMU HARDDISK)",
+      "node-3": "/ /dev/sda1 ext4 rw,relatime,discard,errors=remount-ro (60G QEMU HARDDISK)"
+    },
+    "nic_cap": {
+      "node-1": "eth0:virtio (measured-cross-vm-tcp:108Mbps)",
+      "node-2": "eth0:virtio (measured-cross-vm-tcp:107Mbps)",
+      "node-3": "eth0:virtio (measured-cross-vm-tcp:108Mbps)"
+    },
+    "fault_mechanisms": {
+      "item_b": "SIGKILL (kill -9) of leader process under active load + full read-back and receipt reconciliation on survivors and restarted victim (PR-13: process kill, not physical power loss)",
+      "item_c": "stopped node data-directory removal + restart with new incarnation=2 + snapshot rejoin across all 65 groups (PR-13: directory loss, not independent physical disk failure)",
+      "item_e": "voter replacement 3 -> 4 across all 65 groups followed by rolling restart of all 3 active voters [1, 2, 4]",
+      "item_h": "3 cycles of guest abrupt reboot (echo b > /proc/sysrq-trigger) on a disposable Linux lab VM with ACK witnesses and post-reboot read-back verification (PR-13: VM-level abrupt reboot, not physical power loss)"
+    }
+  },
+  "records": [
+    {
+      "id": "phase2-items-b-c-e-h-failover-and-reconciliation",
+      "kind": "dist_failover",
+      "verdict": "PASS",
+      "digest": "69bbf758859a434c3b24bda996aa57b86c094563f2a78ab81ee98a76ba404ae0",
+      "commit": "de5d8e9e5b8a1d28c6713975372107133457db00",
+      "packages": ["sp-replica", "sp-control", "sp-storage"],
+      "counts": {
+        "acked": 17,
+        "healthy_p95_ack_us": 24979,
+        "resume_ms": 2646,
+        "caught_up_ms": 1377,
+        "service_ready_ms": 1377,
+        "snapshots_installed_groups": 65,
+        "replaced_groups": 65,
+        "groups_healthy_after_rolling_restart": 65,
+        "reboot_cycles": 3,
+        "missing_acks": 0,
+        "receipt_mismatches": 0,
+        "dir_loss_missing_acks": 0,
+        "reboot_missing_acks": 0
+      }
+    }
+  ]
+}

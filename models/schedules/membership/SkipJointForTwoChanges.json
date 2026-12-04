@@ -1,0 +1,18 @@
+{
+  "version": 2,
+  "name": "SkipJointForTwoChanges",
+  "model": "models/replica/Membership.tla",
+  "config": "SkipJointForTwoChanges",
+  "violates": "JointQuorumOverlap",
+  "constants": {"Nodes": ["n1", "n2", "n3", "n4"], "PrimarySlot": "s0", "OtherSlot": "s1", "MaxTerms": 1, "MaxLog": 2, "MaxChanges": 1},
+  "events": [
+    {"ev": "add_learner", "inc": 1, "node": "n4", "raft_id": 4, "replace": 1},
+    {"ev": "handshake", "format": "v1", "raft_id": 4},
+    {"ev": "install_snapshot", "cut": 0, "raft_id": 4},
+    {"ev": "propose_joint", "new_id": 4, "old_id": 2},
+    {"ev": "propose_data", "term": 1},
+    {"ev": "replicate", "idx": 1, "raft_id": 2},
+    {"ev": "replicate", "idx": 1, "raft_id": 4},
+    {"ev": "replicate", "idx": 2, "raft_id": 4}
+  ]
+}

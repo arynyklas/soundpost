@@ -1,0 +1,37 @@
+[package]
+name = "sp-storage"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+# The raw WAL layer (the sans-IO core, the driver, the codecs and the free functions that take a disk and a path),
+# which bypasses the owner object and its lock and latch, and the simulation driver of a group. A dev-dependency edge
+# may enable it; `cargo xtask deps check` fails when any non-dev edge does. It is never a default feature.
+testing = []
+# Task 1.9 Step 5b measurement only: the WAL driver leaves out the `sync_data` of the frontier file. It implies `testing`,
+# so `cargo xtask deps check` refuses it on any non-dev edge, and no build that certifies data may enable it.
+measure-no-frontier-sync = ["testing"]
+
+[dependencies]
+sp-sim = { version = "0.0.0", path = "../sp-sim" }
+sp-durablefs = { version = "0.0.0", path = "../sp-durablefs" }
+sp-model = { version = "0.0.0", path = "../sp-model" }
+# The opaque `Scope` every storage interface takes (plan, Global Constraints, "Isolation"). Tests obtain scopes from its
+# `testing` feature through the dev-dependency edge below, never through this one.
+sp-auth = { version = "0.0.0", path = "../sp-auth" }
+# The typed metadata store (`meta`). Its `StorageBackend` is the seam to `sp_sim::Disk`; the file backend that
+# `redb` also ships is never used (`docs/support/rust-dependencies.md`).
+redb = "5.0.0"
+# Optional RFC 8878 zstd page compression/decompression (Task 2.20, `docs/support/rust-dependencies.md`).
+# Pure Rust, MIT license, zero transitive dependencies (`default-features = false`, `std` only).
+ruzstd = { version = "0.9.1", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+# The integration tests reach the raw layer through this dev-only edge.
+sp-storage = { version = "0.0.0", path = ".", features = ["testing"] }
+sp-auth = { version = "0.0.0", path = "../sp-auth", features = ["testing"] }

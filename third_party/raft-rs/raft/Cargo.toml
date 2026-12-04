@@ -1,0 +1,46 @@
+[package]
+name = "raft"
+version = "0.7.0"
+authors = ["The TiKV Project Developers"]
+license = "Apache-2.0"
+keywords = ["raft", "distributed-systems", "ha"]
+repository = "https://github.com/tikv/raft-rs"
+homepage = "https://github.com/tikv/raft-rs"
+documentation = "https://docs.rs/raft"
+description = "The rust language implementation of Raft algorithm."
+categories = ["algorithms", "database-implementations"]
+edition = "2021"
+
+# Soundpost patches P1 and P2 (third_party/raft-rs/PATCHES.md). P1: no `protobuf-codec` feature, no `bytes`
+# dependency; `prost-codec` is the only codec and a no-op marker. P2: no `rand` dependency (the election-timeout
+# draw is injected, `src/timeout.rs`). Upstream benches and examples are not vendored (no `criterion`).
+[features]
+# `default-logger` (upstream's default) is not a default here: it pulls `slog-stdlog`, `slog-envlogger` and `slog-term`,
+# which no product build wants; the harness and the lab workspace ask for it explicitly.
+default = ["prost-codec"]
+# Enable failpoints
+failpoints = ["fail/failpoints"]
+prost-codec = ["raft-proto/prost-codec"]
+default-logger = ["slog-stdlog", "slog-envlogger", "slog-term"]
+
+# Make sure to synchronize updates with Harness.
+[dependencies]
+fxhash = "0.2.1"
+fail = { version = "0.4", optional = true }
+getset = "0.1.1"
+thiserror = "1.0"
+raft-proto = { path = "../proto", version = "0.7.0", default-features = false }
+slog = "2.2"
+slog-envlogger = { version = "2.1.0", optional = true }
+slog-stdlog = { version = "4", optional = true }
+slog-term = { version = "2.4.0", optional = true }
+
+[dev-dependencies]
+regex = "1"
+slog-async = "2.3.0"
+slog-envlogger = "2.1.0"
+slog-stdlog = "4"
+slog-term = "2.4.0"
+anyhow = "1.0.40"
+datadriven = { path = "../datadriven", version = "0.1.0" }
+itertools = "0.10.0"

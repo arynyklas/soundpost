@@ -1,0 +1,36 @@
+# cargo-deny policy of the lab-only fuzz crate. Run from the repository root:
+#   cargo deny --manifest-path fuzz/Cargo.toml --config fuzz/deny.toml check
+# It is the repository policy (../deny.toml, docs/support/rust-dependencies.md) plus one exception: `libfuzzer-sys` carries
+# LLVM's libFuzzer source, so its license is `(MIT OR Apache-2.0) AND NCSA`, and NCSA (the University of Illinois/NCSA
+# Open Source License, a permissive BSD-style license) is not on the allow list. The exception names that crate only; no
+# other crate of the fuzz graph may use it. The fuzz crate is never part of a release (its own workspace, its own lock).
+
+[graph]
+targets = ["x86_64-unknown-linux-gnu"]
+
+[licenses]
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Zlib",
+]
+confidence-threshold = 0.93
+exceptions = [{ allow = ["NCSA"], crate = "libfuzzer-sys" }]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []
+
+[advisories]
+unmaintained = "workspace"
+yanked = "warn"

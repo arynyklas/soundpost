@@ -1,0 +1,27 @@
+{
+  "version": 1,
+  "tools": {
+    "cargo-fuzz": "0.13.2 on nightly-2026-11-28",
+    "libfuzzer-sys": "0.4.13",
+    "executions": "wal_frame 2,593,840; frontier_slot 5,142,385; segment_decode 3,343,468; snapshot_decode 5,915,205; generation_decode 12,784,557; wal_recover 250,669",
+    "note": "Refreshed on frozen Phase 2 product tree de5d8e9e (R-36); 30,030,124 total executions across all 6 Phase 1 targets with 0 crashes; wal_recover clean-WAL generator aligned with Task 2.8 D7.1-23 commit <= last_index invariant"
+  },
+  "records": [
+    {
+      "id": "fuzz-6-targets",
+      "kind": "fuzz",
+      "verdict": "PASS",
+      "digest": "69bbf758859a434c3b24bda996aa57b86c094563f2a78ab81ee98a76ba404ae0",
+      "commit": "de5d8e9e5b8a1d28c6713975372107133457db00",
+      "packages": [
+        "sp-storage",
+        "sp-durablefs"
+      ],
+      "counts": {
+        "targets": 6,
+        "seconds_per_target": 661,
+        "crashes": 0
+      }
+    }
+  ]
+}
