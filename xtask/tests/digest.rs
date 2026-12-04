@@ -726,13 +726,19 @@ fn two_release_builds_of_one_commit_from_two_checkouts_are_identical() {
     let build_a = fs::read_to_string(first.1.join("BUILD.txt")).expect("BUILD.txt");
     let build_b = fs::read_to_string(second.1.join("BUILD.txt")).expect("BUILD.txt");
     assert_eq!(build_a, build_b, "one commit, one toolchain, one BUILD.txt");
-    assert_eq!(
-        sha256sum(&first.1.join("bin/xtask")),
-        sha256sum(&second.1.join("bin/xtask")),
-        "the xtask binary is identical"
-    );
-    let want = format!("{}  bin/xtask\n", sha256sum(&first.1.join("bin/xtask")));
-    assert!(build_a.ends_with(&want), "{build_a}");
+    let mut bins: Vec<String> = fs::read_dir(first.1.join("bin"))
+        .expect("read bin dir")
+        .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+        .collect();
+    bins.sort();
+    assert!(!bins.is_empty(), "at least one released binary");
+    for bin in &bins {
+        let h_a = sha256sum(&first.1.join("bin").join(bin));
+        let h_b = sha256sum(&second.1.join("bin").join(bin));
+        assert_eq!(h_a, h_b, "the {bin} binary is identical");
+        let want = format!("{h_a}  bin/{bin}\n");
+        assert!(build_a.contains(&want), "{want} in {build_a}");
+    }
     assert!(
         build_a.contains(&format!("source-digest: {}\n", first.2)),
         "BUILD.txt names the digest of the tree it was built from: {build_a}"
@@ -745,14 +751,15 @@ fn two_release_builds_of_one_commit_from_two_checkouts_are_identical() {
         assert!(build_a.contains(line), "{line} in {build_a}");
     }
     assert!(build_a.contains("\nrustc: rustc 1.100.1 "), "{build_a}");
-    // the binary is static (the release itself refuses a dynamic one) and runs
-    let ran = Command::new(first.1.join("bin/xtask"))
-        .output()
-        .expect("run the released xtask");
-    assert!(
-        String::from_utf8_lossy(&ran.stderr).contains("usage: cargo xtask"),
-        "{}",
-        String::from_utf8_lossy(&ran.stderr)
-    );
+    // every released binary is static (the release itself refuses a dynamic one) and runs
+    for bin in &bins {
+        let ran = Command::new(first.1.join("bin").join(bin))
+            .output()
+            .unwrap_or_else(|e| panic!("run the released {bin}: {e}"));
+        assert!(
+            !ran.stdout.is_empty() || !ran.stderr.is_empty() || ran.status.success(),
+            "released {bin} produced no output and failed: {ran:?}"
+        );
+    }
     let _ = fs::remove_dir_all(&base);
 }

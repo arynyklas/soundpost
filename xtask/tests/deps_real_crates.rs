@@ -58,19 +58,16 @@ impl Repo {
             );
         }
         repo.write("xtask/src/main.rs", "fn main() {}\n");
-        for krate in [
-            "sp-sim",
-            "sp-model",
-            "sp-auth",
-            "sp-durablefs",
-            "sp-storage",
-            "sp-replica",
-            "sp-control",
-        ] {
-            copy_tree(
-                &root.join("crates").join(krate),
-                &repo.dir.join("crates").join(krate),
-            );
+        for entry in fs::read_dir(root.join("crates")).expect("read crates/") {
+            let entry = entry.expect("crates entry");
+            if entry.file_type().expect("crates entry type").is_dir()
+                && entry.path().join("Cargo.toml").is_file()
+            {
+                copy_tree(
+                    &entry.path(),
+                    &repo.dir.join("crates").join(entry.file_name()),
+                );
+            }
         }
         // the path crates of the vendored raft-rs (`sp-replica` depends on them)
         for krate in ["raft", "proto"] {
