@@ -2455,6 +2455,44 @@ impl RegistryLedger {
         &self.restricted_readers
     }
 
+    pub fn orgs(&self) -> &BTreeMap<Id, OrgRecord> {
+        &self.orgs
+    }
+
+    pub fn projects(&self) -> &BTreeMap<(Id, Id), ProjectRecord> {
+        &self.projects
+    }
+
+    pub fn users(&self) -> &BTreeMap<Id, UserRecord> {
+        &self.users
+    }
+
+    pub fn memberships(&self) -> &BTreeMap<(Id, Id), MembershipRecord> {
+        &self.memberships
+    }
+
+    pub fn sources(&self) -> &BTreeMap<(Id, Id, Id), SourceRecord> {
+        &self.sources
+    }
+
+    pub fn typed_policies(&self) -> &BTreeMap<(Id, Id, Id), TypedSourcePolicyRecord> {
+        &self.typed_policies
+    }
+
+    pub fn elevations(&self) -> &BTreeMap<Id, ElevationGrantRecord> {
+        &self.elevations
+    }
+
+    pub fn api_tokens(&self) -> &BTreeMap<(Id, Id), ApiTokenRecord> {
+        &self.api_tokens
+    }
+
+    pub fn retention_overrides(
+        &self,
+    ) -> &BTreeMap<(Id, Option<Id>, RetentionKind), RetentionOverrideRecord> {
+        &self.retention_overrides
+    }
+
     pub fn retention_override(
         &self,
         org: Id,

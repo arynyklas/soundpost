@@ -705,6 +705,10 @@ where
         self.cell.current()
     }
 
+    pub fn cell(&self) -> &Arc<ViewCell> {
+        &self.cell
+    }
+
     pub fn source(&self) -> &Arc<StoreSource<X>> {
         &self.source
     }
@@ -724,6 +728,79 @@ where
 
     pub fn replica(&self) -> &ReplicaCore {
         &self.replica
+    }
+
+    pub fn is_leader(&self) -> bool {
+        self.replica.role() == StateRole::Leader
+    }
+
+    pub fn conf_members(&self) -> (Vec<u64>, Vec<u64>) {
+        let cs = self.replica.conf_state();
+        (cs.voters, cs.learners)
+    }
+
+    pub fn is_in_joint(&self) -> bool {
+        self.replica.is_in_joint()
+    }
+
+    pub fn peer_match_index(&self, peer_id: u64) -> Option<u64> {
+        self.replica.peer_match_index(peer_id)
+    }
+
+    /// Proposes adding `learner_id` via [`crate::membership::MembershipController`] and processes
+    /// the emitted Raft actions through this group's single WAL owner.
+    pub fn propose_add_learner(
+        &mut self,
+        controller: &mut crate::membership::MembershipController,
+        token: u64,
+        learner_id: u64,
+        membership: &crate::snapshot::ControlMembership,
+        clock: Option<&dyn Clock>,
+    ) -> Result<StepOutput, crate::membership::MembershipError> {
+        let mut out = StepOutput::default();
+        self.sync_domain_latch(clock, &mut out);
+        let actions =
+            controller.propose_add_learner(&mut self.replica, token, learner_id, membership)?;
+        self.process_replica_actions(actions, clock, &mut out);
+        Ok(out)
+    }
+
+    /// Proposes replacing `old_voter` with caught-up `new_learner` via joint consensus through
+    /// [`crate::membership::MembershipController`] (`D7.2-9`).
+    pub fn propose_replace_voter(
+        &mut self,
+        controller: &mut crate::membership::MembershipController,
+        token: u64,
+        old_voter: u64,
+        new_learner: u64,
+        node_of: &BTreeMap<u64, u64>,
+        clock: Option<&dyn Clock>,
+    ) -> Result<StepOutput, crate::membership::MembershipError> {
+        let mut out = StepOutput::default();
+        self.sync_domain_latch(clock, &mut out);
+        let actions = controller.propose_replace_voter_joint(
+            &mut self.replica,
+            token,
+            old_voter,
+            new_learner,
+            false,
+            node_of,
+        )?;
+        self.process_replica_actions(actions, clock, &mut out);
+        Ok(out)
+    }
+
+    /// Invokes orphan-joint leave hook on this group (`R-40`).
+    pub fn leave_joint_if_stuck(
+        &mut self,
+        controller: &mut crate::membership::MembershipController,
+        clock: Option<&dyn Clock>,
+    ) -> StepOutput {
+        let mut out = StepOutput::default();
+        self.sync_domain_latch(clock, &mut out);
+        let actions = controller.on_leader_or_apply(&mut self.replica);
+        self.process_replica_actions(actions, clock, &mut out);
+        out
     }
 
     pub fn group_rt(&self) -> &GroupRt {
@@ -3368,5 +3445,46 @@ where
                 )
             })
             .collect()
+    }
+
+    /// Iterates over all hosted `(slot, group)` entries.
+    pub fn slots(&self) -> impl Iterator<Item = (RouteSlot, &ReplicatedGroup<X>)> {
+        self.groups.iter().map(|(&s, g)| (s, g))
+    }
+
+    /// Mutably iterates over all hosted `(slot, group)` entries.
+    pub fn slots_mut(&mut self) -> impl Iterator<Item = (RouteSlot, &mut ReplicatedGroup<X>)> {
+        self.groups.iter_mut().map(|(&s, g)| (s, g))
+    }
+
+    /// Opens a real pull-only `sp_storage::live::Feed` subscribed to the hosted groups' live
+    /// [`ViewCell`]s (`C05-10`, `C06-3`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn subscribe(
+        &self,
+        clock: Arc<dyn Clock + Send + Sync>,
+        closing: Arc<std::sync::atomic::AtomicBool>,
+        limits: sp_storage::scan::ReadLimits,
+        live_slots: &Arc<sp_storage::slots::SlotPool>,
+        ctx: &Ctx,
+        scope: &Scope,
+        request: sp_storage::live::SubscribeRequest,
+    ) -> Result<sp_storage::live::Feed, Fault> {
+        if self.closing {
+            return Err(Fault::from(Cause::Closing));
+        }
+        let sources: Vec<sp_storage::live::ViewSubscribeSource> = self
+            .groups
+            .values()
+            .map(|g| sp_storage::live::ViewSubscribeSource {
+                group: g.group(),
+                cell: g.cell().clone(),
+                source: g.source().clone(),
+                deny: g.deny().clone(),
+            })
+            .collect();
+        sp_storage::live::subscribe_views(
+            sources, clock, closing, limits, live_slots, ctx, scope, request,
+        )
     }
 }

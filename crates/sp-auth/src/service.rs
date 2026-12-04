@@ -432,6 +432,17 @@ impl Credential {
         matches!(self.kind, CredentialKind::ServerToken { .. })
     }
 
+    pub fn expires_at(&self) -> Wall {
+        self.expires_at
+    }
+
+    pub fn token_digest(&self) -> Option<TokenDigest> {
+        match self.kind {
+            CredentialKind::Session { .. } => None,
+            CredentialKind::ServerToken { token_digest } => Some(token_digest),
+        }
+    }
+
     pub fn session_id(&self) -> Option<Id> {
         match self.kind {
             CredentialKind::Session { session_id, .. } => Some(session_id),
@@ -887,6 +898,100 @@ impl<S: AuthStore> AuthService<S> {
             return Err(Fault::from(Cause::NotFound));
         }
         Ok(scope)
+    }
+
+    /// Reconstructs a live session [`Credential`] from a verified `session_id` without re-hashing
+    /// the raw cookie (for backend seams that carry `CallerIdentity`).
+    pub fn reconstruct_session_credential(
+        &self,
+        session_id: Id,
+        clock: &dyn Clock,
+    ) -> Result<Credential, Fault> {
+        let session = self
+            .store
+            .get_session_by_id(session_id)?
+            .ok_or_else(|| Fault::from(Cause::Unauthenticated))?;
+        let now = clock.now_wall();
+        if session.revoked || now >= session.expires_at {
+            return Err(Fault::from(Cause::Unauthenticated));
+        }
+        let user = self
+            .store
+            .get_user(session.user_id)?
+            .ok_or_else(|| Fault::from(Cause::Unauthenticated))?;
+        if user.disabled || is_worker_principal(user.id) {
+            return Err(Fault::from(Cause::Unauthenticated));
+        }
+        Ok(Credential {
+            principal: user.id,
+            kind: CredentialKind::Session {
+                session_id: session.id,
+                reauthenticated_at: session.reauthenticated_at,
+            },
+            is_instance_admin: user.is_instance_admin,
+            expires_at: session.expires_at,
+        })
+    }
+
+    /// Reconstructs a live server-token [`Credential`] from its stored [`TokenDigest`].
+    pub fn reconstruct_server_token_credential(
+        &self,
+        digest: TokenDigest,
+        clock: &dyn Clock,
+    ) -> Result<Credential, Fault> {
+        let record = self
+            .store
+            .get_server_token_by_digest(digest)?
+            .ok_or_else(|| Fault::from(Cause::Unauthenticated))?;
+        let now = clock.now_wall();
+        if !record.is_active(now) || is_worker_principal(record.principal) {
+            return Err(Fault::from(Cause::Unauthenticated));
+        }
+        let user = self
+            .store
+            .get_user(record.principal)?
+            .ok_or_else(|| Fault::from(Cause::Unauthenticated))?;
+        if user.disabled {
+            return Err(Fault::from(Cause::Unauthenticated));
+        }
+        Ok(Credential {
+            principal: user.id,
+            kind: CredentialKind::ServerToken {
+                token_digest: digest,
+            },
+            is_instance_admin: false,
+            expires_at: record.expires_at,
+        })
+    }
+
+    /// Issues a short-lived ingest [`Scope`] bound to an already-verified private or browser source
+    /// credential (`(org_id, project_id, source_id)`).
+    pub fn authorize_source_ingest(
+        &self,
+        org_id: Id,
+        project_id: Id,
+        source_id: Id,
+        clock: &dyn Clock,
+    ) -> Result<Scope, Fault> {
+        let org = self
+            .store
+            .get_org(org_id)?
+            .ok_or_else(|| Fault::from(Cause::NotFound))?;
+        let Some(proj) = org.projects.get(&project_id) else {
+            return Err(Fault::from(Cause::NotFound));
+        };
+        if org.retired || proj.retired {
+            return Err(Fault::from(Cause::NotFound));
+        }
+        let lease = clock.now_mono().plus(MAX_COMPUTE_LEASE);
+        Ok(Scope::issue(
+            org.id,
+            source_id,
+            org.policy_epoch,
+            [(project_id, Permission::TelemetryIngest)],
+            [],
+        )
+        .with_lease(lease))
     }
 
     /// Authorizes a public browser write-only key (`sp_pub_`) for ingestion from an exact configured

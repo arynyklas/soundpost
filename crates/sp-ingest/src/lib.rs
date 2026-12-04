@@ -45,9 +45,9 @@ pub use normalize::{
 };
 pub use policy::{
     ActiveRestrictedRawPolicy, CAPTURE_POLICY_ALGORITHM, CAPTURE_POLICY_VERSION,
-    CapturePolicyEnvelope, CapturePolicyPayload, EffectiveCapturePolicy, LocalCaptureBaseline,
-    MAX_POLICY_ENVELOPE_BYTES, PolicyBinding, PolicyError, ROUTING_VERSION, RegisteredLogTemplate,
-    RegisteredTemplateField, ResourceRegistry, SourceDescriptor, SourceFenceState, SourceGrant,
-    TemplateFieldType, TrustedPolicyKeys, evaluate_capture_policy, key_id_for_public_key,
-    resolve_source_grant,
+    CapturePolicyEnvelope, CapturePolicyPayload, CapturePolicySigner, EffectiveCapturePolicy,
+    LocalCaptureBaseline, MAX_POLICY_ENVELOPE_BYTES, PolicyBinding, PolicyError, ROUTING_VERSION,
+    RegisteredLogTemplate, RegisteredTemplateField, ResourceRegistry, SourceDescriptor,
+    SourceFenceState, SourceGrant, TemplateFieldType, TrustedPolicyKeys, evaluate_capture_policy,
+    key_id_for_public_key, resolve_source_grant,
 };

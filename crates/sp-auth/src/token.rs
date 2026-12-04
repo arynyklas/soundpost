@@ -226,6 +226,10 @@ impl core::hash::Hash for TokenDigest {
 }
 
 impl TokenDigest {
+    pub const fn from_bytes(bytes: [u8; 32]) -> TokenDigest {
+        TokenDigest(bytes)
+    }
+
     pub fn as_bytes(&self) -> &[u8; 32] {
         &self.0
     }
@@ -441,6 +445,14 @@ impl BootstrapTokenRecord {
 
     pub fn is_consumed(&self) -> bool {
         self.consumed
+    }
+
+    pub fn digest(&self) -> TokenDigest {
+        self.digest
+    }
+
+    pub fn from_persisted(digest: TokenDigest, consumed: bool) -> BootstrapTokenRecord {
+        BootstrapTokenRecord { digest, consumed }
     }
 
     /// Verifies `presented` in constant time without consuming it (for pre-KDF checks).

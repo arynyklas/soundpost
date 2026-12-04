@@ -428,6 +428,10 @@ impl core::hash::Hash for RecoveryCodeHash {
 }
 
 impl RecoveryCodeHash {
+    pub const fn from_bytes(bytes: [u8; 32]) -> RecoveryCodeHash {
+        RecoveryCodeHash(bytes)
+    }
+
     pub fn as_bytes(&self) -> &[u8; 32] {
         &self.0
     }

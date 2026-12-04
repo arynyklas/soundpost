@@ -140,6 +140,63 @@ impl TrustedPolicyKeys {
     }
 }
 
+/// Owned Ed25519 installation policy signer (`C09-2`), keeping `ring` encapsulated in `sp-ingest`.
+pub struct CapturePolicySigner {
+    key_pair: Ed25519KeyPair,
+    public_key: [u8; 32],
+    key_id: String,
+}
+
+impl CapturePolicySigner {
+    /// Builds a signer deterministically from a 32-byte Ed25519 seed.
+    pub fn from_seed(seed: &[u8; 32]) -> Result<CapturePolicySigner, PolicyError> {
+        let key_pair = Ed25519KeyPair::from_seed_unchecked(seed)
+            .map_err(|_| PolicyError::Malformed("ed25519_seed"))?;
+        let public_key: [u8; 32] = key_pair
+            .public_key()
+            .as_ref()
+            .try_into()
+            .map_err(|_| PolicyError::Malformed("ed25519_pubkey"))?;
+        let key_id = key_id_for_public_key(&public_key);
+        Ok(CapturePolicySigner {
+            key_pair,
+            public_key,
+            key_id,
+        })
+    }
+
+    pub fn key_id(&self) -> &str {
+        &self.key_id
+    }
+
+    pub fn public_key(&self) -> [u8; 32] {
+        self.public_key
+    }
+
+    /// Signs a canonical [`CapturePolicyPayload`] into a [`CapturePolicyEnvelope`].
+    pub fn sign_payload(
+        &self,
+        payload: &CapturePolicyPayload,
+    ) -> Result<CapturePolicyEnvelope, PolicyError> {
+        CapturePolicyEnvelope::sign(payload, self.key_id.clone(), &self.key_pair)
+    }
+
+    /// Signs arbitrary canonical bytes (e.g. `TypedSourcePolicyRecord` hash) with Ed25519.
+    pub fn sign_bytes(&self, message: &[u8]) -> [u8; 64] {
+        let sig = self.key_pair.sign(message);
+        let mut out = [0u8; 64];
+        out.copy_from_slice(sig.as_ref());
+        out
+    }
+
+    /// Returns a [`TrustedPolicyKeys`] map containing this signer's pinned public key.
+    pub fn trusted_keys(&self) -> TrustedPolicyKeys {
+        let mut keys = TrustedPolicyKeys::new();
+        let _ = keys.insert(self.key_id.clone(), self.public_key);
+        keys
+    }
+}
+
 /// Computes the canonical installation key-ID fingerprint (32 lowercase hex chars = first 16 bytes
 /// of SHA-256 over the 32-byte Ed25519 public key).
 pub fn key_id_for_public_key(public_key: &[u8; 32]) -> String {

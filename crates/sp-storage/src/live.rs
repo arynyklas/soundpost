@@ -765,3 +765,69 @@ impl Feed {
         })
     }
 }
+
+/// View-backed group handle passed to [`subscribe_views`] for live subscriptions over hosted
+/// [`crate::view::ViewCell`]s (e.g. from `sp-replica::engine::ReplicatedNode`).
+#[derive(Clone)]
+pub struct ViewSubscribeSource {
+    pub group: Id,
+    pub cell: Arc<crate::view::ViewCell>,
+    pub source: Arc<dyn crate::view::RecordSource>,
+    pub deny: Arc<crate::deny::DenyEpoch>,
+}
+
+struct UnusedReceiptLookup;
+
+impl crate::scan::ReceiptLookup for UnusedReceiptLookup {
+    fn lookup_receipt(
+        &self,
+        _ctx: &Ctx,
+        _key: &crate::meta::ReceiptKey,
+    ) -> Result<(u64, Option<crate::meta::Receipt>), Fault> {
+        Err(Fault::from(Cause::Unsupported))
+    }
+}
+
+/// Starts a live [`Feed`] directly over hosted group [`ViewSubscribeSource`]s (used by
+/// `ReplicatedNode::subscribe` in Phase 3 without duplicating `Feed` logic).
+#[allow(clippy::too_many_arguments)]
+pub fn subscribe_views(
+    sources: Vec<ViewSubscribeSource>,
+    clock: Arc<dyn Clock + Send + Sync>,
+    closing: Arc<std::sync::atomic::AtomicBool>,
+    limits: crate::scan::ReadLimits,
+    live_slots: &Arc<SlotPool>,
+    ctx: &Ctx,
+    scope: &Scope,
+    request: SubscribeRequest,
+) -> Result<Feed, Fault> {
+    if closing.load(Ordering::SeqCst) {
+        return Err(Fault::from(Cause::Closing));
+    }
+    ctx.check(&*clock)?;
+    let receipts: Arc<dyn crate::scan::ReceiptLookup> = Arc::new(UnusedReceiptLookup);
+    let mut groups = Vec::with_capacity(sources.len());
+    let mut epochs = Vec::with_capacity(sources.len());
+    for s in sources {
+        epochs.push(s.deny.clone());
+        groups.push(crate::scan::GroupRead {
+            group: s.group,
+            cell: s.cell,
+            source: s.source,
+            deny: s.deny,
+            receipts: receipts.clone(),
+        });
+    }
+    let env = ReadEnv {
+        clock,
+        closing,
+        limits,
+        groups: Arc::new(groups),
+        epochs: Arc::new(epochs),
+        hooks: Arc::new(crate::scan::Hooks::default()),
+        pins: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        ids: Arc::new(std::sync::atomic::AtomicU64::new(1)),
+        registry: Arc::new(Mutex::new(Vec::new())),
+    };
+    start(&env, live_slots, ctx, scope, request)
+}
