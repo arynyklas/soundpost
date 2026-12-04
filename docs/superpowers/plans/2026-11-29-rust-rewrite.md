@@ -589,3 +589,14 @@ These are inputs to the phase plans, not tasks yet. Each phase plan itemizes its
 | Verification cost (TLC, fuzz, mutation, seed campaigns) | slower phases | small models; campaigns on lab VMs, not per commit; budgets set from measured throughput |
 | Lab removed 2026-12-06 | Phase 2/8 blocked | extension MR pending a human merge (new remove-by 2027-01-31) |
 | Scale (~199k product lines, ~104k harness lines, ~314k test lines in Go) | estimate overrun | phase gates, parallel lanes after Phase 3, stop rules per phase |
+
+---
+
+## Plan Review & Adjustments (2026-12-04, Controller Rulings R-43 to R-49)
+
+Following Phase 2 exit gate PASS (`2a7f33a7`, `1315/1315 pass`), the Phases 3–8 master plan was reviewed and adjusted without weakening any obligation or exit gate (full details in [`2026-12-04-rust-rewrite-phase3.md`](2026-12-04-rust-rewrite-phase3.md)):
+
+1. **R-43 (Dependency hygiene & single upfront vendoring batch):** Reject `openidconnect` (RUSTSEC-2023-0071 + `CDLA-Permissive-2.0`), `lettre` (`0BSD`), `rustls-pemfile` (RUSTSEC-2025-0134), and `rand`/`hmac`/`jsonwebtoken`. Build owned OIDC/JWKS and owned SMTP over already-locked `ring` + `tokio-rustls` + `hyper-util`, and an owned Go-flag-compatible CLI parser. Vendor the clean Phase 3–7 batch (`axum`, `hyper`, `hyper-util`, `http`, `http-body-util`, `tower`, `serde_json`, `argon2`, `flate2`+`miniz_oxide`, `serde-saphyr`) upfront in one audited commit.
+2. **R-44 – R-47 (Pre-code spec conflict resolutions):** Pin `P-replay-8` (`corrupt`/`cancelled`/`timeout` non-retryable, `unavailable`/`stale` 503 retryable + `Retry-After`), align `P-ingest-6` with `R-12` (hash before normalization), add `latched_domains` to `/readyz` (`D7.1-15`), and pin `/ingest/v1/*` credential errors to content-free `403 forbidden`.
+3. **R-48 (Honest cross-phase route & e2e staging):** Phase 3 implements all auth/ingest/admin/adapter/health/SSE-live/UI-shell routes end-to-end and mounts Phase 4/5 routes behind typed traits returning `Unsupported` until Phases 4–5 attach real engines; SDK suites, `sp-diffref`, and Phase 3 Chromium e2e gate Phase 3, while full 31-spec multi-browser e2e gates Phases 4–5 and 8.
+4. **R-49 (No duplicate TLA+ models & parallel Phases 4–6):** Reuse Phase 2's `TwoSlotControl` (31.8M states) for quota-reservation and C12 deletion-barrier safety; focus Phase 5's new TLA+ models on `OutboxFencedClaim` and `BackupRestoreAuthority`. Execute Phases 4, 5, and 6 in parallel lanes immediately after Phase 3 exit gate PASS.

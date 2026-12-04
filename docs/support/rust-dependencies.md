@@ -176,31 +176,102 @@ Measured release-mode (`--release`, single core on Linux x86_64) sealed segment 
 |---|---|---|---|---|---|
 | `ruzstd` | 0.9.1 | MIT | locked | pure-Rust RFC 8878 zstd compression/decompression for typed sealed pages (`sp-storage`, `default-features = false`, `std`, zero transitive deps) | controller under owner delegation, 2026-12-03, Task 2.20 |
 
+### Locked at Task 3.1 (R-43 / D111, Phases 3–7 upfront batch)
+
+Single upfront dependency batch for Phases 3–7 (`R-43`, D111): HTTP/1.1+2 server and HTTPS client (`axum` 0.8.9, `hyper` 1.13.0, `hyper-util` 0.1.21, `http` 1.6.0, `http-body-util` 0.1.5, `tower` 0.5.3), standard JSON DTOs (`serde_json` 1.0.154; canonical JSON remains owned in `sp-model`), Argon2id password KDF (`argon2` 0.6.0, `default-features = false`, `alloc`), pure-Rust gzip decompression (`flate2` 1.1.11, `default-features = false`, `rust_backend` / `miniz_oxide`), and strict YAML configuration parsing (`serde-saphyr` 2.2.0, D111). `openidconnect`, `lettre`, `rustls-pemfile`, `hmac`, `rand`, and `jsonwebtoken` remain unadopted: OIDC/JWKS and SMTP are authored cleanly over already-locked `ring` + `tokio-rustls` + `hyper-util`, keeping `Cargo.lock` free of `rand` (`I-rep-3`), free of RustSec advisories, and free of license exceptions. Vendored on the egress lab VM (`cargo vendor --manifest-path Cargo.toml --sync fuzz/Cargo.toml vendor-rust`); licenses read directly from each vendored crate's own `Cargo.toml`.
+
+| Crate | Version | License | Status | Purpose | Approver |
+|---|---|---|---|---|---|
+| `adler2` | 2.0.1 | 0BSD OR MIT OR Apache-2.0 | locked | Adler-32 checksum under `miniz_oxide` | controller under owner delegation (R-43), 2026-12-04, Task 3.1 |
+| `annotate-snippets` | 0.12.18 | MIT OR Apache-2.0 | locked | diagnostic formatting under `serde-saphyr` | controller under owner delegation (R-43), 2026-12-04, Task 3.1 |
+| `anstyle` | 1.0.15 | MIT OR Apache-2.0 | locked | ANSI styling types under `annotate-snippets` | controller under owner delegation (R-43), 2026-12-04, Task 3.1 |
+| `argon2` | 0.6.0 | MIT OR Apache-2.0 | locked | Argon2id password KDF in `sp-auth` (`default-features = false`, `alloc`) | controller under owner delegation (R-43), 2026-12-04, Task 3.1 |
+| `arraydeque` | 0.5.1 | MIT/Apache-2.0 | locked | bounded ring buffer under `granit-parser` | controller under owner delegation (R-43), 2026-12-04, Task 3.1 |
+| `atomic-waker` | 1.1.2 | Apache-2.0 OR MIT | locked | async waker primitive under `h2` and `hyper` | controller under owner delegation (R-43), 2026-12-04, Task 3.1 |
+| `autocfg` | 1.5.1 | Apache-2.0 OR MIT | locked | build-time feature probe under `num-traits` | controller under owner delegation (R-43), 2026-12-04, Task 3.1 |
+| `axum` | 0.8.9 | MIT | locked | HTTPS router and extractors in `sp-httpapi` | controller under owner delegation (R-43), 2026-12-04, Task 3.1 |
+| `axum-core` | 0.5.6 | MIT | locked | core traits and response types under `axum` | controller under owner delegation (R-43), 2026-12-04, Task 3.1 |
+| `base64` | 0.23.1 | MIT OR Apache-2.0 | locked | base64 decoding under `serde-saphyr` | controller under owner delegation (R-43), 2026-12-04, Task 3.1 |
+| `base64ct` | 1.8.3 | Apache-2.0 OR MIT | locked | constant-time base64 under `phc` / `password-hash` | controller under owner delegation (R-43), 2026-12-04, Task 3.1 |
+| `blake2` | 0.11.0 | MIT OR Apache-2.0 | locked | BLAKE2b hash primitive under `argon2` | controller under owner delegation (R-43), 2026-12-04, Task 3.1 |
+| `cmov` | 0.5.4 | Apache-2.0 OR MIT | locked | constant-time conditional moves under `ctutils` | controller under owner delegation (R-43), 2026-12-04, Task 3.1 |
+| `core_detect` | 1.0.0 | MIT/Apache-2.0 | locked | CPU feature probe under `simd-adler32` | controller under owner delegation (R-43), 2026-12-04, Task 3.1 |
+| `crc32fast` | 1.5.6 | MIT OR Apache-2.0 | locked | CRC32 checksum under `flate2` | controller under owner delegation (R-43), 2026-12-04, Task 3.1 |
+| `ctutils` | 0.4.8 | Apache-2.0 OR MIT | locked | constant-time utilities under `argon2` / `password-hash` | controller under owner delegation (R-43), 2026-12-04, Task 3.1 |
+| `encoding_rs` | 0.8.44 | (Apache-2.0 OR MIT) AND BSD-3-Clause | locked | text decoding under `serde-saphyr` / `multer` | controller under owner delegation (R-43), 2026-12-04, Task 3.1 |
+| `encoding_rs_io` | 0.1.8 | MIT OR Apache-2.0 | locked | streaming decoder adapter under `serde-saphyr` | controller under owner delegation (R-43), 2026-12-04, Task 3.1 |
+| `flate2` | 1.1.11 | MIT OR Apache-2.0 | locked | pure-Rust gzip/deflate decompression in `sp-ingest` (`rust_backend` / `miniz_oxide`) | controller under owner delegation (R-43), 2026-12-04, Task 3.1 |
+| `fnv` | 1.0.7 | Apache-2.0 / MIT | locked | fast non-crypto hasher under `http` / `h2` | controller under owner delegation (R-43), 2026-12-04, Task 3.1 |
+| `form_urlencoded` | 1.2.3 | MIT OR Apache-2.0 | locked | query string decoding under `serde_urlencoded` | controller under owner delegation (R-43), 2026-12-04, Task 3.1 |
+| `futures-channel` | 0.3.34 | MIT OR Apache-2.0 | locked | async channels under `hyper` / `futures-util` | controller under owner delegation (R-43), 2026-12-04, Task 3.1 |
+| `futures-core` | 0.3.34 | MIT OR Apache-2.0 | locked | `Stream` trait under `axum` / `hyper` | controller under owner delegation (R-43), 2026-12-04, Task 3.1 |
+| `futures-sink` | 0.3.34 | MIT OR Apache-2.0 | locked | `Sink` trait under `futures-util` / `h2` | controller under owner delegation (R-43), 2026-12-04, Task 3.1 |
+| `futures-task` | 0.3.34 | MIT OR Apache-2.0 | locked | task waker utilities under `futures-util` | controller under owner delegation (R-43), 2026-12-04, Task 3.1 |
+| `futures-util` | 0.3.34 | MIT OR Apache-2.0 | locked | async combinators under `axum` / `hyper` | controller under owner delegation (R-43), 2026-12-04, Task 3.1 |
+| `granit-parser` | 2.2.0 | MIT OR Apache-2.0 | locked | YAML 1.2 parser engine under `serde-saphyr` | controller under owner delegation (R-43 / D111), 2026-12-04, Task 3.1 |
+| `h2` | 0.4.21 | MIT | locked | HTTP/2 framing under `hyper` | controller under owner delegation (R-43), 2026-12-04, Task 3.1 |
+| `http` | 1.6.0 | MIT OR Apache-2.0 | locked | HTTP request/response/status types in `sp-httpapi` and `sp-diffref` | controller under owner delegation (R-43), 2026-12-04, Task 3.1 |
+| `http-body` | 1.1.0 | MIT | locked | streaming HTTP body trait under `hyper` / `axum` | controller under owner delegation (R-43), 2026-12-04, Task 3.1 |
+| `http-body-util` | 0.1.5 | MIT | locked | HTTP body combinators and bounded collection in `sp-httpapi` and `sp-diffref` | controller under owner delegation (R-43), 2026-12-04, Task 3.1 |
+| `httparse` | 1.10.1 | MIT OR Apache-2.0 | locked | HTTP/1.x parser under `hyper` | controller under owner delegation (R-43), 2026-12-04, Task 3.1 |
+| `httpdate` | 1.0.3 | MIT OR Apache-2.0 | locked | IMF-fixdate formatting under `hyper` | controller under owner delegation (R-43), 2026-12-04, Task 3.1 |
+| `hyper` | 1.13.0 | MIT | locked | HTTP/1.1+2 server and client protocol implementation | controller under owner delegation (R-43), 2026-12-04, Task 3.1 |
+| `hyper-util` | 0.1.21 | MIT | locked | Tokio HTTP/HTTPS server and client connectors | controller under owner delegation (R-43), 2026-12-04, Task 3.1 |
+| `itoa` | 1.0.19 | MIT OR Apache-2.0 | locked | integer formatting under `serde_json` / `hyper` | controller under owner delegation (R-43), 2026-12-04, Task 3.1 |
+| `matchit` | 0.8.4 | MIT AND BSD-3-Clause | locked | radix-tree path router under `axum` | controller under owner delegation (R-43), 2026-12-04, Task 3.1 |
+| `memchr` | 2.8.3 | Unlicense OR MIT | locked | fast byte scanning under `serde_json` / `multer` / `axum` | controller under owner delegation (R-43), 2026-12-04, Task 3.1 |
+| `mime` | 0.3.18 | MIT OR Apache-2.0 | locked | MIME media types under `axum` / `multer` | controller under owner delegation (R-43), 2026-12-04, Task 3.1 |
+| `miniz_oxide` | 0.9.1 | MIT OR Zlib OR Apache-2.0 | locked | pure-Rust DEFLATE implementation under `flate2` | controller under owner delegation (R-43), 2026-12-04, Task 3.1 |
+| `multer` | 3.1.0 | MIT | locked | streaming multipart parser under `axum` (`multipart` feature) | controller under owner delegation (R-43), 2026-12-04, Task 3.1 |
+| `multiversion_no_op` | 1.0.0 | Apache-2.0 OR MIT | locked | dispatch helper under `simd-adler32` | controller under owner delegation (R-43), 2026-12-04, Task 3.1 |
+| `nohash-hasher` | 0.2.0 | Apache-2.0 OR MIT | locked | identity hasher under `serde-saphyr` | controller under owner delegation (R-43), 2026-12-04, Task 3.1 |
+| `num-traits` | 0.2.19 | MIT OR Apache-2.0 | locked | numeric traits under `serde-saphyr` | controller under owner delegation (R-43), 2026-12-04, Task 3.1 |
+| `password-hash` | 0.6.1 | MIT OR Apache-2.0 | locked | PHC password-hash format under `argon2` | controller under owner delegation (R-43), 2026-12-04, Task 3.1 |
+| `percent-encoding` | 2.3.2 | MIT OR Apache-2.0 | locked | URL percent-encoding under `axum` / `form_urlencoded` | controller under owner delegation (R-43), 2026-12-04, Task 3.1 |
+| `phc` | 0.6.1 | Apache-2.0 OR MIT | locked | PHC string format parser under `password-hash` | controller under owner delegation (R-43), 2026-12-04, Task 3.1 |
+| `ryu` | 1.0.23 | Apache-2.0 OR BSL-1.0 | locked | float formatting under `serde-saphyr` | controller under owner delegation (R-43), 2026-12-04, Task 3.1 |
+| `scopeguard` | 1.2.0 | MIT OR Apache-2.0 | locked | scope guard utility under `serde-saphyr` | controller under owner delegation (R-43), 2026-12-04, Task 3.1 |
+| `serde-saphyr` | 2.2.0 | MIT OR Apache-2.0 | locked | strict YAML config parser in `sp-auth` (D111) | controller under owner delegation (R-43 / D111), 2026-12-04, Task 3.1 |
+| `serde_json` | 1.0.154 | MIT OR Apache-2.0 | locked | standard JSON DTO codecs (canonical JSON remains owned in `sp-model`) | controller under owner delegation (R-43), 2026-12-04, Task 3.1 |
+| `serde_path_to_error` | 0.1.20 | MIT OR Apache-2.0 | locked | structured error path reporting under `axum` | controller under owner delegation (R-43), 2026-12-04, Task 3.1 |
+| `serde_urlencoded` | 0.7.1 | MIT/Apache-2.0 | locked | query string deserialization under `axum` | controller under owner delegation (R-43), 2026-12-04, Task 3.1 |
+| `signal-hook-registry` | 1.4.8 | MIT OR Apache-2.0 | locked | Unix signal registration under `tokio` (`signal` feature) | controller under owner delegation (R-43), 2026-12-04, Task 3.1 |
+| `simd-adler32` | 0.3.10 | MIT | locked | accelerated Adler-32 under `miniz_oxide` | controller under owner delegation (R-43), 2026-12-04, Task 3.1 |
+| `simdutf8` | 0.1.5 | MIT OR Apache-2.0 | locked | UTF-8 validation under `granit-parser` | controller under owner delegation (R-43), 2026-12-04, Task 3.1 |
+| `slab` | 0.4.12 | MIT | locked | slab allocator under `h2` / `futures-util` | controller under owner delegation (R-43), 2026-12-04, Task 3.1 |
+| `smallvec` | 1.16.6 | MIT OR Apache-2.0 | locked | stack-allocated small vectors under `hyper` / `granit-parser` | controller under owner delegation (R-43), 2026-12-04, Task 3.1 |
+| `spin` | 0.9.9 | MIT | locked | spinlock primitive under `multer` | controller under owner delegation (R-43), 2026-12-04, Task 3.1 |
+| `sync_wrapper` | 1.0.2 | Apache-2.0 | locked | `Sync` wrapper under `axum` | controller under owner delegation (R-43), 2026-12-04, Task 3.1 |
+| `tokio-util` | 0.7.20 | MIT | locked | `tokio` stream/codec utilities under `h2` / `hyper-util` | controller under owner delegation (R-43), 2026-12-04, Task 3.1 |
+| `tower` | 0.5.3 | MIT | locked | HTTP service combinators in `sp-httpapi` | controller under owner delegation (R-43), 2026-12-04, Task 3.1 |
+| `tower-layer` | 0.3.3 | MIT | locked | service layer trait under `tower` / `axum` | controller under owner delegation (R-43), 2026-12-04, Task 3.1 |
+| `tower-service` | 0.3.3 | MIT | locked | `Service` trait under `tower` / `hyper-util` / `axum` | controller under owner delegation (R-43), 2026-12-04, Task 3.1 |
+| `tracing` | 0.1.44 | MIT | locked | instrumentation hooks under `h2` / `axum` | controller under owner delegation (R-43), 2026-12-04, Task 3.1 |
+| `tracing-core` | 0.1.36 | MIT | locked | core types under `tracing` | controller under owner delegation (R-43), 2026-12-04, Task 3.1 |
+| `try-lock` | 0.2.5 | MIT | locked | lightweight lock under `want` / `hyper` | controller under owner delegation (R-43), 2026-12-04, Task 3.1 |
+| `unicode-width` | 0.2.3 | MIT OR Apache-2.0 | locked | column width under `annotate-snippets` | controller under owner delegation (R-43), 2026-12-04, Task 3.1 |
+| `version_check` | 0.9.5 | MIT/Apache-2.0 | locked | rustc version probe under `serde-saphyr` | controller under owner delegation (R-43), 2026-12-04, Task 3.1 |
+| `want` | 0.3.2 | MIT | locked | readiness signalling under `hyper` | controller under owner delegation (R-43), 2026-12-04, Task 3.1 |
+| `zmij` | 1.0.23 | MIT | locked | float formatting under `serde_json` | controller under owner delegation (R-43), 2026-12-04, Task 3.1 |
+
 ### Candidates (proposed, not in `Cargo.lock`)
 
 The plan's candidate table, resolved on a lab VM with internet access at the versions below (latest stable; `rustls` 0.24-dev and `libc` 1.0-alpha excluded), license read from each crate's own manifest and license files. A candidate becomes `locked` only in the task that first uses it, with `cargo deny`, the license texts and the feature rule rerun then. Transitive packages get their own rows then; the notes record what the probe found.
 
 | Crate | Version | License | Status | Purpose | Approver |
 |---|---|---|---|---|---|
-| `hyper` | 1.13.0 | MIT | candidate, not locked | HTTP | candidate, not approved |
-| `hyper-util` | 0.1.21 | MIT | candidate, not locked | HTTP client for providers | candidate, not approved |
-| `axum` | 0.8.9 | MIT | candidate, not locked | HTTP routing | candidate, not approved |
-| `tower` | 0.5.3 | MIT | candidate, not locked | service layers | candidate, not approved |
 | `rustls-pemfile` | 2.2.0 | Apache-2.0 OR ISC OR MIT | candidate, not locked | do not adopt: RUSTSEC-2025-0134, unmaintained; `rustls-pki-types` parses PEM | candidate, not approved |
 | `aws-lc-rs` | 1.19.0 | ISC AND (Apache-2.0 OR ISC) | candidate, not locked | rustls crypto provider option B (D111); `aws-lc-sys` 0.47.0 carries the C library | candidate, not approved |
-| `serde_json` | 1.0.154 | MIT OR Apache-2.0 | candidate, not locked | JSON; canonical JSON is owned code in `sp-model` | candidate, not approved |
 | `crc32c` | 0.6.9 | MIT OR Apache-2.0 | candidate, not locked | WAL and segment frame checksums | candidate, not approved |
-| `argon2` | 0.6.0 | MIT OR Apache-2.0 | candidate, not locked | password hashing | candidate, not approved |
-| `hmac` | 0.13.0 | MIT OR Apache-2.0 | candidate, not locked | HMAC | candidate, not approved |
-| `rand` | 0.10.4 | MIT OR Apache-2.0 | candidate, not locked | randomness (not in the Raft timeout seam) | candidate, not approved |
-| `openidconnect` | 4.1.0 | MIT | candidate, not locked | OIDC; with default features it pulls `rsa` 0.9.10 (RUSTSEC-2023-0071, no fix), `reqwest` and `webpki-roots` (CDLA-Permissive-2.0, not on the allow list): prefer owned code on `jsonwebtoken` | candidate, not approved |
-| `jsonwebtoken` | 12.0.0 | MIT | candidate, not locked | ID-token signature checks; backend features chosen at adoption | candidate, not approved |
-| `lettre` | 0.11.24 | MIT | candidate, not locked | SMTP provider; pulls `quoted_printable` 0.5.2 (0BSD, not on the allow list) | candidate, not approved |
+| `hmac` | 0.13.0 | MIT OR Apache-2.0 | candidate, not locked | HMAC (superseded by locked `ring::hmac` under R-43) | candidate, not approved |
+| `rand` | 0.10.4 | MIT OR Apache-2.0 | candidate, not locked | randomness (superseded by locked `ring::rand::SystemRandom` under R-43) | candidate, not approved |
+| `openidconnect` | 4.1.0 | MIT | candidate, not locked | OIDC; do not adopt (R-43): pulls `rsa` 0.9.10 (RUSTSEC-2023-0071) and `webpki-roots` (CDLA-Permissive-2.0); owned code on `ring` + `hyper-util` | candidate, not approved |
+| `jsonwebtoken` | 12.0.0 | MIT | candidate, not locked | ID-token signature checks (superseded by owned verifier on locked `ring` under R-43) | candidate, not approved |
+| `lettre` | 0.11.24 | MIT | candidate, not locked | SMTP provider; do not adopt (R-43): pulls `quoted_printable` 0.5.2 (0BSD); owned SMTP on `tokio` + `tokio-rustls` | candidate, not approved |
 | `seccompiler` | 0.5.0 | Apache-2.0 OR BSD-3-Clause | candidate, not locked | seccomp filters | candidate, not approved |
-| `clap` | 4.6.10 | MIT OR Apache-2.0 | candidate, not locked | command line | candidate, not approved |
+| `clap` | 4.6.10 | MIT OR Apache-2.0 | candidate, not locked | command line (superseded by owned Go-flag-compatible parser under R-43) | candidate, not approved |
 | `proptest` | 1.12.0 | MIT OR Apache-2.0 | candidate, not locked | property tests, dev only | candidate, not approved |
 | `tempfile` | 3.27.0 | MIT OR Apache-2.0 | candidate, not locked | test directories, dev only | candidate, not approved |
-| `serde-saphyr` | 2.2.0 | MIT OR Apache-2.0 | candidate, not locked | YAML configuration: D111 proposal (below) | candidate, not approved |
 
 License texts read in each crate's source (Task 0.4):
 

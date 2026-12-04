@@ -1,0 +1,20 @@
+[package]
+name = "soundpost"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+sp-model = { version = "0.0.0", path = "../sp-model" }
+sp-auth = { version = "0.0.0", path = "../sp-auth" }
+sp-storage = { version = "0.0.0", path = "../sp-storage" }
+sp-replica = { version = "0.0.0", path = "../sp-replica" }
+sp-control = { version = "0.0.0", path = "../sp-control" }
+sp-httpapi = { version = "0.0.0", path = "../sp-httpapi" }
+sp-app = { version = "0.0.0", path = "../sp-app" }
+tokio = { version = "1.54.1", default-features = false, features = ["rt-multi-thread", "net", "io-util", "sync", "time", "macros", "signal"] }
+serde_json = "1.0.154"
