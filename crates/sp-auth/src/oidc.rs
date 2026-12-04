@@ -7,7 +7,7 @@
 //! mapping (`D4-2`).
 
 use core::fmt;
-use core::net::IpAddr;
+use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use core::time::Duration;
 use std::collections::BTreeMap;
 
@@ -21,8 +21,8 @@ use sp_model::{Id, sha256};
 use sp_sim::{Rng, Wall};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
-use crate::egress::{EgressError, EgressPolicy, IpCidr, unmap_ip};
-use crate::encoding::{base64url_decode, base64url_encode, ct_eq, percent_encode};
+use crate::egress::{EgressError, EgressPolicy, IpCidr, ValidatedUrl, unmap_ip};
+use crate::encoding::{base64url_decode, base64url_encode, ct_eq, parse_host_port, percent_encode};
 
 /// Default maximum live pending OIDC logins across the cluster (`O6-4`).
 pub const MAX_PENDING_OIDC: usize = 1024;
@@ -105,6 +105,100 @@ impl fmt::Display for OidcError {
 
 impl core::error::Error for OidcError {}
 
+/// Percent-encodes a single `application/x-www-form-urlencoded` component (RFC 3986 unreserved set).
+pub fn encode_form_component(s: &str) -> String {
+    percent_encode(s)
+}
+
+/// Reports whether `raw` is a well-formed `https://` URL whose host is an explicit loopback
+/// address (`localhost`, `*.localhost`, `127.0.0.0/8`, `::1`, or IPv4-mapped loopback).
+///
+/// Rejects userinfo, fragments, backslashes, control characters, percent-encoded hosts, and
+/// non-HTTPS schemes.
+pub fn is_loopback_https_url(raw: &str) -> bool {
+    parse_loopback_https_url(raw).is_some()
+}
+
+fn parse_loopback_https_url(raw: &str) -> Option<ValidatedUrl> {
+    if raw.is_empty()
+        || raw.bytes().any(|b| b <= 0x20 || b >= 0x7f)
+        || raw.contains('#')
+        || raw.contains('\\')
+    {
+        return None;
+    }
+    let (scheme_raw, rest) = raw.split_once("://")?;
+    if !scheme_raw.eq_ignore_ascii_case("https") || rest.is_empty() {
+        return None;
+    }
+    let auth_end = rest.find(['/', '?']).unwrap_or(rest.len());
+    let authority = &rest[..auth_end];
+    let path_and_query = &rest[auth_end..];
+    if authority.contains('@') {
+        return None;
+    }
+    let (host_raw, port) = parse_host_port(authority)?;
+    if host_raw.contains('%') {
+        return None;
+    }
+    let host_lower = host_raw.to_ascii_lowercase();
+    let host_trimmed = host_lower.strip_suffix('.').unwrap_or(&host_lower);
+    if host_trimmed.is_empty() {
+        return None;
+    }
+    if host_trimmed == "localhost" || host_trimmed.ends_with(".localhost") {
+        return Some(ValidatedUrl {
+            scheme: "https".to_owned(),
+            host: host_lower,
+            port,
+            path_and_query: path_and_query.to_owned(),
+            literal_ip: None,
+        });
+    }
+    if authority.starts_with('[') {
+        let v6: Ipv6Addr = host_raw.parse().ok()?;
+        let ip = unmap_ip(IpAddr::V6(v6));
+        if ip.is_loopback() {
+            return Some(ValidatedUrl {
+                scheme: "https".to_owned(),
+                host: host_lower,
+                port,
+                path_and_query: path_and_query.to_owned(),
+                literal_ip: Some(ip),
+            });
+        }
+        return None;
+    }
+    if let Ok(v4) = host_raw.parse::<Ipv4Addr>()
+        && v4.is_loopback()
+    {
+        return Some(ValidatedUrl {
+            scheme: "https".to_owned(),
+            host: host_lower,
+            port,
+            path_and_query: path_and_query.to_owned(),
+            literal_ip: Some(IpAddr::V4(v4)),
+        });
+    }
+    None
+}
+
+/// Validates an OIDC HTTPS endpoint URL under [`EgressPolicy::strict_https`], permitting an
+/// explicit loopback HTTPS endpoint ONLY when `allow_loopback` is `true`.
+///
+/// Non-HTTPS schemes, userinfo, fragments, cloud metadata IPs, link-local ranges, and RFC 1918
+/// private ranges remain strictly blocked even when `allow_loopback` is `true`.
+pub fn validate_oidc_url(raw: &str, allow_loopback: bool) -> Result<ValidatedUrl, OidcError> {
+    let policy = EgressPolicy::strict_https();
+    match policy.validate_url(raw) {
+        Ok(validated) => Ok(validated),
+        Err(EgressError::BlockedAddress) if allow_loopback => {
+            parse_loopback_https_url(raw).ok_or(OidcError::InvalidEndpoint)
+        }
+        Err(_) => Err(OidcError::InvalidEndpoint),
+    }
+}
+
 /// Validated OIDC discovery document (`/.well-known/openid-configuration`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OidcDiscovery {
@@ -122,21 +216,30 @@ impl OidcDiscovery {
         raw_json: &str,
         expected_issuer: &str,
     ) -> Result<OidcDiscovery, OidcError> {
+        Self::parse_and_validate_with_loopback(raw_json, expected_issuer, false)
+    }
+
+    /// Parses and validates an OIDC discovery JSON document against `expected_issuer`, optionally
+    /// allowing explicit loopback HTTPS endpoints when the configured provider targets a loopback
+    /// test IdP.
+    pub fn parse_and_validate_with_loopback(
+        raw_json: &str,
+        expected_issuer: &str,
+        allow_loopback: bool,
+    ) -> Result<OidcDiscovery, OidcError> {
         let doc: OidcDiscovery =
             serde_json::from_str(raw_json).map_err(|_| OidcError::InvalidDiscovery)?;
         if doc.issuer != expected_issuer {
             return Err(OidcError::IssuerMismatch);
         }
-        let policy = EgressPolicy::strict_https();
+        let allow_lb = allow_loopback && is_loopback_https_url(expected_issuer);
         for url in [
             doc.issuer.as_str(),
             doc.authorization_endpoint.as_str(),
             doc.token_endpoint.as_str(),
             doc.jwks_uri.as_str(),
         ] {
-            policy
-                .validate_url(url)
-                .map_err(|_| OidcError::InvalidEndpoint)?;
+            validate_oidc_url(url, allow_lb)?;
         }
         Ok(doc)
     }
@@ -437,6 +540,25 @@ impl PendingOidcStore {
         self.pending.values().filter(|v| v.expires_at > now).count()
     }
 
+    /// Read-only capacity check before making any outbound discovery request (`O6-4`).
+    pub fn has_capacity(&self, client_ip: Option<IpAddr>, now: Wall) -> bool {
+        if self.live_count(now) >= self.limits.max_global {
+            return false;
+        }
+        if let Some(ip) = client_ip {
+            let src = digest_tagged(b"oidc-source", &unmap_ip(ip).to_string());
+            let per_src = self
+                .pending
+                .values()
+                .filter(|v| v.expires_at > now && v.source_digest == Some(src))
+                .count();
+            if per_src >= self.limits.max_per_source {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Starts a pending OIDC authorization flow with PKCE S256, state, nonce, and browser binding.
     #[allow(clippy::too_many_arguments)]
     pub fn start(
@@ -448,6 +570,32 @@ impl PendingOidcStore {
         now: Wall,
         rng: &mut dyn Rng,
     ) -> Result<StartedOidcLogin, OidcError> {
+        self.start_with_loopback(
+            provider,
+            discovery,
+            browser_binding,
+            client_ip,
+            now,
+            rng,
+            false,
+            false,
+        )
+    }
+
+    /// Starts a pending OIDC authorization flow, optionally allowing explicitly configured
+    /// loopback HTTPS issuer or redirect endpoints (for local acceptance/E2E IdPs).
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_with_loopback(
+        &mut self,
+        provider: &OidcProviderMapping,
+        discovery: &OidcDiscovery,
+        browser_binding: &str,
+        client_ip: Option<IpAddr>,
+        now: Wall,
+        rng: &mut dyn Rng,
+        allow_loopback_issuer: bool,
+        allow_loopback_redirect: bool,
+    ) -> Result<StartedOidcLogin, OidcError> {
         if browser_binding.is_empty() {
             return Err(OidcError::EmptyBinding);
         }
@@ -457,16 +605,16 @@ impl PendingOidcStore {
         if discovery.issuer != provider.issuer {
             return Err(OidcError::IssuerMismatch);
         }
-        let policy = EgressPolicy::strict_https();
+        let allow_lb_issuer = allow_loopback_issuer && is_loopback_https_url(&provider.issuer);
+        let allow_lb_redirect =
+            allow_loopback_redirect && is_loopback_https_url(&provider.redirect_uri);
+        validate_oidc_url(&provider.redirect_uri, allow_lb_redirect)?;
         for url in [
-            provider.redirect_uri.as_str(),
             discovery.authorization_endpoint.as_str(),
             discovery.token_endpoint.as_str(),
             discovery.jwks_uri.as_str(),
         ] {
-            policy
-                .validate_url(url)
-                .map_err(|_| OidcError::InvalidEndpoint)?;
+            validate_oidc_url(url, allow_lb_issuer)?;
         }
 
         self.sweep_expired(now);
@@ -542,6 +690,28 @@ impl PendingOidcStore {
         })
     }
 
+    /// Atomically consumes a pending OIDC state by `state` and validates expiry and browser
+    /// binding (single-use -> prevents replay). Callers must subsequently match the returned
+    /// record's `(org_id, provider_id, issuer, client_id, redirect_uri)` against the current
+    /// provider configuration.
+    pub fn consume_by_state(
+        &mut self,
+        state: &str,
+        browser_binding: &str,
+        now: Wall,
+    ) -> Result<PendingOidcLogin, OidcError> {
+        if state.is_empty() || browser_binding.is_empty() {
+            return Err(OidcError::InvalidState);
+        }
+        let key = digest_tagged(b"oidc-state", state);
+        let record = self.pending.remove(&key).ok_or(OidcError::InvalidState)?;
+        let binding_digest = digest_tagged(b"oidc-binding", browser_binding);
+        if record.expires_at <= now || !ct_eq(&record.browser_binding_digest, &binding_digest) {
+            return Err(OidcError::InvalidState);
+        }
+        Ok(record)
+    }
+
     /// Atomically consumes a pending OIDC state on callback (single-use -> prevents replay) and
     /// validates expiry, browser binding, and provider/org/client/redirect binding.
     pub fn consume_callback(
@@ -551,12 +721,8 @@ impl PendingOidcStore {
         browser_binding: &str,
         now: Wall,
     ) -> Result<PendingOidcLogin, OidcError> {
-        let key = digest_tagged(b"oidc-state", state);
-        let record = self.pending.remove(&key).ok_or(OidcError::InvalidState)?;
-        let binding_digest = digest_tagged(b"oidc-binding", browser_binding);
-        if record.expires_at <= now
-            || !ct_eq(&record.browser_binding_digest, &binding_digest)
-            || record.provider_id != provider.provider_id
+        let record = self.consume_by_state(state, browser_binding, now)?;
+        if record.provider_id != provider.provider_id
             || record.org_id != provider.org_id
             || record.issuer != provider.issuer
             || record.client_id != provider.client_id
