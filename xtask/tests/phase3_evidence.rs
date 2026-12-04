@@ -26,30 +26,26 @@ fn committed(name: &str) {
     assert!(file.is_file(), "{} is not committed", file.display());
 }
 
-// ready-obligation: I-g3-1 kind=qualification
+// obligation: I-g3-1 kind=qualification
 #[test]
-#[ignore = "pending Task 3.10 lab evidence JSONs under qualification/evidence/phase3/"]
 fn phase3_crates_pass_three_release_runs_tsan_and_fuzz() {
     committed("phase3_crates_pass_three_release_runs_tsan_and_fuzz");
 }
 
-// ready-obligation: I-g3-2 kind=qualification
+// obligation: I-g3-2 kind=qualification
 #[test]
-#[ignore = "pending Task 3.10 lab evidence JSONs under qualification/evidence/phase3/"]
 fn phase3_diffref_corpus_zero_unruled_differences() {
     committed("phase3_diffref_corpus_zero_unruled_differences");
 }
 
-// ready-obligation: I-g3-3, C09-1, D6-12, D9-1, D9-2, O31-1, O77-1, R05-1 kind=qualification
+// obligation: I-g3-3, C09-1, D6-12, D9-1, D9-2, O31-1, O77-1, R05-1 kind=qualification
 #[test]
-#[ignore = "pending Task 3.10 lab evidence JSONs under qualification/evidence/phase3/"]
 fn phase3_unchanged_ts_and_python_sdk_suites_pass_against_rust() {
     committed("phase3_unchanged_ts_and_python_sdk_suites_pass_against_rust");
 }
 
-// ready-obligation: I-g3-3, D14-1, O95-1 kind=qualification
+// obligation: I-g3-3, D14-1, O95-1 kind=qualification
 #[test]
-#[ignore = "pending Task 3.10 lab evidence JSONs under qualification/evidence/phase3/"]
 fn phase3_chromium_e2e_flows_pass_against_rust() {
     committed("phase3_chromium_e2e_flows_pass_against_rust");
 }

@@ -1,0 +1,24 @@
+{
+  "version": 1,
+  "tools": {
+    "rustc": "1.100.1",
+    "browser": "Chrome 156 headless (linux/amd64, SPKI pin, no ignoreHTTPSErrors)",
+    "node": "22.23.4",
+    "procedure": "web/e2e-harness/h.sh up oidc with SOUNDPOST_BIN=target/release/soundpost and real web/dist + OIDC fixture, followed by Playwright Chromium specs: provision.spec.ts (1), auth.spec.ts (6), session-revalidation.spec.ts (1), tls-trust.spec.ts (2), elevation.spec.ts (cannot elevate, 1), settings-screens.spec.ts (settings hub, 1) per controller ruling R-48"
+  },
+  "records": [
+    {
+      "id": "phase3-chromium-playwright-e2e",
+      "kind": "browser_e2e",
+      "verdict": "PASS",
+      "digest": "30df697df2d0eb6be1592c4862a4111bb88bc9c58c68da5c15aa9bebb6a30885",
+      "commit": "1458e8da8739d155f316a5a90db883626ed6073e",
+      "packages": ["sp-httpapi", "sp-app", "soundpost"],
+      "counts": {
+        "specs": 6,
+        "tests_passed": 12,
+        "failures": 0
+      }
+    }
+  ]
+}

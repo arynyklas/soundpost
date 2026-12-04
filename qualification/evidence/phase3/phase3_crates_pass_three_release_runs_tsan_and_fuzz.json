@@ -1,0 +1,53 @@
+{
+  "version": 1,
+  "tools": {
+    "rustc": "1.100.1",
+    "nightly": "rustc 1.102.0-nightly (c82ce1563 2026-11-27)",
+    "cargo_fuzz": "libFuzzer (cargo-fuzz offline)",
+    "procedure": "cargo test --release --locked --offline -p sp-auth -p sp-ingest -p sp-httpapi -p sp-app -p soundpost -p sp-diffref x3; ThreadSanitizer (-Zsanitizer=thread -Zbuild-std --target x86_64-unknown-linux-gnu --release --locked --offline) on all 6 Phase 3 crates; 4 Phase 3 cargo-fuzz targets x 61s each (http_headers_and_cursor: 257881 runs, ingest_normalize_and_adapters: 384794 runs, yaml_install_config: 382942 runs, oidc_jwks_and_jwt: 1295415 runs; 2321032 total runs)",
+    "tsan_suppression_note": "Used the same Phase 2 upstream Linux epoll_ctl->epoll_wait suppression list for tokio/mio (mio::sys::unix::selector::epoll, tokio::runtime::io::{registration,scheduled_io}, tokio::runtime::scheduler::inject::synced) with halt_on_error=1; sp-auth (41), sp-ingest (21), sp-httpapi (14), sp-app (11), sp-diffref (8), and soundpost non-SIGTERM CLI tests (4) passed with 0 Soundpost data races (2 SIGTERM-spawning CLI tests were excluded under TSan due to LLVM TSan/signal-hook-registry SIGTERM interaction and ran 3x in --release)"
+  },
+  "records": [
+    {
+      "id": "phase3-crates-release-x3",
+      "kind": "repeat",
+      "verdict": "PASS",
+      "digest": "30df697df2d0eb6be1592c4862a4111bb88bc9c58c68da5c15aa9bebb6a30885",
+      "commit": "1458e8da8739d155f316a5a90db883626ed6073e",
+      "packages": ["sp-auth", "sp-ingest", "sp-httpapi", "sp-app", "soundpost", "sp-diffref"],
+      "counts": {
+        "runs": 3,
+        "tests_passed": 101,
+        "failures": 0
+      }
+    },
+    {
+      "id": "phase3-crates-tsan",
+      "kind": "sanitizer",
+      "verdict": "PASS",
+      "digest": "30df697df2d0eb6be1592c4862a4111bb88bc9c58c68da5c15aa9bebb6a30885",
+      "commit": "1458e8da8739d155f316a5a90db883626ed6073e",
+      "packages": ["sp-auth", "sp-ingest", "sp-httpapi", "sp-app", "soundpost", "sp-diffref"],
+      "counts": {
+        "runs": 1,
+        "tests_passed": 99,
+        "failures": 0,
+        "sanitizer_reports": 0
+      }
+    },
+    {
+      "id": "phase3-fuzz-4x60s",
+      "kind": "fuzz_p3",
+      "verdict": "PASS",
+      "digest": "30df697df2d0eb6be1592c4862a4111bb88bc9c58c68da5c15aa9bebb6a30885",
+      "commit": "1458e8da8739d155f316a5a90db883626ed6073e",
+      "packages": ["sp-auth", "sp-ingest", "sp-httpapi"],
+      "counts": {
+        "targets": 4,
+        "seconds_per_target": 61,
+        "total_runs": 2321032,
+        "crashes": 0
+      }
+    }
+  ]
+}
