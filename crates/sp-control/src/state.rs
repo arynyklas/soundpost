@@ -1,8 +1,10 @@
 //! Complete in-memory projection of control-plane per-record ledger tables and deterministic
 //! table digests (`plan2` Task 2.17, `C05-16`).
 
+use std::collections::BTreeMap;
+
 use sha2::{Digest, Sha256};
-use sp_model::Id;
+use sp_model::{Id, Signal};
 
 use crate::audit::AuditLedger;
 use crate::command::{Precondition, RecordKey};
@@ -11,6 +13,9 @@ use crate::fence::SagaLedger;
 use crate::layout::LayoutTable;
 use crate::policy::PolicyLedger;
 use crate::pump::EffectHwmLedger;
+use crate::registry::{
+    EffectiveVisibility, RegistryLedger, resolve_principal_visibility, resolve_retention_deadlines,
+};
 use crate::reserve::{ProjectSeriesLedger, QuotaLedger, ReservationLedger};
 use crate::retry::{RetryConfig, RetryTable};
 use crate::table::{
@@ -44,6 +49,7 @@ pub struct ControlDigests {
     pub plan: [u8; 32],
     pub evaluation: [u8; 32],
     pub erasure: [u8; 32],
+    pub registry: [u8; 32],
     pub overall: [u8; 32],
 }
 
@@ -77,6 +83,7 @@ pub struct ControlState {
     pub(crate) plans: PlanLedger,
     pub(crate) evaluations: EvaluationLedger,
     pub(crate) erasure: ErasureLedger,
+    pub(crate) registry: RegistryLedger,
 }
 
 impl ControlState {
@@ -108,6 +115,7 @@ impl ControlState {
             plans: PlanLedger::default(),
             evaluations: EvaluationLedger::default(),
             erasure: ErasureLedger::default(),
+            registry: RegistryLedger::default(),
         }
     }
 
@@ -221,6 +229,38 @@ impl ControlState {
         &self.erasure
     }
 
+    pub fn registry(&self) -> &RegistryLedger {
+        &self.registry
+    }
+
+    /// Reconciles persisted audit sequence high-water marks stored in `RegistryLedger` back into
+    /// `AuditLedger` after loading from disk or snapshot so pruning the newest audit record can
+    /// never cause global or per-org audit sequence reuse across restarts (`D4-5`, `O47-1`).
+    pub(crate) fn reconcile_audit_hwms(&mut self) {
+        self.audits.restore_hwms(
+            self.registry.audit_global_hwm(),
+            self.registry.audit_org_hwms(),
+        );
+    }
+
+    /// Computes exact per-signal receipt deadlines from resolved org/project retention settings
+    /// (defaults + audited overrides), NEVER from source-policy day counts (`O21-1`).
+    pub fn resolve_retention_deadlines(
+        &self,
+        org: Id,
+        project: Id,
+        signal_kinds: &[Signal],
+        now_ns: i64,
+    ) -> BTreeMap<Signal, i64> {
+        resolve_retention_deadlines(self, org, project, signal_kinds, now_ns)
+    }
+
+    /// Resolves effective permissions, restricted-source visibility, and canonical
+    /// `sp-auth/visibility-fingerprint/v1` digest for `(org, principal)` (`O14-1`).
+    pub fn resolve_principal_visibility(&self, org: Id, principal: Id) -> EffectiveVisibility {
+        resolve_principal_visibility(self, org, principal)
+    }
+
     /// Scrubs all erased org/project records in memory and records control scrub completion at
     /// `generation` (used by sans-IO simulation harnesses without an on-disk `ControlDomain`).
     pub fn complete_in_memory_scrub(&mut self, generation: u64) -> usize {
@@ -251,6 +291,7 @@ impl ControlState {
         removed += self.policies.scrub_scopes(&erased_orgs, &erased_projects);
         removed += self.plans.scrub_scopes(&erased_orgs);
         removed += self.evaluations.scrub_scopes(&erased_orgs);
+        removed += self.registry.scrub_scopes(&erased_orgs, &erased_projects);
         removed
     }
 
@@ -262,7 +303,14 @@ impl ControlState {
             RecordKey::LoginSession {
                 principal,
                 session_id,
-            } => self.logins.version(*principal, *session_id),
+            } => {
+                let v = self.registry.session_version(*principal, *session_id);
+                if v > 0 {
+                    v
+                } else {
+                    self.logins.version(*principal, *session_id)
+                }
+            }
             RecordKey::Node { node_id } => self.layout.node_version(*node_id),
             RecordKey::GroupLayout { group } => self.layout.group_version(*group),
             RecordKey::OrgAuthority { org } => self.authority.org_version(*org),
@@ -302,6 +350,49 @@ impl ControlState {
                 coverage_epoch,
             } => self.erasure.op_version(*op_id, *coverage_epoch),
             RecordKey::LegalHold { hold_id } => self.erasure.hold_version(*hold_id),
+            RecordKey::Bootstrap => self.registry.bootstrap_version(),
+            RecordKey::RegistryOrg { org } => self.registry.org_version(*org),
+            RecordKey::RegistryProject { org, project } => {
+                self.registry.project_version(*org, *project)
+            }
+            RecordKey::RegistryTeam { org, team } => self.registry.team_version(*org, *team),
+            RecordKey::RegistryUser { user } => self.registry.user_version(*user),
+            RecordKey::RegistryMembership { org, user } => {
+                self.registry.membership_version(*org, *user)
+            }
+            RecordKey::RegistryRoleGrant {
+                org,
+                project,
+                principal,
+            } => self.registry.role_grant_version(*org, *project, *principal),
+            RecordKey::RegistryTotp { principal } => self.registry.totp_version(*principal),
+            RecordKey::RegistryApiToken { org, token_id } => {
+                self.registry.api_token_version(*org, *token_id)
+            }
+            RecordKey::RegistryElevation { elevation_id } => {
+                self.registry.elevation_version(*elevation_id)
+            }
+            RecordKey::RegistrySource {
+                org,
+                project,
+                source,
+            } => self.registry.source_version(*org, *project, *source),
+            RecordKey::RegistryTypedPolicy {
+                org,
+                project,
+                source,
+            } => self.registry.typed_policy_version(*org, *project, *source),
+            RecordKey::RegistryRestrictedReader {
+                org,
+                project,
+                source,
+                principal,
+            } => self
+                .registry
+                .restricted_reader_version(*org, *project, *source, *principal),
+            RecordKey::RegistryRetention { org, project, kind } => self
+                .registry
+                .retention_override_version(*org, *project, *kind),
         }
     }
 
@@ -338,6 +429,7 @@ impl ControlState {
         let plan = self.plans.table_digest();
         let evaluation = self.evaluations.table_digest();
         let erasure = self.erasure.table_digest();
+        let registry = self.registry.table_digest();
 
         let mut h = Sha256::new();
         h.update(b"sp-control-state-v1");
@@ -366,6 +458,7 @@ impl ControlState {
             &plan,
             &evaluation,
             &erasure,
+            &registry,
         ] {
             h.update(d);
         }
@@ -395,6 +488,7 @@ impl ControlState {
             plan,
             evaluation,
             erasure,
+            registry,
             overall,
         }
     }
@@ -424,5 +518,6 @@ impl ControlState {
         self.plans.reset_txn_counters();
         self.evaluations.reset_txn_counters();
         self.erasure.reset_txn_counters();
+        self.registry.reset_txn_counters();
     }
 }

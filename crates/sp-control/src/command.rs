@@ -11,8 +11,12 @@
 //! * D86: strict record value size bounds checked before encoding and before apply.
 
 use core::fmt;
+use std::collections::BTreeSet;
 
-use sp_model::{Cause, Cursor, Fault, Id, InvalidReason, ROUTE_SLOTS, RouteSlot, Stage, sha256};
+use sp_auth::{Permission, SourceName};
+use sp_model::{
+    Cause, Cursor, Fault, Id, InvalidReason, ROUTE_SLOTS, RouteSlot, SIGNALS, Signal, Stage, sha256,
+};
 use sp_storage::erase_voter::VoterErasureAck;
 use sp_storage::reservation::{CancelEvidence, CancelEvidenceOutcome};
 
@@ -22,6 +26,15 @@ use crate::erase::{
 };
 use crate::fence::{MAX_SAGA_SLOTS, SagaKind};
 use crate::layout::{GroupKind, Incarnation, NodeId, NodeRecord};
+use crate::registry::{
+    Ed25519SigningMeta, LogTemplateSpec, MAX_ALLOWED_ORIGINS, MAX_ELEVATION_LIFETIME_NS,
+    MAX_ELEVATION_ORGS, MAX_KEY_ID_BYTES, MAX_NAME_BYTES, MAX_ORIGIN_BYTES,
+    MAX_PASSWORD_HASH_BYTES, MAX_RECOVERY_CODES, MAX_TEAM_MEMBERS, MAX_TEAM_PROJECTS,
+    MAX_TEMPLATES, MAX_TOKEN_PROJECTS, MAX_TOTP_ENVELOPE_BYTES, RestrictedRawPolicySpec,
+    RetentionKind, SourceClassPolicy, SourceKind, decode_id_set, decode_permissions, encode_id_set,
+    encode_permissions, validate_https_origin, validate_retention_override,
+    validate_typed_policy_spec,
+};
 use crate::reserve::{CancelPhase, CanonicalSeriesId, MAX_RESERVATION_SERIES_IDS, QuotaTarget};
 
 /// Magic prefix of an encoded [`Command`] (`"SPCC"`).
@@ -195,6 +208,61 @@ pub enum RecordKey {
     LegalHold {
         hold_id: Id,
     },
+    Bootstrap,
+    RegistryOrg {
+        org: Id,
+    },
+    RegistryProject {
+        org: Id,
+        project: Id,
+    },
+    RegistryTeam {
+        org: Id,
+        team: Id,
+    },
+    RegistryUser {
+        user: Id,
+    },
+    RegistryMembership {
+        org: Id,
+        user: Id,
+    },
+    RegistryRoleGrant {
+        org: Id,
+        project: Id,
+        principal: Id,
+    },
+    RegistryTotp {
+        principal: Id,
+    },
+    RegistryApiToken {
+        org: Id,
+        token_id: Id,
+    },
+    RegistryElevation {
+        elevation_id: Id,
+    },
+    RegistrySource {
+        org: Id,
+        project: Id,
+        source: Id,
+    },
+    RegistryTypedPolicy {
+        org: Id,
+        project: Id,
+        source: Id,
+    },
+    RegistryRestrictedReader {
+        org: Id,
+        project: Id,
+        source: Id,
+        principal: Id,
+    },
+    RegistryRetention {
+        org: Id,
+        project: Option<Id>,
+        kind: RetentionKind,
+    },
 }
 
 impl RecordKey {
@@ -319,6 +387,99 @@ impl RecordKey {
                 out.push(18);
                 out.extend_from_slice(hold_id.as_bytes());
             }
+            RecordKey::Bootstrap => {
+                out.push(19);
+            }
+            RecordKey::RegistryOrg { org } => {
+                out.push(20);
+                out.extend_from_slice(org.as_bytes());
+            }
+            RecordKey::RegistryProject { org, project } => {
+                out.push(21);
+                out.extend_from_slice(org.as_bytes());
+                out.extend_from_slice(project.as_bytes());
+            }
+            RecordKey::RegistryTeam { org, team } => {
+                out.push(22);
+                out.extend_from_slice(org.as_bytes());
+                out.extend_from_slice(team.as_bytes());
+            }
+            RecordKey::RegistryUser { user } => {
+                out.push(23);
+                out.extend_from_slice(user.as_bytes());
+            }
+            RecordKey::RegistryMembership { org, user } => {
+                out.push(24);
+                out.extend_from_slice(org.as_bytes());
+                out.extend_from_slice(user.as_bytes());
+            }
+            RecordKey::RegistryRoleGrant {
+                org,
+                project,
+                principal,
+            } => {
+                out.push(25);
+                out.extend_from_slice(org.as_bytes());
+                out.extend_from_slice(project.as_bytes());
+                out.extend_from_slice(principal.as_bytes());
+            }
+            RecordKey::RegistryTotp { principal } => {
+                out.push(26);
+                out.extend_from_slice(principal.as_bytes());
+            }
+            RecordKey::RegistryApiToken { org, token_id } => {
+                out.push(27);
+                out.extend_from_slice(org.as_bytes());
+                out.extend_from_slice(token_id.as_bytes());
+            }
+            RecordKey::RegistryElevation { elevation_id } => {
+                out.push(28);
+                out.extend_from_slice(elevation_id.as_bytes());
+            }
+            RecordKey::RegistrySource {
+                org,
+                project,
+                source,
+            } => {
+                out.push(29);
+                out.extend_from_slice(org.as_bytes());
+                out.extend_from_slice(project.as_bytes());
+                out.extend_from_slice(source.as_bytes());
+            }
+            RecordKey::RegistryTypedPolicy {
+                org,
+                project,
+                source,
+            } => {
+                out.push(30);
+                out.extend_from_slice(org.as_bytes());
+                out.extend_from_slice(project.as_bytes());
+                out.extend_from_slice(source.as_bytes());
+            }
+            RecordKey::RegistryRestrictedReader {
+                org,
+                project,
+                source,
+                principal,
+            } => {
+                out.push(31);
+                out.extend_from_slice(org.as_bytes());
+                out.extend_from_slice(project.as_bytes());
+                out.extend_from_slice(source.as_bytes());
+                out.extend_from_slice(principal.as_bytes());
+            }
+            RecordKey::RegistryRetention { org, project, kind } => {
+                out.push(32);
+                out.extend_from_slice(org.as_bytes());
+                match project {
+                    None => out.push(0),
+                    Some(p) => {
+                        out.push(1);
+                        out.extend_from_slice(p.as_bytes());
+                    }
+                }
+                kind.encode(out);
+            }
         }
         Ok(())
     }
@@ -394,6 +555,66 @@ impl RecordKey {
             18 => Ok(RecordKey::LegalHold {
                 hold_id: read_id(src, pos)?,
             }),
+            19 => Ok(RecordKey::Bootstrap),
+            20 => Ok(RecordKey::RegistryOrg {
+                org: read_id(src, pos)?,
+            }),
+            21 => Ok(RecordKey::RegistryProject {
+                org: read_id(src, pos)?,
+                project: read_id(src, pos)?,
+            }),
+            22 => Ok(RecordKey::RegistryTeam {
+                org: read_id(src, pos)?,
+                team: read_id(src, pos)?,
+            }),
+            23 => Ok(RecordKey::RegistryUser {
+                user: read_id(src, pos)?,
+            }),
+            24 => Ok(RecordKey::RegistryMembership {
+                org: read_id(src, pos)?,
+                user: read_id(src, pos)?,
+            }),
+            25 => Ok(RecordKey::RegistryRoleGrant {
+                org: read_id(src, pos)?,
+                project: read_id(src, pos)?,
+                principal: read_id(src, pos)?,
+            }),
+            26 => Ok(RecordKey::RegistryTotp {
+                principal: read_id(src, pos)?,
+            }),
+            27 => Ok(RecordKey::RegistryApiToken {
+                org: read_id(src, pos)?,
+                token_id: read_id(src, pos)?,
+            }),
+            28 => Ok(RecordKey::RegistryElevation {
+                elevation_id: read_id(src, pos)?,
+            }),
+            29 => Ok(RecordKey::RegistrySource {
+                org: read_id(src, pos)?,
+                project: read_id(src, pos)?,
+                source: read_id(src, pos)?,
+            }),
+            30 => Ok(RecordKey::RegistryTypedPolicy {
+                org: read_id(src, pos)?,
+                project: read_id(src, pos)?,
+                source: read_id(src, pos)?,
+            }),
+            31 => Ok(RecordKey::RegistryRestrictedReader {
+                org: read_id(src, pos)?,
+                project: read_id(src, pos)?,
+                source: read_id(src, pos)?,
+                principal: read_id(src, pos)?,
+            }),
+            32 => {
+                let org = read_id(src, pos)?;
+                let project = if read_bool(src, pos)? {
+                    Some(read_id(src, pos)?)
+                } else {
+                    None
+                };
+                let kind = RetentionKind::decode(src, pos)?;
+                Ok(RecordKey::RegistryRetention { org, project, kind })
+            }
             other => Err(CommandError::UnknownRecordKey(other)),
         }
     }
@@ -804,6 +1025,252 @@ pub enum Body {
     RecordErasureReceipt {
         receipt: ErasureReceipt,
     },
+
+    // Task 3.4 commands: bootstrap, accounts/org/project/team/user/grants, sessions/TOTP/tokens/
+    // elevation, source onboarding & typed policies, restricted-source readers, retention overrides.
+    /// One-time bootstrap admin creation (fails with `Conflict` if already bootstrapped).
+    BootstrapInstance {
+        bootstrap_token_hash: [u8; 32],
+        admin_user_id: Id,
+        admin_email: String,
+        password_hash: Vec<u8>,
+        audit_id: Id,
+        request_id: Id,
+    },
+    UpsertOrg {
+        org: Id,
+        name: String,
+        enabled: bool,
+        actor: Id,
+        audit_id: Id,
+        request_id: Id,
+        reason: String,
+    },
+    UpsertProject {
+        org: Id,
+        project: Id,
+        name: String,
+        enabled: bool,
+        actor: Id,
+        audit_id: Id,
+        request_id: Id,
+        reason: String,
+    },
+    UpsertUser {
+        user: Id,
+        email: String,
+        password_hash: Vec<u8>,
+        instance_admin: bool,
+        enabled: bool,
+        actor: Id,
+        audit_id: Id,
+        request_id: Id,
+        reason: String,
+    },
+    UpsertTeam {
+        org: Id,
+        team: Id,
+        name: String,
+        members: BTreeSet<Id>,
+        projects: BTreeSet<Id>,
+        permissions: BTreeSet<Permission>,
+        enabled: bool,
+        actor: Id,
+        audit_id: Id,
+        request_id: Id,
+        reason: String,
+    },
+    RevokeTeam {
+        org: Id,
+        team: Id,
+        actor: Id,
+        audit_id: Id,
+        request_id: Id,
+        reason: String,
+    },
+    UpsertMembership {
+        org: Id,
+        user: Id,
+        org_admin: bool,
+        active: bool,
+        actor: Id,
+        audit_id: Id,
+        request_id: Id,
+        reason: String,
+    },
+    RevokeMembership {
+        org: Id,
+        user: Id,
+        actor: Id,
+        audit_id: Id,
+        request_id: Id,
+        reason: String,
+    },
+    UpsertRoleGrant {
+        org: Id,
+        project: Id,
+        principal: Id,
+        permissions: BTreeSet<Permission>,
+        enabled: bool,
+        actor: Id,
+        audit_id: Id,
+        request_id: Id,
+        reason: String,
+    },
+    RevokeRoleGrant {
+        org: Id,
+        project: Id,
+        principal: Id,
+        actor: Id,
+        audit_id: Id,
+        request_id: Id,
+        reason: String,
+    },
+    CreateSession {
+        principal: Id,
+        session_id: Id,
+        session_token_hash: [u8; 32],
+        csrf_token_hash: [u8; 32],
+        expires_at_ns: i64,
+    },
+    RotateSession {
+        principal: Id,
+        old_session_id: Id,
+        new_session_id: Id,
+        new_session_token_hash: [u8; 32],
+        new_csrf_token_hash: [u8; 32],
+        new_expires_at_ns: i64,
+    },
+    RevokeSession {
+        principal: Id,
+        session_id: Id,
+    },
+    SetTotp {
+        principal: Id,
+        encrypted_secret_envelope: Vec<u8>,
+        key_id: String,
+        enabled: bool,
+        recovery_code_hashes: Vec<[u8; 32]>,
+    },
+    ConsumeTotpStep {
+        principal: Id,
+        step: u64,
+    },
+    ConsumeRecoveryCode {
+        principal: Id,
+        code_hash: [u8; 32],
+    },
+    IssueApiToken {
+        org: Id,
+        token_id: Id,
+        principal: Id,
+        token_hash: [u8; 32],
+        projects: BTreeSet<Id>,
+        permissions: BTreeSet<Permission>,
+        expires_at_ns: i64,
+        actor: Id,
+        audit_id: Id,
+        request_id: Id,
+        reason: String,
+    },
+    RevokeApiToken {
+        org: Id,
+        token_id: Id,
+        actor: Id,
+        audit_id: Id,
+        request_id: Id,
+        reason: String,
+    },
+    GrantElevation {
+        elevation_id: Id,
+        principal: Id,
+        session_id: Id,
+        orgs: BTreeSet<Id>,
+        ttl_ns: i64,
+        audit_id: Id,
+        request_id: Id,
+        reason: String,
+    },
+    RevokeElevation {
+        elevation_id: Id,
+        principal: Id,
+    },
+    OnboardSource {
+        org: Id,
+        project: Id,
+        source: Id,
+        name: String,
+        kind: SourceKind,
+        class: SourceClassPolicy,
+        allowed_origins: Vec<String>,
+        credential_hash: [u8; 32],
+        actor: Id,
+        audit_id: Id,
+        request_id: Id,
+        reason: String,
+    },
+    PublishTypedSourcePolicy {
+        org: Id,
+        project: Id,
+        source: Id,
+        policy_revision: u64,
+        class: SourceClassPolicy,
+        allowed_signals: Vec<Signal>,
+        templates: Vec<LogTemplateSpec>,
+        restricted_raw: Option<RestrictedRawPolicySpec>,
+        source_policy_days: u16,
+        signing: Ed25519SigningMeta,
+        byte_cap: u64,
+        series_cap: u64,
+        field_cap: u64,
+        actor: Id,
+        audit_id: Id,
+        request_id: Id,
+        reason: String,
+    },
+    RotateSourceCredential {
+        org: Id,
+        project: Id,
+        source: Id,
+        new_credential_hash: [u8; 32],
+        actor: Id,
+        audit_id: Id,
+        request_id: Id,
+        reason: String,
+    },
+    RevokeSource {
+        org: Id,
+        project: Id,
+        source: Id,
+        actor: Id,
+        audit_id: Id,
+        request_id: Id,
+        reason: String,
+    },
+    SetRestrictedSourceReader {
+        org: Id,
+        project: Id,
+        source: Id,
+        principal: Id,
+        enabled: bool,
+        actor: Id,
+        audit_id: Id,
+        request_id: Id,
+        reason: String,
+    },
+    SetRetentionOverride {
+        org: Id,
+        project: Option<Id>,
+        kind: RetentionKind,
+        days: u16,
+        actor: Id,
+        audit_id: Id,
+        request_id: Id,
+        reason: String,
+    },
+    PruneExpiredAuthState {
+        now_ns: i64,
+    },
 }
 
 const TAG_ADD_NODE: u16 = 0x0001;
@@ -841,6 +1308,33 @@ const TAG_CONFIRM_RETIRED_DISK_GONE: u16 = 0x0064;
 const TAG_PLACE_LEGAL_HOLD: u16 = 0x0065;
 const TAG_RELEASE_LEGAL_HOLD: u16 = 0x0066;
 const TAG_RECORD_ERASURE_RECEIPT: u16 = 0x0067;
+const TAG_BOOTSTRAP_INSTANCE: u16 = 0x0070;
+const TAG_UPSERT_ORG: u16 = 0x0071;
+const TAG_UPSERT_PROJECT: u16 = 0x0072;
+const TAG_UPSERT_USER: u16 = 0x0073;
+const TAG_UPSERT_TEAM: u16 = 0x0074;
+const TAG_REVOKE_TEAM: u16 = 0x0075;
+const TAG_UPSERT_MEMBERSHIP: u16 = 0x0076;
+const TAG_REVOKE_MEMBERSHIP: u16 = 0x0077;
+const TAG_UPSERT_ROLE_GRANT: u16 = 0x0078;
+const TAG_REVOKE_ROLE_GRANT: u16 = 0x0079;
+const TAG_CREATE_SESSION: u16 = 0x007A;
+const TAG_ROTATE_SESSION: u16 = 0x007B;
+const TAG_REVOKE_SESSION: u16 = 0x007C;
+const TAG_SET_TOTP: u16 = 0x007D;
+const TAG_CONSUME_TOTP_STEP: u16 = 0x007E;
+const TAG_CONSUME_RECOVERY_CODE: u16 = 0x007F;
+const TAG_ISSUE_API_TOKEN: u16 = 0x0080;
+const TAG_REVOKE_API_TOKEN: u16 = 0x0081;
+const TAG_GRANT_ELEVATION: u16 = 0x0082;
+const TAG_REVOKE_ELEVATION: u16 = 0x0083;
+const TAG_ONBOARD_SOURCE: u16 = 0x0084;
+const TAG_PUBLISH_TYPED_SOURCE_POLICY: u16 = 0x0085;
+const TAG_ROTATE_SOURCE_CREDENTIAL: u16 = 0x0086;
+const TAG_REVOKE_SOURCE: u16 = 0x0087;
+const TAG_SET_RESTRICTED_SOURCE_READER: u16 = 0x0088;
+const TAG_SET_RETENTION_OVERRIDE: u16 = 0x0089;
+const TAG_PRUNE_EXPIRED_AUTH_STATE: u16 = 0x008A;
 
 fn looks_like_local_path(s: &str) -> bool {
     let lower = s.to_ascii_lowercase();
@@ -1479,6 +1973,770 @@ impl Body {
                 out.extend_from_slice(&TAG_RECORD_ERASURE_RECEIPT.to_le_bytes());
                 out.extend_from_slice(&receipt.encode());
             }
+            Body::BootstrapInstance {
+                bootstrap_token_hash,
+                admin_user_id,
+                admin_email,
+                password_hash,
+                audit_id,
+                request_id,
+            } => {
+                if admin_email.len() > MAX_NAME_BYTES {
+                    return Err(CommandError::Oversized {
+                        kind: "admin_email",
+                        len: admin_email.len(),
+                        limit: MAX_NAME_BYTES,
+                    });
+                }
+                if password_hash.len() > MAX_PASSWORD_HASH_BYTES {
+                    return Err(CommandError::Oversized {
+                        kind: "password_hash",
+                        len: password_hash.len(),
+                        limit: MAX_PASSWORD_HASH_BYTES,
+                    });
+                }
+                out.extend_from_slice(&TAG_BOOTSTRAP_INSTANCE.to_le_bytes());
+                out.extend_from_slice(bootstrap_token_hash);
+                out.extend_from_slice(admin_user_id.as_bytes());
+                push_str(out, admin_email);
+                push_bytes(out, password_hash);
+                out.extend_from_slice(audit_id.as_bytes());
+                out.extend_from_slice(request_id.as_bytes());
+            }
+            Body::UpsertOrg {
+                org,
+                name,
+                enabled,
+                actor,
+                audit_id,
+                request_id,
+                reason,
+            } => {
+                if name.len() > MAX_NAME_BYTES {
+                    return Err(CommandError::Oversized {
+                        kind: "org_name",
+                        len: name.len(),
+                        limit: MAX_NAME_BYTES,
+                    });
+                }
+                if reason.len() > MAX_AUDIT_REASON_BYTES {
+                    return Err(CommandError::Oversized {
+                        kind: "audit_reason",
+                        len: reason.len(),
+                        limit: MAX_AUDIT_REASON_BYTES,
+                    });
+                }
+                out.extend_from_slice(&TAG_UPSERT_ORG.to_le_bytes());
+                out.extend_from_slice(org.as_bytes());
+                push_str(out, name);
+                out.push(u8::from(*enabled));
+                out.extend_from_slice(actor.as_bytes());
+                out.extend_from_slice(audit_id.as_bytes());
+                out.extend_from_slice(request_id.as_bytes());
+                push_str(out, reason);
+            }
+            Body::UpsertProject {
+                org,
+                project,
+                name,
+                enabled,
+                actor,
+                audit_id,
+                request_id,
+                reason,
+            } => {
+                if name.len() > MAX_NAME_BYTES {
+                    return Err(CommandError::Oversized {
+                        kind: "project_name",
+                        len: name.len(),
+                        limit: MAX_NAME_BYTES,
+                    });
+                }
+                if reason.len() > MAX_AUDIT_REASON_BYTES {
+                    return Err(CommandError::Oversized {
+                        kind: "audit_reason",
+                        len: reason.len(),
+                        limit: MAX_AUDIT_REASON_BYTES,
+                    });
+                }
+                out.extend_from_slice(&TAG_UPSERT_PROJECT.to_le_bytes());
+                out.extend_from_slice(org.as_bytes());
+                out.extend_from_slice(project.as_bytes());
+                push_str(out, name);
+                out.push(u8::from(*enabled));
+                out.extend_from_slice(actor.as_bytes());
+                out.extend_from_slice(audit_id.as_bytes());
+                out.extend_from_slice(request_id.as_bytes());
+                push_str(out, reason);
+            }
+            Body::UpsertUser {
+                user,
+                email,
+                password_hash,
+                instance_admin,
+                enabled,
+                actor,
+                audit_id,
+                request_id,
+                reason,
+            } => {
+                if email.len() > MAX_NAME_BYTES {
+                    return Err(CommandError::Oversized {
+                        kind: "user_email",
+                        len: email.len(),
+                        limit: MAX_NAME_BYTES,
+                    });
+                }
+                if password_hash.len() > MAX_PASSWORD_HASH_BYTES {
+                    return Err(CommandError::Oversized {
+                        kind: "password_hash",
+                        len: password_hash.len(),
+                        limit: MAX_PASSWORD_HASH_BYTES,
+                    });
+                }
+                if reason.len() > MAX_AUDIT_REASON_BYTES {
+                    return Err(CommandError::Oversized {
+                        kind: "audit_reason",
+                        len: reason.len(),
+                        limit: MAX_AUDIT_REASON_BYTES,
+                    });
+                }
+                out.extend_from_slice(&TAG_UPSERT_USER.to_le_bytes());
+                out.extend_from_slice(user.as_bytes());
+                push_str(out, email);
+                push_bytes(out, password_hash);
+                out.push(u8::from(*instance_admin));
+                out.push(u8::from(*enabled));
+                out.extend_from_slice(actor.as_bytes());
+                out.extend_from_slice(audit_id.as_bytes());
+                out.extend_from_slice(request_id.as_bytes());
+                push_str(out, reason);
+            }
+            Body::UpsertTeam {
+                org,
+                team,
+                name,
+                members,
+                projects,
+                permissions,
+                enabled,
+                actor,
+                audit_id,
+                request_id,
+                reason,
+            } => {
+                if name.len() > MAX_NAME_BYTES {
+                    return Err(CommandError::Oversized {
+                        kind: "team_name",
+                        len: name.len(),
+                        limit: MAX_NAME_BYTES,
+                    });
+                }
+                if members.len() > MAX_TEAM_MEMBERS {
+                    return Err(CommandError::Oversized {
+                        kind: "team_members",
+                        len: members.len(),
+                        limit: MAX_TEAM_MEMBERS,
+                    });
+                }
+                if projects.len() > MAX_TEAM_PROJECTS {
+                    return Err(CommandError::Oversized {
+                        kind: "team_projects",
+                        len: projects.len(),
+                        limit: MAX_TEAM_PROJECTS,
+                    });
+                }
+                if reason.len() > MAX_AUDIT_REASON_BYTES {
+                    return Err(CommandError::Oversized {
+                        kind: "audit_reason",
+                        len: reason.len(),
+                        limit: MAX_AUDIT_REASON_BYTES,
+                    });
+                }
+                out.extend_from_slice(&TAG_UPSERT_TEAM.to_le_bytes());
+                out.extend_from_slice(org.as_bytes());
+                out.extend_from_slice(team.as_bytes());
+                push_str(out, name);
+                encode_id_set(out, members);
+                encode_id_set(out, projects);
+                encode_permissions(out, permissions);
+                out.push(u8::from(*enabled));
+                out.extend_from_slice(actor.as_bytes());
+                out.extend_from_slice(audit_id.as_bytes());
+                out.extend_from_slice(request_id.as_bytes());
+                push_str(out, reason);
+            }
+            Body::RevokeTeam {
+                org,
+                team,
+                actor,
+                audit_id,
+                request_id,
+                reason,
+            } => {
+                if reason.len() > MAX_AUDIT_REASON_BYTES {
+                    return Err(CommandError::Oversized {
+                        kind: "audit_reason",
+                        len: reason.len(),
+                        limit: MAX_AUDIT_REASON_BYTES,
+                    });
+                }
+                out.extend_from_slice(&TAG_REVOKE_TEAM.to_le_bytes());
+                out.extend_from_slice(org.as_bytes());
+                out.extend_from_slice(team.as_bytes());
+                out.extend_from_slice(actor.as_bytes());
+                out.extend_from_slice(audit_id.as_bytes());
+                out.extend_from_slice(request_id.as_bytes());
+                push_str(out, reason);
+            }
+            Body::UpsertMembership {
+                org,
+                user,
+                org_admin,
+                active,
+                actor,
+                audit_id,
+                request_id,
+                reason,
+            } => {
+                if reason.len() > MAX_AUDIT_REASON_BYTES {
+                    return Err(CommandError::Oversized {
+                        kind: "audit_reason",
+                        len: reason.len(),
+                        limit: MAX_AUDIT_REASON_BYTES,
+                    });
+                }
+                out.extend_from_slice(&TAG_UPSERT_MEMBERSHIP.to_le_bytes());
+                out.extend_from_slice(org.as_bytes());
+                out.extend_from_slice(user.as_bytes());
+                out.push(u8::from(*org_admin));
+                out.push(u8::from(*active));
+                out.extend_from_slice(actor.as_bytes());
+                out.extend_from_slice(audit_id.as_bytes());
+                out.extend_from_slice(request_id.as_bytes());
+                push_str(out, reason);
+            }
+            Body::RevokeMembership {
+                org,
+                user,
+                actor,
+                audit_id,
+                request_id,
+                reason,
+            } => {
+                if reason.len() > MAX_AUDIT_REASON_BYTES {
+                    return Err(CommandError::Oversized {
+                        kind: "audit_reason",
+                        len: reason.len(),
+                        limit: MAX_AUDIT_REASON_BYTES,
+                    });
+                }
+                out.extend_from_slice(&TAG_REVOKE_MEMBERSHIP.to_le_bytes());
+                out.extend_from_slice(org.as_bytes());
+                out.extend_from_slice(user.as_bytes());
+                out.extend_from_slice(actor.as_bytes());
+                out.extend_from_slice(audit_id.as_bytes());
+                out.extend_from_slice(request_id.as_bytes());
+                push_str(out, reason);
+            }
+            Body::UpsertRoleGrant {
+                org,
+                project,
+                principal,
+                permissions,
+                enabled,
+                actor,
+                audit_id,
+                request_id,
+                reason,
+            } => {
+                if reason.len() > MAX_AUDIT_REASON_BYTES {
+                    return Err(CommandError::Oversized {
+                        kind: "audit_reason",
+                        len: reason.len(),
+                        limit: MAX_AUDIT_REASON_BYTES,
+                    });
+                }
+                out.extend_from_slice(&TAG_UPSERT_ROLE_GRANT.to_le_bytes());
+                out.extend_from_slice(org.as_bytes());
+                out.extend_from_slice(project.as_bytes());
+                out.extend_from_slice(principal.as_bytes());
+                encode_permissions(out, permissions);
+                out.push(u8::from(*enabled));
+                out.extend_from_slice(actor.as_bytes());
+                out.extend_from_slice(audit_id.as_bytes());
+                out.extend_from_slice(request_id.as_bytes());
+                push_str(out, reason);
+            }
+            Body::RevokeRoleGrant {
+                org,
+                project,
+                principal,
+                actor,
+                audit_id,
+                request_id,
+                reason,
+            } => {
+                if reason.len() > MAX_AUDIT_REASON_BYTES {
+                    return Err(CommandError::Oversized {
+                        kind: "audit_reason",
+                        len: reason.len(),
+                        limit: MAX_AUDIT_REASON_BYTES,
+                    });
+                }
+                out.extend_from_slice(&TAG_REVOKE_ROLE_GRANT.to_le_bytes());
+                out.extend_from_slice(org.as_bytes());
+                out.extend_from_slice(project.as_bytes());
+                out.extend_from_slice(principal.as_bytes());
+                out.extend_from_slice(actor.as_bytes());
+                out.extend_from_slice(audit_id.as_bytes());
+                out.extend_from_slice(request_id.as_bytes());
+                push_str(out, reason);
+            }
+            Body::CreateSession {
+                principal,
+                session_id,
+                session_token_hash,
+                csrf_token_hash,
+                expires_at_ns,
+            } => {
+                out.extend_from_slice(&TAG_CREATE_SESSION.to_le_bytes());
+                out.extend_from_slice(principal.as_bytes());
+                out.extend_from_slice(session_id.as_bytes());
+                out.extend_from_slice(session_token_hash);
+                out.extend_from_slice(csrf_token_hash);
+                out.extend_from_slice(&expires_at_ns.to_le_bytes());
+            }
+            Body::RotateSession {
+                principal,
+                old_session_id,
+                new_session_id,
+                new_session_token_hash,
+                new_csrf_token_hash,
+                new_expires_at_ns,
+            } => {
+                out.extend_from_slice(&TAG_ROTATE_SESSION.to_le_bytes());
+                out.extend_from_slice(principal.as_bytes());
+                out.extend_from_slice(old_session_id.as_bytes());
+                out.extend_from_slice(new_session_id.as_bytes());
+                out.extend_from_slice(new_session_token_hash);
+                out.extend_from_slice(new_csrf_token_hash);
+                out.extend_from_slice(&new_expires_at_ns.to_le_bytes());
+            }
+            Body::RevokeSession {
+                principal,
+                session_id,
+            } => {
+                out.extend_from_slice(&TAG_REVOKE_SESSION.to_le_bytes());
+                out.extend_from_slice(principal.as_bytes());
+                out.extend_from_slice(session_id.as_bytes());
+            }
+            Body::SetTotp {
+                principal,
+                encrypted_secret_envelope,
+                key_id,
+                enabled,
+                recovery_code_hashes,
+            } => {
+                if encrypted_secret_envelope.len() > MAX_TOTP_ENVELOPE_BYTES {
+                    return Err(CommandError::Oversized {
+                        kind: "totp_envelope",
+                        len: encrypted_secret_envelope.len(),
+                        limit: MAX_TOTP_ENVELOPE_BYTES,
+                    });
+                }
+                if key_id.len() > MAX_KEY_ID_BYTES {
+                    return Err(CommandError::Oversized {
+                        kind: "totp_key_id",
+                        len: key_id.len(),
+                        limit: MAX_KEY_ID_BYTES,
+                    });
+                }
+                if recovery_code_hashes.len() > MAX_RECOVERY_CODES {
+                    return Err(CommandError::Oversized {
+                        kind: "recovery_codes",
+                        len: recovery_code_hashes.len(),
+                        limit: MAX_RECOVERY_CODES,
+                    });
+                }
+                out.extend_from_slice(&TAG_SET_TOTP.to_le_bytes());
+                out.extend_from_slice(principal.as_bytes());
+                push_bytes(out, encrypted_secret_envelope);
+                push_str(out, key_id);
+                out.push(u8::from(*enabled));
+                out.push(recovery_code_hashes.len() as u8);
+                for h in recovery_code_hashes {
+                    out.extend_from_slice(h);
+                }
+            }
+            Body::ConsumeTotpStep { principal, step } => {
+                out.extend_from_slice(&TAG_CONSUME_TOTP_STEP.to_le_bytes());
+                out.extend_from_slice(principal.as_bytes());
+                out.extend_from_slice(&step.to_le_bytes());
+            }
+            Body::ConsumeRecoveryCode {
+                principal,
+                code_hash,
+            } => {
+                out.extend_from_slice(&TAG_CONSUME_RECOVERY_CODE.to_le_bytes());
+                out.extend_from_slice(principal.as_bytes());
+                out.extend_from_slice(code_hash);
+            }
+            Body::IssueApiToken {
+                org,
+                token_id,
+                principal,
+                token_hash,
+                projects,
+                permissions,
+                expires_at_ns,
+                actor,
+                audit_id,
+                request_id,
+                reason,
+            } => {
+                if projects.len() > MAX_TOKEN_PROJECTS {
+                    return Err(CommandError::Oversized {
+                        kind: "token_projects",
+                        len: projects.len(),
+                        limit: MAX_TOKEN_PROJECTS,
+                    });
+                }
+                if reason.len() > MAX_AUDIT_REASON_BYTES {
+                    return Err(CommandError::Oversized {
+                        kind: "audit_reason",
+                        len: reason.len(),
+                        limit: MAX_AUDIT_REASON_BYTES,
+                    });
+                }
+                out.extend_from_slice(&TAG_ISSUE_API_TOKEN.to_le_bytes());
+                out.extend_from_slice(org.as_bytes());
+                out.extend_from_slice(token_id.as_bytes());
+                out.extend_from_slice(principal.as_bytes());
+                out.extend_from_slice(token_hash);
+                encode_id_set(out, projects);
+                encode_permissions(out, permissions);
+                out.extend_from_slice(&expires_at_ns.to_le_bytes());
+                out.extend_from_slice(actor.as_bytes());
+                out.extend_from_slice(audit_id.as_bytes());
+                out.extend_from_slice(request_id.as_bytes());
+                push_str(out, reason);
+            }
+            Body::RevokeApiToken {
+                org,
+                token_id,
+                actor,
+                audit_id,
+                request_id,
+                reason,
+            } => {
+                if reason.len() > MAX_AUDIT_REASON_BYTES {
+                    return Err(CommandError::Oversized {
+                        kind: "audit_reason",
+                        len: reason.len(),
+                        limit: MAX_AUDIT_REASON_BYTES,
+                    });
+                }
+                out.extend_from_slice(&TAG_REVOKE_API_TOKEN.to_le_bytes());
+                out.extend_from_slice(org.as_bytes());
+                out.extend_from_slice(token_id.as_bytes());
+                out.extend_from_slice(actor.as_bytes());
+                out.extend_from_slice(audit_id.as_bytes());
+                out.extend_from_slice(request_id.as_bytes());
+                push_str(out, reason);
+            }
+            Body::GrantElevation {
+                elevation_id,
+                principal,
+                session_id,
+                orgs,
+                ttl_ns,
+                audit_id,
+                request_id,
+                reason,
+            } => {
+                if orgs.len() > MAX_ELEVATION_ORGS {
+                    return Err(CommandError::Oversized {
+                        kind: "elevation_orgs",
+                        len: orgs.len(),
+                        limit: MAX_ELEVATION_ORGS,
+                    });
+                }
+                if reason.len() > MAX_AUDIT_REASON_BYTES {
+                    return Err(CommandError::Oversized {
+                        kind: "audit_reason",
+                        len: reason.len(),
+                        limit: MAX_AUDIT_REASON_BYTES,
+                    });
+                }
+                out.extend_from_slice(&TAG_GRANT_ELEVATION.to_le_bytes());
+                out.extend_from_slice(elevation_id.as_bytes());
+                out.extend_from_slice(principal.as_bytes());
+                out.extend_from_slice(session_id.as_bytes());
+                encode_id_set(out, orgs);
+                out.extend_from_slice(&ttl_ns.to_le_bytes());
+                out.extend_from_slice(audit_id.as_bytes());
+                out.extend_from_slice(request_id.as_bytes());
+                push_str(out, reason);
+            }
+            Body::RevokeElevation {
+                elevation_id,
+                principal,
+            } => {
+                out.extend_from_slice(&TAG_REVOKE_ELEVATION.to_le_bytes());
+                out.extend_from_slice(elevation_id.as_bytes());
+                out.extend_from_slice(principal.as_bytes());
+            }
+            Body::OnboardSource {
+                org,
+                project,
+                source,
+                name,
+                kind,
+                class,
+                allowed_origins,
+                credential_hash,
+                actor,
+                audit_id,
+                request_id,
+                reason,
+            } => {
+                if name.len() > MAX_NAME_BYTES {
+                    return Err(CommandError::Oversized {
+                        kind: "source_name",
+                        len: name.len(),
+                        limit: MAX_NAME_BYTES,
+                    });
+                }
+                if allowed_origins.len() > MAX_ALLOWED_ORIGINS {
+                    return Err(CommandError::Oversized {
+                        kind: "allowed_origins",
+                        len: allowed_origins.len(),
+                        limit: MAX_ALLOWED_ORIGINS,
+                    });
+                }
+                for o in allowed_origins {
+                    if o.len() > MAX_ORIGIN_BYTES {
+                        return Err(CommandError::Oversized {
+                            kind: "origin",
+                            len: o.len(),
+                            limit: MAX_ORIGIN_BYTES,
+                        });
+                    }
+                }
+                if reason.len() > MAX_AUDIT_REASON_BYTES {
+                    return Err(CommandError::Oversized {
+                        kind: "audit_reason",
+                        len: reason.len(),
+                        limit: MAX_AUDIT_REASON_BYTES,
+                    });
+                }
+                out.extend_from_slice(&TAG_ONBOARD_SOURCE.to_le_bytes());
+                out.extend_from_slice(org.as_bytes());
+                out.extend_from_slice(project.as_bytes());
+                out.extend_from_slice(source.as_bytes());
+                push_str(out, name);
+                out.push(kind.code());
+                out.push(class.code());
+                out.extend_from_slice(&(allowed_origins.len() as u16).to_le_bytes());
+                for o in allowed_origins {
+                    push_str(out, o);
+                }
+                out.extend_from_slice(credential_hash);
+                out.extend_from_slice(actor.as_bytes());
+                out.extend_from_slice(audit_id.as_bytes());
+                out.extend_from_slice(request_id.as_bytes());
+                push_str(out, reason);
+            }
+            Body::PublishTypedSourcePolicy {
+                org,
+                project,
+                source,
+                policy_revision,
+                class,
+                allowed_signals,
+                templates,
+                restricted_raw,
+                source_policy_days,
+                signing,
+                byte_cap,
+                series_cap,
+                field_cap,
+                actor,
+                audit_id,
+                request_id,
+                reason,
+            } => {
+                if allowed_signals.len() > SIGNALS {
+                    return Err(CommandError::Oversized {
+                        kind: "allowed_signals",
+                        len: allowed_signals.len(),
+                        limit: SIGNALS,
+                    });
+                }
+                if templates.len() > MAX_TEMPLATES {
+                    return Err(CommandError::Oversized {
+                        kind: "templates",
+                        len: templates.len(),
+                        limit: MAX_TEMPLATES,
+                    });
+                }
+                if reason.len() > MAX_AUDIT_REASON_BYTES {
+                    return Err(CommandError::Oversized {
+                        kind: "audit_reason",
+                        len: reason.len(),
+                        limit: MAX_AUDIT_REASON_BYTES,
+                    });
+                }
+                out.extend_from_slice(&TAG_PUBLISH_TYPED_SOURCE_POLICY.to_le_bytes());
+                out.extend_from_slice(org.as_bytes());
+                out.extend_from_slice(project.as_bytes());
+                out.extend_from_slice(source.as_bytes());
+                out.extend_from_slice(&policy_revision.to_le_bytes());
+                out.push(class.code());
+                out.push(allowed_signals.len() as u8);
+                for &s in allowed_signals {
+                    out.push(s.code());
+                }
+                out.extend_from_slice(&(templates.len() as u16).to_le_bytes());
+                for t in templates {
+                    t.encode(out);
+                }
+                match restricted_raw {
+                    None => out.push(0),
+                    Some(spec) => {
+                        out.push(1);
+                        spec.encode(out);
+                    }
+                }
+                out.extend_from_slice(&source_policy_days.to_le_bytes());
+                signing.encode(out);
+                out.extend_from_slice(&byte_cap.to_le_bytes());
+                out.extend_from_slice(&series_cap.to_le_bytes());
+                out.extend_from_slice(&field_cap.to_le_bytes());
+                out.extend_from_slice(actor.as_bytes());
+                out.extend_from_slice(audit_id.as_bytes());
+                out.extend_from_slice(request_id.as_bytes());
+                push_str(out, reason);
+            }
+            Body::RotateSourceCredential {
+                org,
+                project,
+                source,
+                new_credential_hash,
+                actor,
+                audit_id,
+                request_id,
+                reason,
+            } => {
+                if reason.len() > MAX_AUDIT_REASON_BYTES {
+                    return Err(CommandError::Oversized {
+                        kind: "audit_reason",
+                        len: reason.len(),
+                        limit: MAX_AUDIT_REASON_BYTES,
+                    });
+                }
+                out.extend_from_slice(&TAG_ROTATE_SOURCE_CREDENTIAL.to_le_bytes());
+                out.extend_from_slice(org.as_bytes());
+                out.extend_from_slice(project.as_bytes());
+                out.extend_from_slice(source.as_bytes());
+                out.extend_from_slice(new_credential_hash);
+                out.extend_from_slice(actor.as_bytes());
+                out.extend_from_slice(audit_id.as_bytes());
+                out.extend_from_slice(request_id.as_bytes());
+                push_str(out, reason);
+            }
+            Body::RevokeSource {
+                org,
+                project,
+                source,
+                actor,
+                audit_id,
+                request_id,
+                reason,
+            } => {
+                if reason.len() > MAX_AUDIT_REASON_BYTES {
+                    return Err(CommandError::Oversized {
+                        kind: "audit_reason",
+                        len: reason.len(),
+                        limit: MAX_AUDIT_REASON_BYTES,
+                    });
+                }
+                out.extend_from_slice(&TAG_REVOKE_SOURCE.to_le_bytes());
+                out.extend_from_slice(org.as_bytes());
+                out.extend_from_slice(project.as_bytes());
+                out.extend_from_slice(source.as_bytes());
+                out.extend_from_slice(actor.as_bytes());
+                out.extend_from_slice(audit_id.as_bytes());
+                out.extend_from_slice(request_id.as_bytes());
+                push_str(out, reason);
+            }
+            Body::SetRestrictedSourceReader {
+                org,
+                project,
+                source,
+                principal,
+                enabled,
+                actor,
+                audit_id,
+                request_id,
+                reason,
+            } => {
+                if reason.len() > MAX_AUDIT_REASON_BYTES {
+                    return Err(CommandError::Oversized {
+                        kind: "audit_reason",
+                        len: reason.len(),
+                        limit: MAX_AUDIT_REASON_BYTES,
+                    });
+                }
+                out.extend_from_slice(&TAG_SET_RESTRICTED_SOURCE_READER.to_le_bytes());
+                out.extend_from_slice(org.as_bytes());
+                out.extend_from_slice(project.as_bytes());
+                out.extend_from_slice(source.as_bytes());
+                out.extend_from_slice(principal.as_bytes());
+                out.push(u8::from(*enabled));
+                out.extend_from_slice(actor.as_bytes());
+                out.extend_from_slice(audit_id.as_bytes());
+                out.extend_from_slice(request_id.as_bytes());
+                push_str(out, reason);
+            }
+            Body::SetRetentionOverride {
+                org,
+                project,
+                kind,
+                days,
+                actor,
+                audit_id,
+                request_id,
+                reason,
+            } => {
+                if reason.len() > MAX_AUDIT_REASON_BYTES {
+                    return Err(CommandError::Oversized {
+                        kind: "audit_reason",
+                        len: reason.len(),
+                        limit: MAX_AUDIT_REASON_BYTES,
+                    });
+                }
+                out.extend_from_slice(&TAG_SET_RETENTION_OVERRIDE.to_le_bytes());
+                out.extend_from_slice(org.as_bytes());
+                match project {
+                    None => out.push(0),
+                    Some(p) => {
+                        out.push(1);
+                        out.extend_from_slice(p.as_bytes());
+                    }
+                }
+                kind.encode(out);
+                out.extend_from_slice(&days.to_le_bytes());
+                out.extend_from_slice(actor.as_bytes());
+                out.extend_from_slice(audit_id.as_bytes());
+                out.extend_from_slice(request_id.as_bytes());
+                push_str(out, reason);
+            }
+            Body::PruneExpiredAuthState { now_ns } => {
+                out.extend_from_slice(&TAG_PRUNE_EXPIRED_AUTH_STATE.to_le_bytes());
+                out.extend_from_slice(&now_ns.to_le_bytes());
+            }
         }
         Ok(())
     }
@@ -1922,6 +3180,353 @@ impl Body {
             TAG_RECORD_ERASURE_RECEIPT => Ok(Body::RecordErasureReceipt {
                 receipt: ErasureReceipt::decode(src, pos)?,
             }),
+            TAG_BOOTSTRAP_INSTANCE => Ok(Body::BootstrapInstance {
+                bootstrap_token_hash: read_fixed_32(src, pos)?,
+                admin_user_id: read_id(src, pos)?,
+                admin_email: read_str(src, pos, MAX_NAME_BYTES, "admin_email")?,
+                password_hash: read_bytes(src, pos, MAX_PASSWORD_HASH_BYTES, "password_hash")?,
+                audit_id: read_id(src, pos)?,
+                request_id: read_id(src, pos)?,
+            }),
+            TAG_UPSERT_ORG => Ok(Body::UpsertOrg {
+                org: read_id(src, pos)?,
+                name: read_str(src, pos, MAX_NAME_BYTES, "org_name")?,
+                enabled: read_bool(src, pos)?,
+                actor: read_id(src, pos)?,
+                audit_id: read_id(src, pos)?,
+                request_id: read_id(src, pos)?,
+                reason: read_str(src, pos, MAX_AUDIT_REASON_BYTES, "audit_reason")?,
+            }),
+            TAG_UPSERT_PROJECT => Ok(Body::UpsertProject {
+                org: read_id(src, pos)?,
+                project: read_id(src, pos)?,
+                name: read_str(src, pos, MAX_NAME_BYTES, "project_name")?,
+                enabled: read_bool(src, pos)?,
+                actor: read_id(src, pos)?,
+                audit_id: read_id(src, pos)?,
+                request_id: read_id(src, pos)?,
+                reason: read_str(src, pos, MAX_AUDIT_REASON_BYTES, "audit_reason")?,
+            }),
+            TAG_UPSERT_USER => Ok(Body::UpsertUser {
+                user: read_id(src, pos)?,
+                email: read_str(src, pos, MAX_NAME_BYTES, "user_email")?,
+                password_hash: read_bytes(src, pos, MAX_PASSWORD_HASH_BYTES, "password_hash")?,
+                instance_admin: read_bool(src, pos)?,
+                enabled: read_bool(src, pos)?,
+                actor: read_id(src, pos)?,
+                audit_id: read_id(src, pos)?,
+                request_id: read_id(src, pos)?,
+                reason: read_str(src, pos, MAX_AUDIT_REASON_BYTES, "audit_reason")?,
+            }),
+            TAG_UPSERT_TEAM => Ok(Body::UpsertTeam {
+                org: read_id(src, pos)?,
+                team: read_id(src, pos)?,
+                name: read_str(src, pos, MAX_NAME_BYTES, "team_name")?,
+                members: decode_id_set(src, pos, MAX_TEAM_MEMBERS, "team_members")?,
+                projects: decode_id_set(src, pos, MAX_TEAM_PROJECTS, "team_projects")?,
+                permissions: decode_permissions(src, pos)?,
+                enabled: read_bool(src, pos)?,
+                actor: read_id(src, pos)?,
+                audit_id: read_id(src, pos)?,
+                request_id: read_id(src, pos)?,
+                reason: read_str(src, pos, MAX_AUDIT_REASON_BYTES, "audit_reason")?,
+            }),
+            TAG_REVOKE_TEAM => Ok(Body::RevokeTeam {
+                org: read_id(src, pos)?,
+                team: read_id(src, pos)?,
+                actor: read_id(src, pos)?,
+                audit_id: read_id(src, pos)?,
+                request_id: read_id(src, pos)?,
+                reason: read_str(src, pos, MAX_AUDIT_REASON_BYTES, "audit_reason")?,
+            }),
+            TAG_UPSERT_MEMBERSHIP => Ok(Body::UpsertMembership {
+                org: read_id(src, pos)?,
+                user: read_id(src, pos)?,
+                org_admin: read_bool(src, pos)?,
+                active: read_bool(src, pos)?,
+                actor: read_id(src, pos)?,
+                audit_id: read_id(src, pos)?,
+                request_id: read_id(src, pos)?,
+                reason: read_str(src, pos, MAX_AUDIT_REASON_BYTES, "audit_reason")?,
+            }),
+            TAG_REVOKE_MEMBERSHIP => Ok(Body::RevokeMembership {
+                org: read_id(src, pos)?,
+                user: read_id(src, pos)?,
+                actor: read_id(src, pos)?,
+                audit_id: read_id(src, pos)?,
+                request_id: read_id(src, pos)?,
+                reason: read_str(src, pos, MAX_AUDIT_REASON_BYTES, "audit_reason")?,
+            }),
+            TAG_UPSERT_ROLE_GRANT => Ok(Body::UpsertRoleGrant {
+                org: read_id(src, pos)?,
+                project: read_id(src, pos)?,
+                principal: read_id(src, pos)?,
+                permissions: decode_permissions(src, pos)?,
+                enabled: read_bool(src, pos)?,
+                actor: read_id(src, pos)?,
+                audit_id: read_id(src, pos)?,
+                request_id: read_id(src, pos)?,
+                reason: read_str(src, pos, MAX_AUDIT_REASON_BYTES, "audit_reason")?,
+            }),
+            TAG_REVOKE_ROLE_GRANT => Ok(Body::RevokeRoleGrant {
+                org: read_id(src, pos)?,
+                project: read_id(src, pos)?,
+                principal: read_id(src, pos)?,
+                actor: read_id(src, pos)?,
+                audit_id: read_id(src, pos)?,
+                request_id: read_id(src, pos)?,
+                reason: read_str(src, pos, MAX_AUDIT_REASON_BYTES, "audit_reason")?,
+            }),
+            TAG_CREATE_SESSION => Ok(Body::CreateSession {
+                principal: read_id(src, pos)?,
+                session_id: read_id(src, pos)?,
+                session_token_hash: read_fixed_32(src, pos)?,
+                csrf_token_hash: read_fixed_32(src, pos)?,
+                expires_at_ns: read_i64(src, pos)?,
+            }),
+            TAG_ROTATE_SESSION => Ok(Body::RotateSession {
+                principal: read_id(src, pos)?,
+                old_session_id: read_id(src, pos)?,
+                new_session_id: read_id(src, pos)?,
+                new_session_token_hash: read_fixed_32(src, pos)?,
+                new_csrf_token_hash: read_fixed_32(src, pos)?,
+                new_expires_at_ns: read_i64(src, pos)?,
+            }),
+            TAG_REVOKE_SESSION => Ok(Body::RevokeSession {
+                principal: read_id(src, pos)?,
+                session_id: read_id(src, pos)?,
+            }),
+            TAG_SET_TOTP => {
+                let principal = read_id(src, pos)?;
+                let encrypted_secret_envelope =
+                    read_bytes(src, pos, MAX_TOTP_ENVELOPE_BYTES, "totp_envelope")?;
+                let key_id = read_str(src, pos, MAX_KEY_ID_BYTES, "totp_key_id")?;
+                let enabled = read_bool(src, pos)?;
+                let n = read_u8(src, pos)? as usize;
+                if n > MAX_RECOVERY_CODES {
+                    return Err(CommandError::Oversized {
+                        kind: "recovery_codes",
+                        len: n,
+                        limit: MAX_RECOVERY_CODES,
+                    });
+                }
+                let mut recovery_code_hashes = Vec::with_capacity(n);
+                for _ in 0..n {
+                    recovery_code_hashes.push(read_fixed_32(src, pos)?);
+                }
+                Ok(Body::SetTotp {
+                    principal,
+                    encrypted_secret_envelope,
+                    key_id,
+                    enabled,
+                    recovery_code_hashes,
+                })
+            }
+            TAG_CONSUME_TOTP_STEP => Ok(Body::ConsumeTotpStep {
+                principal: read_id(src, pos)?,
+                step: read_u64(src, pos)?,
+            }),
+            TAG_CONSUME_RECOVERY_CODE => Ok(Body::ConsumeRecoveryCode {
+                principal: read_id(src, pos)?,
+                code_hash: read_fixed_32(src, pos)?,
+            }),
+            TAG_ISSUE_API_TOKEN => Ok(Body::IssueApiToken {
+                org: read_id(src, pos)?,
+                token_id: read_id(src, pos)?,
+                principal: read_id(src, pos)?,
+                token_hash: read_fixed_32(src, pos)?,
+                projects: decode_id_set(src, pos, MAX_TOKEN_PROJECTS, "token_projects")?,
+                permissions: decode_permissions(src, pos)?,
+                expires_at_ns: read_i64(src, pos)?,
+                actor: read_id(src, pos)?,
+                audit_id: read_id(src, pos)?,
+                request_id: read_id(src, pos)?,
+                reason: read_str(src, pos, MAX_AUDIT_REASON_BYTES, "audit_reason")?,
+            }),
+            TAG_REVOKE_API_TOKEN => Ok(Body::RevokeApiToken {
+                org: read_id(src, pos)?,
+                token_id: read_id(src, pos)?,
+                actor: read_id(src, pos)?,
+                audit_id: read_id(src, pos)?,
+                request_id: read_id(src, pos)?,
+                reason: read_str(src, pos, MAX_AUDIT_REASON_BYTES, "audit_reason")?,
+            }),
+            TAG_GRANT_ELEVATION => Ok(Body::GrantElevation {
+                elevation_id: read_id(src, pos)?,
+                principal: read_id(src, pos)?,
+                session_id: read_id(src, pos)?,
+                orgs: decode_id_set(src, pos, MAX_ELEVATION_ORGS, "elevation_orgs")?,
+                ttl_ns: read_i64(src, pos)?,
+                audit_id: read_id(src, pos)?,
+                request_id: read_id(src, pos)?,
+                reason: read_str(src, pos, MAX_AUDIT_REASON_BYTES, "audit_reason")?,
+            }),
+            TAG_REVOKE_ELEVATION => Ok(Body::RevokeElevation {
+                elevation_id: read_id(src, pos)?,
+                principal: read_id(src, pos)?,
+            }),
+            TAG_ONBOARD_SOURCE => {
+                let org = read_id(src, pos)?;
+                let project = read_id(src, pos)?;
+                let source = read_id(src, pos)?;
+                let name = read_str(src, pos, MAX_NAME_BYTES, "source_name")?;
+                let kind = SourceKind::from_code(read_u8(src, pos)?)
+                    .ok_or(CommandError::InvalidField("source_kind"))?;
+                let class = SourceClassPolicy::from_code(read_u8(src, pos)?)
+                    .ok_or(CommandError::InvalidField("source_class"))?;
+                let n_orig = read_u16(src, pos)? as usize;
+                if n_orig > MAX_ALLOWED_ORIGINS {
+                    return Err(CommandError::Oversized {
+                        kind: "allowed_origins",
+                        len: n_orig,
+                        limit: MAX_ALLOWED_ORIGINS,
+                    });
+                }
+                let mut allowed_origins = Vec::with_capacity(n_orig);
+                for _ in 0..n_orig {
+                    allowed_origins.push(read_str(src, pos, MAX_ORIGIN_BYTES, "origin")?);
+                }
+                let credential_hash = read_fixed_32(src, pos)?;
+                let actor = read_id(src, pos)?;
+                let audit_id = read_id(src, pos)?;
+                let request_id = read_id(src, pos)?;
+                let reason = read_str(src, pos, MAX_AUDIT_REASON_BYTES, "audit_reason")?;
+                Ok(Body::OnboardSource {
+                    org,
+                    project,
+                    source,
+                    name,
+                    kind,
+                    class,
+                    allowed_origins,
+                    credential_hash,
+                    actor,
+                    audit_id,
+                    request_id,
+                    reason,
+                })
+            }
+            TAG_PUBLISH_TYPED_SOURCE_POLICY => {
+                let org = read_id(src, pos)?;
+                let project = read_id(src, pos)?;
+                let source = read_id(src, pos)?;
+                let policy_revision = read_u64(src, pos)?;
+                let class = SourceClassPolicy::from_code(read_u8(src, pos)?)
+                    .ok_or(CommandError::InvalidField("policy_class"))?;
+                let n_sig = read_u8(src, pos)? as usize;
+                if n_sig > SIGNALS {
+                    return Err(CommandError::InvalidField("allowed_signals_len"));
+                }
+                let mut allowed_signals = Vec::with_capacity(n_sig);
+                for _ in 0..n_sig {
+                    allowed_signals.push(
+                        Signal::from_code(read_u8(src, pos)?)
+                            .ok_or(CommandError::InvalidField("allowed_signal"))?,
+                    );
+                }
+                let n_tpl = read_u16(src, pos)? as usize;
+                if n_tpl > MAX_TEMPLATES {
+                    return Err(CommandError::Oversized {
+                        kind: "templates",
+                        len: n_tpl,
+                        limit: MAX_TEMPLATES,
+                    });
+                }
+                let mut templates = Vec::with_capacity(n_tpl);
+                for _ in 0..n_tpl {
+                    templates.push(LogTemplateSpec::decode(src, pos)?);
+                }
+                let restricted_raw = if read_bool(src, pos)? {
+                    Some(RestrictedRawPolicySpec::decode(src, pos)?)
+                } else {
+                    None
+                };
+                let source_policy_days = read_u16(src, pos)?;
+                let signing = Ed25519SigningMeta::decode(src, pos)?;
+                let byte_cap = read_u64(src, pos)?;
+                let series_cap = read_u64(src, pos)?;
+                let field_cap = read_u64(src, pos)?;
+                let actor = read_id(src, pos)?;
+                let audit_id = read_id(src, pos)?;
+                let request_id = read_id(src, pos)?;
+                let reason = read_str(src, pos, MAX_AUDIT_REASON_BYTES, "audit_reason")?;
+                Ok(Body::PublishTypedSourcePolicy {
+                    org,
+                    project,
+                    source,
+                    policy_revision,
+                    class,
+                    allowed_signals,
+                    templates,
+                    restricted_raw,
+                    source_policy_days,
+                    signing,
+                    byte_cap,
+                    series_cap,
+                    field_cap,
+                    actor,
+                    audit_id,
+                    request_id,
+                    reason,
+                })
+            }
+            TAG_ROTATE_SOURCE_CREDENTIAL => Ok(Body::RotateSourceCredential {
+                org: read_id(src, pos)?,
+                project: read_id(src, pos)?,
+                source: read_id(src, pos)?,
+                new_credential_hash: read_fixed_32(src, pos)?,
+                actor: read_id(src, pos)?,
+                audit_id: read_id(src, pos)?,
+                request_id: read_id(src, pos)?,
+                reason: read_str(src, pos, MAX_AUDIT_REASON_BYTES, "audit_reason")?,
+            }),
+            TAG_REVOKE_SOURCE => Ok(Body::RevokeSource {
+                org: read_id(src, pos)?,
+                project: read_id(src, pos)?,
+                source: read_id(src, pos)?,
+                actor: read_id(src, pos)?,
+                audit_id: read_id(src, pos)?,
+                request_id: read_id(src, pos)?,
+                reason: read_str(src, pos, MAX_AUDIT_REASON_BYTES, "audit_reason")?,
+            }),
+            TAG_SET_RESTRICTED_SOURCE_READER => Ok(Body::SetRestrictedSourceReader {
+                org: read_id(src, pos)?,
+                project: read_id(src, pos)?,
+                source: read_id(src, pos)?,
+                principal: read_id(src, pos)?,
+                enabled: read_bool(src, pos)?,
+                actor: read_id(src, pos)?,
+                audit_id: read_id(src, pos)?,
+                request_id: read_id(src, pos)?,
+                reason: read_str(src, pos, MAX_AUDIT_REASON_BYTES, "audit_reason")?,
+            }),
+            TAG_SET_RETENTION_OVERRIDE => {
+                let org = read_id(src, pos)?;
+                let project = if read_bool(src, pos)? {
+                    Some(read_id(src, pos)?)
+                } else {
+                    None
+                };
+                let kind = RetentionKind::decode(src, pos)?;
+                let days = read_u16(src, pos)?;
+                let actor = read_id(src, pos)?;
+                let audit_id = read_id(src, pos)?;
+                let request_id = read_id(src, pos)?;
+                let reason = read_str(src, pos, MAX_AUDIT_REASON_BYTES, "audit_reason")?;
+                Ok(Body::SetRetentionOverride {
+                    org,
+                    project,
+                    kind,
+                    days,
+                    actor,
+                    audit_id,
+                    request_id,
+                    reason,
+                })
+            }
+            TAG_PRUNE_EXPIRED_AUTH_STATE => Ok(Body::PruneExpiredAuthState {
+                now_ns: read_i64(src, pos)?,
+            }),
             unknown => Err(CommandError::UnknownCommand(unknown)),
         }
     }
@@ -2339,6 +3944,518 @@ impl Command {
                 }
                 if receipt.coverage_epoch == 0 || receipt.read_point == 0 {
                     return Err(CommandError::InvalidField("erasure_receipt"));
+                }
+            }
+            Body::BootstrapInstance {
+                bootstrap_token_hash,
+                admin_email,
+                password_hash,
+                ..
+            } => {
+                if self.scope != CommandScope::InstanceAdmin {
+                    return Err(CommandError::ScopeMismatch);
+                }
+                if matches!(self.precondition, Precondition::Global(_)) {
+                    return Err(CommandError::GlobalPreconditionForbidden);
+                }
+                if *bootstrap_token_hash == [0u8; 32] {
+                    return Err(CommandError::InvalidField("bootstrap_token_hash"));
+                }
+                if admin_email.trim().is_empty() || admin_email.len() > MAX_NAME_BYTES {
+                    return Err(CommandError::InvalidField("admin_email"));
+                }
+                if password_hash.is_empty() || password_hash.len() > MAX_PASSWORD_HASH_BYTES {
+                    return Err(CommandError::InvalidField("password_hash"));
+                }
+            }
+            Body::UpsertOrg {
+                org, name, reason, ..
+            } => {
+                if self.scope != CommandScope::InstanceAdmin
+                    && self.scope != (CommandScope::OrgScoped { org: *org })
+                {
+                    return Err(CommandError::ScopeMismatch);
+                }
+                if matches!(self.precondition, Precondition::Global(_)) {
+                    return Err(CommandError::GlobalPreconditionForbidden);
+                }
+                if name.trim().is_empty() || name.len() > MAX_NAME_BYTES {
+                    return Err(CommandError::InvalidField("org_name"));
+                }
+                if reason.trim().is_empty() || reason.len() > MAX_AUDIT_REASON_BYTES {
+                    return Err(CommandError::InvalidField("audit_reason"));
+                }
+            }
+            Body::UpsertProject {
+                org, name, reason, ..
+            } => {
+                if self.scope != CommandScope::InstanceAdmin
+                    && self.scope != (CommandScope::OrgScoped { org: *org })
+                {
+                    return Err(CommandError::ScopeMismatch);
+                }
+                if matches!(self.precondition, Precondition::Global(_)) {
+                    return Err(CommandError::GlobalPreconditionForbidden);
+                }
+                if name.trim().is_empty() || name.len() > MAX_NAME_BYTES {
+                    return Err(CommandError::InvalidField("project_name"));
+                }
+                if reason.trim().is_empty() || reason.len() > MAX_AUDIT_REASON_BYTES {
+                    return Err(CommandError::InvalidField("audit_reason"));
+                }
+            }
+            Body::UpsertUser {
+                email,
+                password_hash,
+                reason,
+                ..
+            } => {
+                if self.scope != CommandScope::InstanceAdmin {
+                    return Err(CommandError::ScopeMismatch);
+                }
+                if matches!(self.precondition, Precondition::Global(_)) {
+                    return Err(CommandError::GlobalPreconditionForbidden);
+                }
+                if email.trim().is_empty() || email.len() > MAX_NAME_BYTES {
+                    return Err(CommandError::InvalidField("user_email"));
+                }
+                if password_hash.is_empty() || password_hash.len() > MAX_PASSWORD_HASH_BYTES {
+                    return Err(CommandError::InvalidField("password_hash"));
+                }
+                if reason.trim().is_empty() || reason.len() > MAX_AUDIT_REASON_BYTES {
+                    return Err(CommandError::InvalidField("audit_reason"));
+                }
+            }
+            Body::UpsertTeam {
+                org,
+                name,
+                members,
+                projects,
+                permissions,
+                reason,
+                ..
+            } => {
+                if self.scope != CommandScope::InstanceAdmin
+                    && self.scope != (CommandScope::OrgScoped { org: *org })
+                {
+                    return Err(CommandError::ScopeMismatch);
+                }
+                if matches!(self.precondition, Precondition::Global(_)) {
+                    return Err(CommandError::GlobalPreconditionForbidden);
+                }
+                if name.trim().is_empty() || name.len() > MAX_NAME_BYTES {
+                    return Err(CommandError::InvalidField("team_name"));
+                }
+                if members.len() > MAX_TEAM_MEMBERS {
+                    return Err(CommandError::Oversized {
+                        kind: "team_members",
+                        len: members.len(),
+                        limit: MAX_TEAM_MEMBERS,
+                    });
+                }
+                if projects.len() > MAX_TEAM_PROJECTS {
+                    return Err(CommandError::Oversized {
+                        kind: "team_projects",
+                        len: projects.len(),
+                        limit: MAX_TEAM_PROJECTS,
+                    });
+                }
+                if permissions.contains(&Permission::InstanceAdmin) {
+                    return Err(CommandError::InvalidField("team_permissions"));
+                }
+                if reason.trim().is_empty() || reason.len() > MAX_AUDIT_REASON_BYTES {
+                    return Err(CommandError::InvalidField("audit_reason"));
+                }
+            }
+            Body::UpsertRoleGrant {
+                org,
+                permissions,
+                reason,
+                ..
+            } => {
+                if self.scope != CommandScope::InstanceAdmin
+                    && self.scope != (CommandScope::OrgScoped { org: *org })
+                {
+                    return Err(CommandError::ScopeMismatch);
+                }
+                if matches!(self.precondition, Precondition::Global(_)) {
+                    return Err(CommandError::GlobalPreconditionForbidden);
+                }
+                if permissions.contains(&Permission::InstanceAdmin) {
+                    return Err(CommandError::InvalidField("role_grant_permissions"));
+                }
+                if reason.trim().is_empty() || reason.len() > MAX_AUDIT_REASON_BYTES {
+                    return Err(CommandError::InvalidField("audit_reason"));
+                }
+            }
+            Body::RevokeTeam { org, reason, .. }
+            | Body::UpsertMembership { org, reason, .. }
+            | Body::RevokeMembership { org, reason, .. }
+            | Body::RevokeRoleGrant { org, reason, .. }
+            | Body::RevokeApiToken { org, reason, .. }
+            | Body::RevokeSource { org, reason, .. }
+            | Body::SetRestrictedSourceReader { org, reason, .. } => {
+                if self.scope != CommandScope::InstanceAdmin
+                    && self.scope != (CommandScope::OrgScoped { org: *org })
+                {
+                    return Err(CommandError::ScopeMismatch);
+                }
+                if matches!(self.precondition, Precondition::Global(_)) {
+                    return Err(CommandError::GlobalPreconditionForbidden);
+                }
+                if reason.trim().is_empty() || reason.len() > MAX_AUDIT_REASON_BYTES {
+                    return Err(CommandError::InvalidField("audit_reason"));
+                }
+            }
+            Body::CreateSession {
+                principal,
+                session_token_hash,
+                csrf_token_hash,
+                expires_at_ns,
+                ..
+            } => {
+                if self.scope != CommandScope::InstanceAdmin
+                    && self.scope
+                        != (CommandScope::LoginScoped {
+                            principal: *principal,
+                        })
+                {
+                    return Err(CommandError::ScopeMismatch);
+                }
+                if matches!(self.precondition, Precondition::Global(_)) {
+                    return Err(CommandError::GlobalPreconditionForbidden);
+                }
+                if *session_token_hash == [0u8; 32]
+                    || *csrf_token_hash == [0u8; 32]
+                    || *expires_at_ns <= 0
+                {
+                    return Err(CommandError::InvalidField("create_session"));
+                }
+            }
+            Body::RotateSession {
+                principal,
+                old_session_id,
+                new_session_id,
+                new_session_token_hash,
+                new_csrf_token_hash,
+                new_expires_at_ns,
+            } => {
+                if self.scope != CommandScope::InstanceAdmin
+                    && self.scope
+                        != (CommandScope::LoginScoped {
+                            principal: *principal,
+                        })
+                {
+                    return Err(CommandError::ScopeMismatch);
+                }
+                if matches!(self.precondition, Precondition::Global(_)) {
+                    return Err(CommandError::GlobalPreconditionForbidden);
+                }
+                if old_session_id == new_session_id
+                    || *new_session_token_hash == [0u8; 32]
+                    || *new_csrf_token_hash == [0u8; 32]
+                    || *new_expires_at_ns <= 0
+                {
+                    return Err(CommandError::InvalidField("rotate_session"));
+                }
+            }
+            Body::RevokeSession { principal, .. } | Body::RevokeElevation { principal, .. } => {
+                if self.scope != CommandScope::InstanceAdmin
+                    && self.scope
+                        != (CommandScope::LoginScoped {
+                            principal: *principal,
+                        })
+                {
+                    return Err(CommandError::ScopeMismatch);
+                }
+                if matches!(self.precondition, Precondition::Global(_)) {
+                    return Err(CommandError::GlobalPreconditionForbidden);
+                }
+            }
+            Body::SetTotp {
+                principal,
+                encrypted_secret_envelope,
+                key_id,
+                recovery_code_hashes,
+                ..
+            } => {
+                if self.scope != CommandScope::InstanceAdmin
+                    && self.scope
+                        != (CommandScope::LoginScoped {
+                            principal: *principal,
+                        })
+                {
+                    return Err(CommandError::ScopeMismatch);
+                }
+                if matches!(self.precondition, Precondition::Global(_)) {
+                    return Err(CommandError::GlobalPreconditionForbidden);
+                }
+                if encrypted_secret_envelope.is_empty()
+                    || encrypted_secret_envelope.len() > MAX_TOTP_ENVELOPE_BYTES
+                {
+                    return Err(CommandError::InvalidField("totp_envelope"));
+                }
+                if key_id.is_empty() || key_id.len() > MAX_KEY_ID_BYTES {
+                    return Err(CommandError::InvalidField("totp_key_id"));
+                }
+                if recovery_code_hashes.len() > MAX_RECOVERY_CODES {
+                    return Err(CommandError::Oversized {
+                        kind: "recovery_codes",
+                        len: recovery_code_hashes.len(),
+                        limit: MAX_RECOVERY_CODES,
+                    });
+                }
+                let mut seen = BTreeSet::new();
+                for h in recovery_code_hashes {
+                    if *h == [0u8; 32] || !seen.insert(*h) {
+                        return Err(CommandError::InvalidField("recovery_code_hashes"));
+                    }
+                }
+            }
+            Body::ConsumeTotpStep { principal, step } => {
+                if self.scope != CommandScope::InstanceAdmin
+                    && self.scope
+                        != (CommandScope::LoginScoped {
+                            principal: *principal,
+                        })
+                {
+                    return Err(CommandError::ScopeMismatch);
+                }
+                if matches!(self.precondition, Precondition::Global(_)) {
+                    return Err(CommandError::GlobalPreconditionForbidden);
+                }
+                if *step == 0 {
+                    return Err(CommandError::InvalidField("totp_step"));
+                }
+            }
+            Body::ConsumeRecoveryCode {
+                principal,
+                code_hash,
+            } => {
+                if self.scope != CommandScope::InstanceAdmin
+                    && self.scope
+                        != (CommandScope::LoginScoped {
+                            principal: *principal,
+                        })
+                {
+                    return Err(CommandError::ScopeMismatch);
+                }
+                if matches!(self.precondition, Precondition::Global(_)) {
+                    return Err(CommandError::GlobalPreconditionForbidden);
+                }
+                if *code_hash == [0u8; 32] {
+                    return Err(CommandError::InvalidField("recovery_code_hash"));
+                }
+            }
+            Body::IssueApiToken {
+                org,
+                token_hash,
+                projects,
+                permissions,
+                expires_at_ns,
+                reason,
+                ..
+            } => {
+                if self.scope != CommandScope::InstanceAdmin
+                    && self.scope != (CommandScope::OrgScoped { org: *org })
+                {
+                    return Err(CommandError::ScopeMismatch);
+                }
+                if matches!(self.precondition, Precondition::Global(_)) {
+                    return Err(CommandError::GlobalPreconditionForbidden);
+                }
+                if *token_hash == [0u8; 32] || *expires_at_ns <= 0 {
+                    return Err(CommandError::InvalidField("api_token"));
+                }
+                if projects.len() > MAX_TOKEN_PROJECTS {
+                    return Err(CommandError::Oversized {
+                        kind: "token_projects",
+                        len: projects.len(),
+                        limit: MAX_TOKEN_PROJECTS,
+                    });
+                }
+                // Server API tokens cannot administer organizations or instances.
+                if permissions.is_empty()
+                    || permissions.contains(&Permission::OrgAdmin)
+                    || permissions.contains(&Permission::InstanceAdmin)
+                {
+                    return Err(CommandError::InvalidField("api_token_permissions"));
+                }
+                if reason.trim().is_empty() || reason.len() > MAX_AUDIT_REASON_BYTES {
+                    return Err(CommandError::InvalidField("audit_reason"));
+                }
+            }
+            Body::GrantElevation {
+                principal,
+                orgs,
+                ttl_ns,
+                reason,
+                ..
+            } => {
+                if self.scope != CommandScope::InstanceAdmin
+                    && self.scope
+                        != (CommandScope::LoginScoped {
+                            principal: *principal,
+                        })
+                {
+                    return Err(CommandError::ScopeMismatch);
+                }
+                if matches!(self.precondition, Precondition::Global(_)) {
+                    return Err(CommandError::GlobalPreconditionForbidden);
+                }
+                if orgs.is_empty() || orgs.len() > MAX_ELEVATION_ORGS {
+                    return Err(CommandError::InvalidField("elevation_orgs"));
+                }
+                if *ttl_ns <= 0 || *ttl_ns > MAX_ELEVATION_LIFETIME_NS {
+                    return Err(CommandError::InvalidField("elevation_ttl_ns"));
+                }
+                if reason.trim().is_empty() || reason.len() > MAX_AUDIT_REASON_BYTES {
+                    return Err(CommandError::InvalidField("audit_reason"));
+                }
+            }
+            Body::OnboardSource {
+                org,
+                name,
+                kind,
+                class,
+                allowed_origins,
+                credential_hash,
+                reason,
+                ..
+            } => {
+                if self.scope != CommandScope::InstanceAdmin
+                    && self.scope != (CommandScope::OrgScoped { org: *org })
+                {
+                    return Err(CommandError::ScopeMismatch);
+                }
+                if matches!(self.precondition, Precondition::Global(_)) {
+                    return Err(CommandError::GlobalPreconditionForbidden);
+                }
+                if SourceName::new(name).is_err() {
+                    return Err(CommandError::InvalidField("source_name"));
+                }
+                if *credential_hash == [0u8; 32] {
+                    return Err(CommandError::InvalidField("credential_hash"));
+                }
+                if allowed_origins.len() > MAX_ALLOWED_ORIGINS {
+                    return Err(CommandError::Oversized {
+                        kind: "allowed_origins",
+                        len: allowed_origins.len(),
+                        limit: MAX_ALLOWED_ORIGINS,
+                    });
+                }
+                for o in allowed_origins {
+                    if o.len() > MAX_ORIGIN_BYTES {
+                        return Err(CommandError::Oversized {
+                            kind: "origin",
+                            len: o.len(),
+                            limit: MAX_ORIGIN_BYTES,
+                        });
+                    }
+                }
+                for origin in allowed_origins {
+                    if !validate_https_origin(origin) {
+                        return Err(CommandError::InvalidField("allowed_origin"));
+                    }
+                }
+                if *kind == SourceKind::Browser {
+                    if *class == SourceClassPolicy::RestrictedRaw {
+                        return Err(CommandError::InvalidField(
+                            "browser_cannot_be_restricted_raw",
+                        ));
+                    }
+                    if allowed_origins.is_empty() {
+                        return Err(CommandError::InvalidField("browser_requires_origins"));
+                    }
+                }
+                if reason.trim().is_empty() || reason.len() > MAX_AUDIT_REASON_BYTES {
+                    return Err(CommandError::InvalidField("audit_reason"));
+                }
+            }
+            Body::PublishTypedSourcePolicy {
+                org,
+                policy_revision,
+                class,
+                allowed_signals,
+                templates,
+                restricted_raw,
+                source_policy_days,
+                signing,
+                reason,
+                ..
+            } => {
+                if self.scope != CommandScope::InstanceAdmin
+                    && self.scope != (CommandScope::OrgScoped { org: *org })
+                {
+                    return Err(CommandError::ScopeMismatch);
+                }
+                if matches!(self.precondition, Precondition::Global(_)) {
+                    return Err(CommandError::GlobalPreconditionForbidden);
+                }
+                validate_typed_policy_spec(
+                    *policy_revision,
+                    *class,
+                    allowed_signals,
+                    templates,
+                    restricted_raw.as_ref(),
+                    *source_policy_days,
+                    signing,
+                )?;
+                if reason.trim().is_empty() || reason.len() > MAX_AUDIT_REASON_BYTES {
+                    return Err(CommandError::InvalidField("audit_reason"));
+                }
+            }
+            Body::RotateSourceCredential {
+                org,
+                new_credential_hash,
+                reason,
+                ..
+            } => {
+                if self.scope != CommandScope::InstanceAdmin
+                    && self.scope != (CommandScope::OrgScoped { org: *org })
+                {
+                    return Err(CommandError::ScopeMismatch);
+                }
+                if matches!(self.precondition, Precondition::Global(_)) {
+                    return Err(CommandError::GlobalPreconditionForbidden);
+                }
+                if *new_credential_hash == [0u8; 32] {
+                    return Err(CommandError::InvalidField("credential_hash"));
+                }
+                if reason.trim().is_empty() || reason.len() > MAX_AUDIT_REASON_BYTES {
+                    return Err(CommandError::InvalidField("audit_reason"));
+                }
+            }
+            Body::SetRetentionOverride {
+                org,
+                project,
+                kind,
+                days,
+                reason,
+                ..
+            } => {
+                if self.scope != CommandScope::InstanceAdmin
+                    && self.scope != (CommandScope::OrgScoped { org: *org })
+                {
+                    return Err(CommandError::ScopeMismatch);
+                }
+                if matches!(self.precondition, Precondition::Global(_)) {
+                    return Err(CommandError::GlobalPreconditionForbidden);
+                }
+                validate_retention_override(*project, *kind, *days)?;
+                if reason.trim().is_empty() || reason.len() > MAX_AUDIT_REASON_BYTES {
+                    return Err(CommandError::InvalidField("audit_reason"));
+                }
+            }
+            Body::PruneExpiredAuthState { now_ns } => {
+                if self.scope != CommandScope::InstanceAdmin {
+                    return Err(CommandError::ScopeMismatch);
+                }
+                if matches!(self.precondition, Precondition::Global(_)) {
+                    return Err(CommandError::GlobalPreconditionForbidden);
+                }
+                if *now_ns <= 0 {
+                    return Err(CommandError::InvalidField("now_ns"));
                 }
             }
         }

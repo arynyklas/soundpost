@@ -52,7 +52,10 @@ use crate::pressure::{
 };
 use crate::receipt::{self, ReceiptRequest};
 use crate::residual::{HeldReason, ResidualFile, ResidualReport};
-use crate::scan::{GroupRead, Hooks, ReadEnv, ReadLimits, ReadSite, Scan, ScanRequest};
+use crate::scan::{
+    GroupRead, Hooks, OwnReceiptFence, ReadEnv, ReadLimits, ReadSite, ReceiptLookup, Scan,
+    ScanRequest,
+};
 use crate::segment::Segment;
 use crate::slots::SlotPool;
 use crate::store::{
@@ -436,6 +439,67 @@ where
     verify_fault: Mutex<Option<Fault>>,
 }
 
+/// Host-side receipt lookup bridge for [`crate::scan::ReceiptLookup`] (`C05-11`, R-26): queries
+/// one slot's metadata store on the bounded `meta_pool` without blocking any owner loop.
+struct SlotReceiptLookup<X: DurableDisk + Send + 'static>
+where
+    X::File: Send + Sync + 'static,
+{
+    slot: Arc<SlotShared<X>>,
+    meta_pool: Arc<OrderedPool>,
+    clock: Arc<dyn Clock + Send + Sync>,
+    closing: Arc<AtomicBool>,
+}
+
+impl<X: DurableDisk + Send + 'static> ReceiptLookup for SlotReceiptLookup<X>
+where
+    X::File: Send + Sync + 'static,
+{
+    fn lookup_receipt(
+        &self,
+        ctx: &Ctx,
+        key: &crate::meta::ReceiptKey,
+    ) -> Result<(u64, Option<crate::meta::Receipt>), Fault> {
+        if self.closing.load(Ordering::SeqCst) {
+            return Err(refusal(Cause::Closing));
+        }
+        ctx.check(&*self.clock)?;
+        let era = self.slot.source.era();
+        let (tx, rx) = mpsc::sync_channel(1);
+        let job_slot = self.slot.clone();
+        let key = *key;
+        self.meta_pool
+            .submit(
+                self.slot.slot.get(),
+                128,
+                Box::new(move || {
+                    let found = match lock(&job_slot.meta).as_mut() {
+                        Some(meta) => meta.lookup(&key),
+                        None => Err(Fault::from(Cause::Closing)),
+                    };
+                    let _ = tx.send(found);
+                }),
+            )
+            .map_err(|_| overloaded())?;
+        let found = loop {
+            match rx.recv_timeout(POLL) {
+                Ok(found) => break found,
+                Err(RecvTimeoutError::Timeout) => {
+                    if self.closing.load(Ordering::SeqCst) {
+                        return Err(refusal(Cause::Closing));
+                    }
+                    ctx.check(&*self.clock)?;
+                }
+                Err(RecvTimeoutError::Disconnected) => return Err(refusal(Cause::Closing)),
+            }
+        }?;
+        if self.slot.source.era() != era {
+            return Err(Fault::from(Cause::ReadBehind));
+        }
+        Ok((era, found))
+    }
+}
+
 struct Counts {
     ops: usize,
     bytes: u64,
@@ -465,7 +529,7 @@ where
     slots: Vec<Option<Arc<SlotShared<X>>>>,
     loops: Vec<mpsc::Sender<LoopMsg>>,
     wal_pool: Pool,
-    meta_pool: OrderedPool,
+    meta_pool: Arc<OrderedPool>,
     read_pool: Arc<Pool>,
     clock: Arc<dyn Clock + Send + Sync>,
     crash: SharedCrash,
@@ -1481,6 +1545,12 @@ where
             receivers.push(rx);
         }
         let closing = Arc::new(AtomicBool::new(false));
+        let meta_pool = Arc::new(OrderedPool::new(
+            "sp-meta",
+            limits.meta_workers,
+            limits.max_reads.max(16),
+            (limits.max_reads as u64).saturating_mul(64 * 1024),
+        ));
         let groups: Vec<GroupRead> = shared_slots
             .iter()
             .flatten()
@@ -1489,6 +1559,12 @@ where
                 cell: s.cell.clone(),
                 source: s.source.clone() as Arc<dyn RecordSource>,
                 deny: s.deny.clone(),
+                receipts: Arc::new(SlotReceiptLookup {
+                    slot: s.clone(),
+                    meta_pool: meta_pool.clone(),
+                    clock: clock.clone(),
+                    closing: closing.clone(),
+                }) as Arc<dyn ReceiptLookup>,
             })
             .collect();
         let epochs: Vec<Arc<DenyEpoch>> = groups.iter().map(|g| g.deny.clone()).collect();
@@ -1526,12 +1602,7 @@ where
                 ROUTE_SLOTS as usize * 2,
                 u64::MAX,
             ),
-            meta_pool: OrderedPool::new(
-                "sp-meta",
-                limits.meta_workers,
-                limits.max_reads.max(16),
-                (limits.max_reads as u64).saturating_mul(64 * 1024),
-            ),
+            meta_pool,
             read_pool,
             clock,
             crash,
@@ -1901,6 +1972,18 @@ where
         }
         ctx.check(&*shared.clock)?;
         crate::scan::start(&shared.read, &shared.scan_slots, ctx, scope, request)
+    }
+
+    /// A scan carrying an authenticated [`OwnReceiptFence`] to satisfy a read-your-ACK fence on a
+    /// rowless commit of the caller's own scope (controller ruling R-26, obligation `C05-11`).
+    pub fn scan_with_own_receipt(
+        &self,
+        ctx: &Ctx,
+        scope: &Scope,
+        request: ScanRequest,
+        own_receipt: OwnReceiptFence,
+    ) -> Result<Scan, Fault> {
+        self.scan(ctx, scope, request.with_own_receipt(own_receipt))
     }
 
     /// A live subscription to the rows `scope` may read (see [`crate::live`]).

@@ -27,11 +27,14 @@ use core::fmt;
 use std::collections::{BTreeMap, BTreeSet};
 
 use raft::StateRole;
+use sp_auth::{Permission, Scope, SourceName};
 use sp_model::{
-    Cause, Ctx, Fault, Id, InvalidReason, Outcome, ROUTE_SLOTS, Refusal, Stage, sha256,
+    Cause, Ctx, Fault, Id, InvalidReason, Outcome, ROUTE_SLOTS, Refusal, RouteSlot, Signal, Stage,
+    sha256,
 };
 use sp_sim::Clock;
 
+use crate::engine::{ScannedRow, ShardWatermark};
 use crate::errors::{CommittedPosition, MAX_ENTRY, check_entry_bound};
 use crate::faultmap::{CallStage, FaultTrigger, map_fault};
 pub use crate::net::flow::AuthenticatedPeer;
@@ -50,6 +53,21 @@ const REPLICATED_CALL_MAGIC: [u8; 4] = *b"SPLE";
 
 /// Wire format version for leader calls and replies (`1`).
 pub const LEADER_CALL_WIRE_VERSION: u16 = 1;
+
+/// Four-byte magic starting every encoded [`ForwardedReadRequest`] (`"SPFR"`, `D7.2-7`).
+pub const FORWARDED_READ_MAGIC: [u8; 4] = *b"SPFR";
+
+/// Wire format version for forwarded peer reads (`1`, `D7.2-7`).
+pub const FORWARDED_READ_WIRE_VERSION: u16 = 1;
+
+/// Maximum projects carried in one [`ForwardedReadRequest`].
+const MAX_FORWARDED_PROJECTS: usize = 64;
+
+/// Maximum explicit project/permission grants carried in one [`ForwardedReadScope`].
+const MAX_FORWARDED_GRANTS: usize = 256;
+
+/// Maximum explicit restricted-source grants carried in one [`ForwardedReadScope`].
+const MAX_FORWARDED_SOURCES: usize = 256;
 
 /// Maximum installation identifier length in [`AuthorityClaim`].
 const MAX_INSTALLATION_LEN: usize = 64;
@@ -884,6 +902,14 @@ impl CallerAuthError {
             Self::PayloadTooLarge { .. } => CallOutcomeWire::NotCommitted {
                 cause: Cause::TooLarge,
             },
+        }
+    }
+
+    /// Converts this pre-processing refusal to a typed [`Fault`] (`Stage::NotCommitted`).
+    pub fn to_fault(&self) -> Fault {
+        match self.to_outcome_wire() {
+            CallOutcomeWire::NotCommitted { cause } => Fault::at(Stage::NotCommitted, cause),
+            _ => unreachable!("to_outcome_wire always emits NotCommitted"),
         }
     }
 }
@@ -2115,4 +2141,446 @@ impl LeaderCallClient {
         self.wire_to_logical.remove(&call_id);
         Some(p)
     }
+}
+
+// ------------------------------------------------------------------------------------------------
+// PR-10 / D7.2-7 Peer-Forwarded Read Scope, Request, Response, Validation, and Wire Codec
+// ------------------------------------------------------------------------------------------------
+
+/// Minimal peer-bound read authorization token carried inside a [`ForwardedReadRequest`]
+/// (`D7.2-7`, R-41 PR-10).
+///
+/// Never serializes or reconstructs a raw `sp_auth::Scope` (preserving `C02-1` and `C02-7`).
+/// The receiving voter validates the transport's mTLS leaf certificate ([`AuthenticatedPeer`])
+/// and its own [`AuthorityContext`] BEFORE consulting any project or source grant, and enforces
+/// the same R-28 row-level, PR-5 authority-cell, and deny-set checks as a voter-local scan.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ForwardedReadScope {
+    pub org: Id,
+    pub principal: Id,
+    pub policy_epoch: u64,
+    /// Visibility fingerprint copied verbatim from `Scope::fingerprint().as_bytes()`.
+    pub fingerprint: [u8; 32],
+    pub installation: String,
+    pub caller_role: PeerRole,
+    /// Explicit per-project read grants projected from the caller's `Scope` (no wildcard).
+    pub project_grants: Vec<(Id, Permission)>,
+    /// Explicit named restricted-raw source grants `(project, source_id)` projected from the
+    /// caller's `Scope` (only effective when `(project, Permission::RawRead)` is also granted).
+    pub restricted_sources: Vec<(Id, Id)>,
+}
+
+impl ForwardedReadScope {
+    /// Projects the minimal set of read entitlements needed for `(projects, signal)` from an
+    /// authenticated `sp_auth::Scope` without serializing the `Scope` itself (`C02-1`, `D7.2-7`).
+    pub fn from_scope(
+        scope: &Scope,
+        projects: &[Id],
+        signal: Signal,
+        restricted_sources: &[(Id, Id)],
+        installation: String,
+        caller_role: PeerRole,
+    ) -> ForwardedReadScope {
+        let sig_perm = match signal {
+            Signal::ProfileChunk => Permission::ProfilesRead,
+            Signal::ReplayChunk => Permission::ReplayRead,
+            _ => Permission::TelemetryRead,
+        };
+        let allows_raw = !matches!(signal, Signal::ProfileChunk | Signal::ReplayChunk);
+        let mut grants = BTreeSet::new();
+        let mut sources = BTreeSet::new();
+        for &proj in projects {
+            if scope.allows(proj, sig_perm) {
+                grants.insert((proj, sig_perm));
+            }
+            if allows_raw && scope.allows(proj, Permission::RawRead) {
+                grants.insert((proj, Permission::RawRead));
+                for &(sp, src_id) in restricted_sources {
+                    if sp == proj
+                        && SourceName::new(&src_id.to_string())
+                            .is_ok_and(|name| scope.allows_source(proj, &name))
+                    {
+                        sources.insert((proj, src_id));
+                    }
+                }
+            }
+        }
+        ForwardedReadScope {
+            org: scope.org(),
+            principal: scope.principal(),
+            policy_epoch: scope.policy_epoch().get(),
+            fingerprint: *scope.fingerprint().as_bytes(),
+            installation,
+            caller_role,
+            project_grants: grants.into_iter().collect(),
+            restricted_sources: sources.into_iter().collect(),
+        }
+    }
+
+    /// Whether this forwarded read scope explicitly grants `perm` on `project` (no wildcard).
+    pub fn allows(&self, project: Id, perm: Permission) -> bool {
+        self.project_grants.contains(&(project, perm))
+    }
+
+    /// Whether this forwarded read scope grants both `Permission::RawRead` on `project` and the
+    /// named restricted-raw source reader grant for `source` (R-28).
+    pub fn allows_restricted_source(&self, project: Id, source: Id) -> bool {
+        self.allows(project, Permission::RawRead)
+            && self.restricted_sources.contains(&(project, source))
+    }
+}
+
+/// Caller transport metadata needed when a non-voter node forwards a fenced slot read to a voter
+/// peer (`D7.2-7`, PR-10).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ForwardedReadMeta {
+    pub call_id: CallId,
+    pub installation: String,
+    pub caller_role: PeerRole,
+    /// Candidate `(project, source_id)` restricted-raw source grants to project if and only if
+    /// the caller's `Scope` already grants them.
+    pub restricted_sources: Vec<(Id, Id)>,
+}
+
+/// Peer-forwarded fenced read request for a single data slot (`D7.2-7`, R-41 PR-10).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ForwardedReadRequest {
+    pub call_id: CallId,
+    pub slot: RouteSlot,
+    pub fenced_index: u64,
+    pub scope: ForwardedReadScope,
+    pub projects: Vec<Id>,
+    pub signal: Signal,
+    pub start_ns: i64,
+    pub end_ns: i64,
+    pub now_wall_ns: u64,
+}
+
+/// Peer-forwarded fenced read response from a voter peer (`D7.2-7`, R-41 PR-10).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ForwardedReadResponse {
+    pub call_id: CallId,
+    pub slot: RouteSlot,
+    pub responder_node: u64,
+    pub result: Result<(Vec<ScannedRow>, ShardWatermark), Fault>,
+}
+
+/// Sans-IO forwarding seam implemented by the peer transport/router so a node hosting no voter
+/// for a requested slot can forward its fenced read to a voter peer (`D7.2-7`, PR-10).
+pub trait ForwardedReadExecutor {
+    fn forward_read(&mut self, req: ForwardedReadRequest) -> Result<ForwardedReadResponse, Fault>;
+}
+
+/// Strictly validates a [`ForwardedReadRequest`] against the transport's mTLS-verified
+/// [`AuthenticatedPeer`] and the voter's [`AuthorityContext`] BEFORE touching any group or view
+/// (`D7.2-7`, `D3-7`).
+pub fn validate_forwarded_read_caller(
+    peer: &AuthenticatedPeer,
+    req: &ForwardedReadRequest,
+    ctx: &AuthorityContext,
+) -> Result<(), CallerAuthError> {
+    if peer.installation != ctx.local_installation {
+        return Err(CallerAuthError::ForeignInstallation {
+            expected: ctx.local_installation.clone(),
+            got: peer.installation.clone(),
+        });
+    }
+    if peer.role != ctx.required_caller_role {
+        return Err(CallerAuthError::RoleMismatch {
+            expected: ctx.required_caller_role,
+            got: peer.role,
+        });
+    }
+    if req.call_id.caller_node != peer.node_id {
+        return Err(CallerAuthError::CallerNodeSpoofed {
+            cert_node: peer.node_id,
+            claimed_node: req.call_id.caller_node,
+        });
+    }
+    if req.call_id.incarnation != peer.incarnation {
+        return Err(CallerAuthError::IncarnationSpoofed {
+            cert_incarnation: peer.incarnation,
+            claimed_incarnation: req.call_id.incarnation,
+        });
+    }
+    if req.call_id.sequence == 0 {
+        return Err(CallerAuthError::InvalidRequest(InvalidReason::Batch));
+    }
+    if req.scope.installation != peer.installation || req.scope.caller_role != peer.role {
+        return Err(CallerAuthError::AuthorityClaimMismatch);
+    }
+    let Some(&expected_incarnation) = ctx.authorized_members.get(&peer.node_id) else {
+        return Err(CallerAuthError::UnknownMember {
+            node_id: peer.node_id,
+        });
+    };
+    if expected_incarnation != peer.incarnation {
+        return Err(CallerAuthError::StaleIncarnation {
+            node_id: peer.node_id,
+            expected: expected_incarnation,
+            got: peer.incarnation,
+        });
+    }
+    let Some(&required_epoch) = ctx.org_policy_epochs.get(&req.scope.org) else {
+        return Err(CallerAuthError::ForeignOrganization { org: req.scope.org });
+    };
+    if let Some(allowed_map) = &ctx.member_allowed_orgs {
+        let permitted = allowed_map
+            .get(&peer.node_id)
+            .is_some_and(|orgs| orgs.contains(&req.scope.org));
+        if !permitted {
+            return Err(CallerAuthError::CrossOrgEscalation {
+                node_id: peer.node_id,
+                org: req.scope.org,
+            });
+        }
+    }
+    if req.scope.policy_epoch < required_epoch {
+        return Err(CallerAuthError::StalePolicyEpoch {
+            got: req.scope.policy_epoch,
+            required: required_epoch,
+        });
+    }
+    if req.scope.fingerprint == [0u8; 32] {
+        return Err(CallerAuthError::AuthorityClaimMismatch);
+    }
+    if req.projects.is_empty()
+        || req.projects.len() > MAX_FORWARDED_PROJECTS
+        || req.scope.project_grants.len() > MAX_FORWARDED_GRANTS
+        || req.scope.restricted_sources.len() > MAX_FORWARDED_SOURCES
+        || req.start_ns > req.end_ns
+    {
+        return Err(CallerAuthError::InvalidRequest(InvalidReason::Batch));
+    }
+    let req_projects: BTreeSet<Id> = req.projects.iter().copied().collect();
+    for &(proj, perm) in &req.scope.project_grants {
+        if !is_forwarded_read_permission(perm) || !req_projects.contains(&proj) {
+            return Err(CallerAuthError::AuthorityClaimMismatch);
+        }
+    }
+    for &(proj, _) in &req.scope.restricted_sources {
+        if !req_projects.contains(&proj) {
+            return Err(CallerAuthError::AuthorityClaimMismatch);
+        }
+    }
+    Ok(())
+}
+
+/// Only explicit read permissions may ever travel inside a [`ForwardedReadScope`] (`D7.2-7`,
+/// `C02-1`): admin, write, and ingest permissions are strictly forbidden on the read wire token.
+const fn is_forwarded_read_permission(p: Permission) -> bool {
+    matches!(
+        p,
+        Permission::TelemetryRead
+            | Permission::RawRead
+            | Permission::ReplayRead
+            | Permission::ProfilesRead
+    )
+}
+
+fn encode_forwarded_read_permission(p: Permission) -> Result<u8, CallWireError> {
+    match p {
+        Permission::TelemetryRead => Ok(0),
+        Permission::RawRead => Ok(2),
+        Permission::ReplayRead => Ok(5),
+        Permission::ProfilesRead => Ok(6),
+        _ => Err(CallWireError::UnknownKind(0xff)),
+    }
+}
+
+fn decode_forwarded_read_permission(code: u8) -> Result<Permission, CallWireError> {
+    match code {
+        0 => Ok(Permission::TelemetryRead),
+        2 => Ok(Permission::RawRead),
+        5 => Ok(Permission::ReplayRead),
+        6 => Ok(Permission::ProfilesRead),
+        other => Err(CallWireError::UnknownKind(other)),
+    }
+}
+
+/// Encodes a [`ForwardedReadRequest`] into canonical `"SPFR"` v1 bytes with trailing CRC-32C
+/// (`D7.2-7`, never serializing `sp_auth::Scope`).
+pub fn encode_forwarded_read_request(req: &ForwardedReadRequest) -> Result<Vec<u8>, CallWireError> {
+    if req.call_id.caller_node == 0 || req.call_id.incarnation == 0 || req.call_id.sequence == 0 {
+        return Err(CallWireError::InvalidCallId);
+    }
+    if !valid_inst(&req.scope.installation) {
+        return Err(CallWireError::InvalidInstallation);
+    }
+    if req.projects.is_empty() || req.start_ns > req.end_ns || req.scope.fingerprint == [0u8; 32] {
+        return Err(CallWireError::ZeroId);
+    }
+    if req.projects.len() > MAX_FORWARDED_PROJECTS
+        || req.scope.project_grants.len() > MAX_FORWARDED_GRANTS
+        || req.scope.restricted_sources.len() > MAX_FORWARDED_SOURCES
+    {
+        return Err(CallWireError::PayloadTooLarge {
+            length: req.projects.len()
+                + req.scope.project_grants.len()
+                + req.scope.restricted_sources.len(),
+            limit: MAX_FORWARDED_PROJECTS + MAX_FORWARDED_GRANTS + MAX_FORWARDED_SOURCES,
+        });
+    }
+    let mut out = Vec::with_capacity(256);
+    out.extend_from_slice(&FORWARDED_READ_MAGIC);
+    out.extend_from_slice(&FORWARDED_READ_WIRE_VERSION.to_le_bytes());
+    out.push(req.signal.code());
+    out.push(req.scope.caller_role.code());
+    out.extend_from_slice(&req.call_id.caller_node.to_le_bytes());
+    out.extend_from_slice(&req.call_id.incarnation.to_le_bytes());
+    out.extend_from_slice(&req.call_id.sequence.to_le_bytes());
+    out.extend_from_slice(&req.slot.get().to_le_bytes());
+    out.extend_from_slice(&req.fenced_index.to_le_bytes());
+    out.extend_from_slice(&req.start_ns.to_le_bytes());
+    out.extend_from_slice(&req.end_ns.to_le_bytes());
+    out.extend_from_slice(&req.now_wall_ns.to_le_bytes());
+    out.extend_from_slice(req.scope.org.as_bytes());
+    out.extend_from_slice(req.scope.principal.as_bytes());
+    out.extend_from_slice(&req.scope.policy_epoch.to_le_bytes());
+    out.extend_from_slice(&req.scope.fingerprint);
+    let inst = req.scope.installation.as_bytes();
+    out.extend_from_slice(&(inst.len() as u16).to_le_bytes());
+    out.extend_from_slice(inst);
+    out.extend_from_slice(&(req.projects.len() as u16).to_le_bytes());
+    for p in &req.projects {
+        out.extend_from_slice(p.as_bytes());
+    }
+    out.extend_from_slice(&(req.scope.project_grants.len() as u16).to_le_bytes());
+    for (p, perm) in &req.scope.project_grants {
+        out.extend_from_slice(p.as_bytes());
+        out.push(encode_forwarded_read_permission(*perm)?);
+    }
+    out.extend_from_slice(&(req.scope.restricted_sources.len() as u16).to_le_bytes());
+    for (p, s) in &req.scope.restricted_sources {
+        out.extend_from_slice(p.as_bytes());
+        out.extend_from_slice(s.as_bytes());
+    }
+    let crc = crc32c(&out);
+    out.extend_from_slice(&crc.to_le_bytes());
+    check_peer_message_bound(out.len())?;
+    Ok(out)
+}
+
+/// Strictly decodes and verifies a `"SPFR"` v1 [`ForwardedReadRequest`] (`D7.2-7`).
+pub fn decode_forwarded_read_request(bytes: &[u8]) -> Result<ForwardedReadRequest, CallWireError> {
+    check_peer_message_bound(bytes.len())?;
+    if bytes.len() < 12 {
+        return Err(CallWireError::Truncated);
+    }
+    let (body, tail) = bytes.split_at(bytes.len() - 4);
+    let want_crc = u32::from_le_bytes(tail.try_into().expect("4 bytes"));
+    if crc32c(body) != want_crc {
+        return Err(CallWireError::ChecksumMismatch);
+    }
+    let mut r = Reader::new(body);
+    if r.take(4)? != FORWARDED_READ_MAGIC {
+        return Err(CallWireError::BadMagic);
+    }
+    let version = r.u16()?;
+    if version != FORWARDED_READ_WIRE_VERSION {
+        return Err(CallWireError::UnsupportedVersion(version));
+    }
+    let sig_code = r.u8()?;
+    let signal = Signal::from_code(sig_code).ok_or(CallWireError::UnknownKind(sig_code))?;
+    let role_code = r.u8()?;
+    let caller_role =
+        PeerRole::from_code(role_code).ok_or(CallWireError::UnknownRole(role_code))?;
+    let caller_node = r.u64()?;
+    let incarnation = r.u64()?;
+    let sequence = r.u64()?;
+    if caller_node == 0 || incarnation == 0 || sequence == 0 {
+        return Err(CallWireError::InvalidCallId);
+    }
+    let slot_raw = r.u16()?;
+    let slot = RouteSlot::new(slot_raw).map_err(|_| CallWireError::InvalidSlot(slot_raw))?;
+    let fenced_index = r.u64()?;
+    let start_ns = i64::from_le_bytes(r.u64()?.to_le_bytes());
+    let end_ns = i64::from_le_bytes(r.u64()?.to_le_bytes());
+    if start_ns > end_ns {
+        return Err(CallWireError::ZeroId);
+    }
+    let now_wall_ns = r.u64()?;
+    let org = r.id()?;
+    let principal = r.id()?;
+    let policy_epoch = r.u64()?;
+    let mut fingerprint = [0u8; 32];
+    fingerprint.copy_from_slice(r.take(32)?);
+    if fingerprint == [0u8; 32] {
+        return Err(CallWireError::ZeroId);
+    }
+    let inst_len = r.u16()? as usize;
+    if inst_len == 0 || inst_len > MAX_INSTALLATION_LEN {
+        return Err(CallWireError::InvalidInstallation);
+    }
+    let inst_raw = r.take(inst_len)?;
+    let installation =
+        core::str::from_utf8(inst_raw).map_err(|_| CallWireError::InvalidInstallation)?;
+    if !valid_inst(installation) {
+        return Err(CallWireError::InvalidInstallation);
+    }
+    let proj_count = r.u16()? as usize;
+    if proj_count == 0 {
+        return Err(CallWireError::ZeroId);
+    }
+    if proj_count > MAX_FORWARDED_PROJECTS {
+        return Err(CallWireError::PayloadTooLarge {
+            length: proj_count,
+            limit: MAX_FORWARDED_PROJECTS,
+        });
+    }
+    let mut projects = Vec::with_capacity(proj_count);
+    for _ in 0..proj_count {
+        projects.push(r.id()?);
+    }
+    let grant_count = r.u16()? as usize;
+    if grant_count > MAX_FORWARDED_GRANTS {
+        return Err(CallWireError::PayloadTooLarge {
+            length: grant_count,
+            limit: MAX_FORWARDED_GRANTS,
+        });
+    }
+    let mut project_grants = Vec::with_capacity(grant_count);
+    for _ in 0..grant_count {
+        let p = r.id()?;
+        let perm = decode_forwarded_read_permission(r.u8()?)?;
+        project_grants.push((p, perm));
+    }
+    let src_count = r.u16()? as usize;
+    if src_count > MAX_FORWARDED_SOURCES {
+        return Err(CallWireError::PayloadTooLarge {
+            length: src_count,
+            limit: MAX_FORWARDED_SOURCES,
+        });
+    }
+    let mut restricted_sources = Vec::with_capacity(src_count);
+    for _ in 0..src_count {
+        let p = r.id()?;
+        let s = r.id()?;
+        restricted_sources.push((p, s));
+    }
+    r.finish()?;
+    Ok(ForwardedReadRequest {
+        call_id: CallId {
+            caller_node,
+            incarnation,
+            sequence,
+        },
+        slot,
+        fenced_index,
+        scope: ForwardedReadScope {
+            org,
+            principal,
+            policy_epoch,
+            fingerprint,
+            installation: installation.to_owned(),
+            caller_role,
+            project_grants,
+            restricted_sources,
+        },
+        projects,
+        signal,
+        start_ns,
+        end_ns,
+        now_wall_ns,
+    })
 }

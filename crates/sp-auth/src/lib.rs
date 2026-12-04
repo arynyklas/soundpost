@@ -1,8 +1,7 @@
-//! The authorization seam: the opaque [`Scope`] and the [`EraseCapability`] and [`MaintenanceCapability`] that storage
-//! and the query paths require (design section 4, contracts C02).
-//!
-//! This is the minimal seam of Phase 1. It fixes the types and the trust boundary that storage consumes; the real
-//! issuance path (sessions, tokens, OIDC, policy epochs from the control group, elevation) is Phase 3.
+//! The authorization seam: the opaque [`Scope`], [`EraseCapability`], [`MaintenanceCapability`],
+//! and the full sans-IO identity, session, token, OIDC, elevation, audit, envelope-sealing,
+//! SSRF egress, YAML installation config, and authorization service core (design section 4,
+//! contracts C01, C02, C08).
 //!
 //! * [`Scope`]: organization, principal, policy epoch, a [`VisibilityFingerprint`] and the project/action and
 //!   named-source reader grants. Its fields are private, it has no decoding path, and nothing outside this crate can
@@ -15,10 +14,21 @@
 //! This crate is a core: it never reads the clock, draws ambient randomness, touches files or sockets
 //! (`cargo xtask lint-seams`).
 
+pub mod audit;
 mod capability;
+pub mod config;
+pub mod egress;
+pub mod elevation;
+mod encoding;
+pub mod oidc;
+pub mod password;
 mod scope;
+pub mod seal;
+pub mod service;
+pub mod session;
 #[cfg(feature = "testing")]
 pub mod testing;
+pub mod token;
 
 pub use capability::{EraseCapability, MaintenanceCapability};
 pub use scope::{

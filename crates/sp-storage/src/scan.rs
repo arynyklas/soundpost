@@ -26,7 +26,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use sp_auth::{PolicyEpoch, Scope, VisibilityFingerprint};
-use sp_model::{Cause, Ctx, Cursor, Fault, Id, InvalidReason, Signal, Value};
+use sp_model::{
+    BatchHash, Cause, Code, Ctx, Cursor, Fault, Id, InvalidReason, NormalizedBatch, Receipt,
+    RouteSlot, Signal, Value,
+};
 use sp_sim::{Clock, Mono};
 
 use crate::access::Reader;
@@ -127,12 +130,25 @@ impl Hooks {
     }
 }
 
+/// Looks up a stored receipt within one open group for own-receipt read-fence verification
+/// (contract C05, controller ruling R-26, obligation `C05-11`).
+pub(crate) trait ReceiptLookup: Send + Sync {
+    /// Looks up the stored receipt for `key` within this group's current file generation,
+    /// returning `(era, Option<meta::Receipt>)`.
+    fn lookup_receipt(
+        &self,
+        ctx: &Ctx,
+        key: &crate::meta::ReceiptKey,
+    ) -> Result<(u64, Option<crate::meta::Receipt>), Fault>;
+}
+
 /// What a read needs of one open group.
 pub(crate) struct GroupRead {
     pub group: Id,
     pub cell: Arc<ViewCell>,
     pub source: Arc<dyn RecordSource>,
     pub deny: Arc<DenyEpoch>,
+    pub receipts: Arc<dyn ReceiptLookup>,
 }
 
 /// What the reads of an engine share.
@@ -226,13 +242,81 @@ pub enum Selector {
     OwnerKeyPrefix(Vec<u8>),
 }
 
+/// Authenticated own-receipt proof for satisfying a read-your-ACK fence on a rowless commit
+/// (e.g. collapsed equal-time metric samples or a replay; controller ruling R-26, `C05-11`).
+///
+/// Carries the caller's full C03 batch dedup identity (`org`, `project`, `source`, `producer`,
+/// `slot`, `batch`), the canonical content hash (`original_hash`), and the receipt's applied
+/// `cursor`. The storage engine verifies this against the group's stored receipt table under
+/// the caller's authenticated scope, policy epoch, deny sets, and file generation (`era`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OwnReceiptFence {
+    pub org: Id,
+    pub project: Id,
+    pub source: Id,
+    pub producer: Id,
+    pub slot: RouteSlot,
+    pub batch: Id,
+    pub original_hash: BatchHash,
+    pub cursor: Cursor,
+}
+
+impl OwnReceiptFence {
+    /// Builds an [`OwnReceiptFence`] from a [`NormalizedBatch`] and its applied [`Receipt`].
+    pub const fn from_batch_and_receipt(
+        batch: &NormalizedBatch,
+        receipt: &Receipt,
+    ) -> OwnReceiptFence {
+        OwnReceiptFence {
+            org: batch.org,
+            project: batch.project,
+            source: batch.source,
+            producer: batch.producer,
+            slot: batch.slot,
+            batch: batch.batch,
+            original_hash: batch.hash,
+            cursor: receipt.cursor,
+        }
+    }
+
+    /// Builds an [`OwnReceiptFence`] from a [`crate::receipt::ReceiptRequest`], org ID, and
+    /// applied receipt cursor.
+    pub const fn from_request_and_cursor(
+        org: Id,
+        request: &crate::receipt::ReceiptRequest,
+        cursor: Cursor,
+    ) -> OwnReceiptFence {
+        OwnReceiptFence {
+            org,
+            project: request.project,
+            source: request.source,
+            producer: request.producer,
+            slot: request.slot,
+            batch: request.batch,
+            original_hash: request.original_hash,
+            cursor,
+        }
+    }
+}
+
 /// The cursors a read must reach before it starts (read-your-ACK). A cursor is reached when the last commit the scope may
-/// read of the requested projects is at or past it; the commit count of the group never answers it.
+/// read of the requested projects is at or past it (or when an authenticated [`OwnReceiptFence`] proves a rowless commit
+/// of the caller's own scope; controller ruling R-26, `C05-11`). The raw commit count of the group never answers it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ReadFence {
     pub min: Vec<Cursor>,
     /// Serve what the view holds when a cursor is not reached in time, with the watermarks saying where it stands.
     pub allow_partial: bool,
+    /// Optional authenticated own-receipt proof for satisfying a fence on a rowless commit (`C05-11`, R-26).
+    pub own_receipt: Option<OwnReceiptFence>,
+}
+
+impl ReadFence {
+    /// Attaches an authenticated [`OwnReceiptFence`] to this read fence (`C05-11`, R-26).
+    pub fn with_own_receipt(mut self, receipt: OwnReceiptFence) -> ReadFence {
+        self.own_receipt = Some(receipt);
+        self
+    }
 }
 
 /// A raw scan of `[start_ns, end_ns)` of one signal in some projects.
@@ -244,6 +328,14 @@ pub struct ScanRequest {
     pub end_ns: i64,
     pub selectors: Vec<Selector>,
     pub fence: ReadFence,
+}
+
+impl ScanRequest {
+    /// Attaches an authenticated [`OwnReceiptFence`] to this scan request's read fence (`C05-11`, R-26).
+    pub fn with_own_receipt(mut self, receipt: OwnReceiptFence) -> ScanRequest {
+        self.fence.own_receipt = Some(receipt);
+        self
+    }
 }
 
 /// The identity of a row: the cursor of its entry and its ordinal in the batch.
@@ -418,6 +510,17 @@ enum State {
     Failed(Fault),
 }
 
+/// Verified own-receipt evidence for one group, bound to the file generation (`era`) it was
+/// read from and its dedup deadline (`C05-11`, R-26).
+#[derive(Clone, Copy, Debug)]
+struct VerifiedOwnReceipt {
+    group: Id,
+    project: Id,
+    index: u64,
+    era: u64,
+    dedup_until_ns: u64,
+}
+
 /// A scan: a pin on the applied views of the groups and the rows it selected.
 pub struct Scan {
     id: u64,
@@ -431,6 +534,8 @@ pub struct Scan {
     watermarks: Vec<Cursor>,
     /// The deny sets the watermarks were made under.
     watermark_sets: Vec<Arc<DenySet>>,
+    /// Verified own-receipt cursor if a rowless commit satisfied the scan's read fence (`C05-11`).
+    verified_own: Option<VerifiedOwnReceipt>,
     cell: Arc<PinCell>,
     buf: PageBuf,
     state: State,
@@ -492,6 +597,7 @@ pub(crate) fn start(
         signal: request.signal,
         watermarks: Vec::new(),
         watermark_sets: Vec::new(),
+        verified_own: None,
         cell: Arc::new(PinCell {
             slot: Mutex::new(None),
             expired: AtomicBool::new(false),
@@ -507,14 +613,41 @@ pub(crate) fn start(
     }
     crate::handoff::check_visible(&env.deny_sets(), &scan.binding, &scan.projects)?;
 
+    // Pre-screen any `own_receipt` against the caller's authenticated scope and requested
+    // authorized projects BEFORE touching any group metadata (`C05-11`, R-26): a foreign org,
+    // unauthorized project, or mismatched slot/group is never eligible and triggers no lookup.
+    let eligible_own: Option<(OwnReceiptFence, crate::meta::ReceiptKey)> =
+        request.fence.own_receipt.and_then(|own| {
+            if own.org != scan.binding.org
+                || !scan.projects.contains(&own.project)
+                || crate::store::group_id(own.slot) != own.cursor.group
+            {
+                return None;
+            }
+            let req = crate::receipt::ReceiptRequest {
+                project: own.project,
+                source: own.source,
+                producer: own.producer,
+                slot: own.slot,
+                batch: own.batch,
+                original_hash: own.original_hash,
+            };
+            crate::receipt::identity_of(scan.binding.org, &req)
+                .ok()
+                .map(|key| (own, key))
+        });
+
     // read-your-ACK: wait for the cursors the request names. A cursor is reached in the terms of the scope: when the last
-    // commit the scope may read (of the projects it asked for, no deny hiding it) is at or past it. The group's own commit
-    // count is never the answer, so that a fence at some other project's commit, or beyond the group, is not told apart
-    // from any cursor the scope has not reached, and a scope cannot probe how far a group has got. Readiness is only a
-    // reason to go on: it is judged again, with the watermarks, on the snapshot of the delivery step that admits the pins
-    // themselves, so a deny or a publication in between cannot admit a scan below its fence.
+    // commit the scope may read (of the projects it asked for, no deny hiding it) is at or past it, OR when the caller
+    // holds an authenticated own receipt for a rowless commit of its own scope whose stored receipt verifies at or past
+    // `min.index` (`C05-11`, R-26). The group's own commit count is never the answer, so that a fence at some other
+    // project's commit, or beyond the group, is not told apart from any cursor the scope has not reached, and a scope
+    // cannot probe how far a group has got. Readiness is only a reason to go on: it is judged again, with the
+    // watermarks, on the snapshot of the delivery step that admits the pins themselves, so a deny or a publication in
+    // between cannot admit a scan below its fence.
     let mut late = false;
-    let (groups, candidates, started, count, marks, sets) = loop {
+    let (groups, candidates, started, count, marks, sets, verified_own) = loop {
+        let mut verified_own: Option<VerifiedOwnReceipt> = None;
         for min in &request.fence.min {
             if late {
                 break;
@@ -522,19 +655,71 @@ pub(crate) fn start(
             let Some(read) = env.groups.iter().find(|g| g.group == min.group) else {
                 return Err(Fault::from(Cause::Invalid(InvalidReason::Id)));
             };
+            let mut checked_own_era: Option<u64> = None;
             loop {
                 if env.closing.load(Ordering::SeqCst) {
                     return Err(Fault::from(Cause::Closing));
                 }
                 let view = read.cell.current();
-                let reached = visible_last(&view, &scan.query, &env.deny_sets())
+                let deny_sets = env.deny_sets();
+                let mut reached = visible_last(&view, &scan.query, &deny_sets)
                     .is_some_and(|last| last >= min.index);
+                if !reached
+                    && checked_own_era != Some(view.era)
+                    && let Some((own, ref key)) = eligible_own
+                    && own.cursor.group == min.group
+                    && own.cursor.index >= min.index
+                    && view.cut >= own.cursor.index
+                {
+                    read.source.gate()?;
+                    match read.receipts.lookup_receipt(ctx, key) {
+                        Ok((lookup_era, Some(stored))) => {
+                            let now_wall = env.clock.now_wall().as_nanos();
+                            if lookup_era == view.era
+                                && stored.hash == *own.original_hash.as_bytes()
+                                && stored.cursor == own.cursor
+                                && stored.cursor.group == min.group
+                                && stored.cursor.index >= min.index
+                                && view.cut >= stored.cursor.index
+                                && crate::receipt::is_live(stored.dedup_until_ns, now_wall)
+                                && !deny_sets
+                                    .iter()
+                                    .any(|s| s.denies_project(scan.binding.org, own.project))
+                            {
+                                verified_own = Some(VerifiedOwnReceipt {
+                                    group: min.group,
+                                    project: own.project,
+                                    index: stored.cursor.index,
+                                    era: lookup_era,
+                                    dedup_until_ns: stored.dedup_until_ns,
+                                });
+                                reached = true;
+                            } else if lookup_era == view.era {
+                                checked_own_era = Some(view.era);
+                            }
+                        }
+                        Ok((lookup_era, None)) => {
+                            if lookup_era == view.era {
+                                checked_own_era = Some(view.era);
+                            }
+                        }
+                        Err(fault) if fault.code() == Code::Cancelled => return Err(fault),
+                        Err(fault) if fault.code() == Code::Timeout => {
+                            if request.fence.allow_partial {
+                                late = true;
+                                break;
+                            }
+                            return Err(Fault::from(Cause::ReadBehind));
+                        }
+                        Err(fault) => return Err(fault),
+                    }
+                }
                 if reached {
                     break;
                 }
                 read.source.gate()?;
                 if let Err(fault) = ctx.check(&*env.clock) {
-                    if fault.code() == sp_model::Code::Cancelled {
+                    if fault.code() == Code::Cancelled {
                         return Err(fault);
                     }
                     if request.fence.allow_partial {
@@ -563,19 +748,36 @@ pub(crate) fn start(
         select(&groups, 0..groups.len(), &scan.query, None, &mut candidates)?;
         order(&mut candidates);
         // the watermarks are the progress of what the scope may read: the last entry of each group that holds a row of a
-        // project the scope may read that no deny hides, never the cursor of a group's other traffic; they and the
-        // fence's readiness are made inside the delivery step, against the snapshot that validates them
+        // project the scope may read that no deny hides (or a verified own-receipt cursor for a rowless commit of the
+        // scope), never the cursor of a group's other traffic; they and the fence's readiness are made inside the
+        // delivery step, against the snapshot that validates them
         let (marks, sets, ready) = env.deliver(
             &scan.binding,
             &scan.projects,
             ReadSite::ScanAfterCheck { scan: id },
             &groups,
             &mut |sets| {
+                let now_wall = env.clock.now_wall().as_nanos();
+                let own_for = |g: &PinnedGroup| -> Option<u64> {
+                    let v = verified_own?;
+                    if v.group == g.view.group
+                        && g.view.era == v.era
+                        && g.view.cut >= v.index
+                        && crate::receipt::is_live(v.dedup_until_ns, now_wall)
+                        && !sets
+                            .iter()
+                            .any(|s| s.denies_project(scan.binding.org, v.project))
+                    {
+                        Some(v.index)
+                    } else {
+                        None
+                    }
+                };
                 let last_of = |group: Id| {
                     groups
                         .iter()
                         .find(|g| g.view.group == group)
-                        .and_then(|g| visible_last(&g.view, &scan.query, sets))
+                        .and_then(|g| visible_last(&g.view, &scan.query, sets).max(own_for(g)))
                 };
                 let marks: Vec<Cursor> = groups
                     .iter()
@@ -595,12 +797,21 @@ pub(crate) fn start(
             },
         )?;
         if ready || late {
-            break (groups, candidates, started, count, marks, sets);
+            break (
+                groups,
+                candidates,
+                started,
+                count,
+                marks,
+                sets,
+                verified_own,
+            );
         }
         // not ready on the snapshot that admits the pins: the wait above judges it again (and ends with the context)
     };
     scan.watermarks = marks;
     scan.watermark_sets = sets;
+    scan.verified_own = verified_own;
     *scan
         .cell
         .slot
@@ -660,16 +871,29 @@ impl Scan {
             ReadSite::WatermarkAfterCheck { scan: self.id },
             held.as_ref().map_or(&[][..], |pin| &pin.groups[..]),
             &mut |sets| match held.as_ref() {
-                Some(pin) => Ok(pin
-                    .groups
-                    .iter()
-                    .filter_map(|g| {
-                        visible_last(&g.view, &self.query, sets).map(|last| Cursor {
-                            group: g.view.group,
-                            index: last,
+                Some(pin) => {
+                    let now_wall = self.env.clock.now_wall().as_nanos();
+                    Ok(pin
+                        .groups
+                        .iter()
+                        .filter_map(|g| {
+                            let own = self.verified_own.and_then(|v| {
+                                (v.group == g.view.group
+                                    && g.view.era == v.era
+                                    && g.view.cut >= v.index
+                                    && crate::receipt::is_live(v.dedup_until_ns, now_wall)
+                                    && !sets.iter().any(|s| s.denies_project(org, v.project)))
+                                .then_some(v.index)
+                            });
+                            visible_last(&g.view, &self.query, sets)
+                                .max(own)
+                                .map(|last| Cursor {
+                                    group: g.view.group,
+                                    index: last,
+                                })
                         })
-                    })
-                    .collect()),
+                        .collect())
+                }
                 None if self
                     .watermark_sets
                     .iter()

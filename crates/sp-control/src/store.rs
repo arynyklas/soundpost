@@ -92,6 +92,7 @@ const TBL_EFFECT_HWM: TableDefinition<&[u8], &[u8]> = TableDefinition::new("effe
 const TBL_PLAN: TableDefinition<&[u8], &[u8]> = TableDefinition::new("plan_ledger");
 const TBL_EVALUATION: TableDefinition<&[u8], &[u8]> = TableDefinition::new("evaluation_ledger");
 const TBL_ERASURE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("erasure_ledger");
+const TBL_REGISTRY: TableDefinition<&[u8], &[u8]> = TableDefinition::new("registry_ledger");
 const META_HEADER_KEY: &[u8] = b"header";
 
 // ------------------------------------------------------------------------------------------------
@@ -754,6 +755,9 @@ where
             let _ = tx
                 .open_table(TBL_ERASURE)
                 .map_err(|e| ControlStoreError::Redb(e.to_string()))?;
+            let _ = tx
+                .open_table(TBL_REGISTRY)
+                .map_err(|e| ControlStoreError::Redb(e.to_string()))?;
             tx.commit()
                 .map_err(|e| ControlStoreError::Redb(e.to_string()))?;
         }
@@ -840,6 +844,7 @@ where
                 TableKind::Plan => TBL_PLAN,
                 TableKind::Evaluation => TBL_EVALUATION,
                 TableKind::Erasure => TBL_ERASURE,
+                TableKind::Registry => TBL_REGISTRY,
             };
             let mut tbl = tx
                 .open_table(def)
@@ -1065,6 +1070,15 @@ where
                 .open_table(TBL_ERASURE)
                 .map_err(|e| ControlStoreError::Redb(e.to_string()))?;
             for (k, v) in state.erasure().iter_rows() {
+                t.insert(k.as_slice(), v.as_slice())
+                    .map_err(|e| ControlStoreError::Redb(e.to_string()))?;
+            }
+        }
+        {
+            let mut t = tx
+                .open_table(TBL_REGISTRY)
+                .map_err(|e| ControlStoreError::Redb(e.to_string()))?;
+            for (k, v) in state.registry().iter_rows() {
                 t.insert(k.as_slice(), v.as_slice())
                     .map_err(|e| ControlStoreError::Redb(e.to_string()))?;
             }
@@ -1351,6 +1365,19 @@ where
                 .load_row(k.value(), v.value())
                 .map_err(|e| ControlStoreError::Corrupt(e.to_string()))?;
         }
+        for row in tx
+            .open_table(TBL_REGISTRY)
+            .map_err(|e| ControlStoreError::Redb(e.to_string()))?
+            .iter()
+            .map_err(|e| ControlStoreError::Redb(e.to_string()))?
+        {
+            let (k, v) = row.map_err(|e| ControlStoreError::Redb(e.to_string()))?;
+            state
+                .registry
+                .load_row(k.value(), v.value())
+                .map_err(|e| ControlStoreError::Corrupt(e.to_string()))?;
+        }
+        state.reconcile_audit_hwms();
 
         Ok((state, header))
     }

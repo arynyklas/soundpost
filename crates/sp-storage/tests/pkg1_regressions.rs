@@ -547,6 +547,7 @@ fn h5_scan_read_fence_allow_partial_does_not_swallow_cancelled() {
             index: 999,
         }],
         allow_partial: true,
+        own_receipt: None,
     };
     let res = engine.scan(&scan_ctx, &t.scope(), req);
     killer.join().expect("killer");
@@ -695,6 +696,7 @@ fn m3_scan_read_fence_stops_promptly_on_engine_close() {
                 index: 999,
             }],
             allow_partial: false,
+            own_receipt: None,
         };
         let _ = tx.send(eng.scan(&scan_ctx, &t_bg.scope(), req).err());
     });

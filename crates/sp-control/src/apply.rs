@@ -21,6 +21,13 @@ use crate::erase::{ErasureOpRecord, VoterDiskId};
 use crate::fence::{BarrierSagaRecord, SagaKind, SagaPhase};
 use crate::policy::SourcePolicyRecord;
 use crate::pump::GroupEffectHwmRecord;
+use crate::registry::{
+    ApiTokenRecord, BootstrapRecord, ElevationGrantRecord, MAX_ELEVATION_LIFETIME_NS,
+    MAX_SESSION_LIFETIME_NS, MembershipRecord, OrgRecord, ProjectRecord,
+    RestrictedReaderGrantRecord, RetentionOverrideRecord, RoleGrantRecord, SessionRecord,
+    SourceClassPolicy, SourceKind, SourceRecord, TeamRecord, TotpRecord, TypedSourcePolicyRecord,
+    UserRecord, compute_typed_policy_hash,
+};
 use crate::reserve::{
     CancelPhase, CanonicalSeriesId, ProjectSeriesRecord, QuotaRecord, QuotaTarget, ReleaseReason,
     ReservationRecord, ReservationState, validate_cancel_evidence,
@@ -919,8 +926,10 @@ pub fn apply(txn: &mut Txn<'_>, entry: &ControlEntry) -> Outcome<CommandResult> 
                 .org(org)
                 .map_or(1, |a| a.policy_epoch.max(1));
             let audit_seq = txn.state.audits.next_seq();
+            let audit_org_seq = txn.state.audits.next_org_seq(org);
             let audit = AuditRecord {
                 seq: audit_seq,
+                org_seq: audit_org_seq,
                 audit_id: *audit_id,
                 principal: *principal,
                 org,
@@ -1339,8 +1348,10 @@ pub fn apply(txn: &mut Txn<'_>, entry: &ControlEntry) -> Outcome<CommandResult> 
         } => {
             // O49-1: append-only per-record delta touching ONLY this new audit record key.
             let seq = txn.state.audits.next_seq();
+            let org_seq = txn.state.audits.next_org_seq(*org);
             let rec = AuditRecord {
                 seq,
+                org_seq,
                 audit_id: *audit_id,
                 principal: *principal,
                 org: *org,
@@ -1669,6 +1680,1464 @@ pub fn apply(txn: &mut Txn<'_>, entry: &ControlEntry) -> Outcome<CommandResult> 
                 }])
             }
         }
+        Body::BootstrapInstance {
+            bootstrap_token_hash,
+            admin_user_id,
+            admin_email,
+            password_hash,
+            audit_id,
+            request_id,
+        } => {
+            if txn.state.registry.bootstrap().is_some()
+                || txn.state.registry.user(*admin_user_id).is_some()
+                || txn.state.registry.user_by_email(admin_email).is_some()
+            {
+                Err(Cause::Conflict)
+            } else {
+                let (bk, bv) = txn.state.registry.put_bootstrap(BootstrapRecord {
+                    bootstrap_token_hash: *bootstrap_token_hash,
+                    admin_user_id: *admin_user_id,
+                    admin_email: admin_email.clone(),
+                    bootstrapped_at_ns: entry.admitted_at_ns,
+                    version: 1,
+                });
+                txn.delta.push_put(TableKind::Registry, bk, bv);
+                let (uk, uv) = txn.state.registry.put_user(UserRecord {
+                    user: *admin_user_id,
+                    email: admin_email.clone(),
+                    password_hash: password_hash.clone(),
+                    instance_admin: true,
+                    enabled: true,
+                    version: 1,
+                });
+                txn.delta.push_put(TableKind::Registry, uk, uv);
+                let inst_ver = txn.state.instances.version("bootstrap.completed") + 1;
+                let (ik, iv) = txn.state.instances.put(InstanceRecord {
+                    key: "bootstrap.completed".to_owned(),
+                    version: inst_ver,
+                    value: admin_user_id.as_bytes().to_vec(),
+                });
+                txn.delta.push_put(TableKind::Instance, ik, iv);
+                let ctl_org = txn.state.control_group;
+                match append_registry_audit(
+                    txn,
+                    ctl_org,
+                    *audit_id,
+                    *admin_user_id,
+                    AuditAction::Bootstrap,
+                    *admin_user_id,
+                    1,
+                    *request_id,
+                    entry.admitted_at_ns,
+                    "instance-bootstrap".to_owned(),
+                ) {
+                    Ok(audit_seq) => Ok(vec![
+                        RecordKey::Bootstrap,
+                        RecordKey::RegistryUser {
+                            user: *admin_user_id,
+                        },
+                        RecordKey::Audit { seq: audit_seq },
+                    ]),
+                    Err(e) => Err(e),
+                }
+            }
+        }
+        Body::UpsertOrg {
+            org,
+            name,
+            enabled,
+            actor,
+            audit_id,
+            request_id,
+            reason,
+        } => {
+            let ver = txn.state.registry.org_version(*org) + 1;
+            let (k, v) = txn.state.registry.put_org(OrgRecord {
+                org: *org,
+                name: name.clone(),
+                enabled: *enabled,
+                version: ver,
+            });
+            txn.delta.push_put(TableKind::Registry, k, v);
+            let policy_epoch = ensure_or_bump_org_epoch(txn, *org, ver > 1);
+            match append_registry_audit(
+                txn,
+                *org,
+                *audit_id,
+                *actor,
+                AuditAction::OrgUpsert,
+                *org,
+                policy_epoch,
+                *request_id,
+                entry.admitted_at_ns,
+                reason.clone(),
+            ) {
+                Ok(audit_seq) => Ok(vec![
+                    RecordKey::RegistryOrg { org: *org },
+                    RecordKey::Audit { seq: audit_seq },
+                ]),
+                Err(e) => Err(e),
+            }
+        }
+        Body::UpsertProject {
+            org,
+            project,
+            name,
+            enabled,
+            actor,
+            audit_id,
+            request_id,
+            reason,
+        } => {
+            if txn.state.registry.org(*org).is_some_and(|o| !o.enabled) {
+                Err(Cause::Forbidden)
+            } else {
+                let ver = txn.state.registry.project_version(*org, *project) + 1;
+                let (k, v) = txn.state.registry.put_project(ProjectRecord {
+                    org: *org,
+                    project: *project,
+                    name: name.clone(),
+                    enabled: *enabled,
+                    version: ver,
+                });
+                txn.delta.push_put(TableKind::Registry, k, v);
+                let policy_epoch = ensure_or_bump_org_epoch(txn, *org, true);
+                match append_registry_audit(
+                    txn,
+                    *org,
+                    *audit_id,
+                    *actor,
+                    AuditAction::ProjectUpsert,
+                    *project,
+                    policy_epoch,
+                    *request_id,
+                    entry.admitted_at_ns,
+                    reason.clone(),
+                ) {
+                    Ok(audit_seq) => Ok(vec![
+                        RecordKey::RegistryProject {
+                            org: *org,
+                            project: *project,
+                        },
+                        RecordKey::Audit { seq: audit_seq },
+                    ]),
+                    Err(e) => Err(e),
+                }
+            }
+        }
+        Body::UpsertUser {
+            user,
+            email,
+            password_hash,
+            instance_admin,
+            enabled,
+            actor,
+            audit_id,
+            request_id,
+            reason,
+        } => {
+            if txn
+                .state
+                .registry
+                .user_by_email(email)
+                .is_some_and(|existing| existing.user != *user)
+            {
+                Err(Cause::Conflict)
+            } else {
+                let prev_enabled = txn.state.registry.user(*user).map(|u| u.enabled);
+                let ver = txn.state.registry.user_version(*user) + 1;
+                let (k, v) = txn.state.registry.put_user(UserRecord {
+                    user: *user,
+                    email: email.clone(),
+                    password_hash: password_hash.clone(),
+                    instance_admin: *instance_admin,
+                    enabled: *enabled,
+                    version: ver,
+                });
+                txn.delta.push_put(TableKind::Registry, k, v);
+                if prev_enabled.is_some_and(|was| was != *enabled) || !*enabled {
+                    for member_org in txn.state.registry.memberships_for_user(*user) {
+                        let _ = ensure_or_bump_org_epoch(txn, member_org, true);
+                    }
+                }
+                let ctl_org = txn.state.control_group;
+                match append_registry_audit(
+                    txn,
+                    ctl_org,
+                    *audit_id,
+                    *actor,
+                    AuditAction::UserUpsert,
+                    *user,
+                    1,
+                    *request_id,
+                    entry.admitted_at_ns,
+                    reason.clone(),
+                ) {
+                    Ok(audit_seq) => Ok(vec![
+                        RecordKey::RegistryUser { user: *user },
+                        RecordKey::Audit { seq: audit_seq },
+                    ]),
+                    Err(e) => Err(e),
+                }
+            }
+        }
+        Body::UpsertTeam {
+            org,
+            team,
+            name,
+            members,
+            projects,
+            permissions,
+            enabled,
+            actor,
+            audit_id,
+            request_id,
+            reason,
+        } => {
+            if txn.state.registry.org(*org).is_some_and(|o| !o.enabled) {
+                Err(Cause::Forbidden)
+            } else {
+                let ver = txn.state.registry.team_version(*org, *team) + 1;
+                let (k, v) = txn.state.registry.put_team(TeamRecord {
+                    org: *org,
+                    team: *team,
+                    name: name.clone(),
+                    members: members.clone(),
+                    projects: projects.clone(),
+                    permissions: permissions.clone(),
+                    enabled: *enabled,
+                    version: ver,
+                });
+                txn.delta.push_put(TableKind::Registry, k, v);
+                let policy_epoch = ensure_or_bump_org_epoch(txn, *org, true);
+                match append_registry_audit(
+                    txn,
+                    *org,
+                    *audit_id,
+                    *actor,
+                    AuditAction::TeamChange,
+                    *team,
+                    policy_epoch,
+                    *request_id,
+                    entry.admitted_at_ns,
+                    reason.clone(),
+                ) {
+                    Ok(audit_seq) => Ok(vec![
+                        RecordKey::RegistryTeam {
+                            org: *org,
+                            team: *team,
+                        },
+                        RecordKey::Audit { seq: audit_seq },
+                    ]),
+                    Err(e) => Err(e),
+                }
+            }
+        }
+        Body::RevokeTeam {
+            org,
+            team,
+            actor,
+            audit_id,
+            request_id,
+            reason,
+        } => {
+            let Some(mut rec) = txn.state.registry.team(*org, *team).cloned() else {
+                return finalize_rejected(txn, entry, content_digest, Cause::NotFound);
+            };
+            rec.enabled = false;
+            rec.version = rec.version.saturating_add(1);
+            let (k, v) = txn.state.registry.put_team(rec);
+            txn.delta.push_put(TableKind::Registry, k, v);
+            let policy_epoch = ensure_or_bump_org_epoch(txn, *org, true);
+            match append_registry_audit(
+                txn,
+                *org,
+                *audit_id,
+                *actor,
+                AuditAction::TeamChange,
+                *team,
+                policy_epoch,
+                *request_id,
+                entry.admitted_at_ns,
+                reason.clone(),
+            ) {
+                Ok(audit_seq) => Ok(vec![
+                    RecordKey::RegistryTeam {
+                        org: *org,
+                        team: *team,
+                    },
+                    RecordKey::Audit { seq: audit_seq },
+                ]),
+                Err(e) => Err(e),
+            }
+        }
+        Body::UpsertMembership {
+            org,
+            user,
+            org_admin,
+            active,
+            actor,
+            audit_id,
+            request_id,
+            reason,
+        } => {
+            if txn.state.registry.org(*org).is_some_and(|o| !o.enabled) {
+                Err(Cause::Forbidden)
+            } else {
+                let ver = txn.state.registry.membership_version(*org, *user) + 1;
+                let (k, v) = txn.state.registry.put_membership(MembershipRecord {
+                    org: *org,
+                    user: *user,
+                    org_admin: *org_admin,
+                    active: *active,
+                    version: ver,
+                });
+                txn.delta.push_put(TableKind::Registry, k, v);
+                let policy_epoch = ensure_or_bump_org_epoch(txn, *org, true);
+                match append_registry_audit(
+                    txn,
+                    *org,
+                    *audit_id,
+                    *actor,
+                    AuditAction::MembershipChange,
+                    *user,
+                    policy_epoch,
+                    *request_id,
+                    entry.admitted_at_ns,
+                    reason.clone(),
+                ) {
+                    Ok(audit_seq) => Ok(vec![
+                        RecordKey::RegistryMembership {
+                            org: *org,
+                            user: *user,
+                        },
+                        RecordKey::Audit { seq: audit_seq },
+                    ]),
+                    Err(e) => Err(e),
+                }
+            }
+        }
+        Body::RevokeMembership {
+            org,
+            user,
+            actor,
+            audit_id,
+            request_id,
+            reason,
+        } => {
+            let Some(mut rec) = txn.state.registry.membership(*org, *user).cloned() else {
+                return finalize_rejected(txn, entry, content_digest, Cause::NotFound);
+            };
+            rec.active = false;
+            rec.org_admin = false;
+            rec.version = rec.version.saturating_add(1);
+            let (k, v) = txn.state.registry.put_membership(rec);
+            txn.delta.push_put(TableKind::Registry, k, v);
+            let policy_epoch = ensure_or_bump_org_epoch(txn, *org, true);
+            match append_registry_audit(
+                txn,
+                *org,
+                *audit_id,
+                *actor,
+                AuditAction::MembershipChange,
+                *user,
+                policy_epoch,
+                *request_id,
+                entry.admitted_at_ns,
+                reason.clone(),
+            ) {
+                Ok(audit_seq) => Ok(vec![
+                    RecordKey::RegistryMembership {
+                        org: *org,
+                        user: *user,
+                    },
+                    RecordKey::Audit { seq: audit_seq },
+                ]),
+                Err(e) => Err(e),
+            }
+        }
+        Body::UpsertRoleGrant {
+            org,
+            project,
+            principal,
+            permissions,
+            enabled,
+            actor,
+            audit_id,
+            request_id,
+            reason,
+        } => {
+            if txn.state.registry.org(*org).is_some_and(|o| !o.enabled)
+                || txn
+                    .state
+                    .registry
+                    .project(*org, *project)
+                    .is_some_and(|p| !p.enabled)
+            {
+                Err(Cause::Forbidden)
+            } else {
+                let ver = txn
+                    .state
+                    .registry
+                    .role_grant_version(*org, *project, *principal)
+                    + 1;
+                let (k, v) = txn.state.registry.put_role_grant(RoleGrantRecord {
+                    org: *org,
+                    project: *project,
+                    principal: *principal,
+                    permissions: permissions.clone(),
+                    enabled: *enabled,
+                    version: ver,
+                });
+                txn.delta.push_put(TableKind::Registry, k, v);
+                let policy_epoch = ensure_or_bump_org_epoch(txn, *org, true);
+                match append_registry_audit(
+                    txn,
+                    *org,
+                    *audit_id,
+                    *actor,
+                    AuditAction::RoleGrantChange,
+                    *principal,
+                    policy_epoch,
+                    *request_id,
+                    entry.admitted_at_ns,
+                    reason.clone(),
+                ) {
+                    Ok(audit_seq) => Ok(vec![
+                        RecordKey::RegistryRoleGrant {
+                            org: *org,
+                            project: *project,
+                            principal: *principal,
+                        },
+                        RecordKey::Audit { seq: audit_seq },
+                    ]),
+                    Err(e) => Err(e),
+                }
+            }
+        }
+        Body::RevokeRoleGrant {
+            org,
+            project,
+            principal,
+            actor,
+            audit_id,
+            request_id,
+            reason,
+        } => {
+            let Some(mut rec) = txn
+                .state
+                .registry
+                .role_grant(*org, *project, *principal)
+                .cloned()
+            else {
+                return finalize_rejected(txn, entry, content_digest, Cause::NotFound);
+            };
+            rec.enabled = false;
+            rec.permissions.clear();
+            rec.version = rec.version.saturating_add(1);
+            let (k, v) = txn.state.registry.put_role_grant(rec);
+            txn.delta.push_put(TableKind::Registry, k, v);
+            let policy_epoch = ensure_or_bump_org_epoch(txn, *org, true);
+            match append_registry_audit(
+                txn,
+                *org,
+                *audit_id,
+                *actor,
+                AuditAction::RoleGrantChange,
+                *principal,
+                policy_epoch,
+                *request_id,
+                entry.admitted_at_ns,
+                reason.clone(),
+            ) {
+                Ok(audit_seq) => Ok(vec![
+                    RecordKey::RegistryRoleGrant {
+                        org: *org,
+                        project: *project,
+                        principal: *principal,
+                    },
+                    RecordKey::Audit { seq: audit_seq },
+                ]),
+                Err(e) => Err(e),
+            }
+        }
+        Body::CreateSession {
+            principal,
+            session_id,
+            session_token_hash,
+            csrf_token_hash,
+            expires_at_ns,
+        } => {
+            if txn
+                .state
+                .registry
+                .user(*principal)
+                .is_some_and(|u| !u.enabled)
+            {
+                Err(Cause::Forbidden)
+            } else if *expires_at_ns <= entry.admitted_at_ns
+                || expires_at_ns.saturating_sub(entry.admitted_at_ns) > MAX_SESSION_LIFETIME_NS
+            {
+                Err(Cause::Invalid(InvalidReason::Batch))
+            } else if txn
+                .state
+                .registry
+                .session(*principal, *session_id)
+                .is_some()
+                || txn
+                    .state
+                    .registry
+                    .has_session_token_hash(session_token_hash)
+            {
+                Err(Cause::Conflict)
+            } else {
+                let (k, v) = txn.state.registry.put_session(SessionRecord {
+                    principal: *principal,
+                    session_id: *session_id,
+                    session_token_hash: *session_token_hash,
+                    csrf_token_hash: *csrf_token_hash,
+                    created_at_ns: entry.admitted_at_ns,
+                    auth_at_ns: entry.admitted_at_ns,
+                    expires_at_ns: *expires_at_ns,
+                    revoked: false,
+                    rotated_to: None,
+                    version: 1,
+                });
+                txn.delta.push_put(TableKind::Registry, k, v);
+                let (lk, lv) = txn.state.logins.put(LoginRecord {
+                    principal: *principal,
+                    session_id: *session_id,
+                    expires_at_ns: *expires_at_ns,
+                    state_tag: 1,
+                    version: 1,
+                });
+                txn.delta.push_put(TableKind::Login, lk, lv);
+                Ok(vec![RecordKey::LoginSession {
+                    principal: *principal,
+                    session_id: *session_id,
+                }])
+            }
+        }
+        Body::RotateSession {
+            principal,
+            old_session_id,
+            new_session_id,
+            new_session_token_hash,
+            new_csrf_token_hash,
+            new_expires_at_ns,
+        } => {
+            if txn
+                .state
+                .registry
+                .user(*principal)
+                .is_some_and(|u| !u.enabled)
+            {
+                return finalize_rejected(txn, entry, content_digest, Cause::Forbidden);
+            }
+            let Some(mut old) = txn
+                .state
+                .registry
+                .session(*principal, *old_session_id)
+                .cloned()
+            else {
+                return finalize_rejected(txn, entry, content_digest, Cause::NotFound);
+            };
+            if old.revoked
+                || txn
+                    .state
+                    .registry
+                    .session(*principal, *new_session_id)
+                    .is_some()
+                || txn
+                    .state
+                    .registry
+                    .has_session_token_hash(new_session_token_hash)
+            {
+                Err(Cause::Conflict)
+            } else if !old.is_active_at(entry.admitted_at_ns) {
+                Err(Cause::Forbidden)
+            } else if *new_expires_at_ns <= entry.admitted_at_ns
+                || new_expires_at_ns.saturating_sub(entry.admitted_at_ns) > MAX_SESSION_LIFETIME_NS
+            {
+                Err(Cause::Invalid(InvalidReason::Batch))
+            } else {
+                old.revoked = true;
+                old.rotated_to = Some(*new_session_id);
+                old.version = old.version.saturating_add(1);
+                let old_ver = old.version;
+                let old_exp = old.expires_at_ns;
+                let (ok, ov) = txn.state.registry.put_session(old);
+                txn.delta.push_put(TableKind::Registry, ok, ov);
+                let (olk, olv) = txn.state.logins.put(LoginRecord {
+                    principal: *principal,
+                    session_id: *old_session_id,
+                    expires_at_ns: old_exp,
+                    state_tag: 2,
+                    version: old_ver,
+                });
+                txn.delta.push_put(TableKind::Login, olk, olv);
+
+                let (nk, nv) = txn.state.registry.put_session(SessionRecord {
+                    principal: *principal,
+                    session_id: *new_session_id,
+                    session_token_hash: *new_session_token_hash,
+                    csrf_token_hash: *new_csrf_token_hash,
+                    created_at_ns: entry.admitted_at_ns,
+                    auth_at_ns: entry.admitted_at_ns,
+                    expires_at_ns: *new_expires_at_ns,
+                    revoked: false,
+                    rotated_to: None,
+                    version: 1,
+                });
+                txn.delta.push_put(TableKind::Registry, nk, nv);
+                let (nlk, nlv) = txn.state.logins.put(LoginRecord {
+                    principal: *principal,
+                    session_id: *new_session_id,
+                    expires_at_ns: *new_expires_at_ns,
+                    state_tag: 1,
+                    version: 1,
+                });
+                txn.delta.push_put(TableKind::Login, nlk, nlv);
+                let mut affected = vec![
+                    RecordKey::LoginSession {
+                        principal: *principal,
+                        session_id: *old_session_id,
+                    },
+                    RecordKey::LoginSession {
+                        principal: *principal,
+                        session_id: *new_session_id,
+                    },
+                ];
+                for elev_id in txn
+                    .state
+                    .registry
+                    .elevations_for_session(*principal, *old_session_id)
+                {
+                    if let Some(mut elev) = txn.state.registry.elevation(elev_id).cloned() {
+                        elev.revoked = true;
+                        elev.version = elev.version.saturating_add(1);
+                        let (ek, ev) = txn.state.registry.put_elevation(elev);
+                        txn.delta.push_put(TableKind::Registry, ek, ev);
+                        affected.push(RecordKey::RegistryElevation {
+                            elevation_id: elev_id,
+                        });
+                    }
+                }
+                Ok(affected)
+            }
+        }
+        Body::RevokeSession {
+            principal,
+            session_id,
+        } => {
+            let Some(mut rec) = txn.state.registry.session(*principal, *session_id).cloned() else {
+                return finalize_rejected(txn, entry, content_digest, Cause::NotFound);
+            };
+            rec.revoked = true;
+            rec.version = rec.version.saturating_add(1);
+            let ver = rec.version;
+            let exp = rec.expires_at_ns;
+            let (k, v) = txn.state.registry.put_session(rec);
+            txn.delta.push_put(TableKind::Registry, k, v);
+            let (lk, lv) = txn.state.logins.put(LoginRecord {
+                principal: *principal,
+                session_id: *session_id,
+                expires_at_ns: exp,
+                state_tag: 2,
+                version: ver,
+            });
+            txn.delta.push_put(TableKind::Login, lk, lv);
+            let mut affected = vec![RecordKey::LoginSession {
+                principal: *principal,
+                session_id: *session_id,
+            }];
+            for elev_id in txn
+                .state
+                .registry
+                .elevations_for_session(*principal, *session_id)
+            {
+                if let Some(mut elev) = txn.state.registry.elevation(elev_id).cloned() {
+                    elev.revoked = true;
+                    elev.version = elev.version.saturating_add(1);
+                    let (ek, ev) = txn.state.registry.put_elevation(elev);
+                    txn.delta.push_put(TableKind::Registry, ek, ev);
+                    affected.push(RecordKey::RegistryElevation {
+                        elevation_id: elev_id,
+                    });
+                }
+            }
+            Ok(affected)
+        }
+        Body::SetTotp {
+            principal,
+            encrypted_secret_envelope,
+            key_id,
+            enabled,
+            recovery_code_hashes,
+        } => {
+            if txn
+                .state
+                .registry
+                .user(*principal)
+                .is_some_and(|u| !u.enabled)
+            {
+                Err(Cause::Forbidden)
+            } else {
+                let prev = txn.state.registry.totp(*principal).cloned();
+                let ver = prev.as_ref().map_or(0, |r| r.version) + 1;
+                let last_used_step = prev.as_ref().map_or(0, |r| r.last_used_step);
+                let (k, v) = txn.state.registry.put_totp(TotpRecord {
+                    principal: *principal,
+                    encrypted_secret_envelope: encrypted_secret_envelope.clone(),
+                    key_id: key_id.clone(),
+                    enabled: *enabled,
+                    last_used_step,
+                    recovery_code_hashes: recovery_code_hashes.clone(),
+                    consumed_recovery_hashes: Vec::new(),
+                    version: ver,
+                });
+                txn.delta.push_put(TableKind::Registry, k, v);
+                Ok(vec![RecordKey::RegistryTotp {
+                    principal: *principal,
+                }])
+            }
+        }
+        Body::ConsumeTotpStep { principal, step } => {
+            if txn
+                .state
+                .registry
+                .user(*principal)
+                .is_some_and(|u| !u.enabled)
+            {
+                return finalize_rejected(txn, entry, content_digest, Cause::Forbidden);
+            }
+            let Some(mut rec) = txn.state.registry.totp(*principal).cloned() else {
+                return finalize_rejected(txn, entry, content_digest, Cause::NotFound);
+            };
+            if !rec.enabled || *step <= rec.last_used_step {
+                Err(Cause::Conflict)
+            } else {
+                rec.last_used_step = *step;
+                rec.version = rec.version.saturating_add(1);
+                let (k, v) = txn.state.registry.put_totp(rec);
+                txn.delta.push_put(TableKind::Registry, k, v);
+                Ok(vec![RecordKey::RegistryTotp {
+                    principal: *principal,
+                }])
+            }
+        }
+        Body::ConsumeRecoveryCode {
+            principal,
+            code_hash,
+        } => {
+            if txn
+                .state
+                .registry
+                .user(*principal)
+                .is_some_and(|u| !u.enabled)
+            {
+                return finalize_rejected(txn, entry, content_digest, Cause::Forbidden);
+            }
+            let Some(mut rec) = txn.state.registry.totp(*principal).cloned() else {
+                return finalize_rejected(txn, entry, content_digest, Cause::NotFound);
+            };
+            if !rec.enabled {
+                Err(Cause::Forbidden)
+            } else if let Some(idx) = rec.recovery_code_hashes.iter().position(|h| h == code_hash) {
+                let used = rec.recovery_code_hashes.remove(idx);
+                rec.consumed_recovery_hashes.push(used);
+                rec.version = rec.version.saturating_add(1);
+                let (k, v) = txn.state.registry.put_totp(rec);
+                txn.delta.push_put(TableKind::Registry, k, v);
+                Ok(vec![RecordKey::RegistryTotp {
+                    principal: *principal,
+                }])
+            } else {
+                Err(Cause::Conflict)
+            }
+        }
+        Body::IssueApiToken {
+            org,
+            token_id,
+            principal,
+            token_hash,
+            projects,
+            permissions,
+            expires_at_ns,
+            actor,
+            audit_id,
+            request_id,
+            reason,
+        } => {
+            if txn.state.registry.api_token(*org, *token_id).is_some()
+                || txn.state.registry.has_api_token_hash(token_hash)
+            {
+                Err(Cause::Conflict)
+            } else if txn.state.registry.org(*org).is_some_and(|o| !o.enabled)
+                || txn
+                    .state
+                    .registry
+                    .user(*principal)
+                    .is_some_and(|u| !u.enabled)
+                || !txn
+                    .state
+                    .registry
+                    .membership(*org, *principal)
+                    .is_some_and(|m| m.active)
+            {
+                Err(Cause::Forbidden)
+            } else if *expires_at_ns <= entry.admitted_at_ns {
+                Err(Cause::Invalid(InvalidReason::Batch))
+            } else {
+                let (k, v) = txn.state.registry.put_api_token(ApiTokenRecord {
+                    org: *org,
+                    token_id: *token_id,
+                    principal: *principal,
+                    token_hash: *token_hash,
+                    projects: projects.clone(),
+                    permissions: permissions.clone(),
+                    issued_at_ns: entry.admitted_at_ns,
+                    expires_at_ns: *expires_at_ns,
+                    revoked: false,
+                    version: 1,
+                });
+                txn.delta.push_put(TableKind::Registry, k, v);
+                let policy_epoch = txn
+                    .state
+                    .authority
+                    .org(*org)
+                    .map_or(1, |a| a.policy_epoch.max(1));
+                match append_registry_audit(
+                    txn,
+                    *org,
+                    *audit_id,
+                    *actor,
+                    AuditAction::TokenIssue,
+                    *token_id,
+                    policy_epoch,
+                    *request_id,
+                    entry.admitted_at_ns,
+                    reason.clone(),
+                ) {
+                    Ok(audit_seq) => Ok(vec![
+                        RecordKey::RegistryApiToken {
+                            org: *org,
+                            token_id: *token_id,
+                        },
+                        RecordKey::Audit { seq: audit_seq },
+                    ]),
+                    Err(e) => Err(e),
+                }
+            }
+        }
+        Body::RevokeApiToken {
+            org,
+            token_id,
+            actor,
+            audit_id,
+            request_id,
+            reason,
+        } => {
+            let Some(mut rec) = txn.state.registry.api_token(*org, *token_id).cloned() else {
+                return finalize_rejected(txn, entry, content_digest, Cause::NotFound);
+            };
+            rec.revoked = true;
+            rec.version = rec.version.saturating_add(1);
+            let (k, v) = txn.state.registry.put_api_token(rec);
+            txn.delta.push_put(TableKind::Registry, k, v);
+            let policy_epoch = ensure_or_bump_org_epoch(txn, *org, true);
+            match append_registry_audit(
+                txn,
+                *org,
+                *audit_id,
+                *actor,
+                AuditAction::TokenRevoke,
+                *token_id,
+                policy_epoch,
+                *request_id,
+                entry.admitted_at_ns,
+                reason.clone(),
+            ) {
+                Ok(audit_seq) => Ok(vec![
+                    RecordKey::RegistryApiToken {
+                        org: *org,
+                        token_id: *token_id,
+                    },
+                    RecordKey::Audit { seq: audit_seq },
+                ]),
+                Err(e) => Err(e),
+            }
+        }
+        Body::GrantElevation {
+            elevation_id,
+            principal,
+            session_id,
+            orgs,
+            ttl_ns,
+            audit_id,
+            request_id,
+            reason,
+        } => {
+            if txn.state.registry.elevation(*elevation_id).is_some() {
+                Err(Cause::Conflict)
+            } else if !txn
+                .state
+                .registry
+                .user(*principal)
+                .is_some_and(|u| u.enabled && u.instance_admin)
+            {
+                Err(Cause::Forbidden)
+            } else if *ttl_ns <= 0 || *ttl_ns > MAX_ELEVATION_LIFETIME_NS {
+                Err(Cause::Invalid(InvalidReason::Batch))
+            } else {
+                let Some(sess) = txn.state.registry.session(*principal, *session_id) else {
+                    return finalize_rejected(txn, entry, content_digest, Cause::NotFound);
+                };
+                if !sess.is_active_at(entry.admitted_at_ns) {
+                    Err(Cause::Forbidden)
+                } else {
+                    let Some(&primary_org) = orgs.iter().next() else {
+                        return finalize_rejected(
+                            txn,
+                            entry,
+                            content_digest,
+                            Cause::Invalid(InvalidReason::Batch),
+                        );
+                    };
+                    let policy_epoch = txn
+                        .state
+                        .authority
+                        .org(primary_org)
+                        .map_or(1, |a| a.policy_epoch.max(1));
+                    match append_registry_audit(
+                        txn,
+                        primary_org,
+                        *audit_id,
+                        *principal,
+                        AuditAction::ElevationGrant,
+                        *elevation_id,
+                        policy_epoch,
+                        *request_id,
+                        entry.admitted_at_ns,
+                        reason.clone(),
+                    ) {
+                        Ok(audit_seq) => {
+                            let (k, v) = txn.state.registry.put_elevation(ElevationGrantRecord {
+                                elevation_id: *elevation_id,
+                                principal: *principal,
+                                session_id: *session_id,
+                                orgs: orgs.clone(),
+                                audit_seq,
+                                audit_id: *audit_id,
+                                granted_at_ns: entry.admitted_at_ns,
+                                expires_at_ns: entry.admitted_at_ns.saturating_add(*ttl_ns),
+                                revoked: false,
+                                reason: reason.clone(),
+                                version: 1,
+                            });
+                            txn.delta.push_put(TableKind::Registry, k, v);
+                            Ok(vec![
+                                RecordKey::RegistryElevation {
+                                    elevation_id: *elevation_id,
+                                },
+                                RecordKey::Audit { seq: audit_seq },
+                            ])
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+            }
+        }
+        Body::RevokeElevation {
+            elevation_id,
+            principal,
+        } => {
+            let Some(mut rec) = txn.state.registry.elevation(*elevation_id).cloned() else {
+                return finalize_rejected(txn, entry, content_digest, Cause::NotFound);
+            };
+            if rec.principal != *principal {
+                Err(Cause::Forbidden)
+            } else {
+                rec.revoked = true;
+                rec.version = rec.version.saturating_add(1);
+                let (k, v) = txn.state.registry.put_elevation(rec);
+                txn.delta.push_put(TableKind::Registry, k, v);
+                Ok(vec![RecordKey::RegistryElevation {
+                    elevation_id: *elevation_id,
+                }])
+            }
+        }
+        Body::OnboardSource {
+            org,
+            project,
+            source,
+            name,
+            kind,
+            class,
+            allowed_origins,
+            credential_hash,
+            actor,
+            audit_id,
+            request_id,
+            reason,
+        } => {
+            if txn.state.registry.org(*org).is_some_and(|o| !o.enabled)
+                || txn
+                    .state
+                    .registry
+                    .project(*org, *project)
+                    .is_some_and(|p| !p.enabled)
+            {
+                Err(Cause::Forbidden)
+            } else if txn.state.registry.source(*org, *project, *source).is_some()
+                || txn
+                    .state
+                    .registry
+                    .has_source_credential_hash(credential_hash)
+                || txn.state.registry.has_source_name(*org, *project, name)
+            {
+                Err(Cause::Conflict)
+            } else {
+                let (k, v) = txn.state.registry.put_source(SourceRecord {
+                    org: *org,
+                    project: *project,
+                    source: *source,
+                    name: name.clone(),
+                    kind: *kind,
+                    class: *class,
+                    allowed_origins: allowed_origins.clone(),
+                    credential_hash: *credential_hash,
+                    credential_revoked: false,
+                    revoked: false,
+                    revoked_at_ns: None,
+                    active_policy_revision: 0,
+                    version: 1,
+                });
+                txn.delta.push_put(TableKind::Registry, k, v);
+                let policy_epoch = ensure_or_bump_org_epoch(txn, *org, true);
+                match append_registry_audit(
+                    txn,
+                    *org,
+                    *audit_id,
+                    *actor,
+                    AuditAction::SourceOnboard,
+                    *source,
+                    policy_epoch,
+                    *request_id,
+                    entry.admitted_at_ns,
+                    reason.clone(),
+                ) {
+                    Ok(audit_seq) => Ok(vec![
+                        RecordKey::RegistrySource {
+                            org: *org,
+                            project: *project,
+                            source: *source,
+                        },
+                        RecordKey::Audit { seq: audit_seq },
+                    ]),
+                    Err(e) => Err(e),
+                }
+            }
+        }
+        Body::PublishTypedSourcePolicy {
+            org,
+            project,
+            source,
+            policy_revision,
+            class,
+            allowed_signals,
+            templates,
+            restricted_raw,
+            source_policy_days,
+            signing,
+            byte_cap,
+            series_cap,
+            field_cap,
+            actor,
+            audit_id,
+            request_id,
+            reason,
+        } => {
+            let Some(mut src) = txn.state.registry.source(*org, *project, *source).cloned() else {
+                return finalize_rejected(txn, entry, content_digest, Cause::NotFound);
+            };
+            if src.revoked {
+                Err(Cause::Forbidden)
+            } else if *class != src.class {
+                Err(Cause::Conflict)
+            } else if *class == SourceClassPolicy::RestrictedRaw
+                && restricted_raw
+                    .as_ref()
+                    .is_some_and(|spec| spec.expires_at_ns <= entry.admitted_at_ns)
+            {
+                Err(Cause::Invalid(InvalidReason::Batch))
+            } else if *class == SourceClassPolicy::RestrictedRaw
+                && (src.kind == SourceKind::Browser
+                    || restricted_raw.as_ref().is_none_or(|spec| {
+                        !txn.state
+                            .registry
+                            .membership(*org, spec.owner)
+                            .is_some_and(|m| m.active)
+                    }))
+            {
+                Err(Cause::Forbidden)
+            } else {
+                let prev_rev = txn
+                    .state
+                    .registry
+                    .typed_policy(*org, *project, *source)
+                    .map_or(0, |p| p.policy_revision);
+                if *policy_revision != prev_rev.saturating_add(1) {
+                    Err(Cause::Conflict)
+                } else {
+                    let policy_hash = compute_typed_policy_hash(
+                        *org,
+                        *project,
+                        *source,
+                        *policy_revision,
+                        *class,
+                        allowed_signals,
+                        templates,
+                        restricted_raw.as_ref(),
+                        *source_policy_days,
+                        *byte_cap,
+                        *series_cap,
+                        *field_cap,
+                    );
+                    let policy_epoch = ensure_or_bump_org_epoch(txn, *org, true);
+                    let tp_ver = txn
+                        .state
+                        .registry
+                        .typed_policy_version(*org, *project, *source)
+                        + 1;
+                    let (tk, tv) = txn
+                        .state
+                        .registry
+                        .put_typed_policy(TypedSourcePolicyRecord {
+                            org: *org,
+                            project: *project,
+                            source: *source,
+                            policy_revision: *policy_revision,
+                            policy_hash,
+                            class: *class,
+                            allowed_signals: allowed_signals.clone(),
+                            templates: templates.clone(),
+                            restricted_raw: restricted_raw.clone(),
+                            source_policy_days: *source_policy_days,
+                            signing: signing.clone(),
+                            byte_cap: *byte_cap,
+                            series_cap: *series_cap,
+                            field_cap: *field_cap,
+                            version: tp_ver,
+                        });
+                    txn.delta.push_put(TableKind::Registry, tk, tv);
+
+                    src.active_policy_revision = *policy_revision;
+                    src.version = src.version.saturating_add(1);
+                    let (sk, sv) = txn.state.registry.put_source(src);
+                    txn.delta.push_put(TableKind::Registry, sk, sv);
+
+                    // Mirror summary into PolicyLedger for existing Phase 2 admission consumers.
+                    let pol_ver = txn.state.policies.version(*org, *project, *source) + 1;
+                    let (pk, pv) = txn.state.policies.put(SourcePolicyRecord {
+                        org: *org,
+                        project: *project,
+                        source: *source,
+                        policy_epoch,
+                        policy_revision: *policy_revision,
+                        policy_hash,
+                        tier: class.code(),
+                        byte_cap: *byte_cap,
+                        series_cap: *series_cap,
+                        field_cap: *field_cap,
+                        version: pol_ver,
+                    });
+                    txn.delta.push_put(TableKind::Policy, pk, pv);
+
+                    match append_registry_audit(
+                        txn,
+                        *org,
+                        *audit_id,
+                        *actor,
+                        AuditAction::SourcePolicyPublish,
+                        *source,
+                        policy_epoch,
+                        *request_id,
+                        entry.admitted_at_ns,
+                        reason.clone(),
+                    ) {
+                        Ok(audit_seq) => Ok(vec![
+                            RecordKey::RegistryTypedPolicy {
+                                org: *org,
+                                project: *project,
+                                source: *source,
+                            },
+                            RecordKey::RegistrySource {
+                                org: *org,
+                                project: *project,
+                                source: *source,
+                            },
+                            RecordKey::SourcePolicy {
+                                org: *org,
+                                project: *project,
+                                source: *source,
+                            },
+                            RecordKey::Audit { seq: audit_seq },
+                        ]),
+                        Err(e) => Err(e),
+                    }
+                }
+            }
+        }
+        Body::RotateSourceCredential {
+            org,
+            project,
+            source,
+            new_credential_hash,
+            actor,
+            audit_id,
+            request_id,
+            reason,
+        } => {
+            let Some(mut src) = txn.state.registry.source(*org, *project, *source).cloned() else {
+                return finalize_rejected(txn, entry, content_digest, Cause::NotFound);
+            };
+            if src.revoked {
+                Err(Cause::Forbidden)
+            } else if txn
+                .state
+                .registry
+                .has_source_credential_hash(new_credential_hash)
+            {
+                Err(Cause::Conflict)
+            } else {
+                src.credential_hash = *new_credential_hash;
+                src.credential_revoked = false;
+                src.version = src.version.saturating_add(1);
+                let (k, v) = txn.state.registry.put_source(src);
+                txn.delta.push_put(TableKind::Registry, k, v);
+                let policy_epoch = ensure_or_bump_org_epoch(txn, *org, true);
+                match append_registry_audit(
+                    txn,
+                    *org,
+                    *audit_id,
+                    *actor,
+                    AuditAction::SourceCredentialRotate,
+                    *source,
+                    policy_epoch,
+                    *request_id,
+                    entry.admitted_at_ns,
+                    reason.clone(),
+                ) {
+                    Ok(audit_seq) => Ok(vec![
+                        RecordKey::RegistrySource {
+                            org: *org,
+                            project: *project,
+                            source: *source,
+                        },
+                        RecordKey::Audit { seq: audit_seq },
+                    ]),
+                    Err(e) => Err(e),
+                }
+            }
+        }
+        Body::RevokeSource {
+            org,
+            project,
+            source,
+            actor,
+            audit_id,
+            request_id,
+            reason,
+        } => {
+            let Some(mut src) = txn.state.registry.source(*org, *project, *source).cloned() else {
+                return finalize_rejected(txn, entry, content_digest, Cause::NotFound);
+            };
+            // Revoking a source invalidates its credential for ingestion while leaving existing
+            // restricted-source reader grants untouched so authorized readers retain read access (`O14-1`).
+            src.revoked = true;
+            src.credential_revoked = true;
+            src.revoked_at_ns.get_or_insert(entry.admitted_at_ns);
+            src.version = src.version.saturating_add(1);
+            let (k, v) = txn.state.registry.put_source(src);
+            txn.delta.push_put(TableKind::Registry, k, v);
+            let policy_epoch = ensure_or_bump_org_epoch(txn, *org, true);
+            match append_registry_audit(
+                txn,
+                *org,
+                *audit_id,
+                *actor,
+                AuditAction::SourceRevoke,
+                *source,
+                policy_epoch,
+                *request_id,
+                entry.admitted_at_ns,
+                reason.clone(),
+            ) {
+                Ok(audit_seq) => Ok(vec![
+                    RecordKey::RegistrySource {
+                        org: *org,
+                        project: *project,
+                        source: *source,
+                    },
+                    RecordKey::Audit { seq: audit_seq },
+                ]),
+                Err(e) => Err(e),
+            }
+        }
+        Body::SetRestrictedSourceReader {
+            org,
+            project,
+            source,
+            principal,
+            enabled,
+            actor,
+            audit_id,
+            request_id,
+            reason,
+        } => {
+            let Some(src) = txn.state.registry.source(*org, *project, *source).cloned() else {
+                return finalize_rejected(txn, entry, content_digest, Cause::NotFound);
+            };
+            if src.class != SourceClassPolicy::RestrictedRaw {
+                Err(Cause::Invalid(InvalidReason::Batch))
+            } else if *enabled
+                && (txn.state.registry.org(*org).is_some_and(|o| !o.enabled)
+                    || txn
+                        .state
+                        .registry
+                        .project(*org, *project)
+                        .is_some_and(|p| !p.enabled))
+            {
+                Err(Cause::Forbidden)
+            } else {
+                let ver = txn
+                    .state
+                    .registry
+                    .restricted_reader_version(*org, *project, *source, *principal)
+                    + 1;
+                let (k, v) =
+                    txn.state
+                        .registry
+                        .put_restricted_reader(RestrictedReaderGrantRecord {
+                            org: *org,
+                            project: *project,
+                            source: *source,
+                            principal: *principal,
+                            source_name: src.name,
+                            enabled: *enabled,
+                            version: ver,
+                        });
+                txn.delta.push_put(TableKind::Registry, k, v);
+                let policy_epoch = ensure_or_bump_org_epoch(txn, *org, true);
+                match append_registry_audit(
+                    txn,
+                    *org,
+                    *audit_id,
+                    *actor,
+                    AuditAction::RestrictedReaderChange,
+                    *principal,
+                    policy_epoch,
+                    *request_id,
+                    entry.admitted_at_ns,
+                    reason.clone(),
+                ) {
+                    Ok(audit_seq) => Ok(vec![
+                        RecordKey::RegistryRestrictedReader {
+                            org: *org,
+                            project: *project,
+                            source: *source,
+                            principal: *principal,
+                        },
+                        RecordKey::Audit { seq: audit_seq },
+                    ]),
+                    Err(e) => Err(e),
+                }
+            }
+        }
+        Body::SetRetentionOverride {
+            org,
+            project,
+            kind,
+            days,
+            actor,
+            audit_id,
+            request_id,
+            reason,
+        } => {
+            if txn.state.registry.org(*org).is_some_and(|o| !o.enabled) {
+                Err(Cause::Forbidden)
+            } else {
+                let ver = txn
+                    .state
+                    .registry
+                    .retention_override_version(*org, *project, *kind)
+                    + 1;
+                let (k, v) = txn
+                    .state
+                    .registry
+                    .put_retention_override(RetentionOverrideRecord {
+                        org: *org,
+                        project: *project,
+                        kind: *kind,
+                        days: *days,
+                        actor: *actor,
+                        updated_at_ns: entry.admitted_at_ns,
+                        reason: reason.clone(),
+                        version: ver,
+                    });
+                txn.delta.push_put(TableKind::Registry, k, v);
+                let policy_epoch = ensure_or_bump_org_epoch(txn, *org, true);
+                match append_registry_audit(
+                    txn,
+                    *org,
+                    *audit_id,
+                    *actor,
+                    AuditAction::RetentionChange,
+                    project.unwrap_or(*org),
+                    policy_epoch,
+                    *request_id,
+                    entry.admitted_at_ns,
+                    reason.clone(),
+                ) {
+                    Ok(audit_seq) => Ok(vec![
+                        RecordKey::RegistryRetention {
+                            org: *org,
+                            project: *project,
+                            kind: *kind,
+                        },
+                        RecordKey::Audit { seq: audit_seq },
+                    ]),
+                    Err(e) => Err(e),
+                }
+            }
+        }
+        Body::PruneExpiredAuthState { now_ns } => {
+            let cutoff = now_ns.saturating_sub(crate::registry::AUDIT_RETENTION_WINDOW_NS);
+            for k in txn.state.registry.prune_expired_auth_state(*now_ns) {
+                txn.delta.push_delete(TableKind::Registry, k);
+            }
+            for k in txn.state.logins.prune_expired(cutoff) {
+                txn.delta.push_delete(TableKind::Login, k);
+            }
+            let (deleted_audits, pruned_org_hwms) =
+                txn.state.audits.prune_expired_elevation_audits(*now_ns);
+            if !deleted_audits.is_empty() {
+                let global_hwm = txn.state.audits.last_seq();
+                if let Some((hk, hv)) = txn.state.registry.put_audit_global_hwm(global_hwm) {
+                    txn.delta.push_put(TableKind::Registry, hk, hv);
+                }
+                for (org, org_hwm) in pruned_org_hwms {
+                    if let Some((hk, hv)) = txn.state.registry.put_audit_org_hwm(org, org_hwm) {
+                        txn.delta.push_put(TableKind::Registry, hk, hv);
+                    }
+                }
+                for k in deleted_audits {
+                    txn.delta.push_delete(TableKind::Audit, k);
+                }
+            }
+            Ok(Vec::new())
+        }
     };
 
     match applied_result {
@@ -1715,6 +3184,66 @@ fn finalize_rejected(
 ) -> Outcome<CommandResult> {
     txn.record_retry(entry, content_digest, CompactOutcome::Rejected(cause));
     Outcome::applied_rejected(cause)
+}
+
+fn ensure_or_bump_org_epoch(txn: &mut Txn<'_>, org: Id, bump_if_present: bool) -> u64 {
+    let cur = txn.state.authority.org(org).cloned();
+    let new_epoch = match &cur {
+        None => 1,
+        Some(r) if bump_if_present => r.policy_epoch.max(1).saturating_add(1),
+        Some(r) => r.policy_epoch.max(1),
+    };
+    let rec = OrgAuthorityRecord {
+        org,
+        policy_epoch: new_epoch,
+        closing: cur.as_ref().is_some_and(|r| r.closing),
+        version: cur.as_ref().map_or(0, |r| r.version).saturating_add(1),
+    };
+    let (ok, ov) = txn.state.authority.put_org(rec);
+    txn.delta.push_put(TableKind::Authority, ok, ov);
+    txn.emit_effect(ControlEffect::PublishAuthority {
+        term: txn.state.applied_term,
+        applied_index: txn.state.applied_index,
+    });
+    new_epoch
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_registry_audit(
+    txn: &mut Txn<'_>,
+    org: Id,
+    audit_id: Id,
+    principal: Id,
+    action: AuditAction,
+    target_id: Id,
+    policy_epoch: u64,
+    request_id: Id,
+    at_ns: i64,
+    reason: String,
+) -> Result<u64, Cause> {
+    let seq = txn.state.audits.next_seq();
+    let org_seq = txn.state.audits.next_org_seq(org);
+    let rec = AuditRecord {
+        seq,
+        org_seq,
+        audit_id,
+        principal,
+        org,
+        action,
+        target_id,
+        policy_epoch,
+        outcome_code: 0,
+        request_id,
+        at_ns,
+        reason,
+    };
+    match txn.state.audits.append(rec) {
+        Ok((ak, av)) => {
+            txn.delta.push_put(TableKind::Audit, ak, av);
+            Ok(seq)
+        }
+        Err(e) => Err(e.to_cause()),
+    }
 }
 
 // ------------------------------------------------------------------------------------------------

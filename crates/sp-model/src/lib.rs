@@ -26,11 +26,14 @@ mod labels;
 mod outcome;
 mod sha256;
 mod signal;
+pub mod wire;
 
 pub use batch::{
-    CounterResetHint, HistogramFlavor, HistogramSpan, IntegerBuckets, MAX_BATCH_BYTES, MAX_BODY,
-    MAX_OWNER_KEY, MAX_RECORDS, NativeHistogram, NormalizedBatch, Payload, QuotaConsumption,
-    RECEIPT_VERSION, ROUTE_SLOTS, Receipt, Record, RouteSlot, STALE_NAN_BITS, SourceClass, Value,
+    CUSTOM_BUCKETS_SCHEMA, CounterResetHint, HistogramFlavor, HistogramSpan, IntegerBuckets,
+    MAX_BATCH_BYTES, MAX_BODY, MAX_HISTOGRAM_BUCKETS, MAX_OWNER_KEY, MAX_RECORDS,
+    MAX_STANDARD_SCHEMA, MIN_STANDARD_SCHEMA, NativeHistogram, NormalizedBatch, Payload,
+    QuotaConsumption, RECEIPT_VERSION, ROUTE_SLOTS, Receipt, Record, RouteSlot, STALE_NAN_BITS,
+    SourceClass, Value,
 };
 pub use ctx::{CancelToken, Ctx};
 pub use cursor::Cursor;
@@ -41,3 +44,17 @@ pub use labels::{Label, LabelSet, Labels};
 pub use outcome::{Outcome, Rejected, Uncommitted, Unresolved};
 pub use sha256::sha256;
 pub use signal::{SIGNALS, Signal};
+pub use wire::{
+    AcquisitionScope, Capability, CapabilityStatus, ClockDomain, ClockStamp, Condition,
+    ConditionEvent, ConditionStatus, ErrorOccurrence, ExceptionEdge, ExceptionEdgeKind,
+    ExceptionGraph, ExceptionNode, JobAttemptEvent, JobAttemptState, LogRecord, LossReason,
+    LossReport, MAX_REPLAY_COORD, MAX_REPLAY_EVENTS, MAX_REPLAY_NODE_ID, MAX_REPLAY_NODES,
+    MAX_REPLAY_SEQUENCE, MaskedEvent, MaskedNode, MetricPoint, MetricSampleKind, ProfileChunk,
+    ProfileFrame, ProfileInterval, ProfileNativeDomain, ProfileNativeLoss, ProfileNativeSample,
+    ProfileNativeTask, ProfileSample, ProfileStack, REPLAY_RECORDER_VERSION, ReplayChunk,
+    SanitizedFrame, Span, SpanLink, SpanStatus, WIRE_BATCH_VERSION, WireBatch, WireCursor,
+    WirePayload, WireReceipt, WireRecord, WireResource, WireSignalDeadline,
+    decode_native_histogram_json, duration_between, encode_native_histogram_json,
+    format_canonical_i64, format_canonical_u64, format_float_bits_hex, format_hash_hex,
+    parse_canonical_i64, parse_canonical_u64, parse_float_bits_hex, parse_hash_hex,
+};

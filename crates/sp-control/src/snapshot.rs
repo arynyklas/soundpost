@@ -481,6 +481,9 @@ pub fn build_control_snapshot(
     for (k, v) in state.erasure().iter_rows() {
         push_record(TableKind::Erasure, &k, &v)?;
     }
+    for (k, v) in state.registry().iter_rows() {
+        push_record(TableKind::Registry, &k, &v)?;
+    }
 
     if !cur.is_empty() || packed_chunks.is_empty() {
         packed_chunks.push(cur);
@@ -789,6 +792,12 @@ pub fn verify_and_restore_snapshot(
                         .load_row(key, val)
                         .map_err(|e| SnapshotError::CorruptRecord(e.to_string()))?;
                 }
+                TableKind::Registry => {
+                    state
+                        .registry
+                        .load_row(key, val)
+                        .map_err(|e| SnapshotError::CorruptRecord(e.to_string()))?;
+                }
             }
             seen_records += 1;
         }
@@ -808,6 +817,7 @@ pub fn verify_and_restore_snapshot(
         state.layout = LayoutLedger::restore_from_records(&layout_rows)
             .map_err(|e| SnapshotError::CorruptRecord(e.to_string()))?;
     }
+    state.reconcile_audit_hwms();
 
     if state.state_digest() != m.state_digest {
         return Err(SnapshotError::StateDigestMismatch);

@@ -70,4 +70,21 @@ impl Signal {
             Signal::Condition => "condition",
         }
     }
+
+    /// Parses a closed wire signal kind string (contract C03).
+    pub fn parse(name: &str) -> Option<Signal> {
+        match name {
+            "metric" => Some(Signal::Metric),
+            "log" => Some(Signal::Log),
+            "span" => Some(Signal::Span),
+            "error" => Some(Signal::Error),
+            "job_attempt" => Some(Signal::JobAttempt),
+            "replay_chunk" => Some(Signal::ReplayChunk),
+            "profile_chunk" => Some(Signal::ProfileChunk),
+            "capability" => Some(Signal::Capability),
+            "loss" => Some(Signal::Loss),
+            "condition" => Some(Signal::Condition),
+            _ => None,
+        }
+    }
 }

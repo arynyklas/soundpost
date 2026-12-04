@@ -20,6 +20,9 @@
 //!     fingerprint: held.fingerprint(),
 //!     grants: Default::default(),
 //!     sources: Default::default(),
+//!     elevation_audit: None,
+//!     lease_deadline: None,
+//!     org_admin: false,
 //! };
 //! ```
 //!
@@ -55,6 +58,29 @@
 //! let _ = VisibilityFingerprint([0u8; 32]);
 //! ```
 //!
+//! ```compile_fail,E0277
+//! // C02-7: Scope must never implement serde::Deserialize even with serde in sp-auth.
+//! fn assert_deserialize<T: serde::de::DeserializeOwned>() {}
+//! assert_deserialize::<sp_auth::Scope>();
+//! ```
+//!
+//! ```compile_fail,E0277
+//! // C02-7: VisibilityFingerprint must never implement serde::Deserialize.
+//! fn assert_deserialize<T: serde::de::DeserializeOwned>() {}
+//! assert_deserialize::<sp_auth::VisibilityFingerprint>();
+//! ```
+//!
+//! ```
+//! // C02-7 positive control: a normal Deserialize type satisfies the exact same bound.
+//! #[derive(serde::Deserialize)]
+//! struct Control {
+//!     value: u8,
+//! }
+//! fn assert_deserialize<T: serde::de::DeserializeOwned>() {}
+//! assert_deserialize::<Control>();
+//! assert_deserialize::<sp_auth::config::InstallConfig>();
+//! ```
+//!
 //! # The visibility fingerprint
 //!
 //! The fingerprint is SHA-256 over this byte string (all integers big endian), computed by this crate when the scope is
@@ -76,6 +102,7 @@ use core::fmt;
 use std::collections::{BTreeMap, BTreeSet};
 
 use sp_model::{Id, sha256};
+use sp_sim::Mono;
 
 /// The permissions of design section 4.
 ///
@@ -114,6 +141,45 @@ impl Permission {
         Permission::OrgAdmin,
         Permission::InstanceAdmin,
     ];
+
+    /// The canonical wire/policy string of this permission (design section 4).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Permission::TelemetryRead => "telemetry.read",
+            Permission::TelemetryIngest => "telemetry.ingest",
+            Permission::RawRead => "raw.read",
+            Permission::ArtifactsRead => "artifacts.read",
+            Permission::ArtifactsWrite => "artifacts.write",
+            Permission::ReplayRead => "replay.read",
+            Permission::ProfilesRead => "profiles.read",
+            Permission::IssuesWrite => "issues.write",
+            Permission::IncidentsWrite => "incidents.write",
+            Permission::RulesWrite => "rules.write",
+            Permission::PolicyWrite => "policy.write",
+            Permission::OrgAdmin => "org.admin",
+            Permission::InstanceAdmin => "instance.admin",
+        }
+    }
+
+    /// Parses a canonical permission name.
+    pub fn parse(name: &str) -> Option<Permission> {
+        match name {
+            "telemetry.read" => Some(Permission::TelemetryRead),
+            "telemetry.ingest" => Some(Permission::TelemetryIngest),
+            "raw.read" => Some(Permission::RawRead),
+            "artifacts.read" => Some(Permission::ArtifactsRead),
+            "artifacts.write" => Some(Permission::ArtifactsWrite),
+            "replay.read" => Some(Permission::ReplayRead),
+            "profiles.read" => Some(Permission::ProfilesRead),
+            "issues.write" => Some(Permission::IssuesWrite),
+            "incidents.write" => Some(Permission::IncidentsWrite),
+            "rules.write" => Some(Permission::RulesWrite),
+            "policy.write" => Some(Permission::PolicyWrite),
+            "org.admin" => Some(Permission::OrgAdmin),
+            "instance.admin" => Some(Permission::InstanceAdmin),
+            _ => None,
+        }
+    }
 
     /// The byte of this permission in the fingerprint input. The values are part of the encoding.
     const fn code(self) -> u8 {
@@ -218,6 +284,7 @@ impl fmt::Debug for VisibilityFingerprint {
 }
 
 const FINGERPRINT_DOMAIN: &[u8] = b"sp-auth/visibility-fingerprint/v1";
+const ELEVATED_FINGERPRINT_DOMAIN: &[u8] = b"sp-auth/visibility-fingerprint/v1/elevated";
 
 type Grants = BTreeMap<Id, BTreeSet<Permission>>;
 type Sources = BTreeMap<Id, BTreeSet<SourceName>>;
@@ -268,13 +335,15 @@ pub struct Scope {
     fingerprint: VisibilityFingerprint,
     grants: Grants,
     sources: Sources,
+    elevation_audit: Option<Id>,
+    lease_deadline: Option<Mono>,
+    org_admin: bool,
 }
 
 impl Scope {
-    /// Issues a scope for the given entitlements. Only this crate calls it (`pub(crate)`): the production issuance path
-    /// (sessions and tokens) is Phase 3, and tests go through `testing`. The fingerprint is computed here from exactly
-    /// the entitlements the scope keeps, in any order and with repeats, so it cannot disagree with them.
-    #[cfg_attr(not(feature = "testing"), allow(dead_code))]
+    /// Issues a scope for the given entitlements. Only this crate calls it (`pub(crate)`): production issuance goes
+    /// through [`crate::service::AuthService`] and tests go through `testing`. The fingerprint is computed here from
+    /// exactly the entitlements the scope keeps, in any order and with repeats, so it cannot disagree with them.
     pub(crate) fn issue(
         org: Id,
         principal: Id,
@@ -297,7 +366,34 @@ impl Scope {
             fingerprint: fingerprint(org, principal, &granted, &readable),
             grants: granted,
             sources: readable,
+            elevation_audit: None,
+            lease_deadline: None,
+            org_admin: false,
         }
+    }
+
+    pub(crate) fn with_lease(mut self, deadline: Mono) -> Scope {
+        self.lease_deadline = Some(deadline);
+        self
+    }
+
+    pub(crate) fn with_org_admin(mut self) -> Scope {
+        self.org_admin = true;
+        self
+    }
+
+    pub(crate) fn with_elevation_audit(mut self, audit_id: Id) -> Scope {
+        let mut input = Vec::with_capacity(ELEVATED_FINGERPRINT_DOMAIN.len() + 16 + 32);
+        input.extend_from_slice(ELEVATED_FINGERPRINT_DOMAIN);
+        input.extend_from_slice(audit_id.as_bytes());
+        input.extend_from_slice(self.fingerprint.as_bytes());
+        self.fingerprint = VisibilityFingerprint(sha256(&input));
+        self.elevation_audit = Some(audit_id);
+        self
+    }
+
+    pub(crate) fn refresh_lease(&mut self, deadline: Mono) {
+        self.lease_deadline = Some(deadline);
     }
 
     pub fn org(&self) -> Id {
@@ -315,6 +411,44 @@ impl Scope {
 
     pub fn fingerprint(&self) -> VisibilityFingerprint {
         self.fingerprint
+    }
+
+    /// The committed audit ID when this scope was issued under an `instance.admin` elevation.
+    pub fn elevation_audit(&self) -> Option<Id> {
+        self.elevation_audit
+    }
+
+    /// Reports whether this scope was issued via instance-admin elevation.
+    pub fn is_elevated(&self) -> bool {
+        self.elevation_audit.is_some()
+    }
+
+    /// Reports whether this scope carries organization-administrator authority (`org.admin`).
+    ///
+    /// Per design section 4, `org.admin` does NOT imply any other project permission (`allows`).
+    pub fn is_org_admin(&self) -> bool {
+        self.org_admin
+    }
+
+    /// The monotonic compute lease deadline (`<= 5 s` per C02-4), if lease-tracked.
+    pub fn lease_deadline(&self) -> Option<Mono> {
+        self.lease_deadline
+    }
+
+    /// Reports whether the compute lease is still valid at `now`.
+    pub fn lease_valid(&self, now: Mono) -> bool {
+        self.lease_deadline.is_none_or(|deadline| now < deadline)
+    }
+
+    /// Returns all `(project, permission)` grants held by this scope in deterministic order.
+    pub(crate) fn granted_entries(&self) -> Vec<(Id, Permission)> {
+        let mut out = Vec::new();
+        for (&project, actions) in &self.grants {
+            for &action in actions {
+                out.push((project, action));
+            }
+        }
+        out
     }
 
     /// Whether the scope holds exactly this action on exactly this project. Organization membership grants nothing, no

@@ -29,6 +29,28 @@
 //! use sp_model::Id;
 //! let _ = MaintenanceCapability::issue(Id::from_bytes([1; 16]).unwrap());
 //! ```
+//!
+//! ```compile_fail,E0277
+//! // C02-7: EraseCapability must never implement serde::Deserialize.
+//! fn assert_deserialize<T: serde::de::DeserializeOwned>() {}
+//! assert_deserialize::<sp_auth::EraseCapability>();
+//! ```
+//!
+//! ```compile_fail,E0277
+//! // C02-7: MaintenanceCapability must never implement serde::Deserialize.
+//! fn assert_deserialize<T: serde::de::DeserializeOwned>() {}
+//! assert_deserialize::<sp_auth::MaintenanceCapability>();
+//! ```
+//!
+//! ```
+//! // C02-7 positive control: a Deserialize type satisfies the same bound.
+//! #[derive(serde::Deserialize)]
+//! struct ControlCapabilityDto {
+//!     ok: bool,
+//! }
+//! fn assert_deserialize<T: serde::de::DeserializeOwned>() {}
+//! assert_deserialize::<ControlCapabilityDto>();
+//! ```
 
 use sp_model::Id;
 
@@ -43,7 +65,6 @@ pub struct EraseCapability {
 }
 
 impl EraseCapability {
-    #[cfg_attr(not(feature = "testing"), allow(dead_code))]
     pub(crate) fn issue(org: Id, principal: Id, policy_epoch: PolicyEpoch) -> EraseCapability {
         EraseCapability {
             org,
@@ -76,7 +97,6 @@ pub struct MaintenanceCapability {
 }
 
 impl MaintenanceCapability {
-    #[cfg_attr(not(feature = "testing"), allow(dead_code))]
     pub(crate) fn issue(principal: Id) -> MaintenanceCapability {
         MaintenanceCapability { principal }
     }

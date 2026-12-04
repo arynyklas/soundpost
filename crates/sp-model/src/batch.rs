@@ -114,6 +114,18 @@ impl RouteSlot {
 /// Prometheus stale marker bit pattern (C01: ordinary NaN payloads stay distinct from this marker).
 pub const STALE_NAN_BITS: u64 = 0x7ff0_0000_0000_0002;
 
+/// Minimum standard exponential native histogram schema (`C01-6`).
+pub const MIN_STANDARD_SCHEMA: i32 = -4;
+
+/// Maximum standard exponential native histogram schema (`C01-6`).
+pub const MAX_STANDARD_SCHEMA: i32 = 8;
+
+/// Custom-bounds native histogram schema (`C01-6`, Prometheus custom buckets).
+pub const CUSTOM_BUCKETS_SCHEMA: i32 = -53;
+
+/// Upper bound on total buckets per side in a validated native histogram (`C01-6`).
+pub const MAX_HISTOGRAM_BUCKETS: usize = 16_384;
+
 /// Counter reset hint carried by a native histogram sample (C01, design §7.3 & §8).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CounterResetHint {
@@ -240,6 +252,234 @@ impl NativeHistogram {
     /// Whether this native histogram uses float counts/buckets (as opposed to integer).
     pub const fn is_float(&self) -> bool {
         matches!(self.flavor, HistogramFlavor::Float { .. })
+    }
+
+    /// Validates this native histogram's schema, spans, custom bounds, and bucket counts before
+    /// ACK (`C01-6`):
+    /// - `schema` must be in `-4..=8` (standard exponential) or `-53` (custom bounds).
+    /// - Span lengths must sum to the exact bucket count on both positive and negative sides,
+    ///   with no negative offset after the first span, no index overflow, and schema-valid bucket
+    ///   index ranges.
+    /// - Standard schemas (`-4..=8`) forbid `custom_bounds_bits` and require a finite non-negative
+    ///   `zero_threshold` when not stale.
+    /// - Custom-bounds schema (`-53`) forbids negative spans/buckets, requires zero threshold `0.0`,
+    ///   requires strictly increasing finite `custom_bounds_bits`, and bounds positive bucket
+    ///   indices to `0..=custom_bounds_bits.len()`.
+    /// - Integer histograms verify non-negative cumulative delta counts and
+    ///   `zero_count + sum(buckets) <= count` using exact `u128` arithmetic (never `f64`).
+    /// - Float histograms verify non-negative, non-NaN count/zero-count/bucket counts when not stale.
+    pub fn validate(&self) -> Result<(), Fault> {
+        if self.encoded_len() > MAX_BODY {
+            return Err(invalid(InvalidReason::Batch));
+        }
+        let is_custom = self.schema == CUSTOM_BUCKETS_SCHEMA;
+        let is_standard = (MIN_STANDARD_SCHEMA..=MAX_STANDARD_SCHEMA).contains(&self.schema);
+        if !is_standard && !is_custom {
+            return Err(invalid(InvalidReason::Batch));
+        }
+
+        let (pos_len, neg_len) = match &self.flavor {
+            HistogramFlavor::Integer {
+                positive_buckets,
+                negative_buckets,
+                ..
+            } => (positive_buckets.len(), negative_buckets.len()),
+            HistogramFlavor::Float {
+                positive_buckets,
+                negative_buckets,
+                ..
+            } => (positive_buckets.len(), negative_buckets.len()),
+        };
+
+        if pos_len > MAX_HISTOGRAM_BUCKETS || neg_len > MAX_HISTOGRAM_BUCKETS {
+            return Err(invalid(InvalidReason::Batch));
+        }
+
+        if is_custom {
+            if !self.negative_spans.is_empty() || neg_len != 0 {
+                return Err(invalid(InvalidReason::Batch));
+            }
+            if self.zero_threshold_bits != 0 {
+                return Err(invalid(InvalidReason::Batch));
+            }
+            let mut prev: Option<f64> = None;
+            for &bits in &self.custom_bounds_bits {
+                let bound = f64::from_bits(bits);
+                if !bound.is_finite() {
+                    return Err(invalid(InvalidReason::Batch));
+                }
+                if let Some(p) = prev
+                    && p >= bound
+                {
+                    return Err(invalid(InvalidReason::Batch));
+                }
+                prev = Some(bound);
+            }
+            let max_buckets = i64::try_from(self.custom_bounds_bits.len())
+                .map_err(|_| invalid(InvalidReason::Batch))?
+                .saturating_add(1);
+            validate_spans(&self.positive_spans, pos_len, 0, max_buckets)?;
+        } else {
+            if !self.custom_bounds_bits.is_empty() {
+                return Err(invalid(InvalidReason::Batch));
+            }
+            if !self.is_stale() {
+                let zt = f64::from_bits(self.zero_threshold_bits);
+                if !zt.is_finite() || zt < 0.0 {
+                    return Err(invalid(InvalidReason::Batch));
+                }
+            }
+            let (min_idx, max_idx) = standard_schema_index_bounds(self.schema);
+            validate_spans(&self.positive_spans, pos_len, min_idx, max_idx)?;
+            validate_spans(&self.negative_spans, neg_len, min_idx, max_idx)?;
+        }
+
+        if self.is_stale() {
+            return Ok(());
+        }
+
+        match &self.flavor {
+            HistogramFlavor::Integer {
+                count,
+                zero_count,
+                positive_buckets,
+                negative_buckets,
+            } => {
+                if is_custom && *zero_count != 0 {
+                    return Err(invalid(InvalidReason::Batch));
+                }
+                // Reject mixed delta/absolute between positive and negative sides.
+                let same_encoding = matches!(
+                    (positive_buckets, negative_buckets),
+                    (IntegerBuckets::Delta(_), IntegerBuckets::Delta(_))
+                        | (IntegerBuckets::Absolute(_), IntegerBuckets::Absolute(_))
+                );
+                if !same_encoding {
+                    return Err(invalid(InvalidReason::Batch));
+                }
+                let pos_sum = validate_int_buckets(positive_buckets)?;
+                let neg_sum = validate_int_buckets(negative_buckets)?;
+                let total_buckets = u128::from(*zero_count)
+                    .checked_add(pos_sum)
+                    .and_then(|v| v.checked_add(neg_sum))
+                    .ok_or_else(|| invalid(InvalidReason::Batch))?;
+                if total_buckets > u128::from(*count) {
+                    return Err(invalid(InvalidReason::Batch));
+                }
+            }
+            HistogramFlavor::Float {
+                count_bits,
+                zero_count_bits,
+                positive_buckets,
+                negative_buckets,
+            } => {
+                let count = f64::from_bits(*count_bits);
+                let zero_count = f64::from_bits(*zero_count_bits);
+                if !count.is_finite()
+                    || count < 0.0
+                    || !zero_count.is_finite()
+                    || zero_count < 0.0
+                    || zero_count > count
+                {
+                    return Err(invalid(InvalidReason::Batch));
+                }
+                if is_custom && zero_count != 0.0 {
+                    return Err(invalid(InvalidReason::Batch));
+                }
+                let mut total = zero_count;
+                for &bits in positive_buckets.iter().chain(negative_buckets.iter()) {
+                    let v = f64::from_bits(bits);
+                    if !v.is_finite() || v < 0.0 {
+                        return Err(invalid(InvalidReason::Batch));
+                    }
+                    total += v;
+                }
+                if !total.is_finite() || total > count {
+                    return Err(invalid(InvalidReason::Batch));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn standard_schema_index_bounds(schema: i32) -> (i64, i64) {
+    if schema >= 0 {
+        let shift = schema as u32;
+        let min_idx = -((1074i64 << shift) + 1);
+        let max_idx = (1024i64 << shift) + 1;
+        (min_idx, max_idx)
+    } else {
+        let shift = (-schema) as u32;
+        let min_idx = -((1074i64 >> shift) + 2);
+        let max_idx = (1024i64 >> shift) + 2;
+        (min_idx, max_idx)
+    }
+}
+
+fn validate_spans(
+    spans: &[HistogramSpan],
+    expected_buckets: usize,
+    min_index: i64,
+    max_index_exclusive: i64,
+) -> Result<(), Fault> {
+    let mut total: usize = 0;
+    let mut cursor: Option<i64> = None;
+    for (i, span) in spans.iter().enumerate() {
+        if span.length == 0 || (i > 0 && span.offset < 0) {
+            return Err(invalid(InvalidReason::Batch));
+        }
+        let start = match cursor {
+            None => i64::from(span.offset),
+            Some(prev_end) => prev_end
+                .checked_add(i64::from(span.offset))
+                .ok_or_else(|| invalid(InvalidReason::Batch))?,
+        };
+        let end = start
+            .checked_add(i64::from(span.length))
+            .ok_or_else(|| invalid(InvalidReason::Batch))?;
+        if start < min_index || end > max_index_exclusive {
+            return Err(invalid(InvalidReason::Batch));
+        }
+        total = total
+            .checked_add(span.length as usize)
+            .ok_or_else(|| invalid(InvalidReason::Batch))?;
+        cursor = Some(end);
+    }
+    if total != expected_buckets {
+        return Err(invalid(InvalidReason::Batch));
+    }
+    Ok(())
+}
+
+fn validate_int_buckets(buckets: &IntegerBuckets) -> Result<u128, Fault> {
+    match buckets {
+        IntegerBuckets::Delta(deltas) => {
+            let mut cur: u64 = 0;
+            let mut sum: u128 = 0;
+            for &d in deltas {
+                cur = if d < 0 {
+                    cur.checked_sub(d.unsigned_abs())
+                        .ok_or_else(|| invalid(InvalidReason::Batch))?
+                } else {
+                    cur.checked_add(d as u64)
+                        .ok_or_else(|| invalid(InvalidReason::Batch))?
+                };
+                sum = sum
+                    .checked_add(u128::from(cur))
+                    .ok_or_else(|| invalid(InvalidReason::Batch))?;
+            }
+            Ok(sum)
+        }
+        IntegerBuckets::Absolute(counts) => {
+            let mut sum: u128 = 0;
+            for &c in counts {
+                sum = sum
+                    .checked_add(u128::from(c))
+                    .ok_or_else(|| invalid(InvalidReason::Batch))?;
+            }
+            Ok(sum)
+        }
     }
 }
 

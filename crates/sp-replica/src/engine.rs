@@ -96,6 +96,11 @@ pub use sp_storage::watchdog::{
     WatchdogConfig, WatchdogOpId, WatchdogStatus,
 };
 
+use crate::call::{
+    AuthenticatedPeer, AuthorityContext, ForwardedReadExecutor, ForwardedReadMeta,
+    ForwardedReadRequest, ForwardedReadResponse, ForwardedReadScope,
+    validate_forwarded_read_caller,
+};
 use crate::errors::{ApplyError, PersistError};
 use crate::fence::{FenceCoordinator, FenceOutcome, FenceToken};
 use crate::node::{
@@ -1415,6 +1420,53 @@ where
         end_ns: i64,
         now_wall_ns: u64,
     ) -> Result<(Vec<ScannedRow>, ShardWatermark), Fault> {
+        self.scan_fenced_with_auth(
+            fenced_index,
+            &scope,
+            projects,
+            signal,
+            start_ns,
+            end_ns,
+            now_wall_ns,
+        )
+    }
+
+    /// Reads authorized rows of this group at or above `fenced_index` for a cert-validated
+    /// peer-forwarded read (`D7.2-7`, PR-10), enforcing the exact same domain gate, PR-5 authority
+    /// cell, R-28 row/source access, deny-set, and retention checks as [`Self::scan_fenced`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn scan_fenced_forwarded(
+        &self,
+        fenced_index: u64,
+        scope: &ForwardedReadScope,
+        projects: &[Id],
+        signal: Signal,
+        start_ns: i64,
+        end_ns: i64,
+        now_wall_ns: u64,
+    ) -> Result<(Vec<ScannedRow>, ShardWatermark), Fault> {
+        self.scan_fenced_with_auth(
+            fenced_index,
+            &scope,
+            projects,
+            signal,
+            start_ns,
+            end_ns,
+            now_wall_ns,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn scan_fenced_with_auth<A: ReadAuthority>(
+        &self,
+        fenced_index: u64,
+        auth_scope: &A,
+        projects: &[Id],
+        signal: Signal,
+        start_ns: i64,
+        end_ns: i64,
+        now_wall_ns: u64,
+    ) -> Result<(Vec<ScannedRow>, ShardWatermark), Fault> {
         if self.is_latched() {
             return Err(Fault::from(Cause::Latched));
         }
@@ -1426,8 +1478,8 @@ where
         if self.source.era() != view.era {
             return Err(Fault::from(Cause::ReadBehind));
         }
-        let org = scope.org();
-        let policy_epoch = scope.policy_epoch().get();
+        let org = auth_scope.org();
+        let policy_epoch = auth_scope.policy_epoch();
         let deny_set = self.deny.snapshot();
         if let Some(auth) = &self.authority {
             if auth.current().is_none() {
@@ -1449,7 +1501,7 @@ where
         let allowed_projects: Vec<Id> = projects
             .iter()
             .copied()
-            .filter(|&p| scope.allows(p, required_permission(signal)))
+            .filter(|&p| auth_scope.allows(p, required_permission(signal)))
             .collect();
         let mut rows: Vec<(u16, ScannedRow)> = Vec::new();
         let mut visible_last: Option<u64> = None;
@@ -1465,8 +1517,7 @@ where
                 continue;
             }
             for entry in &seg.index {
-                if !may_read_row(
-                    scope,
+                if !auth_scope.may_read_row(
                     seg.header.project,
                     seg.header.kind,
                     seg.header.source_class,
@@ -1530,7 +1581,7 @@ where
                 || row.kind != signal
                 || !allowed_projects.contains(&row.project)
                 || row.index > view.cut
-                || !may_read_row(scope, row.project, row.kind, row.source_class, row.source)
+                || !auth_scope.may_read_row(row.project, row.kind, row.source_class, row.source)
             {
                 continue;
             }
@@ -2614,6 +2665,56 @@ fn required_permission(signal: Signal) -> Permission {
     }
 }
 
+/// Shared read-authority abstraction uniting local `sp_auth::Scope` and cert-validated
+/// [`ForwardedReadScope`] so both execute the exact same R-28 and PR-5 checks (`D7.2-7`).
+trait ReadAuthority {
+    fn org(&self) -> Id;
+    fn policy_epoch(&self) -> u64;
+    fn allows(&self, project: Id, perm: Permission) -> bool;
+    fn may_read_row(&self, project: Id, signal: Signal, source_class: u8, source: Id) -> bool;
+}
+
+impl ReadAuthority for &Scope {
+    fn org(&self) -> Id {
+        Scope::org(self)
+    }
+
+    fn policy_epoch(&self) -> u64 {
+        Scope::policy_epoch(self).get()
+    }
+
+    fn allows(&self, project: Id, perm: Permission) -> bool {
+        Scope::allows(self, project, perm)
+    }
+
+    fn may_read_row(&self, project: Id, signal: Signal, source_class: u8, source: Id) -> bool {
+        may_read_row(self, project, signal, source_class, source)
+    }
+}
+
+impl ReadAuthority for &ForwardedReadScope {
+    fn org(&self) -> Id {
+        self.org
+    }
+
+    fn policy_epoch(&self) -> u64 {
+        self.policy_epoch
+    }
+
+    fn allows(&self, project: Id, perm: Permission) -> bool {
+        ForwardedReadScope::allows(self, project, perm)
+    }
+
+    fn may_read_row(&self, project: Id, signal: Signal, source_class: u8, source: Id) -> bool {
+        if !ForwardedReadScope::allows(self, project, required_permission(signal)) {
+            return false;
+        }
+        let restricted = !matches!(signal, Signal::ProfileChunk | Signal::ReplayChunk)
+            && SourceClass::from_code(source_class) == Some(SourceClass::RestrictedRaw);
+        !restricted || ForwardedReadScope::allows_restricted_source(self, project, source)
+    }
+}
+
 /// R-28 row-level access check: signal permission plus `raw.read` & named source grant for
 /// `SourceClass::RestrictedRaw` rows.
 fn may_read_row(scope: &Scope, project: Id, signal: Signal, source_class: u8, source: Id) -> bool {
@@ -3104,6 +3205,153 @@ where
                 now_wall_ns,
             )
             .map_err(ReadError::Fault)
+    }
+
+    /// Handles an inbound peer-forwarded fenced read on a voter node (`D7.2-7`, R-41 PR-10).
+    ///
+    /// Strictly verifies the caller's transport mTLS certificate ([`AuthenticatedPeer`]) and
+    /// [`AuthorityContext`] BEFORE touching any group or view. Refuses spoofed peer identity,
+    /// foreign installation/org, stale incarnation, and stale policy epoch with typed faults.
+    pub fn handle_forwarded_read(
+        &self,
+        peer: &AuthenticatedPeer,
+        req: &ForwardedReadRequest,
+        auth_ctx: &AuthorityContext,
+    ) -> ForwardedReadResponse {
+        if let Err(err) = validate_forwarded_read_caller(peer, req, auth_ctx) {
+            return ForwardedReadResponse {
+                call_id: req.call_id,
+                slot: req.slot,
+                responder_node: self.node_id,
+                result: Err(err.to_fault()),
+            };
+        }
+        if self.closing {
+            return ForwardedReadResponse {
+                call_id: req.call_id,
+                slot: req.slot,
+                responder_node: self.node_id,
+                result: Err(Fault::at(Stage::NotCommitted, Cause::Closing)),
+            };
+        }
+        if let Err(err) = self.check_slot_hosted(req.slot) {
+            return ForwardedReadResponse {
+                call_id: req.call_id,
+                slot: req.slot,
+                responder_node: self.node_id,
+                result: Err(err.fault()),
+            };
+        }
+        let Some(group) = self.groups.get(&req.slot) else {
+            return ForwardedReadResponse {
+                call_id: req.call_id,
+                slot: req.slot,
+                responder_node: self.node_id,
+                result: Err(ReadError::unsupported_slot_error(req.slot.get()).fault()),
+            };
+        };
+        let result = group.scan_fenced_forwarded(
+            req.fenced_index,
+            &req.scope,
+            &req.projects,
+            req.signal,
+            req.start_ns,
+            req.end_ns,
+            req.now_wall_ns,
+        );
+        ForwardedReadResponse {
+            call_id: req.call_id,
+            slot: req.slot,
+            responder_node: self.node_id,
+            result,
+        }
+    }
+
+    /// Reads `slot` locally when this node hosts an active voter for `slot`, OR forwards the
+    /// fenced read to a voter peer through `forward` with a peer-bound [`ForwardedReadScope`]
+    /// (`D7.2-7`, R-41 PR-10).
+    ///
+    /// When `forward` is `None` and this node hosts no voter for `slot`, preserves the Phase 2
+    /// PR-10 non-retryable [`ReadError::UnsupportedSlot`] refusal.
+    #[allow(clippy::too_many_arguments)]
+    pub fn scan_slot_or_forward(
+        &self,
+        slot: RouteSlot,
+        fenced_index: u64,
+        scope: &Scope,
+        projects: &[Id],
+        signal: Signal,
+        start_ns: i64,
+        end_ns: i64,
+        now_wall_ns: u64,
+        forward: Option<(&mut dyn ForwardedReadExecutor, ForwardedReadMeta)>,
+    ) -> Result<(Vec<ScannedRow>, ShardWatermark), ReadError> {
+        if self.hosted.hosts_voter_for_slot(slot.get()) {
+            return self.scan_slot_fenced(
+                slot,
+                fenced_index,
+                scope,
+                projects,
+                signal,
+                start_ns,
+                end_ns,
+                now_wall_ns,
+            );
+        }
+        if self.closing {
+            return Err(ReadError::Fault(Fault::at(
+                Stage::NotCommitted,
+                Cause::Closing,
+            )));
+        }
+        if projects.is_empty() || start_ns > end_ns {
+            return Err(ReadError::Fault(Fault::at(
+                Stage::NotCommitted,
+                Cause::Invalid(InvalidReason::Batch),
+            )));
+        }
+        let Some((executor, meta)) = forward else {
+            return Err(ReadError::unsupported_slot_error(slot.get()));
+        };
+        let fwd_scope = ForwardedReadScope::from_scope(
+            scope,
+            projects,
+            signal,
+            &meta.restricted_sources,
+            meta.installation,
+            meta.caller_role,
+        );
+        let req = ForwardedReadRequest {
+            call_id: meta.call_id,
+            slot,
+            fenced_index,
+            scope: fwd_scope,
+            projects: projects.to_vec(),
+            signal,
+            start_ns,
+            end_ns,
+            now_wall_ns,
+        };
+        let resp = executor.forward_read(req).map_err(ReadError::Fault)?;
+        if resp.call_id != meta.call_id
+            || resp.slot != slot
+            || resp.responder_node == 0
+            || resp.responder_node == self.node_id
+        {
+            return Err(ReadError::Fault(Fault::at(
+                Stage::NotCommitted,
+                Cause::Corrupt,
+            )));
+        }
+        let (rows, wm) = resp.result.map_err(ReadError::Fault)?;
+        if wm.slot != slot || wm.applied_index < fenced_index || rows.iter().any(|r| r.slot != slot)
+        {
+            return Err(ReadError::Fault(Fault::at(
+                Stage::NotCommitted,
+                Cause::Corrupt,
+            )));
+        }
+        Ok((rows, wm))
     }
 
     /// Returns the cursors of all hosted groups (diagnostic helper).

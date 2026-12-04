@@ -113,14 +113,45 @@ fn a_scope_cannot_be_built_outside_sp_auth() {
     assert!(TESTING_RS.contains("Scope::issue("));
 }
 
-// obligation: C02-1
+// obligation: C02-1, C02-7
 #[test]
 fn a_scope_cannot_be_deserialized() {
-    // There is no decoding crate in the manifest and no decoding trait or conversion in the sources: a scope cannot be
-    // decoded from telemetry (doctests: no `FromStr` (E0277), no `Default` (E0599), no public constructor).
-    for line in manifest() {
-        assert!(!line.contains("serde"), "the manifest names serde: {line}");
+    // Phase 3 adds `serde` to `sp-auth` for config/OIDC/audit DTOs, so C02-7 replaces the Phase 1
+    // "no serde in Cargo.toml" stand-in with `compile_fail` doctests + a positive control proving
+    // Scope, VisibilityFingerprint, EraseCapability, and MaintenanceCapability do not implement
+    // `serde::de::DeserializeOwned`, while these seam files remain free of any decoding trait.
+    for (file, text, symbol) in [
+        (
+            "scope.rs",
+            SCOPE_RS,
+            "assert_deserialize::<sp_auth::Scope>()",
+        ),
+        (
+            "scope.rs",
+            SCOPE_RS,
+            "assert_deserialize::<sp_auth::VisibilityFingerprint>()",
+        ),
+        (
+            "capability.rs",
+            CAPABILITY_RS,
+            "assert_deserialize::<sp_auth::EraseCapability>()",
+        ),
+        (
+            "capability.rs",
+            CAPABILITY_RS,
+            "assert_deserialize::<sp_auth::MaintenanceCapability>()",
+        ),
+    ] {
+        assert!(
+            text.contains(symbol),
+            "{file}: missing C02-7 compile_fail Deserialize guard `{symbol}`"
+        );
     }
+    assert!(
+        SCOPE_RS.contains("assert_deserialize::<Control>()")
+            && SCOPE_RS.contains("assert_deserialize::<sp_auth::config::InstallConfig>()"),
+        "scope.rs: missing C02-7 positive control doctest"
+    );
     for (file, text) in [
         ("scope.rs", SCOPE_RS),
         ("capability.rs", CAPABILITY_RS),

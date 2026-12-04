@@ -61,10 +61,11 @@ pub enum TableKind {
     Plan = 17,
     Evaluation = 18,
     Erasure = 19,
+    Registry = 20,
 }
 
 impl TableKind {
-    pub const ALL: [TableKind; 19] = [
+    pub const ALL: [TableKind; 20] = [
         TableKind::Admission,
         TableKind::Settlement,
         TableKind::Retry,
@@ -84,6 +85,7 @@ impl TableKind {
         TableKind::Plan,
         TableKind::Evaluation,
         TableKind::Erasure,
+        TableKind::Registry,
     ];
 
     pub const fn from_u8(v: u8) -> Option<TableKind> {
@@ -107,6 +109,7 @@ impl TableKind {
             17 => Some(TableKind::Plan),
             18 => Some(TableKind::Evaluation),
             19 => Some(TableKind::Erasure),
+            20 => Some(TableKind::Registry),
             _ => None,
         }
     }
@@ -132,6 +135,7 @@ impl TableKind {
             TableKind::Plan => PlanLedger::NAME,
             TableKind::Evaluation => EvaluationLedger::NAME,
             TableKind::Erasure => crate::erase::ErasureLedger::NAME,
+            TableKind::Registry => crate::registry::RegistryLedger::NAME,
         }
     }
 }
@@ -798,6 +802,24 @@ impl LoginLedger {
 
     pub(crate) fn load(&mut self, rec: LoginRecord) {
         self.records.insert((rec.principal, rec.session_id), rec);
+    }
+
+    pub(crate) fn prune_expired(&mut self, cutoff_ns: i64) -> Vec<Vec<u8>> {
+        let dead: Vec<(Id, Id)> = self
+            .records
+            .iter()
+            .filter(|(_, r)| r.expires_at_ns <= cutoff_ns)
+            .map(|(&k, _)| k)
+            .collect();
+        let mut deleted = Vec::with_capacity(dead.len());
+        for (p, s) in dead {
+            self.records.remove(&(p, s));
+            let k = LoginRecord::key_bytes(p, s);
+            self.bytes_written = self.bytes_written.saturating_add(k.len() as u64);
+            self.touched_keys += 1;
+            deleted.push(k);
+        }
+        deleted
     }
 }
 

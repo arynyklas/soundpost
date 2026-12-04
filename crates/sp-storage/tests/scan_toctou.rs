@@ -23,7 +23,7 @@ use sp_storage::group::OpMeta;
 use sp_storage::live::SubscribeRequest;
 use sp_storage::meta::OutcomeKind;
 use sp_storage::receipt::fence_lookup;
-use sp_storage::scan::{ReadLimits, ReadSite};
+use sp_storage::scan::{OwnReceiptFence, ReadLimits, ReadSite};
 use sp_storage::sim_suite::{ProbeState, SharedDisk, SimEvent, SimGroup, SimGroupConfig};
 
 struct Fixture {
@@ -788,4 +788,317 @@ fn order_suite(world: &mut World<SimEvent>) -> Result<(), String> {
 fn deny_publication_is_an_owner_event_ordered_with_the_release_step() {
     let suite = Suite::new("group-fence-order", order_suite);
     sim::campaign(&suite, 0..16).unwrap_or_else(|report| panic!("{report}"));
+}
+
+// obligation: C05-11
+#[test]
+fn a_rowless_own_receipt_fence_is_satisfied() {
+    use core::time::Duration;
+    use sp_model::Ctx;
+    use sp_sim::Clock;
+    use sp_storage::scan::{Scan, ScanRequest};
+
+    let scan_until_deadline = |engine: &Arc<E>,
+                               rig: &Rig,
+                               scope: sp_auth::Scope,
+                               request: ScanRequest|
+     -> Result<Scan, Fault> {
+        let late = Ctx::background().child(&*rig.clock, Duration::from_secs(1));
+        let asker = {
+            let engine = engine.clone();
+            thread::spawn(move || engine.scan(&late, &scope, request))
+        };
+        thread::sleep(Duration::from_millis(25));
+        rig.clock
+            .advance_to(rig.clock.now_mono().plus(Duration::from_secs(5)));
+        asker.join().expect("the asker")
+    };
+
+    let rig = Rig::new(71);
+    let t = Tenant::new();
+    let s = slot(30);
+    let engine = open_reads(&rig, &[30], ReadLimits::default(), 1);
+
+    // 1. Batch 1 inserts one metric sample at index 1.
+    let b1 = one(&t, s, 1, 0, 100, 7);
+    let r1 = applied(engine.append(&ctx(), &t.scope(), &b1));
+    assert_eq!(r1.cursor.index, 1);
+
+    // 2. Batch 2 (distinct batch_id) repeats the exact same (series, time, value): equal-time
+    //    collapse produces ZERO new rows at index 2, while storing batch 2's authentic receipt.
+    let b2 = one(&t, s, 2, 0, 100, 7);
+    let r2 = applied(engine.append(&ctx(), &t.scope(), &b2));
+    assert_eq!(r2.cursor.index, 2);
+    assert_eq!(r2.cursor.group, E::group_of(s));
+
+    // Without own_receipt, a fence on the rowless commit index 2 cannot be satisfied by
+    // `visible_last` (which is still 1) and fails closed with `stale` (R-26).
+    let mut plain_req = everything(&t);
+    plain_req.fence.min = vec![r2.cursor];
+    let stale_err = scan_until_deadline(&engine, &rig, t.scope(), plain_req)
+        .err()
+        .expect("rowless commit without own_receipt must answer stale");
+    assert_eq!(stale_err.code(), Code::Stale);
+    assert!(stale_err.retryable());
+
+    let authentic = OwnReceiptFence::from_batch_and_receipt(&b2, &r2);
+
+    // (a) Foreign organization cannot satisfy the fence with either the victim's authentic receipt
+    //     or a forged receipt under its own org ID (never leaks the group's raw tail).
+    let foreign_org = Tenant {
+        org: id(99),
+        project: id(98),
+        source: id(97),
+        producer: id(96),
+    };
+    for attempt in [
+        authentic,
+        OwnReceiptFence {
+            org: foreign_org.org,
+            project: foreign_org.project,
+            ..authentic
+        },
+    ] {
+        let mut req = everything(&foreign_org).with_own_receipt(attempt);
+        req.fence.min = vec![r2.cursor];
+        let err = scan_until_deadline(&engine, &rig, foreign_org.scope(), req)
+            .err()
+            .expect("foreign org must not satisfy fence");
+        assert_eq!(err.code(), Code::Stale);
+    }
+
+    // (a') Another project in the same org cannot satisfy the fence using the victim's receipt or
+    //      a forged receipt under its own project ID.
+    let other_proj = Tenant {
+        project: id(9),
+        ..t
+    };
+    for attempt in [
+        authentic,
+        OwnReceiptFence {
+            project: other_proj.project,
+            ..authentic
+        },
+    ] {
+        let mut req = everything(&other_proj).with_own_receipt(attempt);
+        req.fence.min = vec![r2.cursor];
+        let err = scan_until_deadline(&engine, &rig, other_proj.scope(), req)
+            .err()
+            .expect("foreign project must not satisfy fence");
+        assert_eq!(err.code(), Code::Stale);
+    }
+
+    // (a'') Same org & project with any forged receipt field (hash, batch_id, source, producer,
+    //       or cursor ahead of the stored receipt) fails closed with `stale`.
+    let forged_cases = [
+        OwnReceiptFence {
+            original_hash: hash_of(2, 999),
+            ..authentic
+        },
+        OwnReceiptFence {
+            batch: batch_id(999),
+            ..authentic
+        },
+        OwnReceiptFence {
+            source: id(88),
+            ..authentic
+        },
+        OwnReceiptFence {
+            producer: id(87),
+            ..authentic
+        },
+        OwnReceiptFence {
+            cursor: Cursor {
+                group: r2.cursor.group,
+                index: r2.cursor.index + 1,
+            },
+            ..authentic
+        },
+    ];
+    for forged in forged_cases {
+        let mut req = everything(&t).with_own_receipt(forged);
+        req.fence.min = vec![r2.cursor];
+        let err = scan_until_deadline(&engine, &rig, t.scope(), req)
+            .err()
+            .expect("forged receipt must not satisfy fence");
+        assert_eq!(err.code(), Code::Stale);
+    }
+
+    // (b) The caller holding its authentic receipt satisfies the rowless commit fence immediately
+    //     WITHOUT any subsequent write, reads its rows, and observes a truthful watermark == index 2.
+    let mut fenced_req = everything(&t);
+    fenced_req.fence.min = vec![r2.cursor];
+    let mut scan = engine
+        .scan_with_own_receipt(&ctx(), &t.scope(), fenced_req, authentic)
+        .expect("authentic own receipt must satisfy rowless commit fence");
+    assert_eq!(scan.watermarks().expect("watermarks"), vec![r2.cursor]);
+    assert_eq!(values_of(&drain(&mut scan).expect("rows")), vec![7]);
+
+    // (b') Another tenant committing later entries in the SAME group (advancing the raw group
+    //      tail to index 3 and 4) NEVER leaks into `t`'s watermarks: `t`'s watermark stays pinned
+    //      at its own verified receipt cursor (index 2), never the raw group tail.
+    let r_other3 = applied(engine.append(
+        &ctx(),
+        &other_proj.scope(),
+        &one(&other_proj, s, 301, 0, 200, 99),
+    ));
+    let r_other4 = applied(engine.append(
+        &ctx(),
+        &other_proj.scope(),
+        &one(&other_proj, s, 302, 0, 210, 100),
+    ));
+    assert_eq!(r_other3.cursor.index, 3);
+    assert_eq!(r_other4.cursor.index, 4);
+    let mut fenced_tail_req = everything(&t);
+    fenced_tail_req.fence.min = vec![r2.cursor];
+    let mut scan_no_leak = engine
+        .scan_with_own_receipt(&ctx(), &t.scope(), fenced_tail_req, authentic)
+        .expect("authentic own receipt satisfies fence without leaking raw tail");
+    assert_eq!(
+        scan_no_leak.watermarks().expect("watermarks"),
+        vec![r2.cursor],
+        "raw group tail (index 4) must never leak into caller's watermark"
+    );
+    assert_eq!(values_of(&drain(&mut scan_no_leak).expect("rows")), vec![7]);
+
+    // (c) Even when a range deny hides batch 1's row (so `visible_last` is `None`!), the authentic
+    //     own receipt for batch 2 still satisfies the fence immediately without any later write.
+    committed(engine.deny(
+        &ctx(),
+        &admin(&t, 2),
+        &[DeletePredicate::Range {
+            project: t.project,
+            signal: Signal::Metric,
+            start_ns: 50,
+            end_ns: 150,
+        }],
+    ));
+    let mut hidden_req = everything(&t);
+    hidden_req.fence.min = vec![r2.cursor];
+    let mut scan_hidden = engine
+        .scan_with_own_receipt(&ctx(), &t.scope_at(2), hidden_req, authentic)
+        .expect("authentic own receipt satisfies fence even when prior rows are hidden");
+    assert_eq!(
+        scan_hidden.watermarks().expect("watermarks"),
+        vec![r2.cursor]
+    );
+    assert!(drain(&mut scan_hidden).expect("rows").is_empty());
+
+    // (d) TOCTOU race: a physical generation erasure (`era` 1 -> 2) runs RIGHT AFTER `lookup_receipt`
+    //     succeeds at `ReadSite::ScanFenceReady` and BEFORE `env.deliver` pins the views.
+    //     `scan::start` MUST NOT accept the superseded era-1 `verified_own`; it loops, re-verifies
+    //     in era 2, and succeeds truthfully against the new generation.
+    {
+        use sp_storage::erase_guard::NoGuard;
+        let hit_fence_ready = Arc::new(AtomicBool::new(false));
+        let release_scan = Arc::new(AtomicBool::new(false));
+        let fired_once = Arc::new(AtomicBool::new(false));
+        engine.set_read_hook(Some(Arc::new({
+            let (hit, release, once) = (
+                hit_fence_ready.clone(),
+                release_scan.clone(),
+                fired_once.clone(),
+            );
+            move |site| {
+                if matches!(site, ReadSite::ScanFenceReady { .. })
+                    && !once.swap(true, Ordering::SeqCst)
+                {
+                    hit.store(true, Ordering::SeqCst);
+                    wait_until("concurrent erasure during ScanFenceReady", || {
+                        release.load(Ordering::SeqCst)
+                    });
+                }
+            }
+        })));
+        let mut race_req = everything(&t);
+        race_req.fence.min = vec![r2.cursor];
+        let scope_v2 = t.scope_at(2);
+        let reader = {
+            let engine = engine.clone();
+            thread::spawn(move || {
+                engine.scan_with_own_receipt(&ctx(), &scope_v2, race_req, authentic)
+            })
+        };
+        wait_until("ScanFenceReady hook", || {
+            hit_fence_ready.load(Ordering::SeqCst)
+        });
+        let erase_report = engine
+            .erase(&ctx(), &admin(&t, 2), &NoGuard)
+            .expect("concurrent physical erasure");
+        assert!(erase_report.complete, "{erase_report:?}");
+        assert_eq!(erase_report.slots[0].to_file_generation, 2);
+        release_scan.store(true, Ordering::SeqCst);
+        let mut raced_scan = reader
+            .join()
+            .expect("reader thread")
+            .expect("scan re-verifies own receipt cleanly in era 2");
+        assert_eq!(
+            raced_scan.watermarks().expect("watermarks"),
+            vec![r2.cursor]
+        );
+        assert!(drain(&mut raced_scan).expect("rows").is_empty());
+        engine.set_read_hook(None);
+    }
+
+    // (e) TOCTOU race: project retirement committed at `ReadSite::ScanFenceReady` after
+    //     `lookup_receipt` succeeds MUST refuse the scan with `Forbidden` at `env.deliver`.
+    {
+        let hit_fence_ready = Arc::new(AtomicBool::new(false));
+        let release_scan = Arc::new(AtomicBool::new(false));
+        let fired_once = Arc::new(AtomicBool::new(false));
+        engine.set_read_hook(Some(Arc::new({
+            let (hit, release, once) = (
+                hit_fence_ready.clone(),
+                release_scan.clone(),
+                fired_once.clone(),
+            );
+            move |site| {
+                if matches!(site, ReadSite::ScanFenceReady { .. })
+                    && !once.swap(true, Ordering::SeqCst)
+                {
+                    hit.store(true, Ordering::SeqCst);
+                    wait_until(
+                        "concurrent project retirement during ScanFenceReady",
+                        || release.load(Ordering::SeqCst),
+                    );
+                }
+            }
+        })));
+        let mut retire_race_req = everything(&t);
+        retire_race_req.fence.min = vec![r2.cursor];
+        let scope_v2 = t.scope_at(2);
+        let reader = {
+            let engine = engine.clone();
+            thread::spawn(move || {
+                engine.scan_with_own_receipt(&ctx(), &scope_v2, retire_race_req, authentic)
+            })
+        };
+        wait_until("ScanFenceReady hook before retire", || {
+            hit_fence_ready.load(Ordering::SeqCst)
+        });
+        committed(engine.deny(
+            &ctx(),
+            &admin(&t, 3),
+            &[DeletePredicate::Project { project: t.project }],
+        ));
+        release_scan.store(true, Ordering::SeqCst);
+        let raced_err = reader
+            .join()
+            .expect("reader thread")
+            .err()
+            .expect("concurrent project retirement must refuse scan");
+        assert_eq!(raced_err.code(), Code::Forbidden);
+        engine.set_read_hook(None);
+    }
+
+    // A retired project is ALSO refused immediately on a fresh scan even with an authentic receipt.
+    let mut retired_req = everything(&t);
+    retired_req.fence.min = vec![r2.cursor];
+    let retired_err = engine
+        .scan_with_own_receipt(&ctx(), &t.scope_at(3), retired_req, authentic)
+        .err()
+        .expect("retired project must refuse even with own receipt");
+    assert_eq!(retired_err.code(), Code::Forbidden);
+
+    engine.close().expect("close");
 }

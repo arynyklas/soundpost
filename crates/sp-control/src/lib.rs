@@ -39,6 +39,7 @@ pub mod fence;
 pub mod layout;
 pub mod policy;
 pub mod pump;
+pub mod registry;
 pub mod reserve;
 pub mod retry;
 pub mod sim_suite;
