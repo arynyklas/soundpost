@@ -362,6 +362,42 @@ impl From<Cause> for HttpFault {
     }
 }
 
+impl From<sp_ingest::NormalizeError> for HttpFault {
+    fn from(err: sp_ingest::NormalizeError) -> Self {
+        match err {
+            sp_ingest::NormalizeError::Fault(f) => HttpFault::Model(f),
+            sp_ingest::NormalizeError::MixedSlot(m) => HttpFault::MixedSlot {
+                route_hints: m
+                    .hints
+                    .into_iter()
+                    .map(|h| RouteHint::new(h.record_index, h.expected_slot))
+                    .collect(),
+            },
+            sp_ingest::NormalizeError::PolicyStale { .. } => {
+                HttpFault::SchemaInvalid("policy_stale")
+            }
+        }
+    }
+}
+
+impl From<sp_ingest::AdapterError> for HttpFault {
+    fn from(err: sp_ingest::AdapterError) -> Self {
+        match err {
+            sp_ingest::AdapterError::Fault(f) => HttpFault::Model(f),
+            sp_ingest::AdapterError::Normalize(n) => HttpFault::from(n),
+            sp_ingest::AdapterError::PolicyStale { .. } => HttpFault::SchemaInvalid("policy_stale"),
+            sp_ingest::AdapterError::Unrepresentable(_) => HttpFault::from(Cause::Unsupported),
+            sp_ingest::AdapterError::PartialFailure(p) => HttpFault::Model(p.aggregate_fault),
+        }
+    }
+}
+
+impl From<sp_replica::reads::ReadError> for HttpFault {
+    fn from(err: sp_replica::reads::ReadError) -> Self {
+        HttpFault::Model(err.fault())
+    }
+}
+
 fn sanitize_stale_shards(shards: &[String]) -> Vec<String> {
     shards
         .iter()

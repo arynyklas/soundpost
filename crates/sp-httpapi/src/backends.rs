@@ -185,72 +185,91 @@ pub trait HealthBackend: Send + Sync {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BootstrapRequest {
+    #[serde(alias = "Token")]
     pub token: String,
+    #[serde(alias = "Email")]
     pub email: String,
+    #[serde(alias = "Password")]
     pub password: String,
 }
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LoginRequest {
+    #[serde(alias = "Email")]
     pub email: String,
+    #[serde(alias = "Password")]
     pub password: String,
-    #[serde(default)]
+    #[serde(default, alias = "Code")]
     pub code: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReauthRequest {
+    #[serde(alias = "Password")]
     pub password: String,
-    #[serde(default)]
+    #[serde(default, alias = "Code")]
     pub code: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TotpConfirmRequest {
+    #[serde(alias = "Code")]
     pub code: String,
 }
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ElevationRequest {
+    #[serde(alias = "Reason")]
     pub reason: String,
+    #[serde(alias = "Orgs")]
     pub orgs: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OidcStartRequest {
-    #[serde(default)]
+    #[serde(default, alias = "OrgID")]
     pub org_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "ProviderID")]
     pub provider_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TokenIssueRequest {
+    #[serde(alias = "OrgID")]
     pub org_id: String,
+    #[serde(alias = "Principal")]
     pub principal: String,
+    #[serde(alias = "Projects")]
     pub projects: Vec<String>,
+    #[serde(alias = "Permissions")]
     pub permissions: Vec<String>,
+    #[serde(alias = "Expires")]
     pub expires: String,
+    #[serde(alias = "Reason")]
     pub reason: String,
 }
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TokenRevokeRequest {
+    #[serde(alias = "OrgID")]
     pub org_id: String,
+    #[serde(alias = "ID")]
     pub id: String,
+    #[serde(alias = "Reason")]
     pub reason: String,
 }
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TokenListRequest {
+    #[serde(alias = "OrgID")]
     pub org_id: String,
 }
 
@@ -301,9 +320,20 @@ pub struct SessionIssueResponse {
     pub view: SessionView,
 }
 
+fn nanos_str_to_unix_secs_str(raw: &str) -> String {
+    match sp_model::parse_canonical_u64(raw) {
+        Ok(ns) => sp_model::format_canonical_u64(ns / 1_000_000_000),
+        Err(_) => "0".to_owned(),
+    }
+}
+
 /// Public session state returned by `GET /api/v1/session`, `/login`, `/bootstrap`, `/reauthenticate`.
 /// Never contains the raw session cookie secret.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+///
+/// Serializes both canonical Rust fields (`session_id`, `user_id`, `csrf_token`, `expires_at_ns`,
+/// `is_instance_admin`, `restore`) and console UI fields (`csrf`, `user`, `expires` in unix
+/// seconds) so unchanged console builds work out of the box.
+#[derive(Clone, Debug, Deserialize)]
 pub struct SessionView {
     pub session_id: String,
     pub user_id: String,
@@ -312,6 +342,27 @@ pub struct SessionView {
     pub is_instance_admin: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restore: Option<RestorePendingView>,
+}
+
+impl Serialize for SessionView {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let expires = nanos_str_to_unix_secs_str(&self.expires_at_ns);
+        let len = if self.restore.is_some() { 9 } else { 8 };
+        let mut s = serializer.serialize_struct("SessionView", len)?;
+        s.serialize_field("session_id", &self.session_id)?;
+        s.serialize_field("user_id", &self.user_id)?;
+        s.serialize_field("csrf_token", &self.csrf_token)?;
+        s.serialize_field("expires_at_ns", &self.expires_at_ns)?;
+        s.serialize_field("is_instance_admin", &self.is_instance_admin)?;
+        s.serialize_field("csrf", &self.csrf_token)?;
+        s.serialize_field("user", &self.user_id)?;
+        s.serialize_field("expires", &expires)?;
+        if let Some(ref restore) = self.restore {
+            s.serialize_field("restore", restore)?;
+        }
+        s.end()
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -329,11 +380,25 @@ pub struct TotpConfirmResponse {
     pub recovery_codes: Vec<String>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct ElevationResponse {
     pub audit_id: String,
     pub orgs: Vec<String>,
     pub expires_at_ns: String,
+}
+
+impl Serialize for ElevationResponse {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let expires = nanos_str_to_unix_secs_str(&self.expires_at_ns);
+        let mut s = serializer.serialize_struct("ElevationResponse", 5)?;
+        s.serialize_field("audit_id", &self.audit_id)?;
+        s.serialize_field("id", &self.audit_id)?;
+        s.serialize_field("orgs", &self.orgs)?;
+        s.serialize_field("expires_at_ns", &self.expires_at_ns)?;
+        s.serialize_field("expires", &expires)?;
+        s.end()
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -547,6 +612,7 @@ pub struct AdminCommandResponse {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AdminReadKind {
+    #[serde(alias = "organizations")]
     Orgs,
     Projects,
     Teams,

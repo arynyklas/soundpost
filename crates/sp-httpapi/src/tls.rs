@@ -14,11 +14,14 @@ use core::fmt;
 use core::future::Future;
 use core::time::Duration;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use axum::Router;
 use axum::body::Body;
-use http::Request;
+use axum::middleware as axum_mw;
+use axum::response::IntoResponse;
+use axum::routing::get;
+use http::{HeaderMap, HeaderValue, Request, StatusCode, header};
 use hyper::body::Incoming;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
@@ -105,14 +108,100 @@ pub fn load_tls13_server_config_from_files(
     build_tls13_server_config_from_pem(&cert_pem, &key_pem)
 }
 
-/// Serves `router` over TLS 1.3 (HTTP/1.1 + HTTP/2) on `listener` until `shutdown` resolves.
-///
-/// Plain HTTP connections (or TLS <= 1.2 clients) are rejected cleanly during the TLS 1.3
-/// handshake and never reach `router`.
-pub async fn serve_tls<F>(
+/// Atomically swappable Axum [`Router`] handle enabling an early TLS 1.3 HTTPS listener to
+/// serve `503 startup_hold` / `starting` / `schema_newer` before storage opens and swap to the
+/// full 87-route API router once ready (`D2-2`, `R-46`).
+#[derive(Clone)]
+pub struct SwappableRouter {
+    inner: Arc<RwLock<Router>>,
+}
+
+impl SwappableRouter {
+    pub fn new(initial: Router) -> Self {
+        Self {
+            inner: Arc::new(RwLock::new(initial)),
+        }
+    }
+
+    /// Atomically replaces the active router.
+    pub fn swap(&self, next: Router) {
+        *self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = next;
+    }
+
+    fn current(&self) -> Router {
+        self.inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+}
+
+/// Builds a minimal early-startup router that answers `GET /readyz` with canonical `R-46`
+/// unready JSON carrying `*reason` (`startup_hold`, `starting`, `recovering`, `schema_newer`,
+/// `schema_old`) and every other route with retryable `503 unavailable`.
+pub fn early_readyz_router(reason: Arc<RwLock<String>>) -> Router {
+    let r1 = reason.clone();
+    let r2 = reason;
+    Router::new()
+        .route(
+            "/readyz",
+            get(move || {
+                let r = r1.clone();
+                async move {
+                    let current = r
+                        .read()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone();
+                    let report =
+                        crate::backends::ReadyzReport::unready(current, Vec::new()).normalized();
+                    let body = serde_json::to_string(&report).unwrap_or_else(|_| {
+                        "{\"ready\":false,\"reason\":\"starting\",\"latched_domains\":[]}"
+                            .to_owned()
+                    });
+                    let mut headers = HeaderMap::new();
+                    headers.insert(
+                        header::CONTENT_TYPE,
+                        HeaderValue::from_static("application/json"),
+                    );
+                    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+                    headers.insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+                    (StatusCode::SERVICE_UNAVAILABLE, headers, body).into_response()
+                }
+            }),
+        )
+        .fallback(move || {
+            let r = r2.clone();
+            async move {
+                let current = r
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
+                let detail = crate::fault_table::sanitize_reason_code(&current, "starting");
+                let body = format!(
+                    "{{\"code\":\"unavailable\",\"retryable\":true,\"detail\":\"{detail}\"}}"
+                );
+                let mut headers = HeaderMap::new();
+                headers.insert(
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("application/json"),
+                );
+                headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+                headers.insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+                (StatusCode::SERVICE_UNAVAILABLE, headers, body).into_response()
+            }
+        })
+        .layer(axum_mw::from_fn(crate::middleware::security_middleware))
+}
+
+/// Serves a [`SwappableRouter`] over TLS 1.3 (HTTP/1.1 + HTTP/2) on `listener` until `shutdown`
+/// resolves. Each incoming HTTP request dispatches to the router snapshot active at request start.
+pub async fn serve_tls_swappable<F>(
     listener: TcpListener,
     tls_config: Arc<ServerConfig>,
-    router: Router,
+    router: SwappableRouter,
     shutdown: F,
 ) -> Result<(), std::io::Error>
 where
@@ -145,12 +234,12 @@ where
                     let io = TokioIo::new(tls_stream);
                     let peer_ip = peer_addr.ip();
                     let svc = service_fn(move |req: Request<Incoming>| {
-                        let router = router.clone();
+                        let active = router.current();
                         async move {
                             let (mut parts, body) = req.into_parts();
                             parts.extensions.insert(ClientIp(peer_ip));
                             let axum_req = Request::from_parts(parts, Body::new(body));
-                            router.oneshot(axum_req).await
+                            active.oneshot(axum_req).await
                         }
                     });
                     let mut builder = auto::Builder::new(TokioExecutor::new());
@@ -168,4 +257,20 @@ where
             }
         }
     }
+}
+
+/// Serves `router` over TLS 1.3 (HTTP/1.1 + HTTP/2) on `listener` until `shutdown` resolves.
+///
+/// Plain HTTP connections (or TLS <= 1.2 clients) are rejected cleanly during the TLS 1.3
+/// handshake and never reach `router`.
+pub async fn serve_tls<F>(
+    listener: TcpListener,
+    tls_config: Arc<ServerConfig>,
+    router: Router,
+    shutdown: F,
+) -> Result<(), std::io::Error>
+where
+    F: Future<Output = ()> + Send,
+{
+    serve_tls_swappable(listener, tls_config, SwappableRouter::new(router), shutdown).await
 }

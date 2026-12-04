@@ -17,6 +17,7 @@ pub mod routes;
 pub mod tls;
 pub mod uibundle;
 
+pub use axum::Router;
 pub use backends::{
     ActionRequest, AdapterKind, AdminBackend, AdminCommandKind, AdminCommandRequest,
     AdminCommandResponse, AdminReadKind, AdminReadRequest, ApiBackends, ArtifactReadOp,
@@ -37,6 +38,7 @@ pub use backends::{
     UnsupportedArtifactsBackend, UnsupportedConsoleBackend, UnsupportedQueryBackend,
     UnsupportedRulesBackend, UnsupportedWorkflowBackend, WorkflowBackend,
 };
+pub use bytes::Bytes;
 pub use cursor::{
     CURSOR_MAX_TTL, CursorBinding, CursorKey, VerifiedCursor, issue_cursor, verify_cursor,
 };
@@ -66,8 +68,9 @@ pub use routes::{
     OIDC_BINDING_COOKIE, build_router,
 };
 pub use tls::{
-    HTTP1_HEADER_READ_TIMEOUT, TLS_HANDSHAKE_TIMEOUT, TlsError, build_tls13_server_config,
-    build_tls13_server_config_from_pem, load_tls13_server_config_from_files, serve_tls,
+    HTTP1_HEADER_READ_TIMEOUT, SwappableRouter, TLS_HANDSHAKE_TIMEOUT, TlsError,
+    build_tls13_server_config, build_tls13_server_config_from_pem, early_readyz_router,
+    load_tls13_server_config_from_files, serve_tls, serve_tls_swappable,
 };
 pub use uibundle::{
     BUILTIN_INDEX_HTML, BUILTIN_NOTICES_TXT, ENTITY_CONSOLE_SECTIONS, NOTICES_PATH,
