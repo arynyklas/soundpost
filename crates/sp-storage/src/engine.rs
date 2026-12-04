@@ -260,6 +260,39 @@ where
     pub on_reply: Option<ReplyWitness>,
 }
 
+impl<X: DurableDisk + Send + 'static> EngineConfig<X>
+where
+    X::File: Send + Sync + 'static,
+{
+    /// Constructs an [`EngineConfig`] without exposing feature-gated test hooks in struct literals.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        dir: String,
+        disks: Box<dyn FnMut(RouteSlot) -> X + Send>,
+        clock: Arc<dyn Clock + Send + Sync>,
+        slots: Vec<RouteSlot>,
+        limits: Limits,
+        incarnation: u64,
+        crash: SharedCrash,
+        reads: ReadLimits,
+        erase_guard: Arc<dyn EraseGuard>,
+    ) -> Self {
+        Self {
+            dir,
+            disks,
+            clock,
+            slots,
+            limits,
+            incarnation,
+            crash,
+            reads,
+            erase_guard,
+            #[cfg(feature = "testing")]
+            on_reply: None,
+        }
+    }
+}
+
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
