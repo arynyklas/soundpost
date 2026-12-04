@@ -19,9 +19,13 @@ cargo-fuzz = true
 [workspace]
 
 [dependencies]
+http = "1"
 libfuzzer-sys = "0.4"
+sp-auth = { version = "0.0.0", path = "../crates/sp-auth", features = ["testing"] }
 sp-control = { version = "0.0.0", path = "../crates/sp-control" }
 sp-durablefs = { version = "0.0.0", path = "../crates/sp-durablefs", features = ["testing"] }
+sp-httpapi = { version = "0.0.0", path = "../crates/sp-httpapi" }
+sp-ingest = { version = "0.0.0", path = "../crates/sp-ingest" }
 sp-model = { version = "0.0.0", path = "../crates/sp-model" }
 sp-replica = { version = "0.0.0", path = "../crates/sp-replica" }
 sp-sim = { version = "0.0.0", path = "../crates/sp-sim" }
@@ -107,6 +111,34 @@ bench = false
 [[bin]]
 name = "peer_handshake"
 path = "fuzz_targets/peer_handshake.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "http_headers_and_cursor"
+path = "fuzz_targets/http_headers_and_cursor.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ingest_normalize_and_adapters"
+path = "fuzz_targets/ingest_normalize_and_adapters.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "yaml_install_config"
+path = "fuzz_targets/yaml_install_config.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "oidc_jwks_and_jwt"
+path = "fuzz_targets/oidc_jwks_and_jwt.rs"
 test = false
 doc = false
 bench = false

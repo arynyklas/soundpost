@@ -16,11 +16,11 @@ pub use client::{
 pub use corpus::{CorpusCredentials, phase3_corpus, phase3_corpus_with_credentials};
 pub use normalize::{
     ContractViolation, NormalizeConfig, NormalizedBody, NormalizedResponse, PLACEHOLDER_HTTP_DATE,
-    PLACEHOLDER_ID, PLACEHOLDER_RETRY_AFTER, PLACEHOLDER_TIMESTAMP, PLACEHOLDER_UNIX_NS,
-    is_valid_http_date, is_valid_id, is_valid_iso8601, is_valid_retry_after_1_3, is_valid_unix_ns,
-    normalize_response,
+    PLACEHOLDER_ID, PLACEHOLDER_OPAQUE, PLACEHOLDER_RETRY_AFTER, PLACEHOLDER_TIMESTAMP,
+    PLACEHOLDER_UNIX_NS, is_valid_http_date, is_valid_id, is_valid_iso8601,
+    is_valid_retry_after_1_3, is_valid_unix_ns, normalize_response,
 };
 pub use runner::{
     ABSENT, CaseReport, DiffReport, DiffRunner, Difference, DiscrepancyRule, Side, SideViolation,
-    compare_responses, format_discrepancy_markdown, phase3_default_rulings,
+    compare_responses, format_discrepancy_markdown, phase3_default_rulings, summarize_report,
 };

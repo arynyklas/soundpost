@@ -302,10 +302,15 @@ pub fn generate_self_signed_cert_pem_from_seed(
         &der_utc_time("491231235959Z"),
     ]);
 
-    // 1. Local installation CA certificate (CA:TRUE, keyCertSign | cRLSign).
+    let ca_key_id = key_id_from_spki(ca_spki.as_ref());
+    let leaf_key_id = key_id_from_spki(leaf_spki.as_ref());
+
+    // 1. Local installation CA certificate (CA:TRUE, keyCertSign | cRLSign, SKI, AKI).
     let ca_bc = der_extension(&[0x55, 0x1d, 0x13], true, &der_seq(&[&der_bool(true)]));
     let ca_ku = der_extension(&[0x55, 0x1d, 0x0f], true, &der_bit_string(1, &[0x06]));
-    let ca_exts = der_tlv(0xa3, &der_seq(&[&ca_bc, &ca_ku]));
+    let ca_ski = der_ski_extension(&ca_key_id);
+    let ca_aki = der_aki_extension(&ca_key_id);
+    let ca_exts = der_tlv(0xa3, &der_seq(&[&ca_bc, &ca_ku, &ca_ski, &ca_aki]));
     let ca_tbs = der_seq(&[
         &ver,
         &der_integer_u64(1),
@@ -321,7 +326,8 @@ pub fn generate_self_signed_cert_pem_from_seed(
         .map_err(|e| AppError::Tls(sp_httpapi::TlsError::Rustls(e.to_string())))?;
     let ca_cert_der = der_seq(&[&ca_tbs, &alg, &der_bit_string(0, &ca_sig)]);
 
-    // 2. End-entity server certificate (CA:FALSE, digitalSignature, serverAuth, SANs) signed by local CA.
+    // 2. End-entity server certificate (CA:FALSE, digitalSignature, serverAuth, SKI, AKI, SANs)
+    //    signed by local CA (compatible with both rustls-webpki and OpenSSL 3.5 VERIFY_X509_STRICT).
     let mut san_entries: Vec<Vec<u8>> = vec![
         der_tlv(0x82, b"localhost"),
         der_tlv(0x87, &[127, 0, 0, 1]),
@@ -346,7 +352,14 @@ pub fn generate_self_signed_cert_pem_from_seed(
     let leaf_ku = der_extension(&[0x55, 0x1d, 0x0f], true, &der_bit_string(7, &[0x80]));
     let eku_oid = der_oid(&[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01]);
     let leaf_eku = der_extension(&[0x55, 0x1d, 0x25], false, &der_seq(&[&eku_oid]));
-    let leaf_exts = der_tlv(0xa3, &der_seq(&[&leaf_bc, &leaf_ku, &leaf_eku, &san_ext]));
+    let leaf_ski = der_ski_extension(&leaf_key_id);
+    let leaf_aki = der_aki_extension(&ca_key_id);
+    let leaf_exts = der_tlv(
+        0xa3,
+        &der_seq(&[
+            &leaf_bc, &leaf_ku, &leaf_eku, &leaf_ski, &leaf_aki, &san_ext,
+        ]),
+    );
 
     let mut leaf_serial = serial_bytes.to_vec();
     if leaf_serial.iter().all(|&b| b == 0) || leaf_serial == [1] {
@@ -412,9 +425,12 @@ pub fn generate_ca_and_peer_certs_pem(
     let ver = der_tlv(0xa0, &der_integer_u64(2));
     let alg = der_ed25519_alg_id();
 
+    let ca_key_id = key_id_from_spki(ca_spki.as_ref());
     let ca_bc = der_extension(&[0x55, 0x1d, 0x13], true, &der_seq(&[&der_bool(true)]));
     let ca_ku = der_extension(&[0x55, 0x1d, 0x0f], true, &der_bit_string(1, &[0x06]));
-    let ca_exts = der_tlv(0xa3, &der_seq(&[&ca_bc, &ca_ku]));
+    let ca_ski = der_ski_extension(&ca_key_id);
+    let ca_aki = der_aki_extension(&ca_key_id);
+    let ca_exts = der_tlv(0xa3, &der_seq(&[&ca_bc, &ca_ku, &ca_ski, &ca_aki]));
     let ca_tbs = der_seq(&[
         &ver,
         &der_integer_u64(1),
@@ -445,6 +461,7 @@ pub fn generate_ca_and_peer_certs_pem(
         let leaf_spki = leaf_key.public_key().ok_or_else(|| {
             AppError::Tls(sp_httpapi::TlsError::Rustls("missing spki".to_owned()))
         })?;
+        let leaf_key_id = key_id_from_spki(leaf_spki.as_ref());
 
         let uri = sp_replica::net::format_identity_uri(installation, role, node_id);
         let subject = der_cn_name(&format!("node-{node_id}"));
@@ -453,10 +470,12 @@ pub fn generate_ca_and_peer_certs_pem(
         let eku_s = der_oid(&[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01]);
         let eku_c = der_oid(&[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x02]);
         let eku = der_extension(&[0x55, 0x1d, 0x25], false, &der_seq(&[&eku_s, &eku_c]));
+        let ski = der_ski_extension(&leaf_key_id);
+        let aki = der_aki_extension(&ca_key_id);
         let san_dns = der_tlv(0x82, b"localhost");
         let san_uri = der_tlv(0x86, uri.as_bytes());
         let san = der_extension(&[0x55, 0x1d, 0x11], false, &der_seq(&[&san_dns, &san_uri]));
-        let leaf_exts = der_tlv(0xa3, &der_seq(&[&bc, &ku, &eku, &san]));
+        let leaf_exts = der_tlv(0xa3, &der_seq(&[&bc, &ku, &eku, &ski, &aki, &san]));
 
         let leaf_tbs = der_seq(&[
             &ver,
@@ -598,6 +617,27 @@ fn der_cn_name(cn: &str) -> Vec<u8> {
     der_seq(&[&rdn])
 }
 
+fn key_id_from_spki(spki_der: &[u8]) -> [u8; 20] {
+    let digest = sp_model::sha256(spki_der);
+    let mut out = [0u8; 20];
+    out.copy_from_slice(&digest[..20]);
+    out
+}
+
+fn der_ski_extension(key_id: &[u8; 20]) -> Vec<u8> {
+    // OID 2.5.29.14 (id-ce-subjectKeyIdentifier): OCTET STRING keyIdentifier
+    der_extension(&[0x55, 0x1d, 0x0e], false, &der_octet_string(key_id))
+}
+
+fn der_aki_extension(issuer_key_id: &[u8; 20]) -> Vec<u8> {
+    // OID 2.5.29.35 (id-ce-authorityKeyIdentifier): SEQUENCE { [0] IMPLICIT keyIdentifier }
+    der_extension(
+        &[0x55, 0x1d, 0x23],
+        false,
+        &der_seq(&[&der_tlv(0x80, issuer_key_id)]),
+    )
+}
+
 fn der_extension(oid: &[u8], critical: bool, value: &[u8]) -> Vec<u8> {
     let oid_tlv = der_oid(oid);
     let oct = der_octet_string(value);
@@ -645,4 +685,68 @@ pub fn encode_pem(label: &str, der: &[u8]) -> Vec<u8> {
     }
     pem.push_str(&format!("-----END {label}-----\n"));
     pem.into_bytes()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustls_pki_types::CertificateDer;
+    use rustls_pki_types::pem::PemObject;
+
+    #[test]
+    fn self_signed_cert_includes_ski_aki_bc_ku_eku_for_strict_x509() {
+        let (cert_pem, _key_pem) =
+            generate_self_signed_cert_pem("127.0.0.1:8443").expect("generate local cert");
+        let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(&cert_pem)
+            .collect::<Result<Vec<_>, _>>()
+            .expect("parse PEM chain");
+        assert_eq!(certs.len(), 2, "expected [leaf, local_ca] PEM chain");
+
+        let leaf_der = certs[0].as_ref();
+        let ca_der = certs[1].as_ref();
+
+        let ski_oid: &[u8] = &[0x06, 0x03, 0x55, 0x1d, 0x0e];
+        let aki_oid: &[u8] = &[0x06, 0x03, 0x55, 0x1d, 0x23];
+        let bc_oid: &[u8] = &[0x06, 0x03, 0x55, 0x1d, 0x13];
+        let ku_oid: &[u8] = &[0x06, 0x03, 0x55, 0x1d, 0x0f];
+        let eku_oid: &[u8] = &[0x06, 0x03, 0x55, 0x1d, 0x25];
+
+        for (label, der) in [("leaf", leaf_der), ("ca", ca_der)] {
+            assert!(
+                der.windows(ski_oid.len()).any(|w| w == ski_oid),
+                "{label} missing SubjectKeyIdentifier (2.5.29.14)"
+            );
+            assert!(
+                der.windows(aki_oid.len()).any(|w| w == aki_oid),
+                "{label} missing AuthorityKeyIdentifier (2.5.29.35)"
+            );
+            assert!(
+                der.windows(bc_oid.len()).any(|w| w == bc_oid),
+                "{label} missing BasicConstraints (2.5.29.19)"
+            );
+            assert!(
+                der.windows(ku_oid.len()).any(|w| w == ku_oid),
+                "{label} missing KeyUsage (2.5.29.15)"
+            );
+        }
+        assert!(
+            leaf_der.windows(eku_oid.len()).any(|w| w == eku_oid),
+            "leaf missing ExtKeyUsage (2.5.29.37)"
+        );
+
+        // Leaf AKI keyIdentifier must equal CA SKI keyIdentifier.
+        let ca_ski_pos = ca_der
+            .windows(ski_oid.len())
+            .position(|w| w == ski_oid)
+            .expect("ca ski");
+        // SKI extension: OID (5) | OCTET STRING tag+len (04 16) | OCTET STRING tag+len (04 14) | 20-byte key_id
+        let ca_key_id = &ca_der[ca_ski_pos + 5 + 4..ca_ski_pos + 5 + 4 + 20];
+        let leaf_aki_pos = leaf_der
+            .windows(aki_oid.len())
+            .position(|w| w == aki_oid)
+            .expect("leaf aki");
+        // AKI extension: OID (5) | OCTET STRING tag+len (04 18) | SEQ tag+len (30 16) | [0] tag+len (80 14) | 20-byte key_id
+        let leaf_aki_key_id = &leaf_der[leaf_aki_pos + 5 + 6..leaf_aki_pos + 5 + 6 + 20];
+        assert_eq!(leaf_aki_key_id, ca_key_id, "leaf AKI must match CA SKI");
+    }
 }

@@ -571,16 +571,22 @@ pub trait AuthBackend: Send + Sync {
 pub enum AdminCommandKind {
     CreateOrg,
     CreateProject,
+    CreateUser,
     CreateTeam,
     UpdateTeam,
+    #[serde(alias = "membership")]
     AddMember,
     RemoveMember,
+    #[serde(alias = "grant")]
     GrantPermission,
     RevokePermission,
     GrantSourceReader,
     RevokeSourceReader,
+    #[serde(alias = "source_policy")]
     SetSourcePolicy,
+    #[serde(alias = "sso")]
     ConfigureSso,
+    #[serde(alias = "destination")]
     ConfigureDestination,
     SetRetention,
 }

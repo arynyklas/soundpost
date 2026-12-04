@@ -34,6 +34,7 @@ pub mod freshness;
 pub mod links;
 pub mod membership;
 pub mod node;
+pub mod oidc_http;
 pub mod registry_store;
 pub mod tls;
 

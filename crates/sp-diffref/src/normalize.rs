@@ -33,9 +33,34 @@ pub const PLACEHOLDER_UNIX_NS: &str = "<UNIX_NS>";
 pub const PLACEHOLDER_HTTP_DATE: &str = "<HTTP_DATE>";
 /// Placeholder replacing a validated `Retry-After` integer in `1..=3`.
 pub const PLACEHOLDER_RETRY_AFTER: &str = "<RETRY_AFTER_1_3>";
+/// Placeholder replacing a validated non-empty ephemeral opaque secret/token.
+pub const PLACEHOLDER_OPAQUE: &str = "<OPAQUE>";
 
 /// Designated JSON keys that carry generated 32-hex opaque IDs.
 const DESIGNATED_ID_FIELDS: &[&str] = &["id", "session_id", "token_id", "audit_id", "operation_id"];
+
+/// Additional 32-hex opaque ID fields normalized when `normalize_ephemeral_secrets` is enabled.
+const STATEFUL_ID_FIELDS: &[&str] = &[
+    "user_id",
+    "user",
+    "org_id",
+    "project_id",
+    "source_id",
+    "principal",
+];
+
+/// Ephemeral secret/token fields normalized when `normalize_ephemeral_secrets` is enabled.
+const STATEFUL_OPAQUE_FIELDS: &[&str] = &[
+    "csrf",
+    "csrf_token",
+    "secret",
+    "credential",
+    "token",
+    "ticket",
+    "public_key_hex",
+    "key_id",
+    "signature",
+];
 
 /// Designated JSON keys that carry ISO-8601 (or canonical Unix-ns) timestamps.
 const DESIGNATED_TIMESTAMP_FIELDS: &[&str] = &["created_at", "expires_at", "dedup_until"];
@@ -54,6 +79,10 @@ pub struct NormalizeConfig {
     /// Normalize `batch_id` when it is server-generated/random (default: `true`).
     /// Set to `false` when comparing a response that must echo a caller-fixed `batch_id`.
     pub normalize_batch_id: bool,
+    /// Normalize ephemeral session cookies (`Set-Cookie` value only, preserving attributes),
+    /// CSRF/ticket/credential secrets, and per-server entity IDs during stateful multi-step
+    /// differential journeys (default: `false`).
+    pub normalize_ephemeral_secrets: bool,
     /// Specific `*_ns` keys that represent fixed contract inputs/outputs rather than ephemeral
     /// server timestamps and therefore must NOT be normalized.
     pub pinned_ns_fields: BTreeSet<String>,
@@ -63,6 +92,7 @@ impl Default for NormalizeConfig {
     fn default() -> Self {
         Self {
             normalize_batch_id: true,
+            normalize_ephemeral_secrets: false,
             pinned_ns_fields: BTreeSet::new(),
         }
     }
@@ -182,6 +212,9 @@ pub fn normalize_response(resp: &DiffResponse, config: &NormalizeConfig) -> Norm
                     raw_value.clone()
                 }
             }
+            "set-cookie" if config.normalize_ephemeral_secrets => {
+                normalize_set_cookie_value(raw_value)
+            }
             _ => raw_value.clone(),
         };
 
@@ -280,9 +313,39 @@ fn normalize_json_value(
                     normalize_request_id_field(child, &child_path, expected_corr, violations);
                 } else if DESIGNATED_ID_FIELDS.contains(&key.as_str())
                     || (key == "batch_id" && config.normalize_batch_id)
+                    || (config.normalize_ephemeral_secrets
+                        && STATEFUL_ID_FIELDS.contains(&key.as_str()))
                 {
                     normalize_id_field(child, &child_path, key, violations);
-                } else if DESIGNATED_TIMESTAMP_FIELDS.contains(&key.as_str()) {
+                } else if config.normalize_ephemeral_secrets && key == "affected_ids" {
+                    if let Value::Array(items) = child {
+                        for (idx, item) in items.iter_mut().enumerate() {
+                            if let Value::String(s) = item
+                                && is_valid_id(s)
+                            {
+                                *s = PLACEHOLDER_ID.to_owned();
+                            } else {
+                                normalize_json_value(
+                                    item,
+                                    &format!("{child_path}[{idx}]"),
+                                    None,
+                                    config,
+                                    violations,
+                                );
+                            }
+                        }
+                    }
+                } else if config.normalize_ephemeral_secrets
+                    && STATEFUL_OPAQUE_FIELDS.contains(&key.as_str())
+                {
+                    if let Value::String(s) = child
+                        && !s.is_empty()
+                    {
+                        *s = PLACEHOLDER_OPAQUE.to_owned();
+                    }
+                } else if DESIGNATED_TIMESTAMP_FIELDS.contains(&key.as_str())
+                    || (config.normalize_ephemeral_secrets && key == "expires")
+                {
                     normalize_timestamp_field(child, &child_path, key, violations);
                 } else if key.ends_with("_ns") && !config.pinned_ns_fields.contains(key) {
                     normalize_unix_ns_field(child, &child_path, key, violations);
@@ -564,6 +627,28 @@ fn days_in_month(year: u32, month: u32) -> u32 {
             if leap { 29 } else { 28 }
         }
         _ => 0,
+    }
+}
+
+fn normalize_set_cookie_value(raw: &str) -> String {
+    let mut parts = raw.split(';');
+    let Some(first) = parts.next() else {
+        return raw.to_owned();
+    };
+    let Some((name, val)) = first.split_once('=') else {
+        return raw.to_owned();
+    };
+    let normalized_first = if val.is_empty() {
+        first.to_owned()
+    } else {
+        format!("{name}={PLACEHOLDER_OPAQUE}")
+    };
+    let mut attrs: Vec<String> = parts.map(|p| p.trim().to_owned()).collect();
+    attrs.sort();
+    if attrs.is_empty() {
+        normalized_first
+    } else {
+        format!("{normalized_first}; {}", attrs.join("; "))
     }
 }
 

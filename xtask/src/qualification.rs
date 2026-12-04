@@ -36,8 +36,11 @@ pub const EVIDENCE_DIR: &str = "qualification/evidence/phase1";
 /// The directory of Phase 2 evidence files, from the repository root.
 pub const PHASE2_EVIDENCE_DIR: &str = "qualification/evidence/phase2";
 
+/// The directory of Phase 3 evidence files, from the repository root.
+pub const PHASE3_EVIDENCE_DIR: &str = "qualification/evidence/phase3";
+
 /// Directories searched for `<test name>.json` qualification evidence, in phase order.
-const EVIDENCE_DIRS: [&str; 2] = [EVIDENCE_DIR, PHASE2_EVIDENCE_DIR];
+const EVIDENCE_DIRS: [&str; 3] = [EVIDENCE_DIR, PHASE2_EVIDENCE_DIR, PHASE3_EVIDENCE_DIR];
 
 /// Build inputs of every package: a change to one invalidates all evidence.
 const WORKSPACE_INPUTS: [&str; 5] = [
@@ -189,6 +192,34 @@ fn rule(kind: &str) -> Option<Rule> {
             zeros: &["items_failed"],
             required_tools: &["storage_identity", "nic_cap"],
         },
+        // Phase 3 fuzzing over HTTP, ingest, YAML, and OIDC decoders (`I-g3-1`, Task 3.10).
+        "fuzz_p3" => Rule {
+            floors: &[("targets", 4), ("seconds_per_target", 60)],
+            ceilings: &[],
+            zeros: &["crashes"],
+            required_tools: &[],
+        },
+        // Phase 3 differential HTTPS corpus vs frozen Go reference (`I-g3-2`, Task 3.9/3.10).
+        "diffref" => Rule {
+            floors: &[("cases", 15)],
+            ceilings: &[],
+            zeros: &["unruled_differences"],
+            required_tools: &[],
+        },
+        // Phase 3 unchanged TypeScript & Python SDK suites against Rust server (`I-g3-3`, Task 3.10).
+        "sdk_suite" => Rule {
+            floors: &[("suites", 2), ("tests_passed", 1)],
+            ceilings: &[],
+            zeros: &["failures"],
+            required_tools: &[],
+        },
+        // Phase 3 Chromium Playwright end-to-end flows against Rust server (`I-g3-3`, Task 3.10).
+        "browser_e2e" => Rule {
+            floors: &[("specs", 1), ("tests_passed", 1)],
+            ceilings: &[],
+            zeros: &["failures"],
+            required_tools: &[],
+        },
         _ => return None,
     })
 }
@@ -219,7 +250,7 @@ fn resolve_evidence_path(root: &Path, name: &str) -> Result<String, (&'static st
         0 => Err((
             "not run",
             format!(
-                "no evidence file ({EVIDENCE_DIR}/{name}.json or {PHASE2_EVIDENCE_DIR}/{name}.json): run the lab pass and commit its record"
+                "no evidence file ({EVIDENCE_DIR}/{name}.json, {PHASE2_EVIDENCE_DIR}/{name}.json, or {PHASE3_EVIDENCE_DIR}/{name}.json): run the lab pass and commit its record"
             ),
         )),
         1 => Ok(found.remove(0)),
@@ -646,6 +677,13 @@ mod tests {
                 &format!("{{\"version\": 1, \"tools\": {tools}, \"records\": [{record}]}}"),
             );
         }
+
+        fn evidence_p3(&self, name: &str, tools: &str, record: &str) {
+            self.put(
+                &format!("{PHASE3_EVIDENCE_DIR}/{name}.json"),
+                &format!("{{\"version\": 1, \"tools\": {tools}, \"records\": [{record}]}}"),
+            );
+        }
     }
 
     impl Drop for Tree {
@@ -1034,5 +1072,78 @@ mod tests {
         assert!(judge(&tree.0, "di-short", DIGEST).is_err());
         tree.evidence_p2("di-fail", full_tools, &di(13, 1));
         assert!(judge(&tree.0, "di-fail", DIGEST).is_err());
+    }
+
+    #[test]
+    fn phase3_evidence_lookup_and_rules_validate_fuzz_diffref_sdk_and_browser_e2e() {
+        let tree = Tree::new();
+        let tools = "{\"rustc\": \"1.100.1\"}";
+
+        // 1. fuzz_p3
+        let fp3 = |targets: i64, secs: i64, crashes: i64| {
+            format!(
+                "{{\"id\": \"fp3\", \"kind\": \"fuzz_p3\", \"verdict\": \"PASS\", \"digest\": \"{DIGEST}\", \"commit\": \"\", \"packages\": [\"sp-a\"], \"counts\": {{\"targets\": {targets}, \"seconds_per_target\": {secs}, \"crashes\": {crashes}}}}}"
+            )
+        };
+        tree.evidence_p3("fp3-ok", tools, &fp3(4, 60, 0));
+        judge(&tree.0, "fp3-ok", DIGEST).expect("fuzz_p3 exact boundary passes");
+        tree.evidence_p3("fp3-t", tools, &fp3(3, 60, 0));
+        assert!(judge(&tree.0, "fp3-t", DIGEST).is_err());
+        tree.evidence_p3("fp3-s", tools, &fp3(4, 59, 0));
+        assert!(judge(&tree.0, "fp3-s", DIGEST).is_err());
+        tree.evidence_p3("fp3-c", tools, &fp3(4, 60, 1));
+        assert!(judge(&tree.0, "fp3-c", DIGEST).is_err());
+
+        // 2. diffref
+        let dr = |cases: i64, unruled: i64| {
+            format!(
+                "{{\"id\": \"dr\", \"kind\": \"diffref\", \"verdict\": \"PASS\", \"digest\": \"{DIGEST}\", \"commit\": \"\", \"packages\": [\"sp-a\"], \"counts\": {{\"cases\": {cases}, \"unruled_differences\": {unruled}}}}}"
+            )
+        };
+        tree.evidence_p3("dr-ok", tools, &dr(15, 0));
+        judge(&tree.0, "dr-ok", DIGEST).expect("diffref exact boundary passes");
+        tree.evidence_p3("dr-low", tools, &dr(14, 0));
+        assert!(judge(&tree.0, "dr-low", DIGEST).is_err());
+        tree.evidence_p3("dr-unruled", tools, &dr(15, 1));
+        assert!(judge(&tree.0, "dr-unruled", DIGEST).is_err());
+
+        // 3. sdk_suite
+        let sdk = |suites: i64, passed: i64, failures: i64| {
+            format!(
+                "{{\"id\": \"sdk\", \"kind\": \"sdk_suite\", \"verdict\": \"PASS\", \"digest\": \"{DIGEST}\", \"commit\": \"\", \"packages\": [\"sp-a\"], \"counts\": {{\"suites\": {suites}, \"tests_passed\": {passed}, \"failures\": {failures}}}}}"
+            )
+        };
+        tree.evidence_p3("sdk-ok", tools, &sdk(2, 1, 0));
+        judge(&tree.0, "sdk-ok", DIGEST).expect("sdk_suite exact boundary passes");
+        tree.evidence_p3("sdk-s", tools, &sdk(1, 10, 0));
+        assert!(judge(&tree.0, "sdk-s", DIGEST).is_err());
+        tree.evidence_p3("sdk-p", tools, &sdk(2, 0, 0));
+        assert!(judge(&tree.0, "sdk-p", DIGEST).is_err());
+        tree.evidence_p3("sdk-f", tools, &sdk(2, 10, 1));
+        assert!(judge(&tree.0, "sdk-f", DIGEST).is_err());
+
+        // 4. browser_e2e
+        let e2e = |specs: i64, passed: i64, failures: i64| {
+            format!(
+                "{{\"id\": \"e2e\", \"kind\": \"browser_e2e\", \"verdict\": \"PASS\", \"digest\": \"{DIGEST}\", \"commit\": \"\", \"packages\": [\"sp-a\"], \"counts\": {{\"specs\": {specs}, \"tests_passed\": {passed}, \"failures\": {failures}}}}}"
+            )
+        };
+        tree.evidence_p3("e2e-ok", tools, &e2e(1, 1, 0));
+        judge(&tree.0, "e2e-ok", DIGEST).expect("browser_e2e exact boundary passes");
+        tree.evidence_p3("e2e-sp", tools, &e2e(0, 1, 0));
+        assert!(judge(&tree.0, "e2e-sp", DIGEST).is_err());
+        tree.evidence_p3("e2e-p", tools, &e2e(1, 0, 0));
+        assert!(judge(&tree.0, "e2e-p", DIGEST).is_err());
+        tree.evidence_p3("e2e-f", tools, &e2e(1, 5, 1));
+        assert!(judge(&tree.0, "e2e-f", DIGEST).is_err());
+
+        // 5. Duplicate evidence file across phase2 and phase3 is refused.
+        tree.evidence_p2("dup-p2-p3", tools, &dr(15, 0));
+        tree.evidence_p3("dup-p2-p3", tools, &dr(15, 0));
+        let detail = err(judge(&tree.0, "dup-p2-p3", DIGEST));
+        assert!(
+            detail.contains("duplicate evidence files"),
+            "expected duplicate refusal, got: {detail}"
+        );
     }
 }

@@ -342,6 +342,43 @@ pub fn phase3_default_rulings() -> Vec<DiscrepancyRule> {
             regression_test: "crates/sp-diffref/tests/diffref.rs::ruled_differences_are_classified_and_rendered".to_owned(),
             note: "All /ingest/v1/* source credential denials carry content-free detail forbidden (R-47)".to_owned(),
         },
+        // R-48: Phase 4 (`QueryBackend`, `RulesBackend`) and Phase 5 (`WorkflowBackend`,
+        // `ArtifactsBackend`, `ConsoleBackend`) seams return typed HTTP 501 `unsupported` in
+        // Phase 3 while the frozen Go reference serves its full handler. Strictly guarded to
+        // `phase4_*` / `phase5_*` seam cases where Rust returns 501 so a 501 on any Phase 3
+        // route is NEVER excused.
+        DiscrepancyRule {
+            ruling_id: "R-48".to_owned(),
+            discrepancy_id: "X-http-seam-p4-1".to_owned(),
+            case_pattern: "phase4_*".to_owned(),
+            field_pattern: "*".to_owned(),
+            fault_code: None,
+            expected_go: None,
+            expected_rust: None,
+            expected_go_status: None,
+            expected_rust_status: Some(501),
+            spec_text: "ruling:R-48; plan3#task-3.6".to_owned(),
+            ruling_text: "controller ruling R-48".to_owned(),
+            obligation: "O109-2".to_owned(),
+            regression_test: "crates/sp-diffref/tests/diffref.rs::ruled_differences_are_classified_and_rendered".to_owned(),
+            note: "Phase 4 query/rules seams return typed HTTP 501 unsupported until Phase 4 mounts (R-48)".to_owned(),
+        },
+        DiscrepancyRule {
+            ruling_id: "R-48".to_owned(),
+            discrepancy_id: "X-http-seam-p5-1".to_owned(),
+            case_pattern: "phase5_*".to_owned(),
+            field_pattern: "*".to_owned(),
+            fault_code: None,
+            expected_go: None,
+            expected_rust: None,
+            expected_go_status: None,
+            expected_rust_status: Some(501),
+            spec_text: "ruling:R-48; plan3#task-3.6".to_owned(),
+            ruling_text: "controller ruling R-48".to_owned(),
+            obligation: "O109-2".to_owned(),
+            regression_test: "crates/sp-diffref/tests/diffref.rs::ruled_differences_are_classified_and_rendered".to_owned(),
+            note: "Phase 5 workflow/artifacts/console seams return typed HTTP 501 unsupported until Phase 5 mounts (R-48)".to_owned(),
+        },
     ]
 }
 
@@ -791,7 +828,8 @@ fn escape_md_cell(text: &str) -> String {
     text.replace('|', "\\|").replace(['\r', '\n'], " ")
 }
 
-fn summarize_report(
+/// Summarize a completed list of [`CaseReport`]s into a [`DiffReport`].
+pub fn summarize_report(
     go_target: &DiffTarget,
     rust_target: &DiffTarget,
     cases: Vec<CaseReport>,

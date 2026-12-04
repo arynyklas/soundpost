@@ -21,6 +21,7 @@ use rustls::{ClientConfig, RootCertStore};
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, ServerName};
 use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::task::JoinHandle;
 use tokio_rustls::TlsConnector;
@@ -258,18 +259,35 @@ impl DiffClient {
     pub async fn execute(&self, req: &DiffRequest) -> Result<DiffResponse, ClientError> {
         let http_req = self.build_http_request(req)?;
         let start = Instant::now();
-        let fut = self.send_once(http_req);
-        let (status, headers, body) =
-            tokio::time::timeout(self.timeout, fut)
-                .await
-                .map_err(|_| {
-                    ClientError::Timeout(format!(
-                        "{} {} exceeded {} ms",
-                        req.method,
-                        req.path,
-                        self.timeout.as_millis()
-                    ))
-                })??;
+        let res = tokio::time::timeout(self.timeout, self.send_once(http_req))
+            .await
+            .map_err(|_| {
+                ClientError::Timeout(format!(
+                    "{} {} exceeded {} ms",
+                    req.method,
+                    req.path,
+                    self.timeout.as_millis()
+                ))
+            })?;
+        // RFC 9112 §9.6: when sending a large body (e.g. >4 MiB oversized batch), a server may
+        // reject early with 403/413 and close the connection while hyper is still writing the
+        // body. Fall back to a split-stream HTTP/1.1 exchange so the early error response is read.
+        let (status, headers, body) = match res {
+            Ok(ok) => ok,
+            Err(ClientError::Http(_)) if req.body.len() > 64 * 1024 => {
+                tokio::time::timeout(self.timeout, self.send_large_early_response(req))
+                    .await
+                    .map_err(|_| {
+                        ClientError::Timeout(format!(
+                            "{} {} exceeded {} ms",
+                            req.method,
+                            req.path,
+                            self.timeout.as_millis()
+                        ))
+                    })??
+            }
+            Err(e) => return Err(e),
+        };
         let elapsed_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
         Ok(DiffResponse {
             status,
@@ -375,6 +393,154 @@ impl DiffClient {
 
         Ok((status, headers, body))
     }
+
+    async fn send_large_early_response(
+        &self,
+        req: &DiffRequest,
+    ) -> Result<(u16, Vec<(String, String)>, Vec<u8>), ClientError> {
+        let tcp = TcpStream::connect((self.target.host.as_str(), self.target.port))
+            .await
+            .map_err(|e| ClientError::Connect(format!("{}: {e}", self.target.authority())))?;
+
+        let server_name = ServerName::try_from(self.target.host.clone())
+            .map_err(|e| ClientError::InvalidTarget(format!("invalid TLS server name: {e}")))?;
+        let connector = TlsConnector::from(Arc::clone(&self.tls_config));
+        let tls_stream = connector
+            .connect(server_name, tcp)
+            .await
+            .map_err(|e| ClientError::TlsHandshake(format!("{}: {e}", self.target.authority())))?;
+
+        let origin = self.target.origin();
+        let mut head = format!("{} {} HTTP/1.1\r\n", req.method, req.path);
+        let mut has_host = false;
+        let mut has_connection = false;
+        let mut has_cl = false;
+        for (k, v) in &req.headers {
+            if k.eq_ignore_ascii_case("host") {
+                has_host = true;
+            } else if k.eq_ignore_ascii_case("connection") {
+                has_connection = true;
+            } else if k.eq_ignore_ascii_case("content-length") {
+                has_cl = true;
+            }
+            let expanded = v.replace(ORIGIN_PLACEHOLDER, &origin);
+            head.push_str(&format!("{k}: {expanded}\r\n"));
+        }
+        if !has_host {
+            head.push_str(&format!("Host: {}\r\n", self.target.authority()));
+        }
+        if !has_connection {
+            head.push_str("Connection: close\r\n");
+        }
+        if !has_cl {
+            head.push_str(&format!("Content-Length: {}\r\n", req.body.len()));
+        }
+        head.push_str("\r\n");
+
+        let (mut rd, mut wr) = tokio::io::split(tls_stream);
+        let body_bytes = req.body.clone();
+        let writer = tokio::spawn(async move {
+            if wr.write_all(head.as_bytes()).await.is_err() {
+                return;
+            }
+            for chunk in body_bytes.chunks(16 * 1024) {
+                if wr.write_all(chunk).await.is_err() {
+                    return;
+                }
+            }
+            let _ = wr.flush().await;
+        });
+
+        let mut raw = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            match rd.read(&mut buf).await {
+                Ok(0) => break,
+                Ok(n) => {
+                    if raw.len().saturating_add(n) > 1024 * 1024 {
+                        writer.abort();
+                        return Err(ClientError::Http(
+                            "early HTTP/1.1 response exceeded 1 MiB".to_owned(),
+                        ));
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                }
+                Err(e) if !raw.is_empty() && e.kind() == std::io::ErrorKind::ConnectionReset => {
+                    break;
+                }
+                Err(e) => {
+                    writer.abort();
+                    return Err(ClientError::Http(format!(
+                        "reading early response failed: {e}"
+                    )));
+                }
+            }
+        }
+        writer.abort();
+
+        let header_end = raw
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .ok_or_else(|| ClientError::Http("malformed early HTTP/1.1 response".to_owned()))?;
+        let head_str = std::str::from_utf8(&raw[..header_end])
+            .map_err(|_| ClientError::Http("non-UTF-8 early response headers".to_owned()))?;
+        let mut lines = head_str.split("\r\n");
+        let status_line = lines
+            .next()
+            .ok_or_else(|| ClientError::Http("missing early status line".to_owned()))?;
+        let status: u16 = status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse().ok())
+            .ok_or_else(|| ClientError::Http("invalid early status code".to_owned()))?;
+        let mut headers = Vec::new();
+        let mut is_chunked = false;
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                let name = k.trim().to_ascii_lowercase();
+                let val = v.trim().to_owned();
+                if name == "transfer-encoding" && val.to_ascii_lowercase().contains("chunked") {
+                    is_chunked = true;
+                }
+                headers.push((name, val));
+            }
+        }
+        let body_raw = &raw[header_end + 4..];
+        let body = if is_chunked {
+            decode_chunked_early_body(body_raw)?
+        } else {
+            body_raw.to_vec()
+        };
+        Ok((status, headers, body))
+    }
+}
+
+fn decode_chunked_early_body(mut src: &[u8]) -> Result<Vec<u8>, ClientError> {
+    let mut out = Vec::new();
+    loop {
+        let crlf = src
+            .windows(2)
+            .position(|w| w == b"\r\n")
+            .ok_or_else(|| ClientError::Http("malformed chunked early response".to_owned()))?;
+        let size_str = std::str::from_utf8(&src[..crlf])
+            .map_err(|_| ClientError::Http("invalid chunk size UTF-8".to_owned()))?
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim();
+        let size = usize::from_str_radix(size_str, 16)
+            .map_err(|_| ClientError::Http("invalid chunk size hex".to_owned()))?;
+        src = &src[crlf + 2..];
+        if size == 0 {
+            break;
+        }
+        if src.len() < size + 2 || &src[size..size + 2] != b"\r\n" {
+            return Err(ClientError::Http("truncated chunked early body".to_owned()));
+        }
+        out.extend_from_slice(&src[..size]);
+        src = &src[size + 2..];
+    }
+    Ok(out)
 }
 
 /// Parse one or more X.509 PEM certificates into a `rustls::RootCertStore`.

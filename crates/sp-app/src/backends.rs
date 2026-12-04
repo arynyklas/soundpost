@@ -11,12 +11,16 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use serde::{Deserialize, Serialize};
+use sp_auth::oidc::{
+    DEFAULT_JWT_CLOCK_SKEW_SECS, IdTokenValidation, OidcError, OidcProviderMapping,
+    is_loopback_https_url, verify_id_token,
+};
 use sp_auth::password::{
     TotpSecret, generate_recovery_codes, verify_and_consume_recovery_code, verify_password,
     verify_totp,
 };
 use sp_auth::service::{AuthStore, Credential, totp_aad};
-use sp_auth::session::session_token_digest;
+use sp_auth::session::{SessionRecord, session_token_digest};
 use sp_auth::token::{
     PublicBrowserKeyRecord, RawToken, ServerTokenRecord, TokenDigest, TokenKind,
     is_worker_principal,
@@ -351,6 +355,142 @@ where
             .flatten()
             .is_some_and(|o| !o.retired && o.admins.contains(&caller.principal))
     }
+
+    fn resolve_oidc_provider(
+        &self,
+        org_id: Option<Id>,
+        provider_id: Option<&str>,
+    ) -> Option<(OidcProviderMapping, Option<String>, Option<Vec<u8>>)> {
+        let mut candidates: BTreeMap<(Id, String), (OidcProviderMapping, Option<String>)> =
+            BTreeMap::new();
+        let extra_ca_pem = {
+            let oidc = self
+                .core
+                .oidc
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            for (k, (mapping, _disc)) in &oidc.providers {
+                let secret = oidc.client_secrets.get(k).cloned();
+                candidates.insert(k.clone(), (mapping.clone(), secret));
+            }
+            oidc.extra_ca_pem.clone()
+        };
+
+        // Also include SSO providers configured dynamically via `AdminCommandKind::ConfigureSso`
+        // (`cfg/sso/<org_id>/<provider_id>`).
+        {
+            let ctl = self
+                .core
+                .control
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            for (key, rec) in ctl.state().instances().iter() {
+                let Some(rest) = key.strip_prefix("cfg/sso/") else {
+                    continue;
+                };
+                let Some((org_str, prov_id)) = rest.split_once('/') else {
+                    continue;
+                };
+                let Ok(oid) = org_str.parse::<Id>() else {
+                    continue;
+                };
+                if let Some((mapping, secret)) = parse_control_sso_record(oid, prov_id, &rec.value)
+                {
+                    candidates.insert((oid, prov_id.to_owned()), (mapping, secret));
+                }
+            }
+        }
+
+        match (org_id, provider_id) {
+            (Some(o), Some(p)) => candidates
+                .remove(&(o, p.to_owned()))
+                .map(|(m, s)| (m, s, extra_ca_pem)),
+            _ => {
+                if candidates.len() == 1 {
+                    candidates
+                        .into_values()
+                        .next()
+                        .map(|(m, s)| (m, s, extra_ca_pem))
+                } else {
+                    None
+                }
+            }
+        }
+    }
+}
+
+fn parse_control_sso_record(
+    org_id: Id,
+    provider_id: &str,
+    raw: &[u8],
+) -> Option<(OidcProviderMapping, Option<String>)> {
+    let val: serde_json::Value = serde_json::from_slice(raw).ok()?;
+    let cfg = val.get("config").unwrap_or(&val);
+    let issuer = cfg
+        .get("Issuer")
+        .or_else(|| cfg.get("issuer"))
+        .and_then(serde_json::Value::as_str)?
+        .trim()
+        .to_owned();
+    let client_id = cfg
+        .get("ClientID")
+        .or_else(|| cfg.get("client_id"))
+        .and_then(serde_json::Value::as_str)?
+        .trim()
+        .to_owned();
+    let redirect_uri = cfg
+        .get("RedirectURL")
+        .or_else(|| cfg.get("redirect_uri"))
+        .or_else(|| cfg.get("redirect_url"))
+        .and_then(serde_json::Value::as_str)?
+        .trim()
+        .to_owned();
+    if issuer.is_empty() || client_id.is_empty() || redirect_uri.is_empty() {
+        return None;
+    }
+    let client_secret = cfg
+        .get("ClientSecret")
+        .or_else(|| cfg.get("client_secret"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let require_email_verified = cfg
+        .get("RequireVerifiedEmail")
+        .or_else(|| cfg.get("require_verified_email"))
+        .or_else(|| cfg.get("require_email_verified"))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+
+    let mut subject_to_user = BTreeMap::new();
+    if let Some(map) = cfg
+        .get("Subjects")
+        .or_else(|| cfg.get("subjects"))
+        .or_else(|| cfg.get("subject_map"))
+        .and_then(serde_json::Value::as_object)
+    {
+        for (sub, uid_v) in map {
+            if let Some(uid_s) = uid_v.as_str()
+                && let Ok(uid) = uid_s.parse::<Id>()
+            {
+                subject_to_user.insert(sub.clone(), uid);
+            }
+        }
+    }
+
+    Some((
+        OidcProviderMapping {
+            provider_id: provider_id.to_owned(),
+            org_id,
+            issuer,
+            client_id,
+            redirect_uri,
+            require_email_verified,
+            subject_to_user,
+            group_to_teams: BTreeMap::new(),
+        },
+        client_secret,
+    ))
 }
 
 fn non_empty_opt(opt: Option<&str>) -> Option<&str> {
@@ -857,7 +997,7 @@ where
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .insert(caller.principal, secret);
-                return Err(HttpFault::from(Cause::Invalid(InvalidReason::Batch)));
+                return Err(HttpFault::from(Cause::Unauthenticated));
             };
             let mut rng = OsRng;
             let env_key = self
@@ -939,47 +1079,65 @@ where
         browser_binding: &'a str,
     ) -> BoxFuture<'a, Result<OidcStartResponse, HttpFault>> {
         Box::pin(async move {
-            let mut oidc = self
-                .core
-                .oidc
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            let entry = match (req.org_id.as_deref(), req.provider_id.as_deref()) {
-                (Some(o), Some(p)) => {
-                    let org_id = parse_id(o)?;
-                    oidc.providers.get(&(org_id, p.to_owned())).cloned()
-                }
-                _ => {
-                    if oidc.providers.len() == 1 {
-                        oidc.providers.values().next().cloned()
-                    } else {
-                        None
-                    }
-                }
-            };
-            let Some((mapping, discovery)) = entry else {
+            let org_id = req.org_id.as_deref().map(parse_id).transpose()?;
+            let Some((mapping, _secret, extra_ca_pem)) =
+                self.resolve_oidc_provider(org_id, req.provider_id.as_deref())
+            else {
                 return Err(HttpFault::from(Cause::NotFound));
             };
+
+            let now = self.core.clock.now_wall();
+            // Check pending OIDC capacity BEFORE making any outbound discovery fetch (`O6-4`).
+            {
+                let oidc = self
+                    .core
+                    .oidc
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if !oidc.state_store.has_capacity(ctx.client_ip, now) {
+                    return Err(HttpFault::from(Fault::at(
+                        sp_model::Stage::NotCommitted,
+                        Cause::RetryableRefusal(sp_model::Refusal::RateLimited),
+                    )));
+                }
+            }
+
+            let allow_loopback_issuer = is_loopback_https_url(&mapping.issuer);
+            let allow_loopback_redirect = is_loopback_https_url(&mapping.redirect_uri);
+            let discovery = crate::oidc_http::fetch_oidc_discovery(
+                &mapping.issuer,
+                allow_loopback_issuer,
+                extra_ca_pem.as_deref(),
+            )
+            .await
+            .map_err(|e| HttpFault::from(e.into_discovery_cause()))?;
+
             let mut rng = OsRng;
-            let started = oidc
-                .state_store
-                .start(
-                    &mapping,
-                    &discovery,
-                    browser_binding,
-                    ctx.client_ip,
-                    self.core.clock.now_wall(),
-                    &mut rng,
-                )
-                .map_err(|e| match e {
-                    sp_auth::oidc::OidcError::PendingCapacityExceeded => {
-                        HttpFault::from(Fault::at(
+            let started = {
+                let mut oidc = self
+                    .core
+                    .oidc
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                oidc.state_store
+                    .start_with_loopback(
+                        &mapping,
+                        &discovery,
+                        browser_binding,
+                        ctx.client_ip,
+                        self.core.clock.now_wall(),
+                        &mut rng,
+                        allow_loopback_issuer,
+                        allow_loopback_redirect,
+                    )
+                    .map_err(|e| match e {
+                        OidcError::PendingCapacityExceeded => HttpFault::from(Fault::at(
                             sp_model::Stage::NotCommitted,
                             Cause::RetryableRefusal(sp_model::Refusal::RateLimited),
-                        ))
-                    }
-                    _ => HttpFault::from(Cause::Invalid(InvalidReason::Batch)),
-                })?;
+                        )),
+                        _ => HttpFault::from(Cause::Invalid(InvalidReason::Batch)),
+                    })?
+            };
             Ok(OidcStartResponse {
                 url: started.authorization_url,
             })
@@ -988,45 +1146,140 @@ where
 
     fn oidc_callback<'a>(
         &'a self,
-        _ctx: AuthContext,
+        ctx: AuthContext,
         state: &'a str,
         code: &'a str,
         browser_binding: &'a str,
     ) -> BoxFuture<'a, Result<SessionIssueResponse, HttpFault>> {
         Box::pin(async move {
-            if code.is_empty() || state.is_empty() {
+            if code.is_empty() || state.is_empty() || browser_binding.is_empty() {
                 return Err(HttpFault::from(Cause::Unauthenticated));
             }
-            {
+            let now = self.core.clock.now_wall();
+            let pending = {
                 let mut oidc = self
                     .core
                     .oidc
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
-                let providers: Vec<_> = oidc.providers.values().map(|(m, _)| m.clone()).collect();
-                let mut consumed = false;
-                for mapping in &providers {
-                    if oidc
-                        .state_store
-                        .consume_callback(
-                            mapping,
-                            state,
-                            browser_binding,
-                            self.core.clock.now_wall(),
-                        )
-                        .is_ok()
-                    {
-                        consumed = true;
-                        break;
-                    }
-                }
-                if !consumed {
-                    return Err(HttpFault::from(Cause::Unauthenticated));
-                }
+                oidc.state_store
+                    .consume_by_state(state, browser_binding, now)
+                    .map_err(|_| HttpFault::from(Cause::Unauthenticated))?
+            };
+
+            let Some((mapping, client_secret, extra_ca_pem)) =
+                self.resolve_oidc_provider(Some(pending.org_id), Some(&pending.provider_id))
+            else {
+                return Err(HttpFault::from(Cause::Unauthenticated));
+            };
+            if mapping.issuer != pending.issuer
+                || mapping.client_id != pending.client_id
+                || mapping.redirect_uri != pending.redirect_uri
+            {
+                return Err(HttpFault::from(Cause::Unauthenticated));
             }
-            // Outbound IdP token exchange requires a configured live IdP; without an IdP response
-            // we fail closed cleanly as unauthenticated rather than trusting an unverified code.
-            Err(HttpFault::from(Cause::Unauthenticated))
+
+            let allow_loopback = is_loopback_https_url(&mapping.issuer);
+            let discovery = crate::oidc_http::fetch_oidc_discovery(
+                &mapping.issuer,
+                allow_loopback,
+                extra_ca_pem.as_deref(),
+            )
+            .await
+            .map_err(|e| HttpFault::from(e.into_discovery_cause()))?;
+
+            let id_token = crate::oidc_http::exchange_oidc_code(
+                &discovery.token_endpoint,
+                &mapping.client_id,
+                client_secret.as_deref(),
+                &mapping.redirect_uri,
+                code,
+                &pending.pkce_verifier,
+                allow_loopback,
+                extra_ca_pem.as_deref(),
+            )
+            .await
+            .map_err(|e| HttpFault::from(e.into_exchange_cause()))?;
+
+            let jwks = crate::oidc_http::fetch_oidc_jwks(
+                &discovery.jwks_uri,
+                allow_loopback,
+                extra_ca_pem.as_deref(),
+            )
+            .await
+            .map_err(|e| HttpFault::from(e.into_exchange_cause()))?;
+
+            let verify_now = self.core.clock.now_wall();
+            let validation = IdTokenValidation {
+                expected_issuer: &mapping.issuer,
+                expected_client_id: &mapping.client_id,
+                expected_nonce: &pending.nonce,
+                require_email_verified: mapping.require_email_verified,
+                now: verify_now,
+                clock_skew_secs: DEFAULT_JWT_CLOCK_SKEW_SECS,
+            };
+            let verified = verify_id_token(&id_token, &jwks, &validation)
+                .map_err(|_| HttpFault::from(Cause::Unauthenticated))?;
+
+            let resolved = mapping.resolve_identity(&verified).map_err(|e| match e {
+                OidcError::UnmappedSubject => HttpFault::from(Cause::Forbidden),
+                _ => HttpFault::from(Cause::Unauthenticated),
+            })?;
+
+            // Re-verify explicit mapping and active user + org membership atomically before
+            // issuing the session (`internal/auth/oidc.go`, `D4-2`).
+            let (user_id, is_instance_admin, issued) = {
+                let mut auth = self
+                    .core
+                    .auth
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                let user = auth
+                    .store()
+                    .get_user(resolved.user_id)
+                    .map_err(HttpFault::from)?
+                    .ok_or_else(|| HttpFault::from(Cause::Forbidden))?;
+                if user.disabled {
+                    return Err(HttpFault::from(Cause::Forbidden));
+                }
+                let org = auth
+                    .store()
+                    .get_org(resolved.org_id)
+                    .map_err(HttpFault::from)?
+                    .ok_or_else(|| HttpFault::from(Cause::Forbidden))?;
+                if org.retired
+                    || (!org.members.contains(&user.id) && !org.admins.contains(&user.id))
+                {
+                    return Err(HttpFault::from(Cause::Forbidden));
+                }
+                let mut rng = OsRng;
+                let session_id = rng.random_id();
+                let issue_now = self.core.clock.now_wall();
+                let (issued, session_rec) = SessionRecord::issue(
+                    session_id,
+                    user.id,
+                    issue_now,
+                    auth.session_config(),
+                    &mut rng,
+                );
+                auth.store_mut()
+                    .put_session(session_rec)
+                    .map_err(HttpFault::from)?;
+                let _ = auth.store_mut().append_audit(
+                    Some(resolved.org_id),
+                    user.id,
+                    "oidc_login",
+                    vec![user.id],
+                    &resolved.provider_id,
+                    org.policy_epoch,
+                    sp_auth::audit::AuditOutcome::Allowed,
+                    ctx.request_id,
+                    issue_now,
+                );
+                (user.id, user.is_instance_admin, issued)
+            };
+
+            Ok(self.session_issue_from(user_id, is_instance_admin, issued))
         })
     }
 
@@ -1409,6 +1662,12 @@ where
                 .reason
                 .as_deref()
                 .filter(|r| !r.trim().is_empty())
+                .or_else(|| {
+                    req.payload
+                        .get("reason")
+                        .and_then(serde_json::Value::as_str)
+                        .filter(|r| !r.trim().is_empty())
+                })
                 .unwrap_or("admin_command")
                 .to_owned();
             let rng = OsRng;
@@ -1419,9 +1678,12 @@ where
                     if !caller.is_instance_admin {
                         return Err(HttpFault::from(Cause::Forbidden));
                     }
-                    let org_id = json_opt_id(&req.payload, "org_id")?
-                        .or_else(|| req.org_id.as_deref().and_then(|s| s.parse().ok()))
-                        .unwrap_or_else(|| rng.random_id());
+                    let org_id = match req.org_id.as_deref().filter(|s| !s.is_empty()) {
+                        Some(s) => parse_id(s)?,
+                        None => json_opt_id(&req.payload, "org_id")?
+                            .or(json_opt_id(&req.payload, "id")?)
+                            .unwrap_or_else(|| rng.random_id()),
+                    };
                     let name = json_req_str(&req.payload, "name")?.to_owned();
                     self.core
                         .commit_control_command_checked(
@@ -1470,8 +1732,9 @@ where
                     if !self.auth.caller_is_org_admin(caller, org_id) {
                         return Err(HttpFault::from(Cause::NotFound));
                     }
-                    let project_id =
-                        json_opt_id(&req.payload, "project_id")?.unwrap_or_else(|| rng.random_id());
+                    let project_id = json_opt_id(&req.payload, "project_id")?
+                        .or(json_opt_id(&req.payload, "id")?)
+                        .unwrap_or_else(|| rng.random_id());
                     let name = json_req_str(&req.payload, "name")?.to_owned();
                     self.core
                         .commit_control_command_checked(
@@ -1492,6 +1755,80 @@ where
                         )
                         .map_err(HttpFault::from)?;
                     affected.push(project_id.to_string());
+                }
+                AdminCommandKind::CreateUser => {
+                    // `create_user` writes the installation-wide user table (`internal/auth/admin.go`)
+                    // and therefore unconditionally requires instance-admin authority, even when the
+                    // caller supplies `org_id` (as `web/e2e-provision/provision.spec.ts` does).
+                    if !caller.is_instance_admin {
+                        return Err(HttpFault::from(Cause::Forbidden));
+                    }
+                    if let Some(org_s) = req.org_id.as_deref().filter(|s| !s.is_empty()) {
+                        let _ = parse_id(org_s)?;
+                    }
+                    let user_id = json_opt_id(&req.payload, "id")?
+                        .or(json_opt_id(&req.payload, "user_id")?)
+                        .unwrap_or_else(|| rng.random_id());
+                    let email = json_req_str(&req.payload, "email")?
+                        .trim()
+                        .to_ascii_lowercase();
+                    if !email.contains('@')
+                        || email.starts_with('@')
+                        || email.ends_with('@')
+                        || email.chars().any(char::is_whitespace)
+                    {
+                        return Err(HttpFault::from(Cause::Invalid(InvalidReason::Batch)));
+                    }
+                    let instance_admin = caller.is_instance_admin
+                        && req
+                            .payload
+                            .get("instance_admin")
+                            .and_then(serde_json::Value::as_bool)
+                            .unwrap_or(false);
+                    let enabled = req
+                        .payload
+                        .get("enabled")
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(true);
+                    let pw_bytes = if let Some(pw) = req
+                        .payload
+                        .get("password")
+                        .and_then(serde_json::Value::as_str)
+                        .filter(|p| !p.is_empty())
+                    {
+                        let mut pw_rng = OsRng;
+                        sp_auth::password::hash_password(
+                            pw,
+                            self.core.config.password_params,
+                            &mut pw_rng,
+                        )
+                        .map_err(|_| HttpFault::from(Cause::Invalid(InvalidReason::Batch)))?
+                        .as_str()
+                        .as_bytes()
+                        .to_vec()
+                    } else {
+                        b"unusable-no-local-password".to_vec()
+                    };
+                    self.core
+                        .commit_control_command_checked(
+                            cmd_id,
+                            Some(expected),
+                            CommandScope::InstanceAdmin,
+                            Precondition::None,
+                            Body::UpsertUser {
+                                user: user_id,
+                                email,
+                                password_hash: pw_bytes,
+                                instance_admin,
+                                enabled,
+                                actor: caller.principal,
+                                audit_id: rng.random_id(),
+                                request_id: ctx.request_id,
+                                reason,
+                            },
+                        )
+                        .map_err(HttpFault::from)?;
+                    affected.push(user_id.to_string());
                 }
                 AdminCommandKind::CreateTeam | AdminCommandKind::UpdateTeam => {
                     let org_id = req
@@ -1548,84 +1885,112 @@ where
                         return Err(HttpFault::from(Cause::NotFound));
                     }
                     let user_id = parse_id(json_req_str(&req.payload, "user_id")?)?;
-                    let org_admin = req
+                    let enabled = req
                         .payload
-                        .get("org_admin")
+                        .get("enabled")
                         .and_then(serde_json::Value::as_bool)
-                        .unwrap_or(false);
-                    let mut checked_first = false;
-                    // Optionally create user if email supplied and user doesn't exist yet.
-                    if let Some(email) =
-                        req.payload.get("email").and_then(serde_json::Value::as_str)
-                    {
-                        let exists = {
-                            let ctl = self
-                                .core
-                                .control
-                                .lock()
-                                .unwrap_or_else(PoisonError::into_inner);
-                            ctl.state().registry().user(user_id).is_some()
-                        };
-                        if !exists {
-                            let pw_bytes = if let Some(pw) = req
-                                .payload
-                                .get("password")
-                                .and_then(serde_json::Value::as_str)
-                            {
-                                let mut pw_rng = OsRng;
-                                sp_auth::password::hash_password(
-                                    pw,
-                                    self.core.config.password_params,
-                                    &mut pw_rng,
-                                )
-                                .map_err(|_| HttpFault::from(Cause::Invalid(InvalidReason::Batch)))?
-                                .as_str()
-                                .as_bytes()
-                                .to_vec()
-                            } else {
-                                b"unusable-no-local-password".to_vec()
+                        .unwrap_or(true);
+                    if !enabled {
+                        self.core
+                            .commit_control_command_checked(
+                                cmd_id,
+                                Some(expected),
+                                CommandScope::OrgScoped { org: org_id },
+                                Precondition::None,
+                                Body::RevokeMembership {
+                                    org: org_id,
+                                    user: user_id,
+                                    actor: caller.principal,
+                                    audit_id: rng.random_id(),
+                                    request_id: ctx.request_id,
+                                    reason,
+                                },
+                            )
+                            .map_err(HttpFault::from)?;
+                        affected.push(user_id.to_string());
+                    } else {
+                        let org_admin = req
+                            .payload
+                            .get("org_admin")
+                            .or_else(|| req.payload.get("admin"))
+                            .and_then(serde_json::Value::as_bool)
+                            .unwrap_or(false);
+                        let mut checked_first = false;
+                        // Optionally create user if email supplied and user doesn't exist yet.
+                        if let Some(email) =
+                            req.payload.get("email").and_then(serde_json::Value::as_str)
+                        {
+                            let exists = {
+                                let ctl = self
+                                    .core
+                                    .control
+                                    .lock()
+                                    .unwrap_or_else(PoisonError::into_inner);
+                                ctl.state().registry().user(user_id).is_some()
                             };
-                            self.core
-                                .commit_control_command_checked(
-                                    rng.random_id(),
-                                    Some(expected),
-                                    CommandScope::InstanceAdmin,
-                                    Precondition::None,
-                                    Body::UpsertUser {
-                                        user: user_id,
-                                        email: email.trim().to_ascii_lowercase(),
-                                        password_hash: pw_bytes,
-                                        instance_admin: false,
-                                        enabled: true,
-                                        actor: caller.principal,
-                                        audit_id: rng.random_id(),
-                                        request_id: ctx.request_id,
-                                        reason: reason.clone(),
-                                    },
-                                )
-                                .map_err(HttpFault::from)?;
-                            checked_first = true;
+                            if !exists {
+                                let pw_bytes = if let Some(pw) = req
+                                    .payload
+                                    .get("password")
+                                    .and_then(serde_json::Value::as_str)
+                                {
+                                    let mut pw_rng = OsRng;
+                                    sp_auth::password::hash_password(
+                                        pw,
+                                        self.core.config.password_params,
+                                        &mut pw_rng,
+                                    )
+                                    .map_err(|_| {
+                                        HttpFault::from(Cause::Invalid(InvalidReason::Batch))
+                                    })?
+                                    .as_str()
+                                    .as_bytes()
+                                    .to_vec()
+                                } else {
+                                    b"unusable-no-local-password".to_vec()
+                                };
+                                self.core
+                                    .commit_control_command_checked(
+                                        rng.random_id(),
+                                        Some(expected),
+                                        CommandScope::InstanceAdmin,
+                                        Precondition::None,
+                                        Body::UpsertUser {
+                                            user: user_id,
+                                            email: email.trim().to_ascii_lowercase(),
+                                            password_hash: pw_bytes,
+                                            instance_admin: false,
+                                            enabled: true,
+                                            actor: caller.principal,
+                                            audit_id: rng.random_id(),
+                                            request_id: ctx.request_id,
+                                            reason: reason.clone(),
+                                        },
+                                    )
+                                    .map_err(HttpFault::from)?;
+                                checked_first = true;
+                            }
                         }
+                        self.core
+                            .commit_control_command_checked(
+                                cmd_id,
+                                if checked_first { None } else { Some(expected) },
+                                CommandScope::OrgScoped { org: org_id },
+                                Precondition::None,
+                                Body::UpsertMembership {
+                                    org: org_id,
+                                    user: user_id,
+                                    org_admin,
+                                    active: true,
+                                    actor: caller.principal,
+                                    audit_id: rng.random_id(),
+                                    request_id: ctx.request_id,
+                                    reason,
+                                },
+                            )
+                            .map_err(HttpFault::from)?;
+                        affected.push(user_id.to_string());
                     }
-                    self.core
-                        .commit_control_command_checked(
-                            cmd_id,
-                            if checked_first { None } else { Some(expected) },
-                            CommandScope::OrgScoped { org: org_id },
-                            Precondition::None,
-                            Body::UpsertMembership {
-                                org: org_id,
-                                user: user_id,
-                                org_admin,
-                                active: true,
-                                actor: caller.principal,
-                                audit_id: rng.random_id(),
-                                request_id: ctx.request_id,
-                                reason,
-                            },
-                        )
-                        .map_err(HttpFault::from)?;
-                    affected.push(user_id.to_string());
                 }
                 AdminCommandKind::RemoveMember => {
                     let org_id = req
@@ -1667,27 +2032,54 @@ where
                         return Err(HttpFault::from(Cause::NotFound));
                     }
                     let project_id = parse_id(json_req_str(&req.payload, "project_id")?)?;
-                    let principal = parse_id(json_req_str(&req.payload, "principal")?)?;
-                    let permissions = json_perm_set(&req.payload, "permissions")?;
-                    self.core
-                        .commit_control_command_checked(
-                            cmd_id,
-                            Some(expected),
-                            CommandScope::OrgScoped { org: org_id },
-                            Precondition::None,
-                            Body::UpsertRoleGrant {
-                                org: org_id,
-                                project: project_id,
-                                principal,
-                                permissions,
-                                enabled: true,
-                                actor: caller.principal,
-                                audit_id: rng.random_id(),
-                                request_id: ctx.request_id,
-                                reason,
-                            },
-                        )
-                        .map_err(HttpFault::from)?;
+                    let principal = json_opt_id(&req.payload, "principal")?
+                        .or(json_opt_id(&req.payload, "user_id")?)
+                        .ok_or_else(|| HttpFault::from(Cause::Invalid(InvalidReason::Batch)))?;
+                    let enabled = req
+                        .payload
+                        .get("enabled")
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(true);
+                    if !enabled {
+                        self.core
+                            .commit_control_command_checked(
+                                cmd_id,
+                                Some(expected),
+                                CommandScope::OrgScoped { org: org_id },
+                                Precondition::None,
+                                Body::RevokeRoleGrant {
+                                    org: org_id,
+                                    project: project_id,
+                                    principal,
+                                    actor: caller.principal,
+                                    audit_id: rng.random_id(),
+                                    request_id: ctx.request_id,
+                                    reason,
+                                },
+                            )
+                            .map_err(HttpFault::from)?;
+                    } else {
+                        let permissions = json_perm_set(&req.payload, "permissions")?;
+                        self.core
+                            .commit_control_command_checked(
+                                cmd_id,
+                                Some(expected),
+                                CommandScope::OrgScoped { org: org_id },
+                                Precondition::None,
+                                Body::UpsertRoleGrant {
+                                    org: org_id,
+                                    project: project_id,
+                                    principal,
+                                    permissions,
+                                    enabled: true,
+                                    actor: caller.principal,
+                                    audit_id: rng.random_id(),
+                                    request_id: ctx.request_id,
+                                    reason,
+                                },
+                            )
+                            .map_err(HttpFault::from)?;
+                    }
                     affected.push(principal.to_string());
                 }
                 AdminCommandKind::RevokePermission => {
@@ -1843,7 +2235,21 @@ where
                     if !self.auth.caller_is_org_admin(caller, org_id) {
                         return Err(HttpFault::from(Cause::NotFound));
                     }
-                    let item_id = rng.random_id();
+                    let item_key = if let Some(explicit) = req
+                        .payload
+                        .get("id")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        if explicit.contains('/') || explicit.contains("..") || explicit.len() > 128
+                        {
+                            return Err(HttpFault::from(Cause::Invalid(InvalidReason::Batch)));
+                        }
+                        explicit.to_owned()
+                    } else {
+                        rng.random_id().to_string()
+                    };
                     let prefix = if req.kind == AdminCommandKind::ConfigureSso {
                         "cfg/sso"
                     } else {
@@ -1861,12 +2267,12 @@ where
                             CommandScope::InstanceAdmin,
                             Precondition::None,
                             Body::PutInstanceRecord {
-                                key: format!("{prefix}/{org_id}/{item_id}"),
+                                key: format!("{prefix}/{org_id}/{item_key}"),
                                 value: bytes,
                             },
                         )
                         .map_err(HttpFault::from)?;
-                    affected.push(item_id.to_string());
+                    affected.push(item_key);
                 }
             }
 
@@ -2463,13 +2869,13 @@ where
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct PersistedResourceRegistry {
-    #[serde(default)]
+    #[serde(default, alias = "service_id")]
     service_ids: Vec<String>,
-    #[serde(default)]
+    #[serde(default, alias = "environment_id")]
     environment_ids: Vec<String>,
-    #[serde(default)]
+    #[serde(default, alias = "build_id")]
     build_ids: Vec<String>,
-    #[serde(default)]
+    #[serde(default, alias = "instance_pseudonym")]
     instance_pseudonyms: Vec<String>,
 }
 
@@ -2636,6 +3042,7 @@ where
     };
     let allowed_signals = if let Some(arr) = policy_json
         .get("allowed_signals")
+        .or_else(|| policy_json.get("kinds"))
         .and_then(serde_json::Value::as_array)
     {
         let mut out = Vec::with_capacity(arr.len());
@@ -3495,7 +3902,11 @@ where
             // policy never leaves behind a half-onboarded orphan source.
             let parsed_resources = parse_source_resources(&req.policy)?;
             let mut rng = OsRng;
-            let source_id = rng.random_id();
+            let source_id = req
+                .source
+                .trim()
+                .parse::<Id>()
+                .unwrap_or_else(|_| rng.random_id());
             let (policy_body, policy_rev) = build_publish_policy_body(
                 &self.core,
                 org_id,

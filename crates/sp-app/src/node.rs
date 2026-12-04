@@ -132,9 +132,14 @@ pub struct OidcFileProvider {
     pub provider_id: String,
     pub issuer: String,
     pub client_id: String,
+    #[serde(default)]
+    pub client_secret: Option<String>,
     pub redirect_uri: String,
+    #[serde(default)]
     pub authorization_endpoint: String,
+    #[serde(default)]
     pub token_endpoint: String,
+    #[serde(default)]
     pub jwks_uri: String,
     #[serde(default)]
     pub require_verified_email: bool,
@@ -149,9 +154,12 @@ pub struct OidcFileConfig {
     pub providers: Vec<OidcFileProvider>,
 }
 
-/// Loaded OIDC runtime state (providers, pending PKCE state store, subject mappings).
+/// Loaded OIDC runtime state (providers, optional client secrets, optional custom CA PEM, and
+/// pending PKCE state store).
 pub struct OidcRuntime {
     pub providers: BTreeMap<(Id, String), (OidcProviderMapping, OidcDiscovery)>,
+    pub client_secrets: BTreeMap<(Id, String), String>,
+    pub extra_ca_pem: Option<Vec<u8>>,
     pub state_store: PendingOidcStore,
 }
 
@@ -159,6 +167,8 @@ impl OidcRuntime {
     pub fn empty() -> Self {
         Self {
             providers: BTreeMap::new(),
+            client_secrets: BTreeMap::new(),
+            extra_ca_pem: None,
             state_store: PendingOidcStore::default(),
         }
     }
@@ -200,6 +210,12 @@ impl OidcRuntime {
                 subject_to_user,
                 group_to_teams: BTreeMap::new(),
             };
+            if let Some(secret) = p.client_secret
+                && !secret.is_empty()
+            {
+                rt.client_secrets
+                    .insert((org_id, p.provider_id.clone()), secret);
+            }
             rt.providers
                 .insert((org_id, p.provider_id), (mapping, disc));
         }
