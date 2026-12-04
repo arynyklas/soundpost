@@ -438,15 +438,15 @@ async fn auth_cookie_protected(
     if !check_same_origin(method, headers, uri.authority().map(|a| a.as_str())) {
         return Err(HttpFault::from(Cause::Forbidden));
     }
-    let csrf = extract_csrf_token(headers).map_err(HttpFault::from)?;
     let raw_cookie = extract_cookie(headers, &state.config.session_cookie_name)
         .ok_or_else(|| HttpFault::from(Cause::Unauthenticated))?;
-    state.backends.auth.verify_csrf(&raw_cookie, &csrf).await?;
     let caller = state
         .backends
         .auth
         .authenticate_session(&raw_cookie)
         .await?;
+    let csrf = extract_csrf_token(headers).map_err(HttpFault::from)?;
+    state.backends.auth.verify_csrf(&raw_cookie, &csrf).await?;
     Ok((caller, raw_cookie))
 }
 

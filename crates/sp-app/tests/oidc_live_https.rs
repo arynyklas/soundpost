@@ -1205,8 +1205,23 @@ async fn live_localhost_issuer_with_ipv4_only_idp_and_admin_command_guards() {
                 "revision": "1",
                 "enabled": true,
                 "class": "structured",
-                "kinds": ["metric"],
-                "templates": [],
+                "kinds": ["metric", "log"],
+                "templates": [{
+                    "id": "signin",
+                    "revision": "1",
+                    "line": "User {name} signed in",
+                    "severity": "info",
+                    "fields": [{
+                        "name": "name",
+                        "type": "string",
+                        "max_bytes": 128,
+                        "sensitivity": "metadata",
+                        "values": ["alice", "bob"]
+                    }]
+                }],
+                "max_bytes": "1048576",
+                "max_series": "1000",
+                "replay": false,
                 "resources": {
                     "service_id": [svc_id],
                     "environment_id": [env_id],
@@ -1229,10 +1244,22 @@ async fn live_localhost_issuer_with_ipv4_only_idp_and_admin_command_guards() {
         "source onboard failed: {}",
         String::from_utf8_lossy(&onboard_resp.body)
     );
+    let onboard_json =
+        serde_json::from_slice::<serde_json::Value>(&onboard_resp.body).expect("json");
     assert_eq!(
-        serde_json::from_slice::<serde_json::Value>(&onboard_resp.body).expect("json")["source_id"]
-            .as_str(),
+        onboard_json["source_id"].as_str(),
         Some(explicit_source_id.as_str())
+    );
+    assert_eq!(onboard_json["descriptor"]["slots"].as_u64(), Some(64));
+    assert_eq!(
+        onboard_json["policy"]["algorithm"].as_str(),
+        Some("Ed25519")
+    );
+    assert!(
+        onboard_json["trusted_keys"]
+            .as_object()
+            .is_some_and(|m| !m.is_empty()),
+        "trusted_keys must be present on source onboard"
     );
 
     // Configure SSO with `https://localhost:<port>` issuer and verify full live flow.

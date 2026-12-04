@@ -71,7 +71,7 @@ use sp_model::{
 use sp_sim::Wall;
 use sp_storage::live::SubscribeRequest;
 
-use crate::crypto::{OsRng, hex_encode};
+use crate::crypto::{OsRng, base64url_encode_nopad, hex_encode};
 use crate::node::AppCore;
 
 const DEFAULT_POLICY_TTL_NS: u64 = 24 * 3_600 * 1_000_000_000;
@@ -518,6 +518,24 @@ fn parse_permission(raw: &str) -> Result<Permission, HttpFault> {
         "org.admin" => Ok(Permission::OrgAdmin),
         "instance.admin" => Ok(Permission::InstanceAdmin),
         _ => Err(HttpFault::from(Cause::Invalid(InvalidReason::Batch))),
+    }
+}
+
+fn permission_as_str(perm: Permission) -> &'static str {
+    match perm {
+        Permission::TelemetryRead => "telemetry.read",
+        Permission::TelemetryIngest => "telemetry.ingest",
+        Permission::RawRead => "raw.read",
+        Permission::ArtifactsRead => "artifacts.read",
+        Permission::ArtifactsWrite => "artifacts.write",
+        Permission::ReplayRead => "replay.read",
+        Permission::ProfilesRead => "profiles.read",
+        Permission::IssuesWrite => "issues.write",
+        Permission::IncidentsWrite => "incidents.write",
+        Permission::RulesWrite => "rules.write",
+        Permission::PolicyWrite => "policy.write",
+        Permission::OrgAdmin => "org.admin",
+        Permission::InstanceAdmin => "instance.admin",
     }
 }
 
@@ -1411,6 +1429,7 @@ where
             if !self.caller_is_org_admin(caller, org_id) {
                 return Err(HttpFault::from(Cause::NotFound));
             }
+            let now_ns = self.core.clock.now_wall().as_nanos();
             let auth = self
                 .core
                 .auth
@@ -1421,12 +1440,29 @@ where
                 .list_server_tokens_for_org(org_id)
                 .into_iter()
                 .map(|t| {
+                    let expires = format_canonical_u64(t.expires_at.as_nanos());
+                    let state = if t.revoked {
+                        "revoked"
+                    } else if t.expires_at.as_nanos() <= now_ns {
+                        "expired"
+                    } else {
+                        "active"
+                    };
+                    let permissions: Vec<&'static str> = t
+                        .permissions
+                        .iter()
+                        .copied()
+                        .map(permission_as_str)
+                        .collect();
                     serde_json::json!({
                         "id": t.id.to_string(),
                         "org_id": t.org.to_string(),
                         "principal": t.principal.to_string(),
                         "projects": t.projects.iter().map(Id::to_string).collect::<Vec<_>>(),
-                        "expires_at_ns": format_canonical_u64(t.expires_at.as_nanos()),
+                        "permissions": permissions,
+                        "expires": expires,
+                        "expires_at_ns": expires,
+                        "state": state,
                         "revoked": t.revoked,
                     })
                 })
@@ -1885,11 +1921,12 @@ where
                         return Err(HttpFault::from(Cause::NotFound));
                     }
                     let user_id = parse_id(json_req_str(&req.payload, "user_id")?)?;
-                    let enabled = req
-                        .payload
-                        .get("enabled")
-                        .and_then(serde_json::Value::as_bool)
-                        .unwrap_or(true);
+                    let enabled = match req.payload.get("enabled") {
+                        None => true,
+                        Some(v) => v
+                            .as_bool()
+                            .ok_or_else(|| HttpFault::from(Cause::Invalid(InvalidReason::Batch)))?,
+                    };
                     if !enabled {
                         self.core
                             .commit_control_command_checked(
@@ -2012,6 +2049,43 @@ where
                             Body::RevokeMembership {
                                 org: org_id,
                                 user: user_id,
+                                actor: caller.principal,
+                                audit_id: rng.random_id(),
+                                request_id: ctx.request_id,
+                                reason,
+                            },
+                        )
+                        .map_err(HttpFault::from)?;
+                    affected.push(user_id.to_string());
+                }
+                AdminCommandKind::OrgAdmin => {
+                    let org_id = req
+                        .org_id
+                        .as_deref()
+                        .map(parse_id)
+                        .transpose()?
+                        .ok_or_else(|| HttpFault::from(Cause::Invalid(InvalidReason::Batch)))?;
+                    if !self.auth.caller_is_org_admin(caller, org_id) {
+                        return Err(HttpFault::from(Cause::NotFound));
+                    }
+                    let user_id = parse_id(json_req_str(&req.payload, "user_id")?)?;
+                    let enabled = match req.payload.get("enabled") {
+                        None => true,
+                        Some(v) => v
+                            .as_bool()
+                            .ok_or_else(|| HttpFault::from(Cause::Invalid(InvalidReason::Batch)))?,
+                    };
+                    self.core
+                        .commit_control_command_checked(
+                            cmd_id,
+                            Some(expected),
+                            CommandScope::OrgScoped { org: org_id },
+                            Precondition::None,
+                            Body::UpsertMembership {
+                                org: org_id,
+                                user: user_id,
+                                org_admin: enabled,
+                                active: true,
                                 actor: caller.principal,
                                 audit_id: rng.random_id(),
                                 request_id: ctx.request_id,
@@ -3009,6 +3083,26 @@ where
     Ok(Some((org_id, wrapped.view)))
 }
 
+fn parse_u64_policy_field(
+    obj: &serde_json::Value,
+    keys: &[&str],
+) -> Result<Option<u64>, HttpFault> {
+    for &key in keys {
+        if let Some(v) = obj.get(key) {
+            if let Some(n) = v.as_u64() {
+                return Ok(Some(n));
+            }
+            if let Some(s) = v.as_str() {
+                let n = parse_canonical_u64(s)
+                    .map_err(|_| HttpFault::from(Cause::Invalid(InvalidReason::Batch)))?;
+                return Ok(Some(n));
+            }
+            return Err(HttpFault::from(Cause::Invalid(InvalidReason::Batch)));
+        }
+    }
+    Ok(None)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_publish_policy_body<D>(
     core: &AppCore<D>,
@@ -3040,7 +3134,7 @@ where
             .source(org, project, source)
             .map_or(1, |s| s.active_policy_revision.saturating_add(1).max(1))
     };
-    let allowed_signals = if let Some(arr) = policy_json
+    let mut allowed_signals = if let Some(arr) = policy_json
         .get("allowed_signals")
         .or_else(|| policy_json.get("kinds"))
         .and_then(serde_json::Value::as_array)
@@ -3068,40 +3162,65 @@ where
             Signal::Condition,
         ]
     };
+    if let Some(replay_val) = policy_json.get("replay") {
+        let replay = replay_val
+            .as_bool()
+            .ok_or_else(|| HttpFault::from(Cause::Invalid(InvalidReason::Batch)))?;
+        if replay && !allowed_signals.contains(&Signal::ReplayChunk) {
+            allowed_signals.push(Signal::ReplayChunk);
+        }
+    }
     let mut templates = Vec::new();
     if let Some(arr) = policy_json
         .get("templates")
         .and_then(serde_json::Value::as_array)
     {
         for t in arr {
-            let tid = json_req_str(t, "template_id")?.to_owned();
-            let trev = t
-                .get("revision")
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or(1);
-            let pattern = json_req_str(t, "pattern")?.to_owned();
+            let tid = t
+                .get("id")
+                .or_else(|| t.get("template_id"))
+                .and_then(serde_json::Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| HttpFault::from(Cause::Invalid(InvalidReason::Batch)))?
+                .to_owned();
+            let trev = parse_u64_policy_field(t, &["revision"])?.unwrap_or(1);
+            let pattern = t
+                .get("line")
+                .or_else(|| t.get("pattern"))
+                .and_then(serde_json::Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| HttpFault::from(Cause::Invalid(InvalidReason::Batch)))?
+                .to_owned();
             let mut fields = Vec::new();
             if let Some(farr) = t.get("fields").and_then(serde_json::Value::as_array) {
                 for f in farr {
                     let fname = json_req_str(f, "name")?.to_owned();
                     let ftype = f
-                        .get("field_type")
+                        .get("type")
+                        .or_else(|| f.get("field_type"))
                         .and_then(serde_json::Value::as_str)
                         .unwrap_or("string")
                         .to_owned();
                     let allowed_values = f
-                        .get("allowed_values")
+                        .get("values")
+                        .or_else(|| f.get("allowed_values"))
                         .and_then(serde_json::Value::as_array)
                         .map(|a| {
                             a.iter()
-                                .filter_map(|x| x.as_str().map(str::to_owned))
+                                .map(|x| match x {
+                                    serde_json::Value::String(s) => s.clone(),
+                                    other => other.to_string(),
+                                })
                                 .collect()
                         })
                         .unwrap_or_default();
                     let restricted_raw = f
                         .get("restricted_raw")
                         .and_then(serde_json::Value::as_bool)
-                        .unwrap_or(false);
+                        .unwrap_or_else(|| {
+                            f.get("sensitivity").and_then(serde_json::Value::as_str)
+                                == Some("restricted_raw")
+                        });
                     fields.push(TemplateFieldSpec {
                         name: fname,
                         field_type: ftype,
@@ -3173,18 +3292,12 @@ where
         signed_at_ns: now_ns,
     };
 
-    let byte_cap = policy_json
-        .get("byte_cap")
-        .and_then(serde_json::Value::as_u64)
+    let byte_cap = parse_u64_policy_field(policy_json, &["byte_cap", "max_bytes"])?
         .unwrap_or(DEFAULT_QUOTA_BYTES);
-    let series_cap = policy_json
-        .get("series_cap")
-        .and_then(serde_json::Value::as_u64)
+    let series_cap = parse_u64_policy_field(policy_json, &["series_cap", "max_series"])?
         .unwrap_or(DEFAULT_QUOTA_SERIES);
-    let field_cap = policy_json
-        .get("field_cap")
-        .and_then(serde_json::Value::as_u64)
-        .unwrap_or(DEFAULT_QUOTA_FIELDS);
+    let field_cap =
+        parse_u64_policy_field(policy_json, &["field_cap"])?.unwrap_or(DEFAULT_QUOTA_FIELDS);
 
     let body = Body::PublishTypedSourcePolicy {
         org,
@@ -3619,6 +3732,51 @@ where
         }
     }
 
+    fn build_signed_policy_bundle(
+        &self,
+        grant: &SourceGrant,
+    ) -> Result<(serde_json::Value, serde_json::Value, serde_json::Value), HttpFault> {
+        let now_ns = self.core.clock.now_wall().as_nanos();
+        let expires_ns = now_ns.saturating_add(DEFAULT_POLICY_TTL_NS);
+        let payload = CapturePolicyPayload::build(
+            grant.org,
+            grant.project,
+            grant.source,
+            grant.policy_revision,
+            expires_ns,
+            grant.credential_active && !grant.scope_retired,
+            grant.enabled,
+            !grant.fence.is_settled(),
+            &grant.allowed_signals,
+            grant.replay_enabled,
+        )
+        .map_err(|e| HttpFault::from(e.to_fault()))?;
+        let envelope = self
+            .core
+            .policy_signer
+            .sign_payload(&payload)
+            .map_err(|e| HttpFault::from(e.to_fault()))?;
+        let descriptor = grant.descriptor();
+        let env_bytes = envelope
+            .encode_canonical_json()
+            .map_err(|e| HttpFault::from(e.to_fault()))?;
+        let env_val: serde_json::Value =
+            serde_json::from_slice(&env_bytes).map_err(|_| HttpFault::from(Cause::FailedClosed))?;
+        let desc_val = serde_json::json!({
+            "version": descriptor.version,
+            "org": descriptor.org.to_string(),
+            "project": descriptor.project.to_string(),
+            "source": descriptor.source.to_string(),
+            "routing_version": descriptor.routing_version,
+            "slots": descriptor.route_slots,
+            "policy_revision": format_canonical_u64(descriptor.policy_revision),
+        });
+        let key_id = self.core.policy_signer.key_id();
+        let pub_b64 = base64url_encode_nopad(&self.core.policy_signer.public_key());
+        let trusted_keys = serde_json::json!({ key_id: pub_b64 });
+        Ok((desc_val, env_val, trusted_keys))
+    }
+
     /// Pull-based OpenMetrics scrape adapter (`sp-ingest::adapters::decode_openmetrics`) committing
     /// through the exact same normalized ingest & durable Raft pipeline as the HTTP push adapters.
     pub async fn ingest_openmetrics_text(
@@ -3820,44 +3978,11 @@ where
     ) -> BoxFuture<'_, Result<serde_json::Value, HttpFault>> {
         Box::pin(async move {
             let grant = self.resolve_source_grant(&auth)?;
-            let now_ns = self.core.clock.now_wall().as_nanos();
-            let expires_ns = now_ns.saturating_add(DEFAULT_POLICY_TTL_NS);
-            let payload = CapturePolicyPayload::build(
-                grant.org,
-                grant.project,
-                grant.source,
-                grant.policy_revision,
-                expires_ns,
-                grant.credential_active && !grant.scope_retired,
-                grant.enabled,
-                !grant.fence.is_settled(),
-                &grant.allowed_signals,
-                grant.replay_enabled,
-            )
-            .map_err(|e| HttpFault::from(e.to_fault()))?;
-            let envelope = self
-                .core
-                .policy_signer
-                .sign_payload(&payload)
-                .map_err(|e| HttpFault::from(e.to_fault()))?;
-            let descriptor = grant.descriptor();
-            let env_bytes = envelope
-                .encode_canonical_json()
-                .map_err(|e| HttpFault::from(e.to_fault()))?;
-            let env_val: serde_json::Value = serde_json::from_slice(&env_bytes)
-                .map_err(|_| HttpFault::from(Cause::FailedClosed))?;
-            let desc_val = serde_json::json!({
-                "version": descriptor.version,
-                "org": descriptor.org.to_string(),
-                "project": descriptor.project.to_string(),
-                "source": descriptor.source.to_string(),
-                "routing_version": descriptor.routing_version,
-                "route_slots": descriptor.route_slots,
-                "policy_revision": format_canonical_u64(descriptor.policy_revision),
-            });
+            let (desc_val, env_val, trusted_keys) = self.build_signed_policy_bundle(&grant)?;
             Ok(serde_json::json!({
                 "descriptor": desc_val,
                 "policy": env_val,
+                "trusted_keys": trusted_keys,
                 "public_key_hex": hex_encode(&self.core.policy_signer.public_key()),
                 "key_id": self.core.policy_signer.key_id(),
             }))
@@ -3990,6 +4115,75 @@ where
                     .map_err(HttpFault::from)?;
             }
 
+            let auth_hdr = if req.browser {
+                IngestAuthHeader::Browser {
+                    key: raw_cred.expose().to_owned(),
+                    origin: req.origins.first().cloned().unwrap_or_default(),
+                }
+            } else {
+                IngestAuthHeader::Private {
+                    token: raw_cred.expose().to_owned(),
+                    origin: None,
+                }
+            };
+            let (desc_val, env_val, trusted_keys) = match self.resolve_source_grant(&auth_hdr) {
+                Ok(grant) => self.build_signed_policy_bundle(&grant)?,
+                Err(_) => {
+                    // Fallback when a browser source has no origins configured yet: build the
+                    // canonical descriptor & signed policy directly from the committed policy.
+                    let now_ns = self.core.clock.now_wall().as_nanos();
+                    let expires_ns = now_ns.saturating_add(DEFAULT_POLICY_TTL_NS);
+                    let allowed_signals: std::collections::BTreeSet<Signal> = {
+                        let ctl = self
+                            .core
+                            .control
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner);
+                        ctl.state()
+                            .registry()
+                            .typed_policy(org_id, project_id, source_id)
+                            .map(|p| p.allowed_signals.iter().copied().collect())
+                            .unwrap_or_default()
+                    };
+                    let replay_enabled = allowed_signals.contains(&Signal::ReplayChunk);
+                    let payload = CapturePolicyPayload::build(
+                        org_id,
+                        project_id,
+                        source_id,
+                        policy_rev,
+                        expires_ns,
+                        true,
+                        true,
+                        false,
+                        &allowed_signals,
+                        replay_enabled,
+                    )
+                    .map_err(|e| HttpFault::from(e.to_fault()))?;
+                    let envelope = self
+                        .core
+                        .policy_signer
+                        .sign_payload(&payload)
+                        .map_err(|e| HttpFault::from(e.to_fault()))?;
+                    let env_bytes = envelope
+                        .encode_canonical_json()
+                        .map_err(|e| HttpFault::from(e.to_fault()))?;
+                    let env_val: serde_json::Value = serde_json::from_slice(&env_bytes)
+                        .map_err(|_| HttpFault::from(Cause::FailedClosed))?;
+                    let desc_val = serde_json::json!({
+                        "version": 1u8,
+                        "org": org_id.to_string(),
+                        "project": project_id.to_string(),
+                        "source": source_id.to_string(),
+                        "routing_version": 1u8,
+                        "slots": sp_model::ROUTE_SLOTS,
+                        "policy_revision": format_canonical_u64(policy_rev),
+                    });
+                    let key_id = self.core.policy_signer.key_id();
+                    let pub_b64 = base64url_encode_nopad(&self.core.policy_signer.public_key());
+                    (desc_val, env_val, serde_json::json!({ key_id: pub_b64 }))
+                }
+            };
+
             Ok(serde_json::json!({
                 "source_id": source_id.to_string(),
                 "org_id": org_id.to_string(),
@@ -3998,6 +4192,9 @@ where
                 "browser": req.browser,
                 "credential": raw_cred.expose(),
                 "policy_revision": format_canonical_u64(policy_rev),
+                "descriptor": desc_val,
+                "policy": env_val,
+                "trusted_keys": trusted_keys,
                 "public_key_hex": hex_encode(&self.core.policy_signer.public_key()),
                 "key_id": self.core.policy_signer.key_id(),
             }))

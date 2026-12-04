@@ -2120,3 +2120,398 @@ async fn adversarial_tls12_timeout_chunked_correlation_and_wire_edges() {
     assert!(!bad_204_case.is_clean());
     assert_eq!(bad_204_case.violations.len(), 2);
 }
+
+// obligation: O109-2
+#[test]
+fn phase3_live_rulings_and_policy_payload_normalization_enforce_strict_guards() {
+    use sp_diffref::{DiffResponse, compare_responses};
+
+    let rulings = phase3_default_rulings();
+    let rid_go = "11111111111111111111111111111111";
+    let rid_rust = "22222222222222222222222222222222";
+    let headers = |rid: &str| {
+        vec![
+            ("content-type".to_owned(), "application/json".to_owned()),
+            ("x-request-id".to_owned(), rid.to_owned()),
+            (
+                "date".to_owned(),
+                "Fri, 04 Dec 2026 17:00:00 GMT".to_owned(),
+            ),
+        ]
+    };
+
+    // 1. `body.policy.payload` normalizes ONLY `expires_ns` after base64url + strict JSON decode;
+    //    any mismatch in capture booleans (e.g. `jobs`) MUST remain an unruled diff!
+    let encode_b64url = |raw: &[u8]| -> String {
+        const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        let mut out = String::new();
+        for c in raw.chunks(3) {
+            let n = (u32::from(c[0]) << 16)
+                | (u32::from(*c.get(1).unwrap_or(&0)) << 8)
+                | u32::from(*c.get(2).unwrap_or(&0));
+            out.push(T[((n >> 18) & 0x3f) as usize] as char);
+            out.push(T[((n >> 12) & 0x3f) as usize] as char);
+            if c.len() > 1 {
+                out.push(T[((n >> 6) & 0x3f) as usize] as char);
+            }
+            if c.len() > 2 {
+                out.push(T[(n & 0x3f) as usize] as char);
+            }
+        }
+        out
+    };
+    let pub_a = encode_b64url(&[0x11; 32]);
+    let pub_b = encode_b64url(&[0x22; 32]);
+    let sig_go = encode_b64url(&[0xaa; 64]);
+    let sig_rust = encode_b64url(&[0xbb; 64]);
+    let payload_go = encode_b64url(
+        br#"{"bodies":false,"errors":true,"expires_ns":"1796493357962389458","jobs":false,"logs":true,"version":1}"#,
+    );
+    let payload_rust_ok = encode_b64url(
+        br#"{"bodies":false,"errors":true,"expires_ns":"1796493358054018790","jobs":false,"logs":true,"version":1}"#,
+    );
+    let payload_rust_bad_jobs = encode_b64url(
+        br#"{"bodies":false,"errors":true,"expires_ns":"1796493358054018790","jobs":true,"logs":true,"version":1}"#,
+    );
+    let payload_non_canonical = encode_b64url(
+        br#"{"version":1,"bodies":false,"errors":true,"expires_ns":"1796493358054018790","jobs":false,"logs":true}"#,
+    );
+
+    let stateful_cfg = NormalizeConfig {
+        normalize_batch_id: true,
+        normalize_ephemeral_secrets: true,
+        pinned_ns_fields: Default::default(),
+    };
+
+    let go_policy_resp = DiffResponse {
+        status: 200,
+        headers: headers(rid_go),
+        body: json!({
+            "descriptor": {"version": 1, "slots": 64},
+            "policy": {"version": 1, "algorithm": "Ed25519", "key_id": "k-go", "payload": payload_go, "signature": sig_go},
+            "trusted_keys": {"k-go": pub_a}
+        })
+        .to_string()
+        .into_bytes(),
+        elapsed_ms: 1,
+    };
+    let rust_policy_ok = DiffResponse {
+        status: 200,
+        headers: headers(rid_rust),
+        body: json!({
+            "descriptor": {"version": 1, "slots": 64},
+            "policy": {"version": 1, "algorithm": "Ed25519", "key_id": "k-rust", "payload": payload_rust_ok, "signature": sig_rust},
+            "trusted_keys": {"k-rust": pub_b},
+            "key_id": "k-rust",
+            "public_key_hex": "deadbeef"
+        })
+        .to_string()
+        .into_bytes(),
+        elapsed_ms: 1,
+    };
+    let ok_case = compare_responses(
+        "ingest_signed_policy",
+        "POST",
+        "/ingest/v1/source",
+        &go_policy_resp,
+        &rust_policy_ok,
+        &stateful_cfg,
+        &rulings,
+    );
+    assert!(
+        ok_case.is_clean(),
+        "expected clean policy case: {ok_case:#?}"
+    );
+    assert_eq!(ok_case.ruled_count(), 2); // additive key_id + public_key_hex only
+
+    let rust_policy_bad = DiffResponse {
+        status: 200,
+        headers: headers(rid_rust),
+        body: json!({
+            "descriptor": {"version": 1, "slots": 64},
+            "policy": {"version": 1, "algorithm": "Ed25519", "key_id": "k-rust", "payload": payload_rust_bad_jobs, "signature": sig_rust},
+            "trusted_keys": {"k-rust": pub_b}
+        })
+        .to_string()
+        .into_bytes(),
+        elapsed_ms: 1,
+    };
+    let bad_case = compare_responses(
+        "ingest_signed_policy",
+        "POST",
+        "/ingest/v1/source",
+        &go_policy_resp,
+        &rust_policy_bad,
+        &stateful_cfg,
+        &rulings,
+    );
+    assert!(!bad_case.is_clean());
+    assert_eq!(bad_case.unruled_count(), 1);
+    assert_eq!(bad_case.differences[0].field(), "body.policy.payload.jobs");
+
+    // 1b. Non-canonical JSON in `policy.payload` OR short/malformed `policy.signature` MUST fire a violation.
+    let rust_non_canon = DiffResponse {
+        status: 200,
+        headers: headers(rid_rust),
+        body: json!({
+            "descriptor": {"version": 1, "slots": 64},
+            "policy": {"version": 1, "algorithm": "Ed25519", "key_id": "k-rust", "payload": payload_non_canonical, "signature": "short-sig"},
+            "trusted_keys": {"k-rust": pub_b}
+        })
+        .to_string()
+        .into_bytes(),
+        elapsed_ms: 1,
+    };
+    let non_canon_case = compare_responses(
+        "ingest_signed_policy",
+        "POST",
+        "/ingest/v1/source",
+        &go_policy_resp,
+        &rust_non_canon,
+        &stateful_cfg,
+        &rulings,
+    );
+    assert!(!non_canon_case.is_clean());
+    assert!(
+        non_canon_case
+            .violations
+            .iter()
+            .any(|v| v.violation.field == "body.policy.payload")
+    );
+    assert!(
+        non_canon_case
+            .violations
+            .iter()
+            .any(|v| v.violation.field == "body.policy.signature")
+    );
+
+    // 2. Malformed `trusted_keys` (wrong Ed25519 key length) MUST fire a contract violation.
+    let rust_bad_key = DiffResponse {
+        status: 200,
+        headers: headers(rid_rust),
+        body: json!({
+            "trusted_keys": {"k-rust": "AAAA"}
+        })
+        .to_string()
+        .into_bytes(),
+        elapsed_ms: 1,
+    };
+    let bad_key_case = compare_responses(
+        "ingest_signed_policy",
+        "POST",
+        "/ingest/v1/source",
+        &rust_bad_key,
+        &rust_bad_key,
+        &stateful_cfg,
+        &rulings,
+    );
+    assert!(!bad_key_case.is_clean());
+    assert!(!bad_key_case.violations.is_empty());
+
+    // 3. Guard check: `readyz_get` ruling MUST NEVER excuse `ready: false` vs `ready: true`,
+    //    and MUST NEVER excuse an absent `applied_cursor`.
+    let readyz_go = DiffResponse {
+        status: 200,
+        headers: headers(rid_go),
+        body: json!({"ready": true, "version": "1.0.1", "applied_cursor": {"group": rid_go, "index": "2"}, "leader": 1, "role": "leader", "term": 2})
+            .to_string()
+            .into_bytes(),
+        elapsed_ms: 1,
+    };
+    let readyz_rust_bad = DiffResponse {
+        status: 200,
+        headers: headers(rid_rust),
+        body: json!({"ready": false, "version": "0.0.0-dev"})
+            .to_string()
+            .into_bytes(),
+        elapsed_ms: 1,
+    };
+    let readyz_guard = compare_responses(
+        "readyz_get",
+        "GET",
+        "/readyz",
+        &readyz_go,
+        &readyz_rust_bad,
+        &NormalizeConfig::default(),
+        &rulings,
+    );
+    assert!(!readyz_guard.is_clean());
+    assert_eq!(readyz_guard.unruled_count(), 2);
+    assert!(
+        readyz_guard
+            .differences
+            .iter()
+            .any(|d| d.is_unruled() && d.field() == "body.ready")
+    );
+    assert!(
+        readyz_guard
+            .differences
+            .iter()
+            .any(|d| d.is_unruled() && d.field() == "body.applied_cursor")
+    );
+
+    // 4. Phase 4/5 501 seam rulings MUST NEVER excuse missing security headers or `retryable: true`.
+    let mut seam_go_headers = headers(rid_go);
+    seam_go_headers.push((
+        "strict-transport-security".to_owned(),
+        "max-age=63072000; includeSubDomains".to_owned(),
+    ));
+    let seam_go = DiffResponse {
+        status: 400,
+        headers: seam_go_headers,
+        body: json!({"code": "invalid", "retryable": false, "detail": "invalid", "request_id": rid_go})
+            .to_string()
+            .into_bytes(),
+        elapsed_ms: 1,
+    };
+    let seam_rust_broken = DiffResponse {
+        status: 501,
+        headers: headers(rid_rust), // missing HSTS!
+        body: json!({"code": "unsupported", "retryable": true, "detail": "unsupported", "request_id": rid_rust})
+            .to_string()
+            .into_bytes(),
+        elapsed_ms: 1,
+    };
+    let seam_guard = compare_responses(
+        "phase4_query_seam",
+        "POST",
+        "/api/v1/query",
+        &seam_go,
+        &seam_rust_broken,
+        &NormalizeConfig::default(),
+        &rulings,
+    );
+    assert!(!seam_guard.is_clean());
+    assert!(
+        seam_guard
+            .differences
+            .iter()
+            .any(|d| d.is_unruled() && d.field() == "header:strict-transport-security")
+    );
+    assert!(
+        seam_guard
+            .differences
+            .iter()
+            .any(|d| d.is_unruled() && d.field() == "body.retryable")
+    );
+
+    // 5. Missing `header:x-soundpost-cursor` or malformed `X-Soundpost-Cursor` or wrong
+    //    `is_instance_admin` or empty `route_hints` MUST NEVER be excused.
+    let mut cursor_go_headers = headers(rid_go);
+    cursor_go_headers.push(("x-soundpost-cursor".to_owned(), format!("{rid_go}:1")));
+    let cursor_go = DiffResponse {
+        status: 200,
+        headers: cursor_go_headers,
+        body: json!({"cursor": {"group": rid_go, "index": "1"}})
+            .to_string()
+            .into_bytes(),
+        elapsed_ms: 1,
+    };
+    let cursor_rust_missing = DiffResponse {
+        status: 200,
+        headers: headers(rid_rust), // missing x-soundpost-cursor!
+        body: json!({"cursor": {"index": "2"}}) // missing group!
+            .to_string()
+            .into_bytes(),
+        elapsed_ms: 1,
+    };
+    let cursor_guard = compare_responses(
+        "ingest_batch_valid",
+        "POST",
+        "/ingest/v1/batches",
+        &cursor_go,
+        &cursor_rust_missing,
+        &NormalizeConfig::default(),
+        &rulings,
+    );
+    assert!(!cursor_guard.is_clean());
+    assert!(
+        cursor_guard
+            .differences
+            .iter()
+            .any(|d| d.is_unruled() && d.field() == "header:x-soundpost-cursor")
+    );
+    assert!(
+        cursor_guard
+            .differences
+            .iter()
+            .any(|d| d.is_unruled() && d.field() == "body.cursor.group")
+    );
+    assert!(
+        cursor_guard
+            .violations
+            .iter()
+            .any(|v| v.violation.field == "body.cursor.group")
+    );
+
+    let login_go = DiffResponse {
+        status: 200,
+        headers: headers(rid_go),
+        body: json!({"csrf": "tok-a", "user": rid_go, "expires": "1796493357962389458"})
+            .to_string()
+            .into_bytes(),
+        elapsed_ms: 1,
+    };
+    let login_rust_bad_admin = DiffResponse {
+        status: 200,
+        headers: headers(rid_rust),
+        body: json!({
+            "csrf": "tok-b",
+            "user": rid_rust,
+            "expires": "1796493358054018790",
+            "is_instance_admin": false
+        })
+        .to_string()
+        .into_bytes(),
+        elapsed_ms: 1,
+    };
+    let login_guard = compare_responses(
+        "stateful_login",
+        "POST",
+        "/api/v1/login",
+        &login_go,
+        &login_rust_bad_admin,
+        &stateful_cfg,
+        &rulings,
+    );
+    assert!(!login_guard.is_clean());
+    assert!(
+        login_guard
+            .differences
+            .iter()
+            .any(|d| d.is_unruled() && d.field() == "body.is_instance_admin")
+    );
+
+    let mixed_go = DiffResponse {
+        status: 422,
+        headers: headers(rid_go),
+        body: json!({"code": "invalid", "retryable": false, "detail": "route_slot_mismatch:expected_60", "request_id": rid_go})
+            .to_string()
+            .into_bytes(),
+        elapsed_ms: 1,
+    };
+    let mixed_rust_empty = DiffResponse {
+        status: 422,
+        headers: headers(rid_rust),
+        body: json!({"code": "invalid", "retryable": false, "detail": "mixed_route_slot", "route_hints": [], "request_id": rid_rust})
+            .to_string()
+            .into_bytes(),
+        elapsed_ms: 1,
+    };
+    let mixed_guard = compare_responses(
+        "ingest_batch_mixed_slot_authed",
+        "POST",
+        "/ingest/v1/batches",
+        &mixed_go,
+        &mixed_rust_empty,
+        &NormalizeConfig::default(),
+        &rulings,
+    );
+    assert!(!mixed_guard.is_clean());
+    assert!(
+        mixed_guard
+            .violations
+            .iter()
+            .any(|v| v.violation.field == "body.route_hints")
+    );
+}

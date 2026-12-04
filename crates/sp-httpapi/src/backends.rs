@@ -577,6 +577,7 @@ pub enum AdminCommandKind {
     #[serde(alias = "membership")]
     AddMember,
     RemoveMember,
+    OrgAdmin,
     #[serde(alias = "grant")]
     GrantPermission,
     RevokePermission,
@@ -942,10 +943,21 @@ pub struct LiveTicketRequest {
     pub elevation: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct LiveTicketResponse {
     pub ticket: String,
     pub expires_at_ns: String,
+}
+
+impl Serialize for LiveTicketResponse {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut s = serializer.serialize_struct("LiveTicketResponse", 3)?;
+        s.serialize_field("ticket", &self.ticket)?;
+        s.serialize_field("expires_at", &self.expires_at_ns)?;
+        s.serialize_field("expires_at_ns", &self.expires_at_ns)?;
+        s.end()
+    }
 }
 
 /// Items yielded by a pull-only [`LiveFeedStream`] (`C05-10`, `C06-3`).

@@ -212,6 +212,23 @@ pub fn normalize_response(resp: &DiffResponse, config: &NormalizeConfig) -> Norm
                     raw_value.clone()
                 }
             }
+            "x-soundpost-cursor" => {
+                if already_present {
+                    violations.push(ContractViolation {
+                        field: "header:x-soundpost-cursor".to_owned(),
+                        raw_value: raw_value.clone(),
+                        reason: "duplicate X-Soundpost-Cursor response header".to_owned(),
+                    });
+                }
+                if !is_valid_wire_cursor(raw_value) {
+                    violations.push(ContractViolation {
+                        field: "header:x-soundpost-cursor".to_owned(),
+                        raw_value: raw_value.clone(),
+                        reason: "X-Soundpost-Cursor must be <32-hex-id>:<canonical-u64>".to_owned(),
+                    });
+                }
+                raw_value.clone()
+            }
             "set-cookie" if config.normalize_ephemeral_secrets => {
                 normalize_set_cookie_value(raw_value)
             }
@@ -335,6 +352,15 @@ fn normalize_json_value(
                             }
                         }
                     }
+                } else if config.normalize_ephemeral_secrets && key == "trusted_keys" {
+                    normalize_trusted_keys_field(child, &child_path, violations);
+                } else if config.normalize_ephemeral_secrets && child_path == "body.policy.payload"
+                {
+                    normalize_policy_payload_field(child, &child_path, violations);
+                } else if config.normalize_ephemeral_secrets
+                    && child_path == "body.policy.signature"
+                {
+                    normalize_ed25519_signature_field(child, &child_path, violations);
                 } else if config.normalize_ephemeral_secrets
                     && STATEFUL_OPAQUE_FIELDS.contains(&key.as_str())
                 {
@@ -350,6 +376,15 @@ fn normalize_json_value(
                 } else if key.ends_with("_ns") && !config.pinned_ns_fields.contains(key) {
                     normalize_unix_ns_field(child, &child_path, key, violations);
                 } else {
+                    if key == "cursor" {
+                        validate_cursor_object_field(child, &child_path, violations);
+                    } else if child_path == "body.applied_cursor" {
+                        validate_applied_cursor_field(child, &child_path, violations);
+                    } else if child_path == "body.revision" || child_path == "body.generation" {
+                        validate_canonical_u64_string(child, &child_path, key, violations);
+                    } else if child_path == "body.route_hints" {
+                        validate_route_hints_field(child, &child_path, violations);
+                    }
                     normalize_json_value(child, &child_path, None, config, violations);
                 }
             }
@@ -459,6 +494,291 @@ fn normalize_unix_ns_field(
             });
         }
     }
+}
+
+fn normalize_trusted_keys_field(
+    val: &mut Value,
+    path: &str,
+    violations: &mut Vec<ContractViolation>,
+) {
+    let Some(map) = val.as_object() else {
+        violations.push(ContractViolation {
+            field: path.to_owned(),
+            raw_value: val.to_string(),
+            reason: "trusted_keys must be a non-empty JSON object".to_owned(),
+        });
+        return;
+    };
+    if map.is_empty() {
+        violations.push(ContractViolation {
+            field: path.to_owned(),
+            raw_value: "{}".to_owned(),
+            reason: "trusted_keys must not be empty".to_owned(),
+        });
+        return;
+    }
+    let mut normalized = serde_json::Map::with_capacity(map.len());
+    for (idx, (k, v)) in map.iter().enumerate() {
+        let Some(pub_b64) = v.as_str() else {
+            violations.push(ContractViolation {
+                field: format!("{path}.{k}"),
+                raw_value: v.to_string(),
+                reason: "trusted_keys value must be a base64url Ed25519 public key string"
+                    .to_owned(),
+            });
+            return;
+        };
+        let decoded = decode_base64url_nopad(pub_b64);
+        if k.is_empty() || decoded.as_ref().is_none_or(|b| b.len() != 32) {
+            violations.push(ContractViolation {
+                field: format!("{path}.{k}"),
+                raw_value: pub_b64.to_owned(),
+                reason:
+                    "trusted_keys entry must have non-empty key_id and 32-byte base64url Ed25519 key"
+                        .to_owned(),
+            });
+            return;
+        }
+        normalized.insert(
+            format!("<KEY_ID_{idx}>"),
+            Value::String("<ED25519_PUBKEY>".to_owned()),
+        );
+    }
+    *val = Value::Object(normalized);
+}
+
+fn normalize_policy_payload_field(
+    val: &mut Value,
+    path: &str,
+    violations: &mut Vec<ContractViolation>,
+) {
+    let Some(b64) = val.as_str() else {
+        violations.push(ContractViolation {
+            field: path.to_owned(),
+            raw_value: val.to_string(),
+            reason: "policy.payload must be a base64url-encoded canonical JSON string".to_owned(),
+        });
+        return;
+    };
+    let Some(raw) = decode_base64url_nopad(b64) else {
+        violations.push(ContractViolation {
+            field: path.to_owned(),
+            raw_value: b64.to_owned(),
+            reason: "policy.payload is not valid unpadded base64url".to_owned(),
+        });
+        return;
+    };
+    match sp_model::canonicalize(&raw) {
+        Ok(canon) if canon == raw => {}
+        Ok(_) => {
+            violations.push(ContractViolation {
+                field: path.to_owned(),
+                raw_value: preview_bytes(&raw),
+                reason: "policy.payload bytes are not canonical JSON".to_owned(),
+            });
+            return;
+        }
+        Err(fault) => {
+            violations.push(ContractViolation {
+                field: path.to_owned(),
+                raw_value: preview_bytes(&raw),
+                reason: format!("policy.payload failed strict JSON validation: {fault}"),
+            });
+            return;
+        }
+    }
+    let Ok(mut parsed) = serde_json::from_slice::<Value>(&raw) else {
+        violations.push(ContractViolation {
+            field: path.to_owned(),
+            raw_value: preview_bytes(&raw),
+            reason: "policy.payload failed JSON parse".to_owned(),
+        });
+        return;
+    };
+    let Some(obj) = parsed.as_object_mut() else {
+        violations.push(ContractViolation {
+            field: path.to_owned(),
+            raw_value: preview_bytes(&raw),
+            reason: "policy.payload must decode to a JSON object".to_owned(),
+        });
+        return;
+    };
+    if let Some(exp) = obj.get_mut("expires_ns") {
+        normalize_unix_ns_field(exp, &format!("{path}.expires_ns"), "expires_ns", violations);
+    } else {
+        violations.push(ContractViolation {
+            field: format!("{path}.expires_ns"),
+            raw_value: "<absent>".to_owned(),
+            reason: "policy.payload missing required expires_ns".to_owned(),
+        });
+        return;
+    }
+    *val = parsed;
+}
+
+fn normalize_ed25519_signature_field(
+    val: &mut Value,
+    path: &str,
+    violations: &mut Vec<ContractViolation>,
+) {
+    let Some(sig_b64) = val.as_str() else {
+        violations.push(ContractViolation {
+            field: path.to_owned(),
+            raw_value: val.to_string(),
+            reason: "policy.signature must be an unpadded base64url Ed25519 signature".to_owned(),
+        });
+        return;
+    };
+    if decode_base64url_nopad(sig_b64).is_none_or(|b| b.len() != 64) {
+        violations.push(ContractViolation {
+            field: path.to_owned(),
+            raw_value: sig_b64.to_owned(),
+            reason: "policy.signature must decode to a 64-byte Ed25519 signature".to_owned(),
+        });
+        return;
+    }
+    *val = Value::String(PLACEHOLDER_OPAQUE.to_owned());
+}
+
+fn is_valid_wire_cursor(raw: &str) -> bool {
+    let Some((group, index)) = raw.split_once(':') else {
+        return false;
+    };
+    is_valid_id(group) && is_valid_unix_ns(index)
+}
+
+fn validate_cursor_object_field(val: &Value, path: &str, violations: &mut Vec<ContractViolation>) {
+    let Some(obj) = val.as_object() else {
+        violations.push(ContractViolation {
+            field: path.to_owned(),
+            raw_value: val.to_string(),
+            reason: "cursor must be a JSON object with group and index".to_owned(),
+        });
+        return;
+    };
+    match obj.get("group").and_then(Value::as_str) {
+        Some(g) if is_valid_id(g) => {}
+        _ => violations.push(ContractViolation {
+            field: format!("{path}.group"),
+            raw_value: obj
+                .get("group")
+                .map_or_else(|| "<absent>".to_owned(), Value::to_string),
+            reason: "cursor.group must be a nonzero 32-lowercase-hex ID".to_owned(),
+        }),
+    }
+    match obj.get("index").and_then(Value::as_str) {
+        Some(idx) if is_valid_unix_ns(idx) => {}
+        _ => violations.push(ContractViolation {
+            field: format!("{path}.index"),
+            raw_value: obj
+                .get("index")
+                .map_or_else(|| "<absent>".to_owned(), Value::to_string),
+            reason: "cursor.index must be a canonical decimal uint64 string".to_owned(),
+        }),
+    }
+}
+
+fn validate_applied_cursor_field(val: &Value, path: &str, violations: &mut Vec<ContractViolation>) {
+    match val {
+        Value::String(s) if is_valid_unix_ns(s) => {}
+        Value::Object(_) => validate_cursor_object_field(val, path, violations),
+        other => violations.push(ContractViolation {
+            field: path.to_owned(),
+            raw_value: other.to_string(),
+            reason: "applied_cursor must be a canonical decimal uint64 string or {group,index}"
+                .to_owned(),
+        }),
+    }
+}
+
+fn validate_canonical_u64_string(
+    val: &Value,
+    path: &str,
+    field_name: &str,
+    violations: &mut Vec<ContractViolation>,
+) {
+    match val {
+        Value::String(s) if is_valid_unix_ns(s) => {}
+        other => violations.push(ContractViolation {
+            field: path.to_owned(),
+            raw_value: other.to_string(),
+            reason: format!("{field_name} must be a canonical decimal uint64 string"),
+        }),
+    }
+}
+
+fn validate_route_hints_field(val: &Value, path: &str, violations: &mut Vec<ContractViolation>) {
+    let Some(items) = val.as_array() else {
+        violations.push(ContractViolation {
+            field: path.to_owned(),
+            raw_value: val.to_string(),
+            reason: "route_hints must be a non-empty JSON array".to_owned(),
+        });
+        return;
+    };
+    if items.is_empty() {
+        violations.push(ContractViolation {
+            field: path.to_owned(),
+            raw_value: "[]".to_owned(),
+            reason: "route_hints must contain at least one {record_index,expected_slot} hint"
+                .to_owned(),
+        });
+        return;
+    }
+    for (idx, item) in items.iter().enumerate() {
+        let valid = item.as_object().is_some_and(|obj| {
+            obj.get("record_index").and_then(Value::as_u64).is_some()
+                && obj
+                    .get("expected_slot")
+                    .and_then(Value::as_u64)
+                    .is_some_and(|slot| slot < u64::from(sp_model::ROUTE_SLOTS))
+        });
+        if !valid {
+            violations.push(ContractViolation {
+                field: format!("{path}[{idx}]"),
+                raw_value: item.to_string(),
+                reason:
+                    "route_hints entry must have integer record_index and expected_slot in 0..64"
+                        .to_owned(),
+            });
+        }
+    }
+}
+
+fn decode_base64url_nopad(input: &str) -> Option<Vec<u8>> {
+    let bytes = input.as_bytes();
+    if bytes.is_empty() || bytes.len() % 4 == 1 {
+        return None;
+    }
+    let val_of = |b: u8| -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'-' => Some(62),
+            b'_' => Some(63),
+            _ => None,
+        }
+    };
+    let mut out = Vec::with_capacity((bytes.len() * 3) / 4);
+    for chunk in bytes.chunks(4) {
+        let a = val_of(chunk[0])?;
+        let b = val_of(chunk[1])?;
+        out.push((a << 2) | (b >> 4));
+        if chunk.len() >= 3 {
+            let c = val_of(chunk[2])?;
+            out.push((b << 4) | (c >> 2));
+            if chunk.len() == 4 {
+                let d = val_of(chunk[3])?;
+                out.push((c << 6) | d);
+            } else if (c & 0x03) != 0 {
+                return None;
+            }
+        } else if (b & 0x0f) != 0 {
+            return None;
+        }
+    }
+    Some(out)
 }
 
 /// Returns `true` iff `s` is a valid C01 nonzero 32-lowercase-hex identifier.
