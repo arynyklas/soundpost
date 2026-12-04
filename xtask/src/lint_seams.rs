@@ -33,7 +33,7 @@ use std::path::{Path, PathBuf};
 /// exempt.
 const CORES: [(&str, &[&str]); 6] = [
     ("sp-sim", &["harness.rs"]),
-    ("sp-model", &[]),
+    ("sp-model", &["timezone_data.rs"]),
     ("sp-auth", &[]),
     ("sp-storage", &["engine.rs", "pool.rs"]),
     (

@@ -1014,6 +1014,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "soundpost-agent"
+version = "0.0.0"
+
+[[package]]
+name = "soundpost-perf-acquire"
+version = "0.0.0"
+
+[[package]]
+name = "soundpost-querycheck"
+version = "0.0.0"
+
+[[package]]
+name = "soundpost-symbolicate"
+version = "0.0.0"
+
+[[package]]
 name = "sp-app"
 version = "0.0.0"
 dependencies = [
@@ -1035,6 +1051,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "sp-artifacts"
+version = "0.0.0"
+
+[[package]]
 name = "sp-auth"
 version = "0.0.0"
 dependencies = [
@@ -1050,6 +1070,10 @@ dependencies = [
  "subtle",
  "zeroize",
 ]
+
+[[package]]
+name = "sp-conformance"
+version = "0.0.0"
 
 [[package]]
 name = "sp-control"
@@ -1091,6 +1115,22 @@ dependencies = [
  "sp-durablefs",
  "sp-sim",
 ]
+
+[[package]]
+name = "sp-gofmt"
+version = "0.0.0"
+
+[[package]]
+name = "sp-gojson"
+version = "0.0.0"
+
+[[package]]
+name = "sp-goregex"
+version = "0.0.0"
+
+[[package]]
+name = "sp-gotemplate"
+version = "0.0.0"
 
 [[package]]
 name = "sp-httpapi"
@@ -1138,9 +1178,18 @@ dependencies = [
 name = "sp-model"
 version = "0.0.0"
 dependencies = [
+ "flate2",
  "sha2",
  "sp-sim",
 ]
+
+[[package]]
+name = "sp-native"
+version = "0.0.0"
+
+[[package]]
+name = "sp-query"
+version = "0.0.0"
 
 [[package]]
 name = "sp-replica"
@@ -1163,6 +1212,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "sp-rules"
+version = "0.0.0"
+
+[[package]]
 name = "sp-sim"
 version = "0.0.0"
 
@@ -1178,6 +1231,10 @@ dependencies = [
  "sp-sim",
  "sp-storage",
 ]
+
+[[package]]
+name = "sp-workflow"
+version = "0.0.0"
 
 [[package]]
 name = "spin"

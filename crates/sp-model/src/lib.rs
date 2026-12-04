@@ -26,6 +26,8 @@ mod labels;
 mod outcome;
 mod sha256;
 mod signal;
+pub mod timezone;
+mod timezone_data;
 pub mod wire;
 
 pub use batch::{
@@ -44,6 +46,7 @@ pub use labels::{Label, LabelSet, Labels};
 pub use outcome::{Outcome, Rejected, Uncommitted, Unresolved};
 pub use sha256::sha256;
 pub use signal::{SIGNALS, Signal};
+pub use timezone::{LocalResolution, TimezoneError, Zone, ZoneDb};
 pub use wire::{
     AcquisitionScope, Capability, CapabilityStatus, ClockDomain, ClockStamp, Condition,
     ConditionEvent, ConditionStatus, ErrorOccurrence, ExceptionEdge, ExceptionEdgeKind,

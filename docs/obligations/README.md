@@ -3,8 +3,8 @@
 
 Every test of the Rust build cites an obligation: a testable statement taken from the specification, never from the Go build. A test's expected value comes from the row it cites (plan, Global Constraints, "Authority"). The ledger is this directory; `cargo xtask obligations check` and `cargo xtask obligations run --phase N` enforce it.
 
-Landed tasks: 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 0.10, 1.1, 1.2, 1.3, 1.4, 1.5, 1.6, 1.6b, 1.7, 1.8, 1.8b, 1.9, 2.1, 2.2, 2.3, 2.4, 2.5, 2.6, 2.7, 2.8, 2.9, 2.10, 2.11, 2.12, 2.13, 2.14, 2.15, 2.16, 2.17, 2.18, 2.19, 2.20, 2.21, 2.22, 2.23, 3.1, 3.2, 3.3, 3.4, 3.5, 3.6, 3.7, 3.8, 3.9, 3.10
-Current phase: 3
+Landed tasks: 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 0.10, 1.1, 1.2, 1.3, 1.4, 1.5, 1.6, 1.6b, 1.7, 1.8, 1.8b, 1.9, 2.1, 2.2, 2.3, 2.4, 2.5, 2.6, 2.7, 2.8, 2.9, 2.10, 2.11, 2.12, 2.13, 2.14, 2.15, 2.16, 2.17, 2.18, 2.19, 2.20, 2.21, 2.22, 2.23, 3.1, 3.2, 3.3, 3.4, 3.5, 3.6, 3.7, 3.8, 3.9, 3.10, 4.1
+Current phase: 4
 
 `Landed tasks` lists the tasks of the plan whose code is committed; a row owned by a landed task must be cited by a test. A task adds itself to that line in the commit that lands it, and fills the `tests` column of its rows in the same commit. `Current phase` is set by the phase gate (Task 0.6 sets 1, Task 1.9 sets 2).
 
@@ -15,7 +15,7 @@ Current phase: 3
 - [infrastructure.md](infrastructure.md): the guarantees of the verification base (workspace, toolchain, dependencies, this ledger, the simulator, the history checker, the TLA+ model, the source digest, CI, the Phase 1 campaigns and drills).
 - [discrepancies.md](discrepancies.md): differences found against the Go reference, each with its ruling.
 
-Rows of Phase 0, Phase 1, Phase 2 and Phase 3 owners are itemized now (Phase 2 by Task 2.2 from `plan2`; Phase 3 by Task 3.1 from `plan3`). Rows of Phases 4 to 8 are `inventory` rows (one statement per section or decision, owned by a phase `P<n>`); the plan of each later phase itemizes them before its code, replacing the inventory row by evidence rows.
+Rows of Phases 0 to 6 owners are itemized now (Phase 2 by Task 2.2 from `plan2`; Phase 3 by Task 3.1 from `plan3`; Phases 4, 5 and 6 by Wave 0 from `plan4`, `plan5` and `plan6`). Rows of Phases 7 and 8 are `inventory` rows (one statement per section or decision, owned by a phase `P<n>`); the plan of each later phase itemizes them before its code, replacing the inventory row by evidence rows.
 
 ## Row format
 
@@ -121,6 +121,7 @@ Rulings of 2026-11-29 on spec ambiguities and conflicts found while itemizing th
 - R-47: (Phase 3, source credential denial status on `/ingest/v1/*` vs `/api/v1/*`, `plan3`) confirms that all `/ingest/v1/*` routes return content-free `403 forbidden` on missing, invalid or revoked source credentials (`ingestion-v1.md`), whereas `/api/v1/*` session and server-token routes distinguish `401 unauthenticated` from `403 forbidden`.
 - R-48: (Phase 3, honest cross-phase route and e2e staging, `plan3`) implements all auth, session, OIDC, token, elevation, audit, admin, source/policy/quota, ingest, input-adapter, health/readiness, SSE live-feed delivery, embedded UI shell (`web/dist`), `sp-app` single+distributed runtime, `soundpost` CLI and `sp-diffref` routes end-to-end in Phase 3; routes backed by Phase 4 (`QueryBackend`, `RulesBackend`) and Phase 5 (`WorkflowBackend`, `ArtifactsBackend`, `ConsoleBackend`) mount behind typed traits in `sp-httpapi` and return typed `Unsupported` until Phases 4 and 5 plug in their real engines; the Phase 3 exit gate verifies unchanged TS/Python SDK suites, `sp-diffref` across all Phase 3 routes (0 unruled differences), Chromium e2e over auth/session/shell/onboarding/ingest flows and `cargo xtask obligations run --phase 3`, while the full 31-spec console e2e and multi-browser headed suite execute once Phases 4–5 mount and again in Phase 8.
 - R-49: (Phase 3, parallel Phases 4–6 execution and no duplicate TLA+ models, `plan3`) notes that Phase 2's `TwoSlotControl` (31.8M states) already proves quota-reservation ambiguous outcomes and C12 deletion-barrier saga safety; Phase 5 writes new TLA+ models for `OutboxFencedClaim` and `BackupRestoreAuthority` instead of duplicating `TwoSlotControl`, and Phases 4, 5 and 6 run in parallel after the Phase 3 exit gate, followed by Phase 7 and Phase 8.
+- R-50: (Wave 0, honest Phase 1/2 evidence refresh timing, `plan4`, `plan5`, `plan6`) records that because `R-43` updated `Cargo.lock` upfront and Phases 3–5 legitimately extend shared lower crates (`sp-model`, `sp-control`), `xtask/src/qualification.rs` (R-36) honestly flags older Phase 1 and Phase 2 lab evidence records as stale against the newer tree; Phase 1 and Phase 2 lab re-qualification refreshes once after Phases 4–6 freeze the shared lower crates and again in Phase 8, without weakening `xtask/src/qualification.rs` or any obligation.
 
 ## Source aliases
 
@@ -135,4 +136,7 @@ Rulings of 2026-11-29 on spec ambiguities and conflicts found while itemizing th
 | `plan` | `docs/superpowers/plans/2026-11-29-rust-rewrite.md` |
 | `plan2` | `docs/superpowers/plans/2026-11-29-rust-rewrite-phase2.md` |
 | `plan3` | `docs/superpowers/plans/2026-12-04-rust-rewrite-phase3.md` |
+| `plan4` | `docs/superpowers/plans/2026-12-05-rust-rewrite-phase4.md` |
+| `plan5` | `docs/superpowers/plans/2026-12-05-rust-rewrite-phase5.md` |
+| `plan6` | `docs/superpowers/plans/2026-12-05-rust-rewrite-phase6.md` |
 | `source-digest` | `docs/support/source-digest.md` |

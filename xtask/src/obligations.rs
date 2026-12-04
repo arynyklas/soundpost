@@ -132,9 +132,10 @@ impl Owner {
 }
 
 /// Phase 0 has tasks 0.1 to 0.10, phase 1 has tasks 1.1 to 1.9 and the tasks 1.6b and 1.8b the plan added after the Task 1.6
-/// and Task 1.8 reviews (the plan's task list), phase 2 has tasks 2.1 to 2.23 (the Phase 2 plan's task list, alias
-/// `plan2` of the README), and phase 3 has tasks 3.1 to 3.10 (alias `plan3` of the README); `suffix` is 0 for a task
-/// of the numbered list and the letter of a task added between two.
+/// and Task 1.8 reviews (the plan's task list), phase 2 has tasks 2.1 to 2.23 (`plan2`), phase 3 has tasks 3.1 to 3.10
+/// (`plan3`), phase 4 has tasks 4.1 to 4.9 (`plan4`), phase 5 has tasks 5.1 to 5.8 (`plan5`), phase 6 has tasks 6.1 to 6.5
+/// (`plan6`), phase 7 has tasks 7.1 to 7.4, and phase 8 has tasks 8.1 to 8.7; `suffix` is 0 for a task of the numbered list
+/// and the letter of a task added between two.
 fn valid_task(phase: u8, task: u8, suffix: u8) -> bool {
     match (phase, suffix) {
         (0, 0) => (1..=10).contains(&task),
@@ -142,6 +143,11 @@ fn valid_task(phase: u8, task: u8, suffix: u8) -> bool {
         (1, b'b') => matches!(task, 6 | 8),
         (2, 0) => (1..=23).contains(&task),
         (3, 0) => (1..=10).contains(&task),
+        (4, 0) => (1..=9).contains(&task),
+        (5, 0) => (1..=8).contains(&task),
+        (6, 0) => (1..=5).contains(&task),
+        (7, 0) => (1..=4).contains(&task),
+        (8, 0) => (1..=7).contains(&task),
         _ => false,
     }
 }
