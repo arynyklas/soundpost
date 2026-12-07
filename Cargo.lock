@@ -1016,10 +1016,21 @@ dependencies = [
 [[package]]
 name = "soundpost-agent"
 version = "0.0.0"
+dependencies = [
+ "serde_json",
+ "sp-model",
+ "sp-native",
+ "tokio",
+]
 
 [[package]]
 name = "soundpost-perf-acquire"
 version = "0.0.0"
+dependencies = [
+ "serde_json",
+ "sp-native",
+ "tokio",
+]
 
 [[package]]
 name = "soundpost-querycheck"
@@ -1028,6 +1039,16 @@ version = "0.0.0"
 [[package]]
 name = "soundpost-symbolicate"
 version = "0.0.0"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
+ "sha2",
+ "sp-artifacts",
+ "sp-auth",
+ "sp-model",
+ "sp-sim",
+]
 
 [[package]]
 name = "sp-app"
@@ -1053,6 +1074,15 @@ dependencies = [
 [[package]]
 name = "sp-artifacts"
 version = "0.0.0"
+dependencies = [
+ "base64",
+ "serde",
+ "serde_json",
+ "sha2",
+ "sp-auth",
+ "sp-model",
+ "sp-sim",
+]
 
 [[package]]
 name = "sp-auth"
@@ -1131,6 +1161,12 @@ version = "0.0.0"
 [[package]]
 name = "sp-gotemplate"
 version = "0.0.0"
+dependencies = [
+ "sp-gofmt",
+ "sp-gojson",
+ "sp-goregex",
+ "sp-model",
+]
 
 [[package]]
 name = "sp-httpapi"
@@ -1186,6 +1222,24 @@ dependencies = [
 [[package]]
 name = "sp-native"
 version = "0.0.0"
+dependencies = [
+ "base64",
+ "bytes",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "libc",
+ "rustls",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "sha2",
+ "sp-model",
+ "sp-sim",
+ "tokio",
+ "tokio-rustls",
+]
 
 [[package]]
 name = "sp-query"
@@ -1235,6 +1289,26 @@ dependencies = [
 [[package]]
 name = "sp-workflow"
 version = "0.0.0"
+dependencies = [
+ "base64",
+ "bytes",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "ring",
+ "rustls",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "sha2",
+ "sp-auth",
+ "sp-model",
+ "sp-sim",
+ "tokio",
+ "tokio-rustls",
+ "zeroize",
+]
 
 [[package]]
 name = "spin"

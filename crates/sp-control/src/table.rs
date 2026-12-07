@@ -62,10 +62,12 @@ pub enum TableKind {
     Evaluation = 18,
     Erasure = 19,
     Registry = 20,
+    Rules = 21,
+    Workflow = 22,
 }
 
 impl TableKind {
-    pub const ALL: [TableKind; 20] = [
+    pub const ALL: [TableKind; 22] = [
         TableKind::Admission,
         TableKind::Settlement,
         TableKind::Retry,
@@ -86,6 +88,8 @@ impl TableKind {
         TableKind::Evaluation,
         TableKind::Erasure,
         TableKind::Registry,
+        TableKind::Rules,
+        TableKind::Workflow,
     ];
 
     pub const fn from_u8(v: u8) -> Option<TableKind> {
@@ -110,6 +114,8 @@ impl TableKind {
             18 => Some(TableKind::Evaluation),
             19 => Some(TableKind::Erasure),
             20 => Some(TableKind::Registry),
+            21 => Some(TableKind::Rules),
+            22 => Some(TableKind::Workflow),
             _ => None,
         }
     }
@@ -136,6 +142,8 @@ impl TableKind {
             TableKind::Evaluation => EvaluationLedger::NAME,
             TableKind::Erasure => crate::erase::ErasureLedger::NAME,
             TableKind::Registry => crate::registry::RegistryLedger::NAME,
+            TableKind::Rules => crate::rules_ledger::RulesLedger::NAME,
+            TableKind::Workflow => crate::workflow_ledger::WorkflowLedger::NAME,
         }
     }
 }

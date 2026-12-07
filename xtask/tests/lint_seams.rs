@@ -22,6 +22,13 @@ impl Tree {
         tree.write("crates/sp-storage/src/lib.rs", "pub fn storage() {}\n");
         tree.write("crates/sp-replica/src/lib.rs", "pub fn replica() {}\n");
         tree.write("crates/sp-control/src/lib.rs", "pub fn control() {}\n");
+        tree.write("crates/sp-gofmt/src/lib.rs", "pub fn gofmt() {}\n");
+        tree.write("crates/sp-goregex/src/lib.rs", "pub fn goregex() {}\n");
+        tree.write(
+            "crates/sp-gotemplate/src/lib.rs",
+            "pub fn gotemplate() {}\n",
+        );
+        tree.write("crates/sp-gojson/src/lib.rs", "pub fn gojson() {}\n");
         tree
     }
 
@@ -784,7 +791,42 @@ fn sp_replica_and_sp_control_are_scanned_cores_and_pass_cleanly() {
     );
     assert!(out.status.success(), "real repo lint-seams failed: {text}");
     assert!(
-        text.starts_with("ok 6 core crate(s)"),
+        text.starts_with("ok 10 core crate(s)"),
         "unexpected output: {text}"
     );
+}
+
+// obligation: I-lint-1
+#[test]
+fn phase4_primitive_crates_are_scanned_as_sans_io_cores() {
+    for (krate, path, code, needle) in [
+        (
+            "gofmt-time",
+            "crates/sp-gofmt/src/lib.rs",
+            "pub fn bad() { let _ = std::time::Instant::now(); }\n",
+            "crates/sp-gofmt/src/lib.rs:1: std::time in core crate sp-gofmt",
+        ),
+        (
+            "goregex-fs",
+            "crates/sp-goregex/src/lib.rs",
+            "pub fn bad() { let _ = std::fs::read(\"x\"); }\n",
+            "crates/sp-goregex/src/lib.rs:1: std::fs in core crate sp-goregex",
+        ),
+        (
+            "gotemplate-net",
+            "crates/sp-gotemplate/src/lib.rs",
+            "pub fn bad() { let _ = std::net::TcpStream::connect(\"127.0.0.1:1\"); }\n",
+            "crates/sp-gotemplate/src/lib.rs:1: std::net in core crate sp-gotemplate",
+        ),
+        (
+            "gojson-rand",
+            "crates/sp-gojson/src/lib.rs",
+            "pub fn bad() { let _ = rand::thread_rng(); }\n",
+            "crates/sp-gojson/src/lib.rs:1: rand::thread_rng in core crate sp-gojson",
+        ),
+    ] {
+        let tree = Tree::new(&format!("p4-prim-{krate}"), "");
+        tree.write(path, code);
+        assert_fails(tree.lint(), needle);
+    }
 }

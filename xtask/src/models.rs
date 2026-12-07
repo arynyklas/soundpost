@@ -916,14 +916,178 @@ pub const ERASURE_MODEL: ModelSpec = ModelSpec {
     check_correct: erasure_check_correct,
 };
 
-/// Every model `xtask models` and the phase gate know. Adding a Phase 2 model appends one entry here.
-pub const MODELS: [&ModelSpec; 6] = [
+/// The constants of `OutboxFencedClaim` that each enable one negative mutation (Phase 5, Task 5.1).
+const OUTBOX_MUTATIONS: [&str; 4] = [
+    "CompleteWithoutFence",
+    "DropUnknownOutcome",
+    "DuplicateIntentOnRetry",
+    "ReopenTerminalDelivery",
+];
+const OUTBOX_REQUIRED: [(&str, &str); 11] = [
+    ("correct", "pass"),
+    ("complete_without_fence", "violates NoUnfencedCompletion"),
+    (
+        "drop_unknown_outcome",
+        "violates UnknownStaysVisibleWithSameDeliveryId",
+    ),
+    (
+        "duplicate_intent_on_retry",
+        "violates IdempotentSubmitNoDuplicateIntent",
+    ),
+    ("reopen_terminal_delivery", "violates RetryBudgetBounded"),
+    (
+        "reach_deposed_worker_blocked",
+        "reaches Unreachable_DeposedWorkerBlocked",
+    ),
+    (
+        "reach_fenced_accepted",
+        "reaches Unreachable_FencedAccepted",
+    ),
+    (
+        "reach_idempotent_resubmit",
+        "reaches Unreachable_IdempotentResubmit",
+    ),
+    (
+        "reach_repeat_after_provider_accept",
+        "reaches Unreachable_RepeatAfterProviderAccept",
+    ),
+    (
+        "reach_retry_exhausted_terminal",
+        "reaches Unreachable_RetryExhaustedTerminal",
+    ),
+    (
+        "reach_unknown_outcome_visible",
+        "reaches Unreachable_UnknownOutcomeVisible",
+    ),
+];
+const OUTBOX_CORRECT_INVARIANTS: [&str; 7] = [
+    "TypeOK",
+    "NoUnfencedCompletion",
+    "DeposedWorkerCannotComplete",
+    "DurableIntentNeverLost",
+    "UnknownStaysVisibleWithSameDeliveryId",
+    "RetryBudgetBounded",
+    "IdempotentSubmitNoDuplicateIntent",
+];
+const OUTBOX_CORRECT_MIN_DISTINCT: u64 = 1_000_000;
+
+pub const OUTBOX_MODEL: ModelSpec = ModelSpec {
+    id: "outbox",
+    spec: "models/workflow/OutboxFencedClaim.tla",
+    config_dir: "models/workflow",
+    schedule_dir: "models/schedules/workflow",
+    out_dir: "target/models/outbox",
+    schedule_version: 2,
+    min_phase: 5,
+    owning_task: "5.1",
+    symmetry: None,
+    symmetry_on_all: false,
+    record_all_mutants: false,
+    single_worker_all_counterexamples: false,
+    mutations: &OUTBOX_MUTATIONS,
+    switches: &[],
+    required: &OUTBOX_REQUIRED,
+    required_schedules: &[],
+    correct_invariants: &OUTBOX_CORRECT_INVARIANTS,
+    correct_min_distinct: OUTBOX_CORRECT_MIN_DISTINCT,
+    events: &[],
+    check_correct: outbox_check_correct,
+};
+
+/// The constants of `BackupRestoreAuthority` that each enable one negative mutation (Phase 5, Task 5.1).
+const BACKUP_MUTATIONS: [&str; 4] = [
+    "SkipHeadCheckOnRestore",
+    "CompleteDeleteBeforeHeadVerify",
+    "DoubleChargeReservation",
+    "ActivateRestoredSession",
+];
+const BACKUP_REQUIRED: [(&str, &str); 11] = [
+    ("correct", "pass"),
+    (
+        "activate_restored_session",
+        "violates PreRestoreCredentialsInactiveAfterRestore",
+    ),
+    (
+        "complete_delete_before_head_verify",
+        "violates DeletionNeverCompleteWithoutVerifiedHead",
+    ),
+    (
+        "double_charge_reservation",
+        "violates ExactOneQuotaChargePerConsumedReservation",
+    ),
+    (
+        "skip_head_check_on_restore",
+        "violates NoReadBeforeAuthorityValidation",
+    ),
+    (
+        "reach_backup_pins_post_cut_evidence",
+        "reaches Unreachable_BackupPinsPostCutEvidence",
+    ),
+    (
+        "reach_deletion_head_verified",
+        "reaches Unreachable_DeletionHeadVerified",
+    ),
+    (
+        "reach_restore_blocks_pre_restore_session",
+        "reaches Unreachable_RestoreBlocksPreRestoreSession",
+    ),
+    (
+        "reach_restore_bootstrap_reauth",
+        "reaches Unreachable_RestoreBootstrapReauth",
+    ),
+    (
+        "reach_restore_reconciles_post_cut_reservation",
+        "reaches Unreachable_RestoreReconcilesPostCutReservation",
+    ),
+    (
+        "reach_restore_rejects_rolled_back_head",
+        "reaches Unreachable_RestoreRejectsRolledBackHead",
+    ),
+];
+const BACKUP_CORRECT_INVARIANTS: [&str; 7] = [
+    "TypeOK",
+    "MonotonicAuthorityHead",
+    "DeletionNeverCompleteWithoutVerifiedHead",
+    "RestoreRejectsStaleOrRolledBackHead",
+    "NoReadBeforeAuthorityValidation",
+    "ExactOneQuotaChargePerConsumedReservation",
+    "PreRestoreCredentialsInactiveAfterRestore",
+];
+const BACKUP_CORRECT_MIN_DISTINCT: u64 = 1_000_000;
+
+pub const BACKUP_MODEL: ModelSpec = ModelSpec {
+    id: "backup",
+    spec: "models/backup/BackupRestoreAuthority.tla",
+    config_dir: "models/backup",
+    schedule_dir: "models/schedules/backup",
+    out_dir: "target/models/backup",
+    schedule_version: 2,
+    min_phase: 5,
+    owning_task: "5.1",
+    symmetry: None,
+    symmetry_on_all: false,
+    record_all_mutants: false,
+    single_worker_all_counterexamples: false,
+    mutations: &BACKUP_MUTATIONS,
+    switches: &[],
+    required: &BACKUP_REQUIRED,
+    required_schedules: &[],
+    correct_invariants: &BACKUP_CORRECT_INVARIANTS,
+    correct_min_distinct: BACKUP_CORRECT_MIN_DISTINCT,
+    events: &[],
+    check_correct: backup_check_correct,
+};
+
+/// Every model `xtask models` and the phase gate know. Adding a model appends one entry here.
+pub const MODELS: [&ModelSpec; 8] = [
     &WAL_MODEL,
     &REPLICA_MODEL,
     &SNAPSHOT_MODEL,
     &MEMBERSHIP_MODEL,
     &COMPOSED_MODEL,
     &ERASURE_MODEL,
+    &OUTBOX_MODEL,
+    &BACKUP_MODEL,
 ];
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1743,6 +1907,52 @@ fn erasure_check_correct(config: &Config, at: &str) -> Result<(), String> {
     ] {
         at_least_const(config, at, name, least)?;
     }
+    Ok(())
+}
+
+/// What `OutboxFencedClaim` `correct` must keep: at least two keys and two workers, the sentinel `None`, the
+/// recorded bounds and every pinned invariant.
+fn outbox_check_correct(config: &Config, at: &str) -> Result<(), String> {
+    let keys = set_constant(config, "Keys");
+    if keys.len() < 2 {
+        return Err(format!("{at}: Keys must name at least 2 intent keys"));
+    }
+    let workers = set_constant(config, "Workers");
+    if workers.len() < 2 {
+        return Err(format!("{at}: Workers must name at least 2 workers"));
+    }
+    if config.constant("None").is_none_or(str::is_empty) {
+        return Err(format!("{at}: None sentinel constant must be set"));
+    }
+    for (name, least) in [
+        ("MaxTerm", 3),
+        ("MaxAttempts", 3),
+        ("MaxSubmits", 3),
+        ("MaxCrashes", 2),
+    ] {
+        at_least_const(config, at, name, least)?;
+    }
+    Ok(())
+}
+
+/// What `BackupRestoreAuthority` `correct` must keep: at least two deletions, two reservations and two principals,
+/// the recorded `MaxSeq` bound and every pinned invariant.
+fn backup_check_correct(config: &Config, at: &str) -> Result<(), String> {
+    let deletions = set_constant(config, "Deletions");
+    if deletions.len() < 2 {
+        return Err(format!("{at}: Deletions must name at least 2 deletions"));
+    }
+    let reservations = set_constant(config, "Reservations");
+    if reservations.len() < 2 {
+        return Err(format!(
+            "{at}: Reservations must name at least 2 reservations"
+        ));
+    }
+    let principals = set_constant(config, "Principals");
+    if principals.len() < 2 {
+        return Err(format!("{at}: Principals must name at least 2 principals"));
+    }
+    at_least_const(config, at, "MaxSeq", 3)?;
     Ok(())
 }
 
@@ -2777,6 +2987,12 @@ pub fn validate_schedule(source: &str) -> Result<Schedule, String> {
     let model_path = string("model")?;
     let model = model_by_spec(&model_path)
         .ok_or_else(|| format!("`model` `{model_path}` is not a known model"))?;
+    if model.events.is_empty() {
+        return Err(format!(
+            "model `{}` ({}) defines no schedule event vocabulary",
+            model.id, model.spec
+        ));
+    }
     if doc.get("version").and_then(Value::as_int) != Some(model.schedule_version) {
         return Err(format!(
             "`version` must be {} for {}",
@@ -2964,6 +3180,12 @@ pub fn schedule_from_trace_for(
     config: &Config,
     trace: &str,
 ) -> Result<String, String> {
+    if model.events.is_empty() {
+        return Err(format!(
+            "model `{}` ({}) does not export counterexample schedules",
+            model.id, model.spec
+        ));
+    }
     let (want, reaches) = match &config.expect {
         Expect::Violates(want) => (want, false),
         Expect::Reaches(want) => (want, true),
@@ -3143,6 +3365,12 @@ fn export(root: &Path, args: &[String]) -> Result<String, String> {
         return Err(format!(
             "{name} expects `{}` and has no counterexample: nothing to export",
             config.expect.describe()
+        ));
+    }
+    if model.events.is_empty() {
+        return Err(format!(
+            "model `{}` ({}) does not export counterexample schedules",
+            model.id, model.spec
         ));
     }
     let trace_rel = format!("{}/{name}.out.txt", model.out_dir);
@@ -4059,5 +4287,22 @@ mod tests {
         assert_eq!(parse_json(&json).expect("json"), v);
         assert!(parse_tla("<<1, 2").is_err() && parse_tla("[a |-> ]").is_err());
         assert!(parse_json("{\"a\": 1} x").is_err());
+    }
+
+    #[test]
+    fn schedule_less_phase5_models_reject_validate_schedule_cleanly() {
+        for spec in [
+            "models/workflow/OutboxFencedClaim.tla",
+            "models/backup/BackupRestoreAuthority.tla",
+        ] {
+            let bogus = format!(
+                "{{\"version\":2,\"name\":\"x\",\"model\":\"{spec}\",\"config\":\"x\",\"violates\":\"TypeOK\",\"constants\":{{}},\"events\":[]}}"
+            );
+            let err = validate_schedule(&bogus).unwrap_err();
+            assert!(
+                err.contains("defines no schedule event vocabulary"),
+                "unexpected validate_schedule error for {spec}: {err}"
+            );
+        }
     }
 }

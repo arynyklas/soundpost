@@ -2541,3 +2541,422 @@ fn six_model_result_record_is_judged_by_obligations_runner_for_all_models() {
         "expected partial run refusal, got: {text}"
     );
 }
+
+#[test]
+fn phase5_outbox_and_backup_models_validate_and_check_22_configs() {
+    const OUTBOX_MATRIX: [(&str, &str); 11] = [
+        ("correct", "pass"),
+        ("complete_without_fence", "violates NoUnfencedCompletion"),
+        (
+            "drop_unknown_outcome",
+            "violates UnknownStaysVisibleWithSameDeliveryId",
+        ),
+        (
+            "duplicate_intent_on_retry",
+            "violates IdempotentSubmitNoDuplicateIntent",
+        ),
+        ("reopen_terminal_delivery", "violates RetryBudgetBounded"),
+        (
+            "reach_deposed_worker_blocked",
+            "reaches Unreachable_DeposedWorkerBlocked",
+        ),
+        (
+            "reach_fenced_accepted",
+            "reaches Unreachable_FencedAccepted",
+        ),
+        (
+            "reach_idempotent_resubmit",
+            "reaches Unreachable_IdempotentResubmit",
+        ),
+        (
+            "reach_repeat_after_provider_accept",
+            "reaches Unreachable_RepeatAfterProviderAccept",
+        ),
+        (
+            "reach_retry_exhausted_terminal",
+            "reaches Unreachable_RetryExhaustedTerminal",
+        ),
+        (
+            "reach_unknown_outcome_visible",
+            "reaches Unreachable_UnknownOutcomeVisible",
+        ),
+    ];
+    const BACKUP_MATRIX: [(&str, &str); 11] = [
+        ("correct", "pass"),
+        (
+            "activate_restored_session",
+            "violates PreRestoreCredentialsInactiveAfterRestore",
+        ),
+        (
+            "complete_delete_before_head_verify",
+            "violates DeletionNeverCompleteWithoutVerifiedHead",
+        ),
+        (
+            "double_charge_reservation",
+            "violates ExactOneQuotaChargePerConsumedReservation",
+        ),
+        (
+            "skip_head_check_on_restore",
+            "violates NoReadBeforeAuthorityValidation",
+        ),
+        (
+            "reach_backup_pins_post_cut_evidence",
+            "reaches Unreachable_BackupPinsPostCutEvidence",
+        ),
+        (
+            "reach_deletion_head_verified",
+            "reaches Unreachable_DeletionHeadVerified",
+        ),
+        (
+            "reach_restore_blocks_pre_restore_session",
+            "reaches Unreachable_RestoreBlocksPreRestoreSession",
+        ),
+        (
+            "reach_restore_bootstrap_reauth",
+            "reaches Unreachable_RestoreBootstrapReauth",
+        ),
+        (
+            "reach_restore_reconciles_post_cut_reservation",
+            "reaches Unreachable_RestoreReconcilesPostCutReservation",
+        ),
+        (
+            "reach_restore_rejects_rolled_back_head",
+            "reaches Unreachable_RestoreRejectsRolledBackHead",
+        ),
+    ];
+    const SIMPLE_TRACE: &str = "Error: The behavior up to this point is:\nState 1: <Initial predicate>\nState 2: <Step line 1>\n7 states generated, 4 distinct states found, 1 states left on queue.\n";
+
+    let f = Fixture::new("phase5-models");
+    copy_dir(
+        &repo().join("models/workflow"),
+        &f.dir.join("models/workflow"),
+    );
+    copy_dir(&repo().join("models/backup"), &f.dir.join("models/backup"));
+    for (model_dir, matrix) in [
+        ("workflow", OUTBOX_MATRIX.as_slice()),
+        ("backup", BACKUP_MATRIX.as_slice()),
+    ] {
+        for &(name, expect) in matrix {
+            let (out, code) = if expect == "pass" {
+                (PASSED.to_owned(), 0)
+            } else if let Some(inv) = expect.strip_prefix("violates ") {
+                (
+                    format!("Error: Invariant {inv} is violated.\n{SIMPLE_TRACE}"),
+                    12,
+                )
+            } else if let Some(prop) = expect.strip_prefix("reaches ") {
+                (
+                    format!("Error: Action property {prop} is violated.\n{SIMPLE_TRACE}"),
+                    13,
+                )
+            } else {
+                panic!("unknown expectation: {expect}");
+            };
+            f.set_tlc(model_dir, name, &out, code);
+        }
+    }
+
+    let _ = fs::remove_file(f.dir.join("tools/jdk/bin/java.d/calls"));
+    let (ok, text) = f.run(&["check", "--model", "outbox,backup"]);
+    assert!(ok, "--model outbox,backup failed: {text}");
+    let calls = fs::read_to_string(f.dir.join("tools/jdk/bin/java.d/calls")).expect("calls");
+    assert_eq!(calls.lines().count(), 22, "{calls}");
+
+    let result = fs::read_to_string(f.dir.join("target/models/result.json")).expect("result.json");
+    assert!(result.contains("\"id\": \"outbox\""), "{result}");
+    assert!(result.contains("\"id\": \"backup\""), "{result}");
+
+    // Shrinking any bound or dropping a pinned invariant in `outbox` `correct.cfg` must be refused.
+    let outbox_cfg = f.dir.join("models/workflow/correct.cfg");
+    let orig_outbox = fs::read_to_string(&outbox_cfg).expect("outbox correct");
+    for (from, to, needle) in [
+        (
+            "Keys = {k1, k2}",
+            "Keys = {k1}",
+            "Keys must name at least 2 intent keys",
+        ),
+        (
+            "Workers = {w1, w2}",
+            "Workers = {w1}",
+            "Workers must name at least 2 workers",
+        ),
+        ("MaxTerm = 3", "MaxTerm = 2", "MaxTerm must be at least 3"),
+        (
+            "MaxAttempts = 3",
+            "MaxAttempts = 2",
+            "MaxAttempts must be at least 3",
+        ),
+        (
+            "MaxSubmits = 3",
+            "MaxSubmits = 2",
+            "MaxSubmits must be at least 3",
+        ),
+        (
+            "MaxCrashes = 2",
+            "MaxCrashes = 1",
+            "MaxCrashes must be at least 2",
+        ),
+        (
+            "    NoUnfencedCompletion\n",
+            "",
+            "`correct` must check invariant NoUnfencedCompletion",
+        ),
+    ] {
+        fs::write(&outbox_cfg, orig_outbox.replace(from, to)).expect("mutate outbox");
+        let (ok, text) = f.run(&["check", "--model", "outbox"]);
+        assert!(
+            !ok && text.contains(needle),
+            "expected `{needle}`, got ok={ok}: {text}"
+        );
+        fs::write(&outbox_cfg, &orig_outbox).expect("restore");
+    }
+
+    // Shrinking any bound or dropping a pinned invariant in `backup` `correct.cfg` must be refused.
+    let backup_cfg = f.dir.join("models/backup/correct.cfg");
+    let orig_backup = fs::read_to_string(&backup_cfg).expect("backup correct");
+    for (from, to, needle) in [
+        (
+            "Deletions = {d1, d2}",
+            "Deletions = {d1}",
+            "Deletions must name at least 2 deletions",
+        ),
+        (
+            "Reservations = {r1, r2}",
+            "Reservations = {r1}",
+            "Reservations must name at least 2 reservations",
+        ),
+        (
+            "Principals = {p1, p2}",
+            "Principals = {p1}",
+            "Principals must name at least 2 principals",
+        ),
+        ("MaxSeq = 3", "MaxSeq = 2", "MaxSeq must be at least 3"),
+        (
+            "    NoReadBeforeAuthorityValidation\n",
+            "",
+            "`correct` must check invariant NoReadBeforeAuthorityValidation",
+        ),
+    ] {
+        fs::write(&backup_cfg, orig_backup.replace(from, to)).expect("mutate backup");
+        let (ok, text) = f.run(&["check", "--model", "backup"]);
+        assert!(
+            !ok && text.contains(needle),
+            "expected `{needle}`, got ok={ok}: {text}"
+        );
+        fs::write(&backup_cfg, &orig_backup).expect("restore");
+    }
+
+    // Exporting schedules for schedule-less Phase 5 models must fail clearly (not fall into ThreeVoter).
+    for target in [
+        "outbox/complete_without_fence",
+        "backup/skip_head_check_on_restore",
+    ] {
+        let (ok, text) = f.run(&["export", target]);
+        assert!(
+            !ok && text.contains("does not export counterexample schedules"),
+            "export {target} gave unexpected result ok={ok}: {text}"
+        );
+    }
+
+    // Every `\* obligation:` citation in both Phase 5 models must match `correct.cfg` or its pinned `reach_*` matrix.
+    for (spec_rel, correct_text, matrix) in [
+        (
+            "models/workflow/OutboxFencedClaim.tla",
+            orig_outbox.as_str(),
+            OUTBOX_MATRIX.as_slice(),
+        ),
+        (
+            "models/backup/BackupRestoreAuthority.tla",
+            orig_backup.as_str(),
+            BACKUP_MATRIX.as_slice(),
+        ),
+    ] {
+        let spec = fs::read_to_string(repo().join(spec_rel)).expect("read phase5 tla");
+        let lines: Vec<&str> = spec.lines().collect();
+        let mut cited = 0usize;
+        for (i, line) in lines.iter().enumerate() {
+            if line.trim().starts_with("\\* obligation:")
+                && let Some(def) = lines.get(i + 1)
+                && let Some((name, _)) = def.split_once("==")
+            {
+                let name = name.trim();
+                cited += 1;
+                if name.starts_with("Unreachable_") {
+                    assert!(
+                        matrix
+                            .iter()
+                            .any(|(_, exp)| exp == &format!("reaches {name}")),
+                        "{spec_rel}: cited witness {name} not in pinned matrix"
+                    );
+                } else {
+                    assert!(
+                        correct_text.lines().any(|l| l.trim() == name),
+                        "{spec_rel}: cited invariant {name} not checked in correct.cfg"
+                    );
+                }
+            }
+        }
+        assert!(
+            cited >= 6,
+            "{spec_rel}: expected cited obligations, got {cited}"
+        );
+    }
+
+    // Verify full 8-model `obligations run --phase 5` gate judges both Phase 5 models end-to-end.
+    use std::collections::{BTreeMap, BTreeSet};
+    f.export_required_schedules();
+    f.write(
+        "docs/spec.md",
+        "# Spec\n## 1. Models\nModels verify replication, outbox fencing, and backup authority.\n",
+    );
+    f.write(
+        "docs/obligations/README.md",
+        "# Obligations\n\nLanded tasks: 0.10, 2.3, 2.4, 2.5, 2.6, 2.7, 5.1\nCurrent phase: 5\n\n| alias | path |\n|---|---|\n| `spec` | `docs/spec.md` |\n",
+    );
+    f.write(
+        "docs/obligations/discrepancies.md",
+        "| ID | observation | spec text | ruling | obligation | regression test |\n|---|---|---|---|---|---|\n",
+    );
+    f.write(
+        "docs/obligations/suites.md",
+        "| suite | evidence kind | owning crate | seeds |\n|---|---|---|---|\n\n| suite | test |\n|---|---|\n",
+    );
+    let hdr = "| ID | source | statement | evidence kind | owning task | tests |\n|---|---|---|---|---|---|\n";
+    let mut decisions_table = format!("{hdr}| O1-1 | decision:D1 | stub | inventory | P8 | — |\n");
+    for d in 2..=109 {
+        decisions_table.push_str(&format!(
+            "| O{d}-1 | decision:D{d} | stub | inventory | P8 | — |\n"
+        ));
+    }
+    let mut tables: BTreeMap<&str, String> = BTreeMap::from([
+        (
+            "requirements",
+            format!("{hdr}| R01-1 | spec#§1 | stub | inventory | P8 | — |\n"),
+        ),
+        (
+            "design",
+            format!("{hdr}| D6-1 | spec#§1 | stub | inventory | P8 | — |\n"),
+        ),
+        (
+            "contracts",
+            format!("{hdr}| C01-1 | spec#§1 | stub | inventory | P8 | — |\n"),
+        ),
+        (
+            "protocol",
+            format!("{hdr}| P-ingest-1 | spec#§1 | stub | inventory | P8 | — |\n"),
+        ),
+        ("decisions", decisions_table),
+        ("infrastructure", hdr.to_owned()),
+    ]);
+
+    let all_specs = [
+        ("models/wal/WalApplyAck.tla", "0.10"),
+        ("models/replica/ThreeVoter.tla", "2.3"),
+        ("models/replica/SnapshotInstall.tla", "2.4"),
+        ("models/replica/Membership.tla", "2.5"),
+        ("models/composed/TwoSlotControl.tla", "2.6"),
+        ("models/erasure/ErasureVoters.tla", "2.7"),
+        ("models/workflow/OutboxFencedClaim.tla", "5.1"),
+        ("models/backup/BackupRestoreAuthority.tla", "5.1"),
+    ];
+    let mut rows: BTreeMap<String, (&str, BTreeSet<String>)> = BTreeMap::new();
+    for (rel, owner) in all_specs {
+        let text = fs::read_to_string(f.dir.join(rel)).expect("read tla");
+        let lines: Vec<&str> = text.lines().collect();
+        for (i, line) in lines.iter().enumerate() {
+            if let Some(ids) = line.trim().strip_prefix("\\* obligation:")
+                && let Some(def) = lines.get(i + 1)
+                && let Some((name, _)) = def.split_once("==")
+            {
+                let test_key = format!("{rel}::{}", name.trim());
+                for id in ids.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    rows.entry(id.to_owned())
+                        .or_insert_with(|| (owner, BTreeSet::new()))
+                        .1
+                        .insert(test_key.clone());
+                }
+            }
+        }
+    }
+    for (id, (owner, tests)) in &rows {
+        let joined: Vec<&str> = tests.iter().map(String::as_str).collect();
+        let (file, src) = if id.starts_with('C') {
+            ("contracts", "spec#§1".to_owned())
+        } else if id.starts_with('D') {
+            ("design", "spec#§1".to_owned())
+        } else if let Some(rest) = id.strip_prefix('O') {
+            let num = rest.split('-').next().unwrap_or("1");
+            ("decisions", format!("decision:D{num}"))
+        } else if id.starts_with("P-") {
+            ("protocol", "spec#§1".to_owned())
+        } else if id.starts_with('R') {
+            ("requirements", "spec#§1".to_owned())
+        } else {
+            ("infrastructure", "spec#§1".to_owned())
+        };
+        tables.get_mut(file).unwrap().push_str(&format!(
+            "| {id} | {src} | model row {id} | model | {owner} | {} |\n",
+            joined.join(", ")
+        ));
+    }
+    for (file, body) in tables {
+        f.write(&format!("docs/obligations/{file}.md"), &body);
+    }
+
+    let (ok, text) = f.run(&["check", "--workers", "4"]);
+    assert!(ok, "eight-model check failed: {text}");
+
+    let run_gate = || {
+        let out = Command::new(env!("CARGO_BIN_EXE_xtask"))
+            .args(["obligations", "run", "--phase", "5", "--root"])
+            .arg(&f.dir)
+            .env_remove("SP_BUILD_DIGEST")
+            .output()
+            .expect("run obligations gate");
+        let combined = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        (out.status.success(), combined)
+    };
+    let (ok, text) = run_gate();
+    assert!(ok, "eight-model phase 5 gate must pass: {text}");
+    let gate_json =
+        fs::read_to_string(f.dir.join("target/obligations-phase-5.json")).expect("gate json");
+    assert!(
+        gate_json.contains("models/workflow/OutboxFencedClaim.tla::NoUnfencedCompletion"),
+        "{gate_json}"
+    );
+    assert!(
+        gate_json.contains(
+            "models/backup/BackupRestoreAuthority.tla::ExactOneQuotaChargePerConsumedReservation"
+        ),
+        "{gate_json}"
+    );
+    assert!(!gate_json.contains("\"result\": \"fail\""), "{gate_json}");
+    assert!(
+        !gate_json.contains("\"result\": \"not run\""),
+        "{gate_json}"
+    );
+
+    // Tampering with an outbox output file must fail the phase 5 gate.
+    let outbox_out = f.dir.join("target/models/outbox/correct.out.txt");
+    let orig_out = fs::read_to_string(&outbox_out).expect("outbox out");
+    fs::write(&outbox_out, format!("{orig_out}\ntampered\n")).expect("tamper");
+    let (ok, text) = run_gate();
+    assert!(
+        !ok && text.contains("changed since the model run"),
+        "expected tamper failure, got ok={ok}: {text}"
+    );
+    fs::write(&outbox_out, &orig_out).expect("restore");
+
+    // Partial `--model outbox,backup` run must be refused by the phase 5 gate.
+    let (ok, text) = f.run(&["check", "--model", "outbox,backup"]);
+    assert!(ok, "partial outbox,backup check failed: {text}");
+    let (ok, text) = run_gate();
+    assert!(
+        !ok && text.contains("partial run"),
+        "expected partial run refusal, got ok={ok}: {text}"
+    );
+}

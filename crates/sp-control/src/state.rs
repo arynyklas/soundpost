@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 
 use sha2::{Digest, Sha256};
-use sp_model::{Id, Signal};
+use sp_model::{Cause, Id, Signal};
 
 use crate::audit::AuditLedger;
 use crate::command::{Precondition, RecordKey};
@@ -18,10 +18,12 @@ use crate::registry::{
 };
 use crate::reserve::{ProjectSeriesLedger, QuotaLedger, ReservationLedger};
 use crate::retry::{RetryConfig, RetryTable};
+use crate::rules_ledger::RulesLedger;
 use crate::table::{
     AdmissionLedger, AuthorityLedger, BookLedger, EvaluationLedger, InstanceLedger, LayoutLedger,
     LedgerTable, LoginLedger, OutboxLedger, PlanLedger, SettlementLedger,
 };
+use crate::workflow_ledger::WorkflowLedger;
 
 /// Per-table and overall deterministic SHA-256 digests of [`ControlState`] (`C05-16`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -50,6 +52,8 @@ pub struct ControlDigests {
     pub evaluation: [u8; 32],
     pub erasure: [u8; 32],
     pub registry: [u8; 32],
+    pub rules: [u8; 32],
+    pub workflow: [u8; 32],
     pub overall: [u8; 32],
 }
 
@@ -84,6 +88,8 @@ pub struct ControlState {
     pub(crate) evaluations: EvaluationLedger,
     pub(crate) erasure: ErasureLedger,
     pub(crate) registry: RegistryLedger,
+    pub(crate) rules: RulesLedger,
+    pub(crate) workflow: WorkflowLedger,
 }
 
 impl ControlState {
@@ -116,6 +122,8 @@ impl ControlState {
             evaluations: EvaluationLedger::default(),
             erasure: ErasureLedger::default(),
             registry: RegistryLedger::default(),
+            rules: RulesLedger::default(),
+            workflow: WorkflowLedger::default(),
         }
     }
 
@@ -233,6 +241,29 @@ impl ControlState {
         &self.registry
     }
 
+    pub fn rules(&self) -> &RulesLedger {
+        &self.rules
+    }
+
+    pub fn workflow(&self) -> &WorkflowLedger {
+        &self.workflow
+    }
+
+    /// Proposal-time immutability guard for terminal job attempts (`P-ingest-2`).
+    /// Callers run this under the same ordering at proposal time; [`crate::apply::apply`] enforces
+    /// the identical check again at apply time.
+    pub fn check_job_attempt_proposal(
+        &self,
+        org: Id,
+        project: Id,
+        job_id: Id,
+        run_id: Id,
+        attempt_id: Id,
+    ) -> Result<(), Cause> {
+        self.workflow
+            .check_job_attempt_mutable(org, project, job_id, run_id, attempt_id)
+    }
+
     /// Reconciles persisted audit sequence high-water marks stored in `RegistryLedger` back into
     /// `AuditLedger` after loading from disk or snapshot so pruning the newest audit record can
     /// never cause global or per-org audit sequence reuse across restarts (`D4-5`, `O47-1`).
@@ -292,6 +323,8 @@ impl ControlState {
         removed += self.plans.scrub_scopes(&erased_orgs);
         removed += self.evaluations.scrub_scopes(&erased_orgs);
         removed += self.registry.scrub_scopes(&erased_orgs, &erased_projects);
+        removed += self.rules.scrub_scopes(&erased_orgs, &erased_projects);
+        removed += self.workflow.scrub_scopes(&erased_orgs, &erased_projects);
         removed
     }
 
@@ -393,6 +426,142 @@ impl ControlState {
             RecordKey::RegistryRetention { org, project, kind } => self
                 .registry
                 .retention_override_version(*org, *project, *kind),
+            RecordKey::RuleDef {
+                org,
+                project,
+                rule_id,
+            } => self.rules.rule_version(*org, *project, *rule_id),
+            RecordKey::RuleEvalFence {
+                org,
+                project,
+                rule_id,
+                rule_version,
+                eval_at_ns,
+            } => self
+                .rules
+                .fence_version(*org, *project, *rule_id, *rule_version, *eval_at_ns),
+            RecordKey::ConditionState {
+                org,
+                project,
+                rule_id,
+            } => self.rules.condition_version(*org, *project, *rule_id),
+            RecordKey::SavedView {
+                org,
+                project,
+                view_id,
+            } => self.rules.saved_view_version(*org, *project, *view_id),
+            RecordKey::IssueGroup {
+                org,
+                project,
+                group_id,
+            } => self.workflow.issue_group_version(*org, *project, *group_id),
+            RecordKey::IssueGap {
+                org,
+                project,
+                group_id,
+                gap_seq,
+            } => self
+                .workflow
+                .issue_gap(*org, *project, *group_id, *gap_seq)
+                .map_or(0, |r| r.version),
+            RecordKey::IssueCmd {
+                org,
+                project,
+                group_id,
+                cmd_id,
+            } => self
+                .workflow
+                .issue_cmd(*org, *project, *group_id, *cmd_id)
+                .map_or(0, |r| r.result_version),
+            RecordKey::Incident {
+                org,
+                project,
+                incident_id,
+            } => self.workflow.incident_version(*org, *project, *incident_id),
+            RecordKey::IncidentLateCmd {
+                org,
+                project,
+                incident_id,
+                seq,
+            } => u64::from(
+                self.workflow
+                    .incident_late_cmd(*org, *project, *incident_id, *seq)
+                    .is_some(),
+            ),
+            RecordKey::JobDef {
+                org,
+                project,
+                job_id,
+            } => self.workflow.job_def_version(*org, *project, *job_id),
+            RecordKey::JobRun {
+                org,
+                project,
+                job_id,
+                run_id,
+            } => self
+                .workflow
+                .job_run_version(*org, *project, *job_id, *run_id),
+            RecordKey::JobAttempt {
+                org,
+                project,
+                job_id,
+                run_id,
+                attempt_id,
+            } => self
+                .workflow
+                .job_attempt_version(*org, *project, *job_id, *run_id, *attempt_id),
+            RecordKey::OutboxIntent { org, intent_id } => {
+                self.workflow.outbox_intent_version(*org, *intent_id)
+            }
+            RecordKey::Release {
+                org,
+                project,
+                release_id,
+            } => self.workflow.release_version(*org, *project, *release_id),
+            RecordKey::Deploy {
+                org,
+                project,
+                deploy_id,
+            } => self.workflow.deploy_version(*org, *project, *deploy_id),
+            RecordKey::GitLabLink {
+                org,
+                project,
+                link_id,
+            } => self.workflow.gitlab_link_version(*org, *project, *link_id),
+            RecordKey::EventWebhook {
+                org,
+                project,
+                webhook_id,
+            } => self
+                .workflow
+                .event_webhook_version(*org, *project, *webhook_id),
+            RecordKey::NotificationDest { org, dest_id } => self
+                .workflow
+                .notification_destination_version(*org, *dest_id),
+            RecordKey::ArtifactRef {
+                org,
+                project,
+                artifact_id,
+            } => self
+                .workflow
+                .artifact_ref_version(*org, *project, *artifact_id),
+            RecordKey::ReplayIndex {
+                org,
+                project,
+                replay_id,
+            } => self
+                .workflow
+                .replay_index_version(*org, *project, *replay_id),
+            RecordKey::LifecycleEvidence { org, project, seq } => self
+                .workflow
+                .lifecycle_evidence_version(*org, *project, *seq),
+            RecordKey::EntityDeletion {
+                org,
+                project,
+                op_id,
+            } => self
+                .workflow
+                .entity_deletion_version(*org, *project, *op_id),
         }
     }
 
@@ -430,6 +599,8 @@ impl ControlState {
         let evaluation = self.evaluations.table_digest();
         let erasure = self.erasure.table_digest();
         let registry = self.registry.table_digest();
+        let rules = self.rules.table_digest();
+        let workflow = self.workflow.table_digest();
 
         let mut h = Sha256::new();
         h.update(b"sp-control-state-v1");
@@ -459,6 +630,8 @@ impl ControlState {
             &evaluation,
             &erasure,
             &registry,
+            &rules,
+            &workflow,
         ] {
             h.update(d);
         }
@@ -489,8 +662,48 @@ impl ControlState {
             evaluation,
             erasure,
             registry,
+            rules,
+            workflow,
             overall,
         }
+    }
+
+    /// Computes the legacy pre-Phase-4/5 overall digest (over the original 20 tables) for
+    /// backwards-compatible verification of snapshots taken when `rules` and `workflow` are empty.
+    pub fn legacy_pre_phase4_state_digest(&self) -> [u8; 32] {
+        let d = self.table_digests();
+        let mut h = Sha256::new();
+        h.update(b"sp-control-state-v1");
+        h.update(self.control_group.as_bytes());
+        h.update(self.revision.to_le_bytes());
+        h.update(self.applied_term.to_le_bytes());
+        h.update(self.applied_index.to_le_bytes());
+        h.update(self.retry.exclusion_floor().to_le_bytes());
+        for td in [
+            &d.admission,
+            &d.settlement,
+            &d.retry,
+            &d.book,
+            &d.instance,
+            &d.login,
+            &d.layout,
+            &d.authority,
+            &d.outbox,
+            &d.reservation,
+            &d.quota,
+            &d.series,
+            &d.saga,
+            &d.policy,
+            &d.audit,
+            &d.effect_hwm,
+            &d.plan,
+            &d.evaluation,
+            &d.erasure,
+            &d.registry,
+        ] {
+            h.update(td);
+        }
+        h.finalize().into()
     }
 
     /// Overall canonical SHA-256 digest of the control state (`C05-16`).
@@ -519,5 +732,7 @@ impl ControlState {
         self.evaluations.reset_txn_counters();
         self.erasure.reset_txn_counters();
         self.registry.reset_txn_counters();
+        self.rules.reset_txn_counters();
+        self.workflow.reset_txn_counters();
     }
 }

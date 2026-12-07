@@ -17,6 +17,7 @@ use sp_auth::{Permission, SourceName};
 use sp_model::{
     Cause, Cursor, Fault, Id, InvalidReason, ROUTE_SLOTS, RouteSlot, SIGNALS, Signal, Stage, sha256,
 };
+use sp_storage::entry::EntityKind;
 use sp_storage::erase_voter::VoterErasureAck;
 use sp_storage::reservation::{CancelEvidence, CancelEvidenceOutcome};
 
@@ -36,6 +37,19 @@ use crate::registry::{
     validate_typed_policy_spec,
 };
 use crate::reserve::{CancelPhase, CanonicalSeriesId, MAX_RESERVATION_SERIES_IDS, QuotaTarget};
+use crate::rules_ledger::{
+    ConditionStatus, MAX_CONDITION_STATE_PAYLOAD_BYTES, MAX_RULE_ANNOTATIONS, MAX_RULE_EXPR_BYTES,
+    MAX_RULE_LABELS, MAX_RULE_NAME_BYTES, MAX_RULE_OUTBOX_INTENTS, MAX_RULE_PROFILE_BYTES,
+    MAX_SAVED_VIEW_EXPR_BYTES, MAX_SAVED_VIEW_NAME_BYTES, RuleDefinition, RuleKind,
+    RuleOutboxIntent, SavedViewRecord, decode_kv_pairs, encode_kv_pairs,
+};
+use crate::workflow_ledger::{
+    EntityVoterAck, IncidentStatus, IssueActionKind, IssueStatus, JobAttemptState,
+    JobOverlapPolicy, JobRunState, MAX_ARTIFACT_FRAGMENT_BYTES, MAX_PARENT_RELEASES,
+    MAX_REPLAY_CHECKPOINTS, MAX_WORKFLOW_NAME_BYTES, MAX_WORKFLOW_REASON_BYTES,
+    MAX_WORKFLOW_SHORT_BYTES, MAX_WORKFLOW_TITLE_BYTES, MAX_WORKFLOW_URL_BYTES,
+    NotificationChannelKind, OutboxDeliveryOutcome, OutboxIntentSpec,
+};
 
 /// Magic prefix of an encoded [`Command`] (`"SPCC"`).
 pub const CONTROL_COMMAND_MAGIC: [u8; 4] = *b"SPCC";
@@ -263,6 +277,122 @@ pub enum RecordKey {
         project: Option<Id>,
         kind: RetentionKind,
     },
+    RuleDef {
+        org: Id,
+        project: Id,
+        rule_id: Id,
+    },
+    RuleEvalFence {
+        org: Id,
+        project: Id,
+        rule_id: Id,
+        rule_version: u64,
+        eval_at_ns: i64,
+    },
+    ConditionState {
+        org: Id,
+        project: Id,
+        rule_id: Id,
+    },
+    SavedView {
+        org: Id,
+        project: Id,
+        view_id: Id,
+    },
+    IssueGroup {
+        org: Id,
+        project: Id,
+        group_id: Id,
+    },
+    IssueGap {
+        org: Id,
+        project: Id,
+        group_id: Id,
+        gap_seq: u64,
+    },
+    IssueCmd {
+        org: Id,
+        project: Id,
+        group_id: Id,
+        cmd_id: Id,
+    },
+    Incident {
+        org: Id,
+        project: Id,
+        incident_id: Id,
+    },
+    IncidentLateCmd {
+        org: Id,
+        project: Id,
+        incident_id: Id,
+        seq: u64,
+    },
+    JobDef {
+        org: Id,
+        project: Id,
+        job_id: Id,
+    },
+    JobRun {
+        org: Id,
+        project: Id,
+        job_id: Id,
+        run_id: Id,
+    },
+    JobAttempt {
+        org: Id,
+        project: Id,
+        job_id: Id,
+        run_id: Id,
+        attempt_id: Id,
+    },
+    OutboxIntent {
+        org: Id,
+        intent_id: Id,
+    },
+    Release {
+        org: Id,
+        project: Id,
+        release_id: Id,
+    },
+    Deploy {
+        org: Id,
+        project: Id,
+        deploy_id: Id,
+    },
+    GitLabLink {
+        org: Id,
+        project: Id,
+        link_id: Id,
+    },
+    EventWebhook {
+        org: Id,
+        project: Id,
+        webhook_id: Id,
+    },
+    NotificationDest {
+        org: Id,
+        dest_id: Id,
+    },
+    ArtifactRef {
+        org: Id,
+        project: Id,
+        artifact_id: Id,
+    },
+    ReplayIndex {
+        org: Id,
+        project: Id,
+        replay_id: Id,
+    },
+    LifecycleEvidence {
+        org: Id,
+        project: Id,
+        seq: u64,
+    },
+    EntityDeletion {
+        org: Id,
+        project: Id,
+        op_id: Id,
+    },
 }
 
 impl RecordKey {
@@ -480,6 +610,228 @@ impl RecordKey {
                 }
                 kind.encode(out);
             }
+            RecordKey::RuleDef {
+                org,
+                project,
+                rule_id,
+            } => {
+                out.push(33);
+                out.extend_from_slice(org.as_bytes());
+                out.extend_from_slice(project.as_bytes());
+                out.extend_from_slice(rule_id.as_bytes());
+            }
+            RecordKey::RuleEvalFence {
+                org,
+                project,
+                rule_id,
+                rule_version,
+                eval_at_ns,
+            } => {
+                out.push(34);
+                out.extend_from_slice(org.as_bytes());
+                out.extend_from_slice(project.as_bytes());
+                out.extend_from_slice(rule_id.as_bytes());
+                out.extend_from_slice(&rule_version.to_le_bytes());
+                out.extend_from_slice(&eval_at_ns.to_le_bytes());
+            }
+            RecordKey::ConditionState {
+                org,
+                project,
+                rule_id,
+            } => {
+                out.push(35);
+                out.extend_from_slice(org.as_bytes());
+                out.extend_from_slice(project.as_bytes());
+                out.extend_from_slice(rule_id.as_bytes());
+            }
+            RecordKey::SavedView {
+                org,
+                project,
+                view_id,
+            } => {
+                out.push(36);
+                out.extend_from_slice(org.as_bytes());
+                out.extend_from_slice(project.as_bytes());
+                out.extend_from_slice(view_id.as_bytes());
+            }
+            RecordKey::IssueGroup {
+                org,
+                project,
+                group_id,
+            } => {
+                out.push(37);
+                out.extend_from_slice(org.as_bytes());
+                out.extend_from_slice(project.as_bytes());
+                out.extend_from_slice(group_id.as_bytes());
+            }
+            RecordKey::IssueGap {
+                org,
+                project,
+                group_id,
+                gap_seq,
+            } => {
+                out.push(38);
+                out.extend_from_slice(org.as_bytes());
+                out.extend_from_slice(project.as_bytes());
+                out.extend_from_slice(group_id.as_bytes());
+                out.extend_from_slice(&gap_seq.to_le_bytes());
+            }
+            RecordKey::IssueCmd {
+                org,
+                project,
+                group_id,
+                cmd_id,
+            } => {
+                out.push(39);
+                out.extend_from_slice(org.as_bytes());
+                out.extend_from_slice(project.as_bytes());
+                out.extend_from_slice(group_id.as_bytes());
+                out.extend_from_slice(cmd_id.as_bytes());
+            }
+            RecordKey::Incident {
+                org,
+                project,
+                incident_id,
+            } => {
+                out.push(40);
+                out.extend_from_slice(org.as_bytes());
+                out.extend_from_slice(project.as_bytes());
+                out.extend_from_slice(incident_id.as_bytes());
+            }
+            RecordKey::IncidentLateCmd {
+                org,
+                project,
+                incident_id,
+                seq,
+            } => {
+                out.push(41);
+                out.extend_from_slice(org.as_bytes());
+                out.extend_from_slice(project.as_bytes());
+                out.extend_from_slice(incident_id.as_bytes());
+                out.extend_from_slice(&seq.to_le_bytes());
+            }
+            RecordKey::JobDef {
+                org,
+                project,
+                job_id,
+            } => {
+                out.push(42);
+                out.extend_from_slice(org.as_bytes());
+                out.extend_from_slice(project.as_bytes());
+                out.extend_from_slice(job_id.as_bytes());
+            }
+            RecordKey::JobRun {
+                org,
+                project,
+                job_id,
+                run_id,
+            } => {
+                out.push(43);
+                out.extend_from_slice(org.as_bytes());
+                out.extend_from_slice(project.as_bytes());
+                out.extend_from_slice(job_id.as_bytes());
+                out.extend_from_slice(run_id.as_bytes());
+            }
+            RecordKey::JobAttempt {
+                org,
+                project,
+                job_id,
+                run_id,
+                attempt_id,
+            } => {
+                out.push(44);
+                out.extend_from_slice(org.as_bytes());
+                out.extend_from_slice(project.as_bytes());
+                out.extend_from_slice(job_id.as_bytes());
+                out.extend_from_slice(run_id.as_bytes());
+                out.extend_from_slice(attempt_id.as_bytes());
+            }
+            RecordKey::OutboxIntent { org, intent_id } => {
+                out.push(45);
+                out.extend_from_slice(org.as_bytes());
+                out.extend_from_slice(intent_id.as_bytes());
+            }
+            RecordKey::Release {
+                org,
+                project,
+                release_id,
+            } => {
+                out.push(46);
+                out.extend_from_slice(org.as_bytes());
+                out.extend_from_slice(project.as_bytes());
+                out.extend_from_slice(release_id.as_bytes());
+            }
+            RecordKey::Deploy {
+                org,
+                project,
+                deploy_id,
+            } => {
+                out.push(47);
+                out.extend_from_slice(org.as_bytes());
+                out.extend_from_slice(project.as_bytes());
+                out.extend_from_slice(deploy_id.as_bytes());
+            }
+            RecordKey::GitLabLink {
+                org,
+                project,
+                link_id,
+            } => {
+                out.push(48);
+                out.extend_from_slice(org.as_bytes());
+                out.extend_from_slice(project.as_bytes());
+                out.extend_from_slice(link_id.as_bytes());
+            }
+            RecordKey::EventWebhook {
+                org,
+                project,
+                webhook_id,
+            } => {
+                out.push(49);
+                out.extend_from_slice(org.as_bytes());
+                out.extend_from_slice(project.as_bytes());
+                out.extend_from_slice(webhook_id.as_bytes());
+            }
+            RecordKey::NotificationDest { org, dest_id } => {
+                out.push(50);
+                out.extend_from_slice(org.as_bytes());
+                out.extend_from_slice(dest_id.as_bytes());
+            }
+            RecordKey::ArtifactRef {
+                org,
+                project,
+                artifact_id,
+            } => {
+                out.push(51);
+                out.extend_from_slice(org.as_bytes());
+                out.extend_from_slice(project.as_bytes());
+                out.extend_from_slice(artifact_id.as_bytes());
+            }
+            RecordKey::ReplayIndex {
+                org,
+                project,
+                replay_id,
+            } => {
+                out.push(52);
+                out.extend_from_slice(org.as_bytes());
+                out.extend_from_slice(project.as_bytes());
+                out.extend_from_slice(replay_id.as_bytes());
+            }
+            RecordKey::LifecycleEvidence { org, project, seq } => {
+                out.push(53);
+                out.extend_from_slice(org.as_bytes());
+                out.extend_from_slice(project.as_bytes());
+                out.extend_from_slice(&seq.to_le_bytes());
+            }
+            RecordKey::EntityDeletion {
+                org,
+                project,
+                op_id,
+            } => {
+                out.push(54);
+                out.extend_from_slice(org.as_bytes());
+                out.extend_from_slice(project.as_bytes());
+                out.extend_from_slice(op_id.as_bytes());
+            }
         }
         Ok(())
     }
@@ -615,6 +967,122 @@ impl RecordKey {
                 let kind = RetentionKind::decode(src, pos)?;
                 Ok(RecordKey::RegistryRetention { org, project, kind })
             }
+            33 => Ok(RecordKey::RuleDef {
+                org: read_id(src, pos)?,
+                project: read_id(src, pos)?,
+                rule_id: read_id(src, pos)?,
+            }),
+            34 => Ok(RecordKey::RuleEvalFence {
+                org: read_id(src, pos)?,
+                project: read_id(src, pos)?,
+                rule_id: read_id(src, pos)?,
+                rule_version: read_u64(src, pos)?,
+                eval_at_ns: read_i64(src, pos)?,
+            }),
+            35 => Ok(RecordKey::ConditionState {
+                org: read_id(src, pos)?,
+                project: read_id(src, pos)?,
+                rule_id: read_id(src, pos)?,
+            }),
+            36 => Ok(RecordKey::SavedView {
+                org: read_id(src, pos)?,
+                project: read_id(src, pos)?,
+                view_id: read_id(src, pos)?,
+            }),
+            37 => Ok(RecordKey::IssueGroup {
+                org: read_id(src, pos)?,
+                project: read_id(src, pos)?,
+                group_id: read_id(src, pos)?,
+            }),
+            38 => Ok(RecordKey::IssueGap {
+                org: read_id(src, pos)?,
+                project: read_id(src, pos)?,
+                group_id: read_id(src, pos)?,
+                gap_seq: read_u64(src, pos)?,
+            }),
+            39 => Ok(RecordKey::IssueCmd {
+                org: read_id(src, pos)?,
+                project: read_id(src, pos)?,
+                group_id: read_id(src, pos)?,
+                cmd_id: read_id(src, pos)?,
+            }),
+            40 => Ok(RecordKey::Incident {
+                org: read_id(src, pos)?,
+                project: read_id(src, pos)?,
+                incident_id: read_id(src, pos)?,
+            }),
+            41 => Ok(RecordKey::IncidentLateCmd {
+                org: read_id(src, pos)?,
+                project: read_id(src, pos)?,
+                incident_id: read_id(src, pos)?,
+                seq: read_u64(src, pos)?,
+            }),
+            42 => Ok(RecordKey::JobDef {
+                org: read_id(src, pos)?,
+                project: read_id(src, pos)?,
+                job_id: read_id(src, pos)?,
+            }),
+            43 => Ok(RecordKey::JobRun {
+                org: read_id(src, pos)?,
+                project: read_id(src, pos)?,
+                job_id: read_id(src, pos)?,
+                run_id: read_id(src, pos)?,
+            }),
+            44 => Ok(RecordKey::JobAttempt {
+                org: read_id(src, pos)?,
+                project: read_id(src, pos)?,
+                job_id: read_id(src, pos)?,
+                run_id: read_id(src, pos)?,
+                attempt_id: read_id(src, pos)?,
+            }),
+            45 => Ok(RecordKey::OutboxIntent {
+                org: read_id(src, pos)?,
+                intent_id: read_id(src, pos)?,
+            }),
+            46 => Ok(RecordKey::Release {
+                org: read_id(src, pos)?,
+                project: read_id(src, pos)?,
+                release_id: read_id(src, pos)?,
+            }),
+            47 => Ok(RecordKey::Deploy {
+                org: read_id(src, pos)?,
+                project: read_id(src, pos)?,
+                deploy_id: read_id(src, pos)?,
+            }),
+            48 => Ok(RecordKey::GitLabLink {
+                org: read_id(src, pos)?,
+                project: read_id(src, pos)?,
+                link_id: read_id(src, pos)?,
+            }),
+            49 => Ok(RecordKey::EventWebhook {
+                org: read_id(src, pos)?,
+                project: read_id(src, pos)?,
+                webhook_id: read_id(src, pos)?,
+            }),
+            50 => Ok(RecordKey::NotificationDest {
+                org: read_id(src, pos)?,
+                dest_id: read_id(src, pos)?,
+            }),
+            51 => Ok(RecordKey::ArtifactRef {
+                org: read_id(src, pos)?,
+                project: read_id(src, pos)?,
+                artifact_id: read_id(src, pos)?,
+            }),
+            52 => Ok(RecordKey::ReplayIndex {
+                org: read_id(src, pos)?,
+                project: read_id(src, pos)?,
+                replay_id: read_id(src, pos)?,
+            }),
+            53 => Ok(RecordKey::LifecycleEvidence {
+                org: read_id(src, pos)?,
+                project: read_id(src, pos)?,
+                seq: read_u64(src, pos)?,
+            }),
+            54 => Ok(RecordKey::EntityDeletion {
+                org: read_id(src, pos)?,
+                project: read_id(src, pos)?,
+                op_id: read_id(src, pos)?,
+            }),
             other => Err(CommandError::UnknownRecordKey(other)),
         }
     }
@@ -1271,6 +1739,296 @@ pub enum Body {
     PruneExpiredAuthState {
         now_ns: i64,
     },
+
+    // Phase 4 per-record rules & saved-view commands (Task 4.7, C07-6, O108-1)
+    UpsertRule {
+        org: Id,
+        project: Id,
+        rule_id: Id,
+        kind: RuleKind,
+        name: String,
+        profile: String,
+        expr: String,
+        interval_ns: i64,
+        for_duration_ns: i64,
+        keep_firing_for_ns: i64,
+        allow_partial: bool,
+        enabled: bool,
+        labels: Vec<(String, String)>,
+        annotations: Vec<(String, String)>,
+    },
+    DeleteRule {
+        org: Id,
+        project: Id,
+        rule_id: Id,
+    },
+    CommitRuleEval {
+        org: Id,
+        project: Id,
+        rule_id: Id,
+        rule_version: u64,
+        eval_at_ns: i64,
+        leader_epoch: u64,
+        payload_digest: [u8; 32],
+        status: ConditionStatus,
+        since_ns: i64,
+        active_series_count: u32,
+        condition_payload: Vec<u8>,
+        outbox_intents: Vec<RuleOutboxIntent>,
+    },
+    UpsertSavedView {
+        org: Id,
+        project: Id,
+        view_id: Id,
+        name: String,
+        profile: String,
+        query_expr: String,
+        owner: Id,
+        shared: bool,
+    },
+    DeleteSavedView {
+        org: Id,
+        project: Id,
+        view_id: Id,
+    },
+
+    // Phase 5 per-record workflow commands (Tasks 5.1-5.6, O84-2, O85-2, O37-1, P-ingest-2,
+    // C05-7, C08-2, C07-2, P-artifacts-4, P-replay-4, D12-9, O110-20)
+    UpsertIssueGroup {
+        org: Id,
+        project: Id,
+        group_id: Id,
+        fingerprint: [u8; 32],
+        grouping_version: u32,
+        status: IssueStatus,
+        owner: Option<Id>,
+        title: String,
+        seen_at_ns: i64,
+        add_occurrences: u64,
+        resolved_in_release: Option<Id>,
+    },
+    RecordIssueGap {
+        org: Id,
+        project: Id,
+        group_id: Id,
+        gap_seq: u64,
+        start_ns: i64,
+        end_ns: i64,
+        reason: String,
+    },
+    ApplyIssueCmd {
+        org: Id,
+        project: Id,
+        group_id: Id,
+        cmd_id: Id,
+        actor: Id,
+        action: IssueActionKind,
+        new_owner: Option<Id>,
+        resolved_in_release: Option<Id>,
+        payload_digest: [u8; 32],
+    },
+    UpsertIncident {
+        org: Id,
+        project: Id,
+        incident_id: Id,
+        severity: u8,
+        title: String,
+        source_rule_id: Option<Id>,
+        condition_fresh: bool,
+        outbox_intent: Option<OutboxIntentSpec>,
+    },
+    TransitionIncident {
+        org: Id,
+        project: Id,
+        incident_id: Id,
+        new_status: IncidentStatus,
+        condition_fresh: bool,
+        severity: u8,
+        bump_impact: bool,
+        bump_ack: bool,
+        snooze_until_ns: i64,
+        maintenance_until_ns: i64,
+        outbox_intent: Option<OutboxIntentSpec>,
+    },
+    RecordIncidentLateCmd {
+        org: Id,
+        project: Id,
+        incident_id: Id,
+        cmd_id: Id,
+        actor: Id,
+        stale_version: u64,
+        reason: String,
+    },
+    UpsertJobDef {
+        org: Id,
+        project: Id,
+        job_id: Id,
+        name: String,
+        timezone: String,
+        schedule_expr: String,
+        grace_ns: i64,
+        timeout_ns: i64,
+        overlap_policy: JobOverlapPolicy,
+        enabled: bool,
+    },
+    UpsertJobRun {
+        org: Id,
+        project: Id,
+        job_id: Id,
+        run_id: Id,
+        scheduled_at_ns: i64,
+        schedule_zone: String,
+        schedule_fold: u8,
+        state: JobRunState,
+    },
+    RecordJobAttempt {
+        org: Id,
+        project: Id,
+        job_id: Id,
+        run_id: Id,
+        attempt_id: Id,
+        attempt_no: u32,
+        state: JobAttemptState,
+        started_at_ns: i64,
+        finished_at_ns: i64,
+        exit_code: i32,
+        summary_digest: [u8; 32],
+    },
+    ClaimOutboxIntent {
+        org: Id,
+        intent_id: Id,
+        worker_id: Id,
+        lease_until_ns: i64,
+    },
+    CompleteOutboxIntent {
+        org: Id,
+        intent_id: Id,
+        claim_epoch: u64,
+        outcome: OutboxDeliveryOutcome,
+    },
+    UpsertRelease {
+        org: Id,
+        project: Id,
+        release_id: Id,
+        version_label: String,
+        commit_sha: String,
+        parent_releases: Vec<Id>,
+    },
+    RecordDeploy {
+        org: Id,
+        project: Id,
+        deploy_id: Id,
+        release_id: Id,
+        environment: String,
+        actor: Id,
+    },
+    UpsertGitLabLink {
+        org: Id,
+        project: Id,
+        link_id: Id,
+        entity_id: Id,
+        project_path: String,
+        external_iid: u64,
+        external_url: String,
+    },
+    DeleteGitLabLink {
+        org: Id,
+        project: Id,
+        link_id: Id,
+    },
+    UpsertEventWebhook {
+        org: Id,
+        project: Id,
+        webhook_id: Id,
+        name: String,
+        url: String,
+        secret_key_id: String,
+        events_mask: u32,
+        enabled: bool,
+    },
+    DeleteEventWebhook {
+        org: Id,
+        project: Id,
+        webhook_id: Id,
+    },
+    UpsertNotificationDest {
+        org: Id,
+        dest_id: Id,
+        name: String,
+        kind: NotificationChannelKind,
+        endpoint: String,
+        secret_ref: String,
+        recipient_tz: String,
+        enabled: bool,
+    },
+    DeleteNotificationDest {
+        org: Id,
+        dest_id: Id,
+    },
+    CommitArtifactRef {
+        org: Id,
+        project: Id,
+        artifact_id: Id,
+        owner_slot: u16,
+        reservation_id: Id,
+        fragment_count: u32,
+        total_bytes: u64,
+        content_sha256: [u8; 32],
+        fragments_verified: bool,
+    },
+    CancelArtifactRef {
+        org: Id,
+        project: Id,
+        artifact_id: Id,
+        owner_slot: u16,
+        reservation_id: Id,
+    },
+    AppendReplayCheckpoint {
+        org: Id,
+        project: Id,
+        replay_id: Id,
+        seq: u32,
+        timestamp_ns: i64,
+        chunk_id: Id,
+        chunk_digest: [u8; 32],
+        retention_deadline_ns: i64,
+    },
+    AppendLifecycleEvidence {
+        org: Id,
+        project: Id,
+        source_cursor_index: u64,
+        summary_digest: [u8; 32],
+        reason: String,
+        outbox_intent: Option<OutboxIntentSpec>,
+    },
+    CheckpointLifecycleWorker {
+        org: Id,
+        project: Id,
+        checkpoint_seq: u64,
+        outbox_intent: Option<OutboxIntentSpec>,
+    },
+    ExpireLifecycleEvidence {
+        org: Id,
+        project: Id,
+        now_ns: i64,
+        gap_commit_allowed: bool,
+        gap_reason: String,
+    },
+    BeginEntityDeletion {
+        op_id: Id,
+        org: Id,
+        project: Id,
+        kind: EntityKind,
+        entity_id: Id,
+        coverage_epoch: u64,
+        required_voters: Vec<VoterDiskId>,
+    },
+    RecordEntityDeletionAck {
+        org: Id,
+        project: Id,
+        op_id: Id,
+        ack: EntityVoterAck,
+    },
 }
 
 const TAG_ADD_NODE: u16 = 0x0001;
@@ -1335,6 +2093,38 @@ const TAG_REVOKE_SOURCE: u16 = 0x0087;
 const TAG_SET_RESTRICTED_SOURCE_READER: u16 = 0x0088;
 const TAG_SET_RETENTION_OVERRIDE: u16 = 0x0089;
 const TAG_PRUNE_EXPIRED_AUTH_STATE: u16 = 0x008A;
+const TAG_UPSERT_RULE: u16 = 0x0090;
+const TAG_DELETE_RULE: u16 = 0x0091;
+const TAG_COMMIT_RULE_EVAL: u16 = 0x0092;
+const TAG_UPSERT_SAVED_VIEW: u16 = 0x0093;
+const TAG_DELETE_SAVED_VIEW: u16 = 0x0094;
+const TAG_UPSERT_ISSUE_GROUP: u16 = 0x00A0;
+const TAG_RECORD_ISSUE_GAP: u16 = 0x00A1;
+const TAG_APPLY_ISSUE_CMD: u16 = 0x00A2;
+const TAG_UPSERT_INCIDENT: u16 = 0x00A3;
+const TAG_TRANSITION_INCIDENT: u16 = 0x00A4;
+const TAG_RECORD_INCIDENT_LATE_CMD: u16 = 0x00A5;
+const TAG_UPSERT_JOB_DEF: u16 = 0x00A6;
+const TAG_UPSERT_JOB_RUN: u16 = 0x00A7;
+const TAG_RECORD_JOB_ATTEMPT: u16 = 0x00A8;
+const TAG_CLAIM_OUTBOX_INTENT: u16 = 0x00A9;
+const TAG_COMPLETE_OUTBOX_INTENT: u16 = 0x00AA;
+const TAG_UPSERT_RELEASE: u16 = 0x00AB;
+const TAG_RECORD_DEPLOY: u16 = 0x00AC;
+const TAG_UPSERT_GITLAB_LINK: u16 = 0x00AD;
+const TAG_DELETE_GITLAB_LINK: u16 = 0x00AE;
+const TAG_UPSERT_EVENT_WEBHOOK: u16 = 0x00AF;
+const TAG_DELETE_EVENT_WEBHOOK: u16 = 0x00B0;
+const TAG_UPSERT_NOTIFICATION_DEST: u16 = 0x00B1;
+const TAG_DELETE_NOTIFICATION_DEST: u16 = 0x00B2;
+const TAG_COMMIT_ARTIFACT_REF: u16 = 0x00B3;
+const TAG_CANCEL_ARTIFACT_REF: u16 = 0x00B4;
+const TAG_APPEND_REPLAY_CHECKPOINT: u16 = 0x00B5;
+const TAG_APPEND_LIFECYCLE_EVIDENCE: u16 = 0x00B6;
+const TAG_CHECKPOINT_LIFECYCLE_WORKER: u16 = 0x00B7;
+const TAG_EXPIRE_LIFECYCLE_EVIDENCE: u16 = 0x00B8;
+const TAG_BEGIN_ENTITY_DELETION: u16 = 0x00B9;
+const TAG_RECORD_ENTITY_DELETION_ACK: u16 = 0x00BA;
 
 fn looks_like_local_path(s: &str) -> bool {
     let lower = s.to_ascii_lowercase();
@@ -1381,7 +2171,9 @@ impl Body {
     pub const fn is_evidence_only(&self) -> bool {
         matches!(
             self,
-            Body::RecordVoterErasureAck { .. } | Body::WithdrawVoterErasureAck { .. }
+            Body::RecordVoterErasureAck { .. }
+                | Body::WithdrawVoterErasureAck { .. }
+                | Body::RecordEntityDeletionAck { .. }
         )
     }
 
@@ -2737,6 +3529,781 @@ impl Body {
                 out.extend_from_slice(&TAG_PRUNE_EXPIRED_AUTH_STATE.to_le_bytes());
                 out.extend_from_slice(&now_ns.to_le_bytes());
             }
+            Body::UpsertRule {
+                org,
+                project,
+                rule_id,
+                kind,
+                name,
+                profile,
+                expr,
+                interval_ns,
+                for_duration_ns,
+                keep_firing_for_ns,
+                allow_partial,
+                enabled,
+                labels,
+                annotations,
+            } => {
+                RuleDefinition::validate_spec(
+                    *kind,
+                    name,
+                    profile,
+                    expr,
+                    *interval_ns,
+                    *for_duration_ns,
+                    *keep_firing_for_ns,
+                    *allow_partial,
+                    labels,
+                    annotations,
+                )?;
+                out.extend_from_slice(&TAG_UPSERT_RULE.to_le_bytes());
+                out.extend_from_slice(org.as_bytes());
+                out.extend_from_slice(project.as_bytes());
+                out.extend_from_slice(rule_id.as_bytes());
+                out.push(kind.code());
+                push_str(out, name);
+                push_str(out, profile);
+                push_str(out, expr);
+                out.extend_from_slice(&interval_ns.to_le_bytes());
+                out.extend_from_slice(&for_duration_ns.to_le_bytes());
+                out.extend_from_slice(&keep_firing_for_ns.to_le_bytes());
+                out.push(u8::from(*allow_partial));
+                out.push(u8::from(*enabled));
+                encode_kv_pairs(out, labels);
+                encode_kv_pairs(out, annotations);
+            }
+            Body::DeleteRule {
+                org,
+                project,
+                rule_id,
+            } => {
+                out.extend_from_slice(&TAG_DELETE_RULE.to_le_bytes());
+                out.extend_from_slice(org.as_bytes());
+                out.extend_from_slice(project.as_bytes());
+                out.extend_from_slice(rule_id.as_bytes());
+            }
+            Body::CommitRuleEval {
+                org,
+                project,
+                rule_id,
+                rule_version,
+                eval_at_ns,
+                leader_epoch,
+                payload_digest,
+                status,
+                since_ns,
+                active_series_count,
+                condition_payload,
+                outbox_intents,
+            } => {
+                if condition_payload.len() > MAX_CONDITION_STATE_PAYLOAD_BYTES {
+                    return Err(CommandError::Oversized {
+                        kind: "condition_state_payload",
+                        len: condition_payload.len(),
+                        limit: MAX_CONDITION_STATE_PAYLOAD_BYTES,
+                    });
+                }
+                if outbox_intents.len() > MAX_RULE_OUTBOX_INTENTS {
+                    return Err(CommandError::Oversized {
+                        kind: "rule_outbox_intents",
+                        len: outbox_intents.len(),
+                        limit: MAX_RULE_OUTBOX_INTENTS,
+                    });
+                }
+                out.extend_from_slice(&TAG_COMMIT_RULE_EVAL.to_le_bytes());
+                out.extend_from_slice(org.as_bytes());
+                out.extend_from_slice(project.as_bytes());
+                out.extend_from_slice(rule_id.as_bytes());
+                out.extend_from_slice(&rule_version.to_le_bytes());
+                out.extend_from_slice(&eval_at_ns.to_le_bytes());
+                out.extend_from_slice(&leader_epoch.to_le_bytes());
+                out.extend_from_slice(payload_digest);
+                out.push(status.code());
+                out.extend_from_slice(&since_ns.to_le_bytes());
+                out.extend_from_slice(&active_series_count.to_le_bytes());
+                push_bytes(out, condition_payload);
+                out.extend_from_slice(&(outbox_intents.len() as u16).to_le_bytes());
+                for intent in outbox_intents {
+                    intent.encode(out)?;
+                }
+            }
+            Body::UpsertSavedView {
+                org,
+                project,
+                view_id,
+                name,
+                profile,
+                query_expr,
+                owner,
+                shared,
+            } => {
+                SavedViewRecord::validate_spec(name, profile, query_expr)?;
+                out.extend_from_slice(&TAG_UPSERT_SAVED_VIEW.to_le_bytes());
+                out.extend_from_slice(org.as_bytes());
+                out.extend_from_slice(project.as_bytes());
+                out.extend_from_slice(view_id.as_bytes());
+                push_str(out, name);
+                push_str(out, profile);
+                push_str(out, query_expr);
+                out.extend_from_slice(owner.as_bytes());
+                out.push(u8::from(*shared));
+            }
+            Body::DeleteSavedView {
+                org,
+                project,
+                view_id,
+            } => {
+                out.extend_from_slice(&TAG_DELETE_SAVED_VIEW.to_le_bytes());
+                out.extend_from_slice(org.as_bytes());
+                out.extend_from_slice(project.as_bytes());
+                out.extend_from_slice(view_id.as_bytes());
+            }
+            Body::UpsertIssueGroup {
+                org,
+                project,
+                group_id,
+                fingerprint,
+                grouping_version,
+                status,
+                owner,
+                title,
+                seen_at_ns,
+                add_occurrences,
+                resolved_in_release,
+            } => {
+                if title.len() > MAX_WORKFLOW_TITLE_BYTES {
+                    return Err(CommandError::Oversized {
+                        kind: "issue_title",
+                        len: title.len(),
+                        limit: MAX_WORKFLOW_TITLE_BYTES,
+                    });
+                }
+                out.extend_from_slice(&TAG_UPSERT_ISSUE_GROUP.to_le_bytes());
+                out.extend_from_slice(org.as_bytes());
+                out.extend_from_slice(project.as_bytes());
+                out.extend_from_slice(group_id.as_bytes());
+                out.extend_from_slice(fingerprint);
+                out.extend_from_slice(&grouping_version.to_le_bytes());
+                out.push(status.code());
+                encode_opt_id(out, *owner);
+                push_str(out, title);
+                out.extend_from_slice(&seen_at_ns.to_le_bytes());
+                out.extend_from_slice(&add_occurrences.to_le_bytes());
+                encode_opt_id(out, *resolved_in_release);
+            }
+            Body::RecordIssueGap {
+                org,
+                project,
+                group_id,
+                gap_seq,
+                start_ns,
+                end_ns,
+                reason,
+            } => {
+                if reason.len() > MAX_WORKFLOW_REASON_BYTES {
+                    return Err(CommandError::Oversized {
+                        kind: "issue_gap_reason",
+                        len: reason.len(),
+                        limit: MAX_WORKFLOW_REASON_BYTES,
+                    });
+                }
+                out.extend_from_slice(&TAG_RECORD_ISSUE_GAP.to_le_bytes());
+                out.extend_from_slice(org.as_bytes());
+                out.extend_from_slice(project.as_bytes());
+                out.extend_from_slice(group_id.as_bytes());
+                out.extend_from_slice(&gap_seq.to_le_bytes());
+                out.extend_from_slice(&start_ns.to_le_bytes());
+                out.extend_from_slice(&end_ns.to_le_bytes());
+                push_str(out, reason);
+            }
+            Body::ApplyIssueCmd {
+                org,
+                project,
+                group_id,
+                cmd_id,
+                actor,
+                action,
+                new_owner,
+                resolved_in_release,
+                payload_digest,
+            } => {
+                out.extend_from_slice(&TAG_APPLY_ISSUE_CMD.to_le_bytes());
+                out.extend_from_slice(org.as_bytes());
+                out.extend_from_slice(project.as_bytes());
+                out.extend_from_slice(group_id.as_bytes());
+                out.extend_from_slice(cmd_id.as_bytes());
+                out.extend_from_slice(actor.as_bytes());
+                out.push(action.code());
+                encode_opt_id(out, *new_owner);
+                encode_opt_id(out, *resolved_in_release);
+                out.extend_from_slice(payload_digest);
+            }
+            Body::UpsertIncident {
+                org,
+                project,
+                incident_id,
+                severity,
+                title,
+                source_rule_id,
+                condition_fresh,
+                outbox_intent,
+            } => {
+                if title.len() > MAX_WORKFLOW_TITLE_BYTES {
+                    return Err(CommandError::Oversized {
+                        kind: "incident_title",
+                        len: title.len(),
+                        limit: MAX_WORKFLOW_TITLE_BYTES,
+                    });
+                }
+                out.extend_from_slice(&TAG_UPSERT_INCIDENT.to_le_bytes());
+                out.extend_from_slice(org.as_bytes());
+                out.extend_from_slice(project.as_bytes());
+                out.extend_from_slice(incident_id.as_bytes());
+                out.push(*severity);
+                push_str(out, title);
+                encode_opt_id(out, *source_rule_id);
+                out.push(u8::from(*condition_fresh));
+                encode_opt_outbox_intent(out, outbox_intent.as_ref())?;
+            }
+            Body::TransitionIncident {
+                org,
+                project,
+                incident_id,
+                new_status,
+                condition_fresh,
+                severity,
+                bump_impact,
+                bump_ack,
+                snooze_until_ns,
+                maintenance_until_ns,
+                outbox_intent,
+            } => {
+                out.extend_from_slice(&TAG_TRANSITION_INCIDENT.to_le_bytes());
+                out.extend_from_slice(org.as_bytes());
+                out.extend_from_slice(project.as_bytes());
+                out.extend_from_slice(incident_id.as_bytes());
+                out.push(new_status.code());
+                out.push(u8::from(*condition_fresh));
+                out.push(*severity);
+                out.push(u8::from(*bump_impact));
+                out.push(u8::from(*bump_ack));
+                out.extend_from_slice(&snooze_until_ns.to_le_bytes());
+                out.extend_from_slice(&maintenance_until_ns.to_le_bytes());
+                encode_opt_outbox_intent(out, outbox_intent.as_ref())?;
+            }
+            Body::RecordIncidentLateCmd {
+                org,
+                project,
+                incident_id,
+                cmd_id,
+                actor,
+                stale_version,
+                reason,
+            } => {
+                if reason.len() > MAX_WORKFLOW_REASON_BYTES {
+                    return Err(CommandError::Oversized {
+                        kind: "incident_late_cmd_reason",
+                        len: reason.len(),
+                        limit: MAX_WORKFLOW_REASON_BYTES,
+                    });
+                }
+                out.extend_from_slice(&TAG_RECORD_INCIDENT_LATE_CMD.to_le_bytes());
+                out.extend_from_slice(org.as_bytes());
+                out.extend_from_slice(project.as_bytes());
+                out.extend_from_slice(incident_id.as_bytes());
+                out.extend_from_slice(cmd_id.as_bytes());
+                out.extend_from_slice(actor.as_bytes());
+                out.extend_from_slice(&stale_version.to_le_bytes());
+                push_str(out, reason);
+            }
+            Body::UpsertJobDef {
+                org,
+                project,
+                job_id,
+                name,
+                timezone,
+                schedule_expr,
+                grace_ns,
+                timeout_ns,
+                overlap_policy,
+                enabled,
+            } => {
+                if name.len() > MAX_WORKFLOW_NAME_BYTES {
+                    return Err(CommandError::Oversized {
+                        kind: "job_name",
+                        len: name.len(),
+                        limit: MAX_WORKFLOW_NAME_BYTES,
+                    });
+                }
+                if timezone.len() > MAX_WORKFLOW_SHORT_BYTES {
+                    return Err(CommandError::Oversized {
+                        kind: "job_timezone",
+                        len: timezone.len(),
+                        limit: MAX_WORKFLOW_SHORT_BYTES,
+                    });
+                }
+                if schedule_expr.len() > MAX_WORKFLOW_NAME_BYTES {
+                    return Err(CommandError::Oversized {
+                        kind: "job_schedule",
+                        len: schedule_expr.len(),
+                        limit: MAX_WORKFLOW_NAME_BYTES,
+                    });
+                }
+                out.extend_from_slice(&TAG_UPSERT_JOB_DEF.to_le_bytes());
+                out.extend_from_slice(org.as_bytes());
+                out.extend_from_slice(project.as_bytes());
+                out.extend_from_slice(job_id.as_bytes());
+                push_str(out, name);
+                push_str(out, timezone);
+                push_str(out, schedule_expr);
+                out.extend_from_slice(&grace_ns.to_le_bytes());
+                out.extend_from_slice(&timeout_ns.to_le_bytes());
+                out.push(overlap_policy.code());
+                out.push(u8::from(*enabled));
+            }
+            Body::UpsertJobRun {
+                org,
+                project,
+                job_id,
+                run_id,
+                scheduled_at_ns,
+                schedule_zone,
+                schedule_fold,
+                state,
+            } => {
+                if schedule_zone.len() > MAX_WORKFLOW_SHORT_BYTES {
+                    return Err(CommandError::Oversized {
+                        kind: "schedule_zone",
+                        len: schedule_zone.len(),
+                        limit: MAX_WORKFLOW_SHORT_BYTES,
+                    });
+                }
+                out.extend_from_slice(&TAG_UPSERT_JOB_RUN.to_le_bytes());
+                out.extend_from_slice(org.as_bytes());
+                out.extend_from_slice(project.as_bytes());
+                out.extend_from_slice(job_id.as_bytes());
+                out.extend_from_slice(run_id.as_bytes());
+                out.extend_from_slice(&scheduled_at_ns.to_le_bytes());
+                push_str(out, schedule_zone);
+                out.push(*schedule_fold);
+                out.push(state.code());
+            }
+            Body::RecordJobAttempt {
+                org,
+                project,
+                job_id,
+                run_id,
+                attempt_id,
+                attempt_no,
+                state,
+                started_at_ns,
+                finished_at_ns,
+                exit_code,
+                summary_digest,
+            } => {
+                out.extend_from_slice(&TAG_RECORD_JOB_ATTEMPT.to_le_bytes());
+                out.extend_from_slice(org.as_bytes());
+                out.extend_from_slice(project.as_bytes());
+                out.extend_from_slice(job_id.as_bytes());
+                out.extend_from_slice(run_id.as_bytes());
+                out.extend_from_slice(attempt_id.as_bytes());
+                out.extend_from_slice(&attempt_no.to_le_bytes());
+                out.push(state.code());
+                out.extend_from_slice(&started_at_ns.to_le_bytes());
+                out.extend_from_slice(&finished_at_ns.to_le_bytes());
+                out.extend_from_slice(&exit_code.to_le_bytes());
+                out.extend_from_slice(summary_digest);
+            }
+            Body::ClaimOutboxIntent {
+                org,
+                intent_id,
+                worker_id,
+                lease_until_ns,
+            } => {
+                out.extend_from_slice(&TAG_CLAIM_OUTBOX_INTENT.to_le_bytes());
+                out.extend_from_slice(org.as_bytes());
+                out.extend_from_slice(intent_id.as_bytes());
+                out.extend_from_slice(worker_id.as_bytes());
+                out.extend_from_slice(&lease_until_ns.to_le_bytes());
+            }
+            Body::CompleteOutboxIntent {
+                org,
+                intent_id,
+                claim_epoch,
+                outcome,
+            } => {
+                out.extend_from_slice(&TAG_COMPLETE_OUTBOX_INTENT.to_le_bytes());
+                out.extend_from_slice(org.as_bytes());
+                out.extend_from_slice(intent_id.as_bytes());
+                out.extend_from_slice(&claim_epoch.to_le_bytes());
+                out.push(outcome.code());
+            }
+            Body::UpsertRelease {
+                org,
+                project,
+                release_id,
+                version_label,
+                commit_sha,
+                parent_releases,
+            } => {
+                if version_label.len() > MAX_WORKFLOW_NAME_BYTES {
+                    return Err(CommandError::Oversized {
+                        kind: "release_version",
+                        len: version_label.len(),
+                        limit: MAX_WORKFLOW_NAME_BYTES,
+                    });
+                }
+                if commit_sha.len() > MAX_WORKFLOW_SHORT_BYTES {
+                    return Err(CommandError::Oversized {
+                        kind: "commit_sha",
+                        len: commit_sha.len(),
+                        limit: MAX_WORKFLOW_SHORT_BYTES,
+                    });
+                }
+                if parent_releases.len() > MAX_PARENT_RELEASES {
+                    return Err(CommandError::Oversized {
+                        kind: "parent_releases",
+                        len: parent_releases.len(),
+                        limit: MAX_PARENT_RELEASES,
+                    });
+                }
+                out.extend_from_slice(&TAG_UPSERT_RELEASE.to_le_bytes());
+                out.extend_from_slice(org.as_bytes());
+                out.extend_from_slice(project.as_bytes());
+                out.extend_from_slice(release_id.as_bytes());
+                push_str(out, version_label);
+                push_str(out, commit_sha);
+                out.extend_from_slice(&(parent_releases.len() as u16).to_le_bytes());
+                for p in parent_releases {
+                    out.extend_from_slice(p.as_bytes());
+                }
+            }
+            Body::RecordDeploy {
+                org,
+                project,
+                deploy_id,
+                release_id,
+                environment,
+                actor,
+            } => {
+                if environment.len() > MAX_WORKFLOW_SHORT_BYTES {
+                    return Err(CommandError::Oversized {
+                        kind: "environment",
+                        len: environment.len(),
+                        limit: MAX_WORKFLOW_SHORT_BYTES,
+                    });
+                }
+                out.extend_from_slice(&TAG_RECORD_DEPLOY.to_le_bytes());
+                out.extend_from_slice(org.as_bytes());
+                out.extend_from_slice(project.as_bytes());
+                out.extend_from_slice(deploy_id.as_bytes());
+                out.extend_from_slice(release_id.as_bytes());
+                push_str(out, environment);
+                out.extend_from_slice(actor.as_bytes());
+            }
+            Body::UpsertGitLabLink {
+                org,
+                project,
+                link_id,
+                entity_id,
+                project_path,
+                external_iid,
+                external_url,
+            } => {
+                if project_path.len() > MAX_WORKFLOW_TITLE_BYTES {
+                    return Err(CommandError::Oversized {
+                        kind: "gitlab_project_path",
+                        len: project_path.len(),
+                        limit: MAX_WORKFLOW_TITLE_BYTES,
+                    });
+                }
+                if external_url.len() > MAX_WORKFLOW_URL_BYTES {
+                    return Err(CommandError::Oversized {
+                        kind: "gitlab_url",
+                        len: external_url.len(),
+                        limit: MAX_WORKFLOW_URL_BYTES,
+                    });
+                }
+                out.extend_from_slice(&TAG_UPSERT_GITLAB_LINK.to_le_bytes());
+                out.extend_from_slice(org.as_bytes());
+                out.extend_from_slice(project.as_bytes());
+                out.extend_from_slice(link_id.as_bytes());
+                out.extend_from_slice(entity_id.as_bytes());
+                push_str(out, project_path);
+                out.extend_from_slice(&external_iid.to_le_bytes());
+                push_str(out, external_url);
+            }
+            Body::DeleteGitLabLink {
+                org,
+                project,
+                link_id,
+            } => {
+                out.extend_from_slice(&TAG_DELETE_GITLAB_LINK.to_le_bytes());
+                out.extend_from_slice(org.as_bytes());
+                out.extend_from_slice(project.as_bytes());
+                out.extend_from_slice(link_id.as_bytes());
+            }
+            Body::UpsertEventWebhook {
+                org,
+                project,
+                webhook_id,
+                name,
+                url,
+                secret_key_id,
+                events_mask,
+                enabled,
+            } => {
+                if name.len() > MAX_WORKFLOW_NAME_BYTES {
+                    return Err(CommandError::Oversized {
+                        kind: "webhook_name",
+                        len: name.len(),
+                        limit: MAX_WORKFLOW_NAME_BYTES,
+                    });
+                }
+                if url.len() > MAX_WORKFLOW_URL_BYTES {
+                    return Err(CommandError::Oversized {
+                        kind: "webhook_url",
+                        len: url.len(),
+                        limit: MAX_WORKFLOW_URL_BYTES,
+                    });
+                }
+                if secret_key_id.len() > MAX_WORKFLOW_SHORT_BYTES {
+                    return Err(CommandError::Oversized {
+                        kind: "webhook_secret_key_id",
+                        len: secret_key_id.len(),
+                        limit: MAX_WORKFLOW_SHORT_BYTES,
+                    });
+                }
+                out.extend_from_slice(&TAG_UPSERT_EVENT_WEBHOOK.to_le_bytes());
+                out.extend_from_slice(org.as_bytes());
+                out.extend_from_slice(project.as_bytes());
+                out.extend_from_slice(webhook_id.as_bytes());
+                push_str(out, name);
+                push_str(out, url);
+                push_str(out, secret_key_id);
+                out.extend_from_slice(&events_mask.to_le_bytes());
+                out.push(u8::from(*enabled));
+            }
+            Body::DeleteEventWebhook {
+                org,
+                project,
+                webhook_id,
+            } => {
+                out.extend_from_slice(&TAG_DELETE_EVENT_WEBHOOK.to_le_bytes());
+                out.extend_from_slice(org.as_bytes());
+                out.extend_from_slice(project.as_bytes());
+                out.extend_from_slice(webhook_id.as_bytes());
+            }
+            Body::UpsertNotificationDest {
+                org,
+                dest_id,
+                name,
+                kind,
+                endpoint,
+                secret_ref,
+                recipient_tz,
+                enabled,
+            } => {
+                if name.len() > MAX_WORKFLOW_NAME_BYTES {
+                    return Err(CommandError::Oversized {
+                        kind: "dest_name",
+                        len: name.len(),
+                        limit: MAX_WORKFLOW_NAME_BYTES,
+                    });
+                }
+                if endpoint.len() > MAX_WORKFLOW_URL_BYTES {
+                    return Err(CommandError::Oversized {
+                        kind: "dest_endpoint",
+                        len: endpoint.len(),
+                        limit: MAX_WORKFLOW_URL_BYTES,
+                    });
+                }
+                if secret_ref.len() > MAX_WORKFLOW_NAME_BYTES {
+                    return Err(CommandError::Oversized {
+                        kind: "dest_secret_ref",
+                        len: secret_ref.len(),
+                        limit: MAX_WORKFLOW_NAME_BYTES,
+                    });
+                }
+                if recipient_tz.len() > MAX_WORKFLOW_SHORT_BYTES {
+                    return Err(CommandError::Oversized {
+                        kind: "recipient_tz",
+                        len: recipient_tz.len(),
+                        limit: MAX_WORKFLOW_SHORT_BYTES,
+                    });
+                }
+                out.extend_from_slice(&TAG_UPSERT_NOTIFICATION_DEST.to_le_bytes());
+                out.extend_from_slice(org.as_bytes());
+                out.extend_from_slice(dest_id.as_bytes());
+                push_str(out, name);
+                out.push(kind.code());
+                push_str(out, endpoint);
+                push_str(out, secret_ref);
+                push_str(out, recipient_tz);
+                out.push(u8::from(*enabled));
+            }
+            Body::DeleteNotificationDest { org, dest_id } => {
+                out.extend_from_slice(&TAG_DELETE_NOTIFICATION_DEST.to_le_bytes());
+                out.extend_from_slice(org.as_bytes());
+                out.extend_from_slice(dest_id.as_bytes());
+            }
+            Body::CommitArtifactRef {
+                org,
+                project,
+                artifact_id,
+                owner_slot,
+                reservation_id,
+                fragment_count,
+                total_bytes,
+                content_sha256,
+                fragments_verified,
+            } => {
+                out.extend_from_slice(&TAG_COMMIT_ARTIFACT_REF.to_le_bytes());
+                out.extend_from_slice(org.as_bytes());
+                out.extend_from_slice(project.as_bytes());
+                out.extend_from_slice(artifact_id.as_bytes());
+                out.extend_from_slice(&owner_slot.to_le_bytes());
+                out.extend_from_slice(reservation_id.as_bytes());
+                out.extend_from_slice(&fragment_count.to_le_bytes());
+                out.extend_from_slice(&total_bytes.to_le_bytes());
+                out.extend_from_slice(content_sha256);
+                out.push(u8::from(*fragments_verified));
+            }
+            Body::CancelArtifactRef {
+                org,
+                project,
+                artifact_id,
+                owner_slot,
+                reservation_id,
+            } => {
+                out.extend_from_slice(&TAG_CANCEL_ARTIFACT_REF.to_le_bytes());
+                out.extend_from_slice(org.as_bytes());
+                out.extend_from_slice(project.as_bytes());
+                out.extend_from_slice(artifact_id.as_bytes());
+                out.extend_from_slice(&owner_slot.to_le_bytes());
+                out.extend_from_slice(reservation_id.as_bytes());
+            }
+            Body::AppendReplayCheckpoint {
+                org,
+                project,
+                replay_id,
+                seq,
+                timestamp_ns,
+                chunk_id,
+                chunk_digest,
+                retention_deadline_ns,
+            } => {
+                out.extend_from_slice(&TAG_APPEND_REPLAY_CHECKPOINT.to_le_bytes());
+                out.extend_from_slice(org.as_bytes());
+                out.extend_from_slice(project.as_bytes());
+                out.extend_from_slice(replay_id.as_bytes());
+                out.extend_from_slice(&seq.to_le_bytes());
+                out.extend_from_slice(&timestamp_ns.to_le_bytes());
+                out.extend_from_slice(chunk_id.as_bytes());
+                out.extend_from_slice(chunk_digest);
+                out.extend_from_slice(&retention_deadline_ns.to_le_bytes());
+            }
+            Body::AppendLifecycleEvidence {
+                org,
+                project,
+                source_cursor_index,
+                summary_digest,
+                reason,
+                outbox_intent,
+            } => {
+                if reason.len() > MAX_WORKFLOW_REASON_BYTES {
+                    return Err(CommandError::Oversized {
+                        kind: "lifecycle_evidence_reason",
+                        len: reason.len(),
+                        limit: MAX_WORKFLOW_REASON_BYTES,
+                    });
+                }
+                out.extend_from_slice(&TAG_APPEND_LIFECYCLE_EVIDENCE.to_le_bytes());
+                out.extend_from_slice(org.as_bytes());
+                out.extend_from_slice(project.as_bytes());
+                out.extend_from_slice(&source_cursor_index.to_le_bytes());
+                out.extend_from_slice(summary_digest);
+                push_str(out, reason);
+                encode_opt_outbox_intent(out, outbox_intent.as_ref())?;
+            }
+            Body::CheckpointLifecycleWorker {
+                org,
+                project,
+                checkpoint_seq,
+                outbox_intent,
+            } => {
+                out.extend_from_slice(&TAG_CHECKPOINT_LIFECYCLE_WORKER.to_le_bytes());
+                out.extend_from_slice(org.as_bytes());
+                out.extend_from_slice(project.as_bytes());
+                out.extend_from_slice(&checkpoint_seq.to_le_bytes());
+                encode_opt_outbox_intent(out, outbox_intent.as_ref())?;
+            }
+            Body::ExpireLifecycleEvidence {
+                org,
+                project,
+                now_ns,
+                gap_commit_allowed,
+                gap_reason,
+            } => {
+                if gap_reason.len() > MAX_WORKFLOW_REASON_BYTES {
+                    return Err(CommandError::Oversized {
+                        kind: "lifecycle_gap_reason",
+                        len: gap_reason.len(),
+                        limit: MAX_WORKFLOW_REASON_BYTES,
+                    });
+                }
+                out.extend_from_slice(&TAG_EXPIRE_LIFECYCLE_EVIDENCE.to_le_bytes());
+                out.extend_from_slice(org.as_bytes());
+                out.extend_from_slice(project.as_bytes());
+                out.extend_from_slice(&now_ns.to_le_bytes());
+                out.push(u8::from(*gap_commit_allowed));
+                push_str(out, gap_reason);
+            }
+            Body::BeginEntityDeletion {
+                op_id,
+                org,
+                project,
+                kind,
+                entity_id,
+                coverage_epoch,
+                required_voters,
+            } => {
+                if required_voters.len() > MAX_COVERAGE_DISKS {
+                    return Err(CommandError::Oversized {
+                        kind: "entity_required_voters",
+                        len: required_voters.len(),
+                        limit: MAX_COVERAGE_DISKS,
+                    });
+                }
+                out.extend_from_slice(&TAG_BEGIN_ENTITY_DELETION.to_le_bytes());
+                out.extend_from_slice(op_id.as_bytes());
+                out.extend_from_slice(org.as_bytes());
+                out.extend_from_slice(project.as_bytes());
+                out.push(match kind {
+                    EntityKind::Replay => 1,
+                    EntityKind::Profile => 2,
+                    EntityKind::Artifact => 3,
+                });
+                out.extend_from_slice(entity_id.as_bytes());
+                out.extend_from_slice(&coverage_epoch.to_le_bytes());
+                out.extend_from_slice(&(required_voters.len() as u16).to_le_bytes());
+                for v in required_voters {
+                    v.encode(out);
+                }
+            }
+            Body::RecordEntityDeletionAck {
+                org,
+                project,
+                op_id,
+                ack,
+            } => {
+                out.extend_from_slice(&TAG_RECORD_ENTITY_DELETION_ACK.to_le_bytes());
+                out.extend_from_slice(org.as_bytes());
+                out.extend_from_slice(project.as_bytes());
+                out.extend_from_slice(op_id.as_bytes());
+                ack.encode(out);
+            }
         }
         Ok(())
     }
@@ -3526,6 +5093,407 @@ impl Body {
             }
             TAG_PRUNE_EXPIRED_AUTH_STATE => Ok(Body::PruneExpiredAuthState {
                 now_ns: read_i64(src, pos)?,
+            }),
+            TAG_UPSERT_RULE => {
+                let org = read_id(src, pos)?;
+                let project = read_id(src, pos)?;
+                let rule_id = read_id(src, pos)?;
+                let kind = RuleKind::from_code(read_u8(src, pos)?)
+                    .ok_or(CommandError::InvalidField("rule_kind"))?;
+                let name = read_str(src, pos, MAX_RULE_NAME_BYTES, "rule_name")?;
+                let profile = read_str(src, pos, MAX_RULE_PROFILE_BYTES, "rule_profile")?;
+                let expr = read_str(src, pos, MAX_RULE_EXPR_BYTES, "rule_expr")?;
+                let interval_ns = read_i64(src, pos)?;
+                let for_duration_ns = read_i64(src, pos)?;
+                let keep_firing_for_ns = read_i64(src, pos)?;
+                let allow_partial = read_bool(src, pos)?;
+                let enabled = read_bool(src, pos)?;
+                let labels = decode_kv_pairs(src, pos, MAX_RULE_LABELS, "rule_labels")?;
+                let annotations =
+                    decode_kv_pairs(src, pos, MAX_RULE_ANNOTATIONS, "rule_annotations")?;
+                Ok(Body::UpsertRule {
+                    org,
+                    project,
+                    rule_id,
+                    kind,
+                    name,
+                    profile,
+                    expr,
+                    interval_ns,
+                    for_duration_ns,
+                    keep_firing_for_ns,
+                    allow_partial,
+                    enabled,
+                    labels,
+                    annotations,
+                })
+            }
+            TAG_DELETE_RULE => Ok(Body::DeleteRule {
+                org: read_id(src, pos)?,
+                project: read_id(src, pos)?,
+                rule_id: read_id(src, pos)?,
+            }),
+            TAG_COMMIT_RULE_EVAL => {
+                let org = read_id(src, pos)?;
+                let project = read_id(src, pos)?;
+                let rule_id = read_id(src, pos)?;
+                let rule_version = read_u64(src, pos)?;
+                let eval_at_ns = read_i64(src, pos)?;
+                let leader_epoch = read_u64(src, pos)?;
+                let payload_digest = read_fixed_32(src, pos)?;
+                let status = ConditionStatus::from_code(read_u8(src, pos)?)
+                    .ok_or(CommandError::InvalidField("condition_status"))?;
+                let since_ns = read_i64(src, pos)?;
+                let active_series_count = read_u32(src, pos)?;
+                let condition_payload = read_bytes(
+                    src,
+                    pos,
+                    MAX_CONDITION_STATE_PAYLOAD_BYTES,
+                    "condition_state_payload",
+                )?;
+                let n = read_u16(src, pos)? as usize;
+                if n > MAX_RULE_OUTBOX_INTENTS {
+                    return Err(CommandError::Oversized {
+                        kind: "rule_outbox_intents",
+                        len: n,
+                        limit: MAX_RULE_OUTBOX_INTENTS,
+                    });
+                }
+                let mut outbox_intents = Vec::with_capacity(n);
+                for _ in 0..n {
+                    outbox_intents.push(RuleOutboxIntent::decode(src, pos)?);
+                }
+                Ok(Body::CommitRuleEval {
+                    org,
+                    project,
+                    rule_id,
+                    rule_version,
+                    eval_at_ns,
+                    leader_epoch,
+                    payload_digest,
+                    status,
+                    since_ns,
+                    active_series_count,
+                    condition_payload,
+                    outbox_intents,
+                })
+            }
+            TAG_UPSERT_SAVED_VIEW => Ok(Body::UpsertSavedView {
+                org: read_id(src, pos)?,
+                project: read_id(src, pos)?,
+                view_id: read_id(src, pos)?,
+                name: read_str(src, pos, MAX_SAVED_VIEW_NAME_BYTES, "saved_view_name")?,
+                profile: read_str(src, pos, MAX_RULE_PROFILE_BYTES, "saved_view_profile")?,
+                query_expr: read_str(src, pos, MAX_SAVED_VIEW_EXPR_BYTES, "saved_view_expr")?,
+                owner: read_id(src, pos)?,
+                shared: read_bool(src, pos)?,
+            }),
+            TAG_DELETE_SAVED_VIEW => Ok(Body::DeleteSavedView {
+                org: read_id(src, pos)?,
+                project: read_id(src, pos)?,
+                view_id: read_id(src, pos)?,
+            }),
+            TAG_UPSERT_ISSUE_GROUP => Ok(Body::UpsertIssueGroup {
+                org: read_id(src, pos)?,
+                project: read_id(src, pos)?,
+                group_id: read_id(src, pos)?,
+                fingerprint: read_fixed_32(src, pos)?,
+                grouping_version: read_u32(src, pos)?,
+                status: IssueStatus::from_code(read_u8(src, pos)?)
+                    .ok_or(CommandError::InvalidField("issue_status"))?,
+                owner: decode_opt_id(src, pos)?,
+                title: read_str(src, pos, MAX_WORKFLOW_TITLE_BYTES, "issue_title")?,
+                seen_at_ns: read_i64(src, pos)?,
+                add_occurrences: read_u64(src, pos)?,
+                resolved_in_release: decode_opt_id(src, pos)?,
+            }),
+            TAG_RECORD_ISSUE_GAP => Ok(Body::RecordIssueGap {
+                org: read_id(src, pos)?,
+                project: read_id(src, pos)?,
+                group_id: read_id(src, pos)?,
+                gap_seq: read_u64(src, pos)?,
+                start_ns: read_i64(src, pos)?,
+                end_ns: read_i64(src, pos)?,
+                reason: read_str(src, pos, MAX_WORKFLOW_REASON_BYTES, "issue_gap_reason")?,
+            }),
+            TAG_APPLY_ISSUE_CMD => Ok(Body::ApplyIssueCmd {
+                org: read_id(src, pos)?,
+                project: read_id(src, pos)?,
+                group_id: read_id(src, pos)?,
+                cmd_id: read_id(src, pos)?,
+                actor: read_id(src, pos)?,
+                action: IssueActionKind::from_code(read_u8(src, pos)?)
+                    .ok_or(CommandError::InvalidField("issue_action_kind"))?,
+                new_owner: decode_opt_id(src, pos)?,
+                resolved_in_release: decode_opt_id(src, pos)?,
+                payload_digest: read_fixed_32(src, pos)?,
+            }),
+            TAG_UPSERT_INCIDENT => Ok(Body::UpsertIncident {
+                org: read_id(src, pos)?,
+                project: read_id(src, pos)?,
+                incident_id: read_id(src, pos)?,
+                severity: read_u8(src, pos)?,
+                title: read_str(src, pos, MAX_WORKFLOW_TITLE_BYTES, "incident_title")?,
+                source_rule_id: decode_opt_id(src, pos)?,
+                condition_fresh: read_bool(src, pos)?,
+                outbox_intent: decode_opt_outbox_intent(src, pos)?,
+            }),
+            TAG_TRANSITION_INCIDENT => Ok(Body::TransitionIncident {
+                org: read_id(src, pos)?,
+                project: read_id(src, pos)?,
+                incident_id: read_id(src, pos)?,
+                new_status: IncidentStatus::from_code(read_u8(src, pos)?)
+                    .ok_or(CommandError::InvalidField("incident_status"))?,
+                condition_fresh: read_bool(src, pos)?,
+                severity: read_u8(src, pos)?,
+                bump_impact: read_bool(src, pos)?,
+                bump_ack: read_bool(src, pos)?,
+                snooze_until_ns: read_i64(src, pos)?,
+                maintenance_until_ns: read_i64(src, pos)?,
+                outbox_intent: decode_opt_outbox_intent(src, pos)?,
+            }),
+            TAG_RECORD_INCIDENT_LATE_CMD => Ok(Body::RecordIncidentLateCmd {
+                org: read_id(src, pos)?,
+                project: read_id(src, pos)?,
+                incident_id: read_id(src, pos)?,
+                cmd_id: read_id(src, pos)?,
+                actor: read_id(src, pos)?,
+                stale_version: read_u64(src, pos)?,
+                reason: read_str(
+                    src,
+                    pos,
+                    MAX_WORKFLOW_REASON_BYTES,
+                    "incident_late_cmd_reason",
+                )?,
+            }),
+            TAG_UPSERT_JOB_DEF => Ok(Body::UpsertJobDef {
+                org: read_id(src, pos)?,
+                project: read_id(src, pos)?,
+                job_id: read_id(src, pos)?,
+                name: read_str(src, pos, MAX_WORKFLOW_NAME_BYTES, "job_name")?,
+                timezone: read_str(src, pos, MAX_WORKFLOW_SHORT_BYTES, "job_timezone")?,
+                schedule_expr: read_str(src, pos, MAX_WORKFLOW_NAME_BYTES, "job_schedule")?,
+                grace_ns: read_i64(src, pos)?,
+                timeout_ns: read_i64(src, pos)?,
+                overlap_policy: JobOverlapPolicy::from_code(read_u8(src, pos)?)
+                    .ok_or(CommandError::InvalidField("job_overlap_policy"))?,
+                enabled: read_bool(src, pos)?,
+            }),
+            TAG_UPSERT_JOB_RUN => Ok(Body::UpsertJobRun {
+                org: read_id(src, pos)?,
+                project: read_id(src, pos)?,
+                job_id: read_id(src, pos)?,
+                run_id: read_id(src, pos)?,
+                scheduled_at_ns: read_i64(src, pos)?,
+                schedule_zone: read_str(src, pos, MAX_WORKFLOW_SHORT_BYTES, "schedule_zone")?,
+                schedule_fold: read_u8(src, pos)?,
+                state: JobRunState::from_code(read_u8(src, pos)?)
+                    .ok_or(CommandError::InvalidField("job_run_state"))?,
+            }),
+            TAG_RECORD_JOB_ATTEMPT => Ok(Body::RecordJobAttempt {
+                org: read_id(src, pos)?,
+                project: read_id(src, pos)?,
+                job_id: read_id(src, pos)?,
+                run_id: read_id(src, pos)?,
+                attempt_id: read_id(src, pos)?,
+                attempt_no: read_u32(src, pos)?,
+                state: JobAttemptState::from_code(read_u8(src, pos)?)
+                    .ok_or(CommandError::InvalidField("job_attempt_state"))?,
+                started_at_ns: read_i64(src, pos)?,
+                finished_at_ns: read_i64(src, pos)?,
+                exit_code: read_i32_le(src, pos)?,
+                summary_digest: read_fixed_32(src, pos)?,
+            }),
+            TAG_CLAIM_OUTBOX_INTENT => Ok(Body::ClaimOutboxIntent {
+                org: read_id(src, pos)?,
+                intent_id: read_id(src, pos)?,
+                worker_id: read_id(src, pos)?,
+                lease_until_ns: read_i64(src, pos)?,
+            }),
+            TAG_COMPLETE_OUTBOX_INTENT => Ok(Body::CompleteOutboxIntent {
+                org: read_id(src, pos)?,
+                intent_id: read_id(src, pos)?,
+                claim_epoch: read_u64(src, pos)?,
+                outcome: OutboxDeliveryOutcome::from_code(read_u8(src, pos)?)
+                    .ok_or(CommandError::InvalidField("outbox_delivery_outcome"))?,
+            }),
+            TAG_UPSERT_RELEASE => {
+                let org = read_id(src, pos)?;
+                let project = read_id(src, pos)?;
+                let release_id = read_id(src, pos)?;
+                let version_label = read_str(src, pos, MAX_WORKFLOW_NAME_BYTES, "release_version")?;
+                let commit_sha = read_str(src, pos, MAX_WORKFLOW_SHORT_BYTES, "commit_sha")?;
+                let n = read_u16(src, pos)? as usize;
+                if n > MAX_PARENT_RELEASES {
+                    return Err(CommandError::Oversized {
+                        kind: "parent_releases",
+                        len: n,
+                        limit: MAX_PARENT_RELEASES,
+                    });
+                }
+                let mut parent_releases = Vec::with_capacity(n);
+                for _ in 0..n {
+                    parent_releases.push(read_id(src, pos)?);
+                }
+                Ok(Body::UpsertRelease {
+                    org,
+                    project,
+                    release_id,
+                    version_label,
+                    commit_sha,
+                    parent_releases,
+                })
+            }
+            TAG_RECORD_DEPLOY => Ok(Body::RecordDeploy {
+                org: read_id(src, pos)?,
+                project: read_id(src, pos)?,
+                deploy_id: read_id(src, pos)?,
+                release_id: read_id(src, pos)?,
+                environment: read_str(src, pos, MAX_WORKFLOW_SHORT_BYTES, "environment")?,
+                actor: read_id(src, pos)?,
+            }),
+            TAG_UPSERT_GITLAB_LINK => Ok(Body::UpsertGitLabLink {
+                org: read_id(src, pos)?,
+                project: read_id(src, pos)?,
+                link_id: read_id(src, pos)?,
+                entity_id: read_id(src, pos)?,
+                project_path: read_str(src, pos, MAX_WORKFLOW_TITLE_BYTES, "gitlab_project_path")?,
+                external_iid: read_u64(src, pos)?,
+                external_url: read_str(src, pos, MAX_WORKFLOW_URL_BYTES, "gitlab_url")?,
+            }),
+            TAG_DELETE_GITLAB_LINK => Ok(Body::DeleteGitLabLink {
+                org: read_id(src, pos)?,
+                project: read_id(src, pos)?,
+                link_id: read_id(src, pos)?,
+            }),
+            TAG_UPSERT_EVENT_WEBHOOK => Ok(Body::UpsertEventWebhook {
+                org: read_id(src, pos)?,
+                project: read_id(src, pos)?,
+                webhook_id: read_id(src, pos)?,
+                name: read_str(src, pos, MAX_WORKFLOW_NAME_BYTES, "webhook_name")?,
+                url: read_str(src, pos, MAX_WORKFLOW_URL_BYTES, "webhook_url")?,
+                secret_key_id: read_str(
+                    src,
+                    pos,
+                    MAX_WORKFLOW_SHORT_BYTES,
+                    "webhook_secret_key_id",
+                )?,
+                events_mask: read_u32(src, pos)?,
+                enabled: read_bool(src, pos)?,
+            }),
+            TAG_DELETE_EVENT_WEBHOOK => Ok(Body::DeleteEventWebhook {
+                org: read_id(src, pos)?,
+                project: read_id(src, pos)?,
+                webhook_id: read_id(src, pos)?,
+            }),
+            TAG_UPSERT_NOTIFICATION_DEST => Ok(Body::UpsertNotificationDest {
+                org: read_id(src, pos)?,
+                dest_id: read_id(src, pos)?,
+                name: read_str(src, pos, MAX_WORKFLOW_NAME_BYTES, "dest_name")?,
+                kind: NotificationChannelKind::from_code(read_u8(src, pos)?)
+                    .ok_or(CommandError::InvalidField("notification_channel_kind"))?,
+                endpoint: read_str(src, pos, MAX_WORKFLOW_URL_BYTES, "dest_endpoint")?,
+                secret_ref: read_str(src, pos, MAX_WORKFLOW_NAME_BYTES, "dest_secret_ref")?,
+                recipient_tz: read_str(src, pos, MAX_WORKFLOW_SHORT_BYTES, "recipient_tz")?,
+                enabled: read_bool(src, pos)?,
+            }),
+            TAG_DELETE_NOTIFICATION_DEST => Ok(Body::DeleteNotificationDest {
+                org: read_id(src, pos)?,
+                dest_id: read_id(src, pos)?,
+            }),
+            TAG_COMMIT_ARTIFACT_REF => Ok(Body::CommitArtifactRef {
+                org: read_id(src, pos)?,
+                project: read_id(src, pos)?,
+                artifact_id: read_id(src, pos)?,
+                owner_slot: read_u16(src, pos)?,
+                reservation_id: read_id(src, pos)?,
+                fragment_count: read_u32(src, pos)?,
+                total_bytes: read_u64(src, pos)?,
+                content_sha256: read_fixed_32(src, pos)?,
+                fragments_verified: read_bool(src, pos)?,
+            }),
+            TAG_CANCEL_ARTIFACT_REF => Ok(Body::CancelArtifactRef {
+                org: read_id(src, pos)?,
+                project: read_id(src, pos)?,
+                artifact_id: read_id(src, pos)?,
+                owner_slot: read_u16(src, pos)?,
+                reservation_id: read_id(src, pos)?,
+            }),
+            TAG_APPEND_REPLAY_CHECKPOINT => Ok(Body::AppendReplayCheckpoint {
+                org: read_id(src, pos)?,
+                project: read_id(src, pos)?,
+                replay_id: read_id(src, pos)?,
+                seq: read_u32(src, pos)?,
+                timestamp_ns: read_i64(src, pos)?,
+                chunk_id: read_id(src, pos)?,
+                chunk_digest: read_fixed_32(src, pos)?,
+                retention_deadline_ns: read_i64(src, pos)?,
+            }),
+            TAG_APPEND_LIFECYCLE_EVIDENCE => Ok(Body::AppendLifecycleEvidence {
+                org: read_id(src, pos)?,
+                project: read_id(src, pos)?,
+                source_cursor_index: read_u64(src, pos)?,
+                summary_digest: read_fixed_32(src, pos)?,
+                reason: read_str(
+                    src,
+                    pos,
+                    MAX_WORKFLOW_REASON_BYTES,
+                    "lifecycle_evidence_reason",
+                )?,
+                outbox_intent: decode_opt_outbox_intent(src, pos)?,
+            }),
+            TAG_CHECKPOINT_LIFECYCLE_WORKER => Ok(Body::CheckpointLifecycleWorker {
+                org: read_id(src, pos)?,
+                project: read_id(src, pos)?,
+                checkpoint_seq: read_u64(src, pos)?,
+                outbox_intent: decode_opt_outbox_intent(src, pos)?,
+            }),
+            TAG_EXPIRE_LIFECYCLE_EVIDENCE => Ok(Body::ExpireLifecycleEvidence {
+                org: read_id(src, pos)?,
+                project: read_id(src, pos)?,
+                now_ns: read_i64(src, pos)?,
+                gap_commit_allowed: read_bool(src, pos)?,
+                gap_reason: read_str(src, pos, MAX_WORKFLOW_REASON_BYTES, "lifecycle_gap_reason")?,
+            }),
+            TAG_BEGIN_ENTITY_DELETION => {
+                let op_id = read_id(src, pos)?;
+                let org = read_id(src, pos)?;
+                let project = read_id(src, pos)?;
+                let kind = match read_u8(src, pos)? {
+                    1 => EntityKind::Replay,
+                    2 => EntityKind::Profile,
+                    3 => EntityKind::Artifact,
+                    _ => return Err(CommandError::InvalidField("entity_kind")),
+                };
+                let entity_id = read_id(src, pos)?;
+                let coverage_epoch = read_u64(src, pos)?;
+                let n = read_u16(src, pos)? as usize;
+                if n > MAX_COVERAGE_DISKS {
+                    return Err(CommandError::Oversized {
+                        kind: "entity_required_voters",
+                        len: n,
+                        limit: MAX_COVERAGE_DISKS,
+                    });
+                }
+                let mut required_voters = Vec::with_capacity(n);
+                for _ in 0..n {
+                    required_voters.push(VoterDiskId::decode(src, pos)?);
+                }
+                Ok(Body::BeginEntityDeletion {
+                    op_id,
+                    org,
+                    project,
+                    kind,
+                    entity_id,
+                    coverage_epoch,
+                    required_voters,
+                })
+            }
+            TAG_RECORD_ENTITY_DELETION_ACK => Ok(Body::RecordEntityDeletionAck {
+                org: read_id(src, pos)?,
+                project: read_id(src, pos)?,
+                op_id: read_id(src, pos)?,
+                ack: EntityVoterAck::decode(src, pos)?,
             }),
             unknown => Err(CommandError::UnknownCommand(unknown)),
         }
@@ -4458,6 +6426,434 @@ impl Command {
                     return Err(CommandError::InvalidField("now_ns"));
                 }
             }
+            Body::UpsertRule {
+                org,
+                kind,
+                name,
+                profile,
+                expr,
+                interval_ns,
+                for_duration_ns,
+                keep_firing_for_ns,
+                allow_partial,
+                labels,
+                annotations,
+                ..
+            } => {
+                check_org_or_admin_scope(self.scope, *org)?;
+                RuleDefinition::validate_spec(
+                    *kind,
+                    name,
+                    profile,
+                    expr,
+                    *interval_ns,
+                    *for_duration_ns,
+                    *keep_firing_for_ns,
+                    *allow_partial,
+                    labels,
+                    annotations,
+                )?;
+            }
+            Body::DeleteRule { org, .. }
+            | Body::DeleteSavedView { org, .. }
+            | Body::DeleteGitLabLink { org, .. }
+            | Body::DeleteEventWebhook { org, .. }
+            | Body::DeleteNotificationDest { org, .. } => {
+                check_org_or_admin_scope(self.scope, *org)?;
+            }
+            Body::CommitRuleEval {
+                org,
+                rule_version,
+                eval_at_ns,
+                leader_epoch,
+                condition_payload,
+                outbox_intents,
+                ..
+            } => {
+                check_org_or_admin_scope(self.scope, *org)?;
+                if *rule_version == 0 || *leader_epoch == 0 || *eval_at_ns <= 0 {
+                    return Err(CommandError::InvalidField("rule_eval_fence"));
+                }
+                if condition_payload.len() > MAX_CONDITION_STATE_PAYLOAD_BYTES {
+                    return Err(CommandError::Oversized {
+                        kind: "condition_state_payload",
+                        len: condition_payload.len(),
+                        limit: MAX_CONDITION_STATE_PAYLOAD_BYTES,
+                    });
+                }
+                if outbox_intents.len() > MAX_RULE_OUTBOX_INTENTS {
+                    return Err(CommandError::Oversized {
+                        kind: "rule_outbox_intents",
+                        len: outbox_intents.len(),
+                        limit: MAX_RULE_OUTBOX_INTENTS,
+                    });
+                }
+                let mut seen_intents = BTreeSet::new();
+                for intent in outbox_intents {
+                    intent.validate()?;
+                    if !seen_intents.insert(intent.intent_id) {
+                        return Err(CommandError::InvalidField("duplicate_rule_intent_id"));
+                    }
+                }
+            }
+            Body::UpsertSavedView {
+                org,
+                name,
+                profile,
+                query_expr,
+                ..
+            } => {
+                check_org_or_admin_scope(self.scope, *org)?;
+                SavedViewRecord::validate_spec(name, profile, query_expr)?;
+            }
+            Body::UpsertIssueGroup {
+                org,
+                grouping_version,
+                title,
+                seen_at_ns,
+                ..
+            } => {
+                check_org_or_admin_scope(self.scope, *org)?;
+                if *grouping_version == 0
+                    || *seen_at_ns <= 0
+                    || title.trim().is_empty()
+                    || title.len() > MAX_WORKFLOW_TITLE_BYTES
+                {
+                    return Err(CommandError::InvalidField("issue_group"));
+                }
+            }
+            Body::RecordIssueGap {
+                org,
+                gap_seq,
+                start_ns,
+                end_ns,
+                reason,
+                ..
+            } => {
+                check_org_or_admin_scope(self.scope, *org)?;
+                if *gap_seq == 0
+                    || *start_ns >= *end_ns
+                    || reason.trim().is_empty()
+                    || reason.len() > MAX_WORKFLOW_REASON_BYTES
+                {
+                    return Err(CommandError::InvalidField("issue_gap"));
+                }
+            }
+            Body::ApplyIssueCmd { org, .. } => {
+                check_org_or_admin_scope(self.scope, *org)?;
+            }
+            Body::UpsertIncident {
+                org,
+                severity,
+                title,
+                outbox_intent,
+                ..
+            } => {
+                check_org_or_admin_scope(self.scope, *org)?;
+                if *severity > 4
+                    || title.trim().is_empty()
+                    || title.len() > MAX_WORKFLOW_TITLE_BYTES
+                {
+                    return Err(CommandError::InvalidField("incident"));
+                }
+                if let Some(intent) = outbox_intent {
+                    intent.validate()?;
+                }
+            }
+            Body::TransitionIncident {
+                org,
+                severity,
+                outbox_intent,
+                ..
+            } => {
+                check_org_or_admin_scope(self.scope, *org)?;
+                if *severity > 4 {
+                    return Err(CommandError::InvalidField("incident_severity"));
+                }
+                if let Some(intent) = outbox_intent {
+                    intent.validate()?;
+                }
+            }
+            Body::RecordIncidentLateCmd { org, reason, .. } => {
+                check_org_or_admin_scope(self.scope, *org)?;
+                if reason.trim().is_empty() || reason.len() > MAX_WORKFLOW_REASON_BYTES {
+                    return Err(CommandError::InvalidField("incident_late_cmd_reason"));
+                }
+            }
+            Body::UpsertJobDef {
+                org,
+                name,
+                timezone,
+                schedule_expr,
+                grace_ns,
+                timeout_ns,
+                ..
+            } => {
+                check_org_or_admin_scope(self.scope, *org)?;
+                if name.trim().is_empty()
+                    || name.len() > MAX_WORKFLOW_NAME_BYTES
+                    || timezone.trim().is_empty()
+                    || timezone.len() > MAX_WORKFLOW_SHORT_BYTES
+                    || schedule_expr.trim().is_empty()
+                    || schedule_expr.len() > MAX_WORKFLOW_NAME_BYTES
+                    || *grace_ns < 0
+                    || *timeout_ns <= 0
+                {
+                    return Err(CommandError::InvalidField("job_def"));
+                }
+            }
+            Body::UpsertJobRun {
+                org,
+                scheduled_at_ns,
+                schedule_zone,
+                schedule_fold,
+                ..
+            } => {
+                check_org_or_admin_scope(self.scope, *org)?;
+                if *scheduled_at_ns <= 0
+                    || schedule_zone.trim().is_empty()
+                    || schedule_zone.len() > MAX_WORKFLOW_SHORT_BYTES
+                    || *schedule_fold > 1
+                {
+                    return Err(CommandError::InvalidField("job_run"));
+                }
+            }
+            Body::RecordJobAttempt {
+                org,
+                attempt_no,
+                state,
+                started_at_ns,
+                finished_at_ns,
+                ..
+            } => {
+                check_org_or_admin_scope(self.scope, *org)?;
+                if *attempt_no == 0 || *started_at_ns <= 0 {
+                    return Err(CommandError::InvalidField("job_attempt"));
+                }
+                if state.is_terminal() && *finished_at_ns < *started_at_ns {
+                    return Err(CommandError::InvalidField("job_attempt_finished_at"));
+                }
+            }
+            Body::ClaimOutboxIntent {
+                org,
+                lease_until_ns,
+                ..
+            } => {
+                check_org_or_admin_scope(self.scope, *org)?;
+                if *lease_until_ns <= 0 {
+                    return Err(CommandError::InvalidField("outbox_lease_until"));
+                }
+            }
+            Body::CompleteOutboxIntent {
+                org,
+                claim_epoch,
+                outcome,
+                ..
+            } => {
+                check_org_or_admin_scope(self.scope, *org)?;
+                if *claim_epoch == 0
+                    || matches!(
+                        outcome,
+                        OutboxDeliveryOutcome::Pending | OutboxDeliveryOutcome::Claimed
+                    )
+                {
+                    return Err(CommandError::InvalidField("outbox_complete_outcome"));
+                }
+            }
+            Body::UpsertRelease {
+                org,
+                version_label,
+                commit_sha,
+                parent_releases,
+                ..
+            } => {
+                check_org_or_admin_scope(self.scope, *org)?;
+                if version_label.trim().is_empty()
+                    || version_label.len() > MAX_WORKFLOW_NAME_BYTES
+                    || commit_sha.len() > MAX_WORKFLOW_SHORT_BYTES
+                    || parent_releases.len() > MAX_PARENT_RELEASES
+                {
+                    return Err(CommandError::InvalidField("release"));
+                }
+            }
+            Body::RecordDeploy {
+                org, environment, ..
+            } => {
+                check_org_or_admin_scope(self.scope, *org)?;
+                if environment.trim().is_empty() || environment.len() > MAX_WORKFLOW_SHORT_BYTES {
+                    return Err(CommandError::InvalidField("deploy_environment"));
+                }
+            }
+            Body::UpsertGitLabLink {
+                org,
+                project_path,
+                external_iid,
+                external_url,
+                ..
+            } => {
+                check_org_or_admin_scope(self.scope, *org)?;
+                if project_path.trim().is_empty()
+                    || project_path.len() > MAX_WORKFLOW_TITLE_BYTES
+                    || *external_iid == 0
+                    || external_url.trim().is_empty()
+                    || external_url.len() > MAX_WORKFLOW_URL_BYTES
+                {
+                    return Err(CommandError::InvalidField("gitlab_link"));
+                }
+            }
+            Body::UpsertEventWebhook {
+                org,
+                name,
+                url,
+                secret_key_id,
+                ..
+            } => {
+                check_org_or_admin_scope(self.scope, *org)?;
+                if name.trim().is_empty()
+                    || name.len() > MAX_WORKFLOW_NAME_BYTES
+                    || url.trim().is_empty()
+                    || url.len() > MAX_WORKFLOW_URL_BYTES
+                    || secret_key_id.trim().is_empty()
+                    || secret_key_id.len() > MAX_WORKFLOW_SHORT_BYTES
+                {
+                    return Err(CommandError::InvalidField("event_webhook"));
+                }
+            }
+            Body::UpsertNotificationDest {
+                org,
+                name,
+                endpoint,
+                secret_ref,
+                recipient_tz,
+                ..
+            } => {
+                check_org_or_admin_scope(self.scope, *org)?;
+                if name.trim().is_empty()
+                    || name.len() > MAX_WORKFLOW_NAME_BYTES
+                    || endpoint.trim().is_empty()
+                    || endpoint.len() > MAX_WORKFLOW_URL_BYTES
+                    || secret_ref.len() > MAX_WORKFLOW_NAME_BYTES
+                    || recipient_tz.trim().is_empty()
+                    || recipient_tz.len() > MAX_WORKFLOW_SHORT_BYTES
+                {
+                    return Err(CommandError::InvalidField("notification_dest"));
+                }
+            }
+            Body::CommitArtifactRef {
+                org,
+                owner_slot,
+                fragment_count,
+                total_bytes,
+                content_sha256,
+                fragments_verified,
+                ..
+            } => {
+                check_org_or_admin_scope(self.scope, *org)?;
+                if *owner_slot >= ROUTE_SLOTS
+                    || *fragment_count == 0
+                    || *total_bytes == 0
+                    || *content_sha256 == [0u8; 32]
+                    || !*fragments_verified
+                    || u64::from(*fragment_count).saturating_mul(MAX_ARTIFACT_FRAGMENT_BYTES)
+                        < *total_bytes
+                {
+                    return Err(CommandError::InvalidField("artifact_ref_unverified"));
+                }
+            }
+            Body::CancelArtifactRef {
+                org, owner_slot, ..
+            } => {
+                check_org_or_admin_scope(self.scope, *org)?;
+                if *owner_slot >= ROUTE_SLOTS {
+                    return Err(CommandError::InvalidField("artifact_owner_slot"));
+                }
+            }
+            Body::AppendReplayCheckpoint {
+                org,
+                seq,
+                timestamp_ns,
+                chunk_digest,
+                retention_deadline_ns,
+                ..
+            } => {
+                check_org_or_admin_scope(self.scope, *org)?;
+                if (*seq as usize) >= MAX_REPLAY_CHECKPOINTS
+                    || *timestamp_ns <= 0
+                    || *retention_deadline_ns <= 0
+                    || *chunk_digest == [0u8; 32]
+                {
+                    return Err(CommandError::InvalidField("replay_checkpoint"));
+                }
+            }
+            Body::AppendLifecycleEvidence {
+                org,
+                reason,
+                outbox_intent,
+                ..
+            } => {
+                check_org_or_admin_scope(self.scope, *org)?;
+                if reason.trim().is_empty() || reason.len() > MAX_WORKFLOW_REASON_BYTES {
+                    return Err(CommandError::InvalidField("lifecycle_evidence_reason"));
+                }
+                if let Some(intent) = outbox_intent {
+                    intent.validate()?;
+                }
+            }
+            Body::CheckpointLifecycleWorker {
+                org,
+                checkpoint_seq,
+                outbox_intent,
+                ..
+            } => {
+                check_org_or_admin_scope(self.scope, *org)?;
+                if *checkpoint_seq == 0 {
+                    return Err(CommandError::InvalidField("lifecycle_checkpoint_seq"));
+                }
+                if let Some(intent) = outbox_intent {
+                    intent.validate()?;
+                }
+            }
+            Body::ExpireLifecycleEvidence {
+                org,
+                now_ns,
+                gap_reason,
+                ..
+            } => {
+                check_org_or_admin_scope(self.scope, *org)?;
+                if *now_ns <= 0
+                    || gap_reason.trim().is_empty()
+                    || gap_reason.len() > MAX_WORKFLOW_REASON_BYTES
+                {
+                    return Err(CommandError::InvalidField("lifecycle_expire"));
+                }
+            }
+            Body::BeginEntityDeletion {
+                org,
+                coverage_epoch,
+                required_voters,
+                ..
+            } => {
+                check_org_or_admin_scope(self.scope, *org)?;
+                if *coverage_epoch == 0
+                    || required_voters.is_empty()
+                    || required_voters.len() > MAX_COVERAGE_DISKS
+                    || required_voters
+                        .iter()
+                        .any(|v| v.voter == 0 || v.incarnation == 0)
+                {
+                    return Err(CommandError::InvalidField("entity_deletion"));
+                }
+            }
+            Body::RecordEntityDeletionAck { ack, .. } => {
+                match self.scope {
+                    CommandScope::InstanceAdmin => {}
+                    CommandScope::VoterSelf { voter } if voter == ack.voter => {}
+                    _ => return Err(CommandError::ScopeMismatch),
+                }
+                if ack.voter == 0 || ack.incarnation == 0 || ack.proof_digest == [0u8; 32] {
+                    return Err(CommandError::InvalidField("entity_deletion_ack"));
+                }
+            }
         }
         Ok(())
     }
@@ -4771,6 +7167,67 @@ pub(crate) fn read_i64(src: &[u8], pos: &mut usize) -> Result<i64, CommandError>
     let v = i64::from_le_bytes(src[*pos..*pos + 8].try_into().expect("8 bytes"));
     *pos += 8;
     Ok(v)
+}
+
+fn read_i32_le(src: &[u8], pos: &mut usize) -> Result<i32, CommandError> {
+    if *pos + 4 > src.len() {
+        return Err(CommandError::Truncated);
+    }
+    let v = i32::from_le_bytes(src[*pos..*pos + 4].try_into().expect("4 bytes"));
+    *pos += 4;
+    Ok(v)
+}
+
+fn check_org_or_admin_scope(scope: CommandScope, org: Id) -> Result<(), CommandError> {
+    if scope != CommandScope::InstanceAdmin && scope != (CommandScope::OrgScoped { org }) {
+        return Err(CommandError::ScopeMismatch);
+    }
+    Ok(())
+}
+
+fn encode_opt_id(out: &mut Vec<u8>, id: Option<Id>) {
+    match id {
+        None => out.push(0),
+        Some(v) => {
+            out.push(1);
+            out.extend_from_slice(v.as_bytes());
+        }
+    }
+}
+
+fn decode_opt_id(src: &[u8], pos: &mut usize) -> Result<Option<Id>, CommandError> {
+    if read_bool(src, pos)? {
+        Ok(Some(read_id(src, pos)?))
+    } else {
+        Ok(None)
+    }
+}
+
+fn encode_opt_outbox_intent(
+    out: &mut Vec<u8>,
+    intent: Option<&OutboxIntentSpec>,
+) -> Result<(), CommandError> {
+    match intent {
+        None => {
+            out.push(0);
+            Ok(())
+        }
+        Some(spec) => {
+            out.push(1);
+            spec.encode(out)
+        }
+    }
+}
+
+fn decode_opt_outbox_intent(
+    src: &[u8],
+    pos: &mut usize,
+) -> Result<Option<OutboxIntentSpec>, CommandError> {
+    if read_bool(src, pos)? {
+        Ok(Some(OutboxIntentSpec::decode(src, pos)?))
+    } else {
+        Ok(None)
+    }
 }
 
 pub(crate) fn read_id(src: &[u8], pos: &mut usize) -> Result<Id, CommandError> {

@@ -9,15 +9,16 @@
 //!   proposal drops and granting bounded reserved turns capped by a duty cap while other work
 //!   continues.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use sp_model::{Cause, Cursor, Id, InvalidReason, Outcome};
+use sp_model::{Cause, Cursor, Id, InvalidReason, Outcome, Refusal};
+use sp_storage::entry::{EntityKind, ErasureModePredicate};
 use sp_storage::reservation::CancelEvidenceOutcome;
 
 use crate::audit::{AuditAction, AuditRecord};
 use crate::command::{Body, Command, CommandResult, ControlEntry, RecordKey};
 use crate::effects::{ControlEffect, OutboxRecord};
-use crate::erase::{ErasureOpRecord, VoterDiskId};
+use crate::erase::{ControlErasureMode, ErasureOpRecord, VoterDiskId};
 use crate::fence::{BarrierSagaRecord, SagaKind, SagaPhase};
 use crate::policy::SourcePolicyRecord;
 use crate::pump::GroupEffectHwmRecord;
@@ -33,11 +34,26 @@ use crate::reserve::{
     ReservationRecord, ReservationState, validate_cancel_evidence,
 };
 use crate::retry::{CompactOutcome, RetryRecord};
+use crate::rules_ledger::{
+    ConditionState, RuleDefinition, RuleEvalFence, RuleIntentKind, SavedViewRecord,
+};
 use crate::state::ControlState;
 use crate::table::{
     AdmissionRecord, AuthorityBarrierRecord, BookRecord, EvaluationRecord, InstanceRecord,
     LoginRecord, OrgAuthorityRecord, PlanRecord, ProjectAuthorityRecord, SettlementRecord,
     TableKind, WriteDelta,
+};
+use crate::workflow_ledger::{
+    ArtifactRefRecord, ArtifactRefState, DeployRecord, EntityDeletionRecord, EventWebhookRecord,
+    GitLabLinkRecord, IncidentLateCmdRecord, IncidentRecord, IncidentStatus, IssueActionKind,
+    IssueCmdRecord, IssueGapRecord, IssueGroupRecord, IssueStatus, JobAttemptRecord,
+    JobAttemptState, JobDefRecord, JobRunRecord, LIFECYCLE_EVIDENCE_RETENTION_NS,
+    LifecycleBackpressureRecord, LifecycleEvidenceKind, LifecycleEvidenceRecord,
+    MAX_INCIDENT_LATE_CMDS, MAX_INCIDENT_STUBS_PER_PROJECT, MAX_ISSUE_CMDS_PER_GROUP,
+    MAX_ISSUE_GAPS_PER_GROUP, MAX_OUTBOX_ATTEMPTS, MAX_REPLAY_CHECKPOINTS,
+    NotificationDestinationRecord, OutboxDeliveryOutcome, OutboxIntentKind, OutboxIntentRecord,
+    OutboxIntentSpec, ReleaseRecord, ReplayCheckpointRecord, ReplayIndexHeader,
+    replay_checkpoint_sealed_digest, replay_index_genesis_digest,
 };
 
 /// Transactional pure apply context over [`ControlState`] collecting exact per-record mutations
@@ -341,6 +357,9 @@ pub fn apply(txn: &mut Txn<'_>, entry: &ControlEntry) -> Outcome<CommandResult> 
                 applied_index: txn.state.applied_index,
             });
             if *closing {
+                for dk in txn.state.workflow.forget_org_replay_indexes(*org) {
+                    txn.delta.push_delete(TableKind::Workflow, dk);
+                }
                 txn.emit_effect(ControlEffect::BarrierRequested {
                     org: *org,
                     project: None,
@@ -368,6 +387,13 @@ pub fn apply(txn: &mut Txn<'_>, entry: &ControlEntry) -> Outcome<CommandResult> 
                 applied_index: txn.state.applied_index,
             });
             if *closing {
+                for dk in txn
+                    .state
+                    .workflow
+                    .forget_project_replay_indexes(*org, *project)
+                {
+                    txn.delta.push_delete(TableKind::Workflow, dk);
+                }
                 let epoch = txn
                     .state
                     .authority
@@ -538,6 +564,14 @@ pub fn apply(txn: &mut Txn<'_>, entry: &ControlEntry) -> Outcome<CommandResult> 
         } => {
             if txn.state.reservations.get(*reservation_id).is_some() {
                 Err(Cause::Conflict)
+            } else if txn
+                .state
+                .workflow
+                .lifecycle_admission_backpressured(*org, *project)
+            {
+                // D12-9: uncommittable lifecycle evidence gap holds the journal and applies
+                // admission backpressure.
+                Err(Cause::RetryableRefusal(Refusal::Overloaded))
             } else if txn
                 .state
                 .authority
@@ -1202,6 +1236,13 @@ pub fn apply(txn: &mut Txn<'_>, entry: &ControlEntry) -> Outcome<CommandResult> 
                         version: pv,
                     });
                     txn.delta.push_put(TableKind::Authority, pk, pval);
+                    for dk in txn.state.workflow.forget_project_replay_indexes(*org, *p) {
+                        txn.delta.push_delete(TableKind::Workflow, dk);
+                    }
+                } else {
+                    for dk in txn.state.workflow.forget_org_replay_indexes(*org) {
+                        txn.delta.push_delete(TableKind::Workflow, dk);
+                    }
                 }
 
                 let saga = BarrierSagaRecord {
@@ -1492,6 +1533,23 @@ pub fn apply(txn: &mut Txn<'_>, entry: &ControlEntry) -> Outcome<CommandResult> 
                     scrub.note_erasure_mode(*mode);
                     let (sk, sv) = txn.state.erasure.put_scrub(scrub);
                     txn.delta.push_put(TableKind::Erasure, sk, sv);
+                    match *mode {
+                        ControlErasureMode::RetireOrg { org } => {
+                            for dk in txn.state.workflow.forget_org_replay_indexes(org) {
+                                txn.delta.push_delete(TableKind::Workflow, dk);
+                            }
+                        }
+                        ControlErasureMode::RetireProject { org, project } => {
+                            for dk in txn
+                                .state
+                                .workflow
+                                .forget_project_replay_indexes(org, project)
+                            {
+                                txn.delta.push_delete(TableKind::Workflow, dk);
+                            }
+                        }
+                        _ => {}
+                    }
                     Ok(vec![RecordKey::ErasureOp {
                         op_id: *op_id,
                         coverage_epoch: *coverage_epoch,
@@ -3138,6 +3196,1737 @@ pub fn apply(txn: &mut Txn<'_>, entry: &ControlEntry) -> Outcome<CommandResult> 
             }
             Ok(Vec::new())
         }
+        // ----------------------------------------------------------------------------------------
+        // Phase 4: Per-record rules, eval fence, condition state, saved views (C07-6, O108-1)
+        // ----------------------------------------------------------------------------------------
+        Body::UpsertRule {
+            org,
+            project,
+            rule_id,
+            kind,
+            name,
+            profile,
+            expr,
+            interval_ns,
+            for_duration_ns,
+            keep_firing_for_ns,
+            allow_partial,
+            enabled,
+            labels,
+            annotations,
+        } => {
+            let prev = txn.state.rules.rule(*org, *project, *rule_id);
+            let next_rule_ver = prev.map_or(1, |r| r.rule_version.saturating_add(1));
+            let next_ver = prev.map_or(1, |r| r.version.saturating_add(1));
+            let rec = RuleDefinition {
+                org: *org,
+                project: *project,
+                rule_id: *rule_id,
+                rule_version: next_rule_ver,
+                kind: *kind,
+                name: name.clone(),
+                profile: profile.clone(),
+                expr: expr.clone(),
+                interval_ns: *interval_ns,
+                for_duration_ns: *for_duration_ns,
+                keep_firing_for_ns: *keep_firing_for_ns,
+                allow_partial: *allow_partial,
+                enabled: *enabled,
+                labels: labels.clone(),
+                annotations: annotations.clone(),
+                version: next_ver,
+            };
+            let (k, v) = txn.state.rules.put_rule(rec);
+            txn.delta.push_put(TableKind::Rules, k, v);
+            Ok(vec![RecordKey::RuleDef {
+                org: *org,
+                project: *project,
+                rule_id: *rule_id,
+            }])
+        }
+        Body::DeleteRule {
+            org,
+            project,
+            rule_id,
+        } => {
+            for dk in txn.state.rules.delete_rule(*org, *project, *rule_id) {
+                txn.delta.push_delete(TableKind::Rules, dk);
+            }
+            Ok(vec![RecordKey::RuleDef {
+                org: *org,
+                project: *project,
+                rule_id: *rule_id,
+            }])
+        }
+        Body::CommitRuleEval {
+            org,
+            project,
+            rule_id,
+            rule_version,
+            eval_at_ns,
+            leader_epoch,
+            payload_digest,
+            status,
+            since_ns,
+            active_series_count,
+            condition_payload,
+            outbox_intents,
+        } => {
+            let Some(rule_def) = txn.state.rules.rule(*org, *project, *rule_id) else {
+                return finalize_rejected(txn, entry, content_digest, Cause::NotFound);
+            };
+            if !rule_def.enabled || rule_def.rule_version != *rule_version {
+                Err(Cause::Conflict)
+            } else if let Some(existing_fence) =
+                txn.state
+                    .rules
+                    .fence(*org, *project, *rule_id, *rule_version, *eval_at_ns)
+            {
+                // C07-6: only the first committed payload at (rule, version, at) produces effects.
+                if existing_fence.payload_digest == *payload_digest {
+                    Ok(vec![RecordKey::RuleEvalFence {
+                        org: *org,
+                        project: *project,
+                        rule_id: *rule_id,
+                        rule_version: *rule_version,
+                        eval_at_ns: *eval_at_ns,
+                    }])
+                } else {
+                    Err(Cause::Conflict)
+                }
+            } else {
+                let existing_cond = txn.state.rules.condition(*org, *project, *rule_id).cloned();
+                // C07-6: leader fencing rejects evaluations from a stale scheduler leader epoch.
+                if existing_cond
+                    .as_ref()
+                    .is_some_and(|c| *leader_epoch < c.leader_epoch)
+                {
+                    Err(Cause::Conflict)
+                } else {
+                    // Never regress live `ConditionState` backwards in evaluation time when an
+                    // older tick for the same rule version commits after a newer tick.
+                    let cond_regressed = existing_cond.as_ref().is_some_and(|c| {
+                        c.rule_version == *rule_version && *eval_at_ns < c.last_eval_at_ns
+                    });
+                    let next_cond = if cond_regressed {
+                        existing_cond.as_ref().and_then(|c| {
+                            if *leader_epoch > c.leader_epoch {
+                                let mut updated = c.clone();
+                                updated.leader_epoch = *leader_epoch;
+                                updated.version = updated.version.saturating_add(1);
+                                Some(updated)
+                            } else {
+                                None
+                            }
+                        })
+                    } else {
+                        let cond_ver = existing_cond
+                            .as_ref()
+                            .map_or(0, |c| c.version)
+                            .saturating_add(1);
+                        Some(ConditionState {
+                            org: *org,
+                            project: *project,
+                            rule_id: *rule_id,
+                            rule_version: *rule_version,
+                            leader_epoch: *leader_epoch,
+                            status: *status,
+                            since_ns: *since_ns,
+                            last_eval_at_ns: *eval_at_ns,
+                            active_series_count: *active_series_count,
+                            payload: condition_payload.clone(),
+                            version: cond_ver,
+                        })
+                    };
+                    // O37-1: enforce hard <= 8 MiB per-project condition state ceiling in O(1).
+                    if next_cond
+                        .as_ref()
+                        .is_some_and(|c| !txn.state.rules.can_fit_condition_state(c))
+                    {
+                        Err(Cause::QuotaExceeded)
+                    } else if outbox_intents.iter().any(|it| {
+                        txn.state
+                            .workflow
+                            .outbox_intent(*org, it.intent_id)
+                            .is_some()
+                    }) {
+                        Err(Cause::Conflict)
+                    } else {
+                        let fence = RuleEvalFence {
+                            org: *org,
+                            project: *project,
+                            rule_id: *rule_id,
+                            rule_version: *rule_version,
+                            eval_at_ns: *eval_at_ns,
+                            leader_epoch: *leader_epoch,
+                            payload_digest: *payload_digest,
+                            committed_at_ns: entry.admitted_at_ns,
+                            status: *status,
+                            emitted_intents: outbox_intents.len() as u16,
+                            version: 1,
+                        };
+                        let (fk, fv) = txn.state.rules.put_fence(fence);
+                        txn.delta.push_put(TableKind::Rules, fk, fv);
+
+                        let mut affected = vec![RecordKey::RuleEvalFence {
+                            org: *org,
+                            project: *project,
+                            rule_id: *rule_id,
+                            rule_version: *rule_version,
+                            eval_at_ns: *eval_at_ns,
+                        }];
+                        if let Some(cond) = next_cond {
+                            let (ck, cv) = txn.state.rules.put_condition(cond);
+                            txn.delta.push_put(TableKind::Rules, ck, cv);
+                            affected.push(RecordKey::ConditionState {
+                                org: *org,
+                                project: *project,
+                                rule_id: *rule_id,
+                            });
+                        }
+                        for intent in outbox_intents {
+                            let kind = match intent.kind {
+                                RuleIntentKind::RecordingEmit => OutboxIntentKind::RuleRecording,
+                                RuleIntentKind::ConditionTransition => {
+                                    OutboxIntentKind::RuleCondition
+                                }
+                            };
+                            let rec = OutboxIntentRecord {
+                                org: *org,
+                                project: *project,
+                                intent_id: intent.intent_id,
+                                kind,
+                                target_id: intent.target_id,
+                                delivery_id: intent.delivery_id,
+                                claim_epoch: 0,
+                                claimed_by: None,
+                                lease_until_ns: 0,
+                                attempts: 0,
+                                outcome: OutboxDeliveryOutcome::Pending,
+                                created_at_ns: entry.admitted_at_ns,
+                                updated_at_ns: entry.admitted_at_ns,
+                                payload_digest: intent.payload_digest,
+                                payload: intent.payload.clone(),
+                                version: 1,
+                            };
+                            let (ok, ov) = txn.state.workflow.put_outbox_intent(rec);
+                            txn.delta.push_put(TableKind::Workflow, ok, ov);
+                            txn.emit_effect(ControlEffect::WorkflowOutboxQueued {
+                                org: *org,
+                                project: *project,
+                                intent_id: intent.intent_id,
+                                kind_code: kind.code(),
+                            });
+                            affected.push(RecordKey::OutboxIntent {
+                                org: *org,
+                                intent_id: intent.intent_id,
+                            });
+                        }
+                        Ok(affected)
+                    }
+                }
+            }
+        }
+        Body::UpsertSavedView {
+            org,
+            project,
+            view_id,
+            name,
+            profile,
+            query_expr,
+            owner,
+            shared,
+        } => {
+            let ver = txn
+                .state
+                .rules
+                .saved_view_version(*org, *project, *view_id)
+                .saturating_add(1);
+            let rec = SavedViewRecord {
+                org: *org,
+                project: *project,
+                view_id: *view_id,
+                name: name.clone(),
+                profile: profile.clone(),
+                query_expr: query_expr.clone(),
+                owner: *owner,
+                shared: *shared,
+                updated_at_ns: entry.admitted_at_ns,
+                version: ver,
+            };
+            let (k, v) = txn.state.rules.put_saved_view(rec);
+            txn.delta.push_put(TableKind::Rules, k, v);
+            Ok(vec![RecordKey::SavedView {
+                org: *org,
+                project: *project,
+                view_id: *view_id,
+            }])
+        }
+        Body::DeleteSavedView {
+            org,
+            project,
+            view_id,
+        } => {
+            if let Some(dk) = txn.state.rules.delete_saved_view(*org, *project, *view_id) {
+                txn.delta.push_delete(TableKind::Rules, dk);
+            }
+            Ok(vec![RecordKey::SavedView {
+                org: *org,
+                project: *project,
+                view_id: *view_id,
+            }])
+        }
+        // ----------------------------------------------------------------------------------------
+        // Phase 5: Per-record workflow ledger commands
+        // ----------------------------------------------------------------------------------------
+        Body::UpsertIssueGroup {
+            org,
+            project,
+            group_id,
+            fingerprint,
+            grouping_version,
+            status,
+            owner,
+            title,
+            seen_at_ns,
+            add_occurrences,
+            resolved_in_release,
+        } => {
+            let prev = txn.state.workflow.issue_group(*org, *project, *group_id);
+            let rec = IssueGroupRecord {
+                org: *org,
+                project: *project,
+                group_id: *group_id,
+                fingerprint: *fingerprint,
+                grouping_version: *grouping_version,
+                status: *status,
+                owner: *owner,
+                title: title.clone(),
+                first_seen_ns: prev.map_or(*seen_at_ns, |r| r.first_seen_ns.min(*seen_at_ns)),
+                last_seen_ns: prev.map_or(*seen_at_ns, |r| r.last_seen_ns.max(*seen_at_ns)),
+                occurrence_count: prev
+                    .map_or(0, |r| r.occurrence_count)
+                    .saturating_add(*add_occurrences),
+                gap_count: prev.map_or(0, |r| r.gap_count),
+                cmd_count: prev.map_or(0, |r| r.cmd_count),
+                resolved_in_release: *resolved_in_release,
+                version: prev.map_or(0, |r| r.version).saturating_add(1),
+            };
+            let (k, v) = txn.state.workflow.put_issue_group(rec);
+            txn.delta.push_put(TableKind::Workflow, k, v);
+            Ok(vec![RecordKey::IssueGroup {
+                org: *org,
+                project: *project,
+                group_id: *group_id,
+            }])
+        }
+        Body::RecordIssueGap {
+            org,
+            project,
+            group_id,
+            gap_seq,
+            start_ns,
+            end_ns,
+            reason,
+        } => {
+            let Some(mut group) = txn
+                .state
+                .workflow
+                .issue_group(*org, *project, *group_id)
+                .cloned()
+            else {
+                return finalize_rejected(txn, entry, content_digest, Cause::NotFound);
+            };
+            if txn
+                .state
+                .workflow
+                .issue_gap(*org, *project, *group_id, *gap_seq)
+                .is_some()
+            {
+                Err(Cause::Conflict)
+            } else if (group.gap_count as usize) >= MAX_ISSUE_GAPS_PER_GROUP {
+                // O37-1: hard bound <= 128 gap records per issue group.
+                Err(Cause::QuotaExceeded)
+            } else {
+                group.gap_count = group.gap_count.saturating_add(1);
+                group.version = group.version.saturating_add(1);
+                let gap = IssueGapRecord {
+                    org: *org,
+                    project: *project,
+                    group_id: *group_id,
+                    gap_seq: *gap_seq,
+                    start_ns: *start_ns,
+                    end_ns: *end_ns,
+                    reason: reason.clone(),
+                    version: 1,
+                };
+                let (gk, gv) = txn.state.workflow.put_issue_gap(gap);
+                txn.delta.push_put(TableKind::Workflow, gk, gv);
+                let (ik, iv) = txn.state.workflow.put_issue_group(group);
+                txn.delta.push_put(TableKind::Workflow, ik, iv);
+                Ok(vec![
+                    RecordKey::IssueGap {
+                        org: *org,
+                        project: *project,
+                        group_id: *group_id,
+                        gap_seq: *gap_seq,
+                    },
+                    RecordKey::IssueGroup {
+                        org: *org,
+                        project: *project,
+                        group_id: *group_id,
+                    },
+                ])
+            }
+        }
+        Body::ApplyIssueCmd {
+            org,
+            project,
+            group_id,
+            cmd_id,
+            actor,
+            action,
+            new_owner,
+            resolved_in_release,
+            payload_digest,
+        } => {
+            let Some(mut group) = txn
+                .state
+                .workflow
+                .issue_group(*org, *project, *group_id)
+                .cloned()
+            else {
+                return finalize_rejected(txn, entry, content_digest, Cause::NotFound);
+            };
+            if let Some(existing_cmd) = txn
+                .state
+                .workflow
+                .issue_cmd(*org, *project, *group_id, *cmd_id)
+            {
+                if existing_cmd.action == *action && existing_cmd.payload_digest == *payload_digest
+                {
+                    Ok(vec![RecordKey::IssueCmd {
+                        org: *org,
+                        project: *project,
+                        group_id: *group_id,
+                        cmd_id: *cmd_id,
+                    }])
+                } else {
+                    Err(Cause::Conflict)
+                }
+            } else if (group.cmd_count as usize) >= MAX_ISSUE_CMDS_PER_GROUP {
+                // O37-1: hard bound <= 1,024 command records per issue group.
+                Err(Cause::QuotaExceeded)
+            } else {
+                match action {
+                    IssueActionKind::Resolve => {
+                        group.status = IssueStatus::Resolved;
+                        if resolved_in_release.is_some() {
+                            group.resolved_in_release = *resolved_in_release;
+                        }
+                    }
+                    IssueActionKind::Reopen => {
+                        group.status = IssueStatus::Open;
+                    }
+                    IssueActionKind::Ignore => {
+                        group.status = IssueStatus::Ignored;
+                    }
+                    IssueActionKind::Assign => {
+                        group.owner = *new_owner;
+                    }
+                    IssueActionKind::Unassign => {
+                        group.owner = None;
+                    }
+                    IssueActionKind::MigrateGrouping => {
+                        group.grouping_version = group.grouping_version.saturating_add(1);
+                    }
+                }
+                group.cmd_count = group.cmd_count.saturating_add(1);
+                group.version = group.version.saturating_add(1);
+                let result_version = group.version;
+                let cmd_rec = IssueCmdRecord {
+                    org: *org,
+                    project: *project,
+                    group_id: *group_id,
+                    cmd_id: *cmd_id,
+                    actor: *actor,
+                    action: *action,
+                    applied_at_ns: entry.admitted_at_ns,
+                    payload_digest: *payload_digest,
+                    result_version,
+                };
+                let (ck, cv) = txn.state.workflow.put_issue_cmd(cmd_rec);
+                txn.delta.push_put(TableKind::Workflow, ck, cv);
+                let (ik, iv) = txn.state.workflow.put_issue_group(group);
+                txn.delta.push_put(TableKind::Workflow, ik, iv);
+                Ok(vec![
+                    RecordKey::IssueCmd {
+                        org: *org,
+                        project: *project,
+                        group_id: *group_id,
+                        cmd_id: *cmd_id,
+                    },
+                    RecordKey::IssueGroup {
+                        org: *org,
+                        project: *project,
+                        group_id: *group_id,
+                    },
+                ])
+            }
+        }
+        Body::UpsertIncident {
+            org,
+            project,
+            incident_id,
+            severity,
+            title,
+            source_rule_id,
+            condition_fresh,
+            outbox_intent,
+        } => {
+            if let Some(spec) = outbox_intent
+                && txn
+                    .state
+                    .workflow
+                    .outbox_intent(*org, spec.intent_id)
+                    .is_some()
+            {
+                Err(Cause::Conflict)
+            } else if let Some(mut existing) = txn
+                .state
+                .workflow
+                .incident(*org, *project, *incident_id)
+                .cloned()
+            {
+                if existing.status.is_retired() {
+                    // O37-1: a retired incident can NEVER be reopened.
+                    Err(Cause::Conflict)
+                } else {
+                    existing.severity = *severity;
+                    existing.title = title.clone();
+                    existing.source_rule_id = *source_rule_id;
+                    existing.condition_fresh = *condition_fresh;
+                    existing.updated_at_ns = entry.admitted_at_ns;
+                    existing.version = existing.version.saturating_add(1);
+                    let (k, v) = txn.state.workflow.put_incident(existing);
+                    txn.delta.push_put(TableKind::Workflow, k, v);
+                    let mut affected = vec![RecordKey::Incident {
+                        org: *org,
+                        project: *project,
+                        incident_id: *incident_id,
+                    }];
+                    if let Some(spec) = outbox_intent {
+                        emit_workflow_outbox_intent(
+                            txn,
+                            *org,
+                            *project,
+                            spec,
+                            entry.admitted_at_ns,
+                            &mut affected,
+                        );
+                    }
+                    Ok(affected)
+                }
+            } else if txn.state.workflow.project_incident_count(*org, *project)
+                >= MAX_INCIDENT_STUBS_PER_PROJECT
+            {
+                // O37-1: hard bound <= 4,096 incident stubs per project.
+                Err(Cause::QuotaExceeded)
+            } else {
+                let rec = IncidentRecord {
+                    org: *org,
+                    project: *project,
+                    incident_id: *incident_id,
+                    status: IncidentStatus::Open,
+                    condition_fresh: *condition_fresh,
+                    severity: *severity,
+                    impact_revision: 1,
+                    ack_revision: 0,
+                    snooze_until_ns: 0,
+                    maintenance_until_ns: 0,
+                    late_cmd_count: 0,
+                    title: title.clone(),
+                    source_rule_id: *source_rule_id,
+                    updated_at_ns: entry.admitted_at_ns,
+                    version: 1,
+                };
+                let (k, v) = txn.state.workflow.put_incident(rec);
+                txn.delta.push_put(TableKind::Workflow, k, v);
+                let mut affected = vec![RecordKey::Incident {
+                    org: *org,
+                    project: *project,
+                    incident_id: *incident_id,
+                }];
+                if let Some(spec) = outbox_intent {
+                    emit_workflow_outbox_intent(
+                        txn,
+                        *org,
+                        *project,
+                        spec,
+                        entry.admitted_at_ns,
+                        &mut affected,
+                    );
+                }
+                Ok(affected)
+            }
+        }
+        Body::TransitionIncident {
+            org,
+            project,
+            incident_id,
+            new_status,
+            condition_fresh,
+            severity,
+            bump_impact,
+            bump_ack,
+            snooze_until_ns,
+            maintenance_until_ns,
+            outbox_intent,
+        } => {
+            let Some(mut rec) = txn
+                .state
+                .workflow
+                .incident(*org, *project, *incident_id)
+                .cloned()
+            else {
+                return finalize_rejected(txn, entry, content_digest, Cause::NotFound);
+            };
+            if rec.status.is_retired() {
+                // O37-1: a retired incident can NEVER be reopened or modified.
+                Err(Cause::Conflict)
+            } else if let Some(spec) = outbox_intent
+                && txn
+                    .state
+                    .workflow
+                    .outbox_intent(*org, spec.intent_id)
+                    .is_some()
+            {
+                Err(Cause::Conflict)
+            } else {
+                rec.status = *new_status;
+                rec.condition_fresh = *condition_fresh;
+                rec.severity = *severity;
+                if *bump_impact {
+                    rec.impact_revision = rec.impact_revision.saturating_add(1);
+                }
+                if *bump_ack {
+                    rec.ack_revision = rec.ack_revision.saturating_add(1);
+                }
+                rec.snooze_until_ns = *snooze_until_ns;
+                rec.maintenance_until_ns = *maintenance_until_ns;
+                rec.updated_at_ns = entry.admitted_at_ns;
+                rec.version = rec.version.saturating_add(1);
+                let (k, v) = txn.state.workflow.put_incident(rec);
+                txn.delta.push_put(TableKind::Workflow, k, v);
+                let mut affected = vec![RecordKey::Incident {
+                    org: *org,
+                    project: *project,
+                    incident_id: *incident_id,
+                }];
+                if let Some(spec) = outbox_intent {
+                    emit_workflow_outbox_intent(
+                        txn,
+                        *org,
+                        *project,
+                        spec,
+                        entry.admitted_at_ns,
+                        &mut affected,
+                    );
+                }
+                Ok(affected)
+            }
+        }
+        Body::RecordIncidentLateCmd {
+            org,
+            project,
+            incident_id,
+            cmd_id,
+            actor,
+            stale_version,
+            reason,
+        } => {
+            let Some(mut inc) = txn
+                .state
+                .workflow
+                .incident(*org, *project, *incident_id)
+                .cloned()
+            else {
+                return finalize_rejected(txn, entry, content_digest, Cause::NotFound);
+            };
+            if (inc.late_cmd_count as usize) >= MAX_INCIDENT_LATE_CMDS {
+                // O37-1: hard bound <= 64 counted late commands.
+                Err(Cause::QuotaExceeded)
+            } else {
+                let seq = u64::from(inc.late_cmd_count).saturating_add(1);
+                inc.late_cmd_count = inc.late_cmd_count.saturating_add(1);
+                inc.version = inc.version.saturating_add(1);
+                let late = IncidentLateCmdRecord {
+                    org: *org,
+                    project: *project,
+                    incident_id: *incident_id,
+                    seq,
+                    cmd_id: *cmd_id,
+                    actor: *actor,
+                    received_at_ns: entry.admitted_at_ns,
+                    stale_version: *stale_version,
+                    reason: reason.clone(),
+                };
+                let (lk, lv) = txn.state.workflow.put_incident_late_cmd(late);
+                txn.delta.push_put(TableKind::Workflow, lk, lv);
+                let (ik, iv) = txn.state.workflow.put_incident(inc);
+                txn.delta.push_put(TableKind::Workflow, ik, iv);
+                Ok(vec![
+                    RecordKey::IncidentLateCmd {
+                        org: *org,
+                        project: *project,
+                        incident_id: *incident_id,
+                        seq,
+                    },
+                    RecordKey::Incident {
+                        org: *org,
+                        project: *project,
+                        incident_id: *incident_id,
+                    },
+                ])
+            }
+        }
+        Body::UpsertJobDef {
+            org,
+            project,
+            job_id,
+            name,
+            timezone,
+            schedule_expr,
+            grace_ns,
+            timeout_ns,
+            overlap_policy,
+            enabled,
+        } => {
+            let ver = txn
+                .state
+                .workflow
+                .job_def_version(*org, *project, *job_id)
+                .saturating_add(1);
+            let rec = JobDefRecord {
+                org: *org,
+                project: *project,
+                job_id: *job_id,
+                name: name.clone(),
+                timezone: timezone.clone(),
+                schedule_expr: schedule_expr.clone(),
+                grace_ns: *grace_ns,
+                timeout_ns: *timeout_ns,
+                overlap_policy: *overlap_policy,
+                enabled: *enabled,
+                version: ver,
+            };
+            let (k, v) = txn.state.workflow.put_job_def(rec);
+            txn.delta.push_put(TableKind::Workflow, k, v);
+            Ok(vec![RecordKey::JobDef {
+                org: *org,
+                project: *project,
+                job_id: *job_id,
+            }])
+        }
+        Body::UpsertJobRun {
+            org,
+            project,
+            job_id,
+            run_id,
+            scheduled_at_ns,
+            schedule_zone,
+            schedule_fold,
+            state,
+        } => {
+            if txn
+                .state
+                .workflow
+                .job_def(*org, *project, *job_id)
+                .is_none()
+            {
+                return finalize_rejected(txn, entry, content_digest, Cause::NotFound);
+            }
+            let prev = txn.state.workflow.job_run(*org, *project, *job_id, *run_id);
+            let rec = JobRunRecord {
+                org: *org,
+                project: *project,
+                job_id: *job_id,
+                run_id: *run_id,
+                scheduled_at_ns: *scheduled_at_ns,
+                schedule_zone: schedule_zone.clone(),
+                schedule_fold: *schedule_fold,
+                state: *state,
+                attempt_count: prev.map_or(0, |r| r.attempt_count),
+                updated_at_ns: entry.admitted_at_ns,
+                version: prev.map_or(0, |r| r.version).saturating_add(1),
+            };
+            let (k, v) = txn.state.workflow.put_job_run(rec);
+            txn.delta.push_put(TableKind::Workflow, k, v);
+            Ok(vec![RecordKey::JobRun {
+                org: *org,
+                project: *project,
+                job_id: *job_id,
+                run_id: *run_id,
+            }])
+        }
+        Body::RecordJobAttempt {
+            org,
+            project,
+            job_id,
+            run_id,
+            attempt_id,
+            attempt_no,
+            state,
+            started_at_ns,
+            finished_at_ns,
+            exit_code,
+            summary_digest,
+        } => {
+            let Some(mut run) = txn
+                .state
+                .workflow
+                .job_run(*org, *project, *job_id, *run_id)
+                .cloned()
+            else {
+                return finalize_rejected(txn, entry, content_digest, Cause::NotFound);
+            };
+            // P-ingest-2: terminal job attempts CANNOT be rewritten (checked at proposal & apply).
+            if let Err(cause) = txn.state.workflow.check_job_attempt_mutable(
+                *org,
+                *project,
+                *job_id,
+                *run_id,
+                *attempt_id,
+            ) {
+                Err(cause)
+            } else {
+                let prev = txn
+                    .state
+                    .workflow
+                    .job_attempt(*org, *project, *job_id, *run_id, *attempt_id)
+                    .copied();
+                if let Some(existing) = prev
+                    && (existing.attempt_no != *attempt_no
+                        || (existing.state == JobAttemptState::Running
+                            && *state == JobAttemptState::Pending))
+                {
+                    Err(Cause::Conflict)
+                } else {
+                    let is_new = prev.is_none();
+                    let next_ver = prev.map_or(1, |r| r.version.saturating_add(1));
+                    let rec = JobAttemptRecord {
+                        org: *org,
+                        project: *project,
+                        job_id: *job_id,
+                        run_id: *run_id,
+                        attempt_id: *attempt_id,
+                        attempt_no: *attempt_no,
+                        state: *state,
+                        started_at_ns: *started_at_ns,
+                        finished_at_ns: *finished_at_ns,
+                        exit_code: *exit_code,
+                        summary_digest: *summary_digest,
+                        version: next_ver,
+                    };
+                    let (ak, av) = txn.state.workflow.put_job_attempt(rec);
+                    txn.delta.push_put(TableKind::Workflow, ak, av);
+                    let mut affected = vec![RecordKey::JobAttempt {
+                        org: *org,
+                        project: *project,
+                        job_id: *job_id,
+                        run_id: *run_id,
+                        attempt_id: *attempt_id,
+                    }];
+                    if is_new {
+                        run.attempt_count = run.attempt_count.saturating_add(1);
+                        run.updated_at_ns = entry.admitted_at_ns;
+                        run.version = run.version.saturating_add(1);
+                        let (rk, rv) = txn.state.workflow.put_job_run(run);
+                        txn.delta.push_put(TableKind::Workflow, rk, rv);
+                        affected.push(RecordKey::JobRun {
+                            org: *org,
+                            project: *project,
+                            job_id: *job_id,
+                            run_id: *run_id,
+                        });
+                    }
+                    Ok(affected)
+                }
+            }
+        }
+        Body::ClaimOutboxIntent {
+            org,
+            intent_id,
+            worker_id,
+            lease_until_ns,
+        } => {
+            let Some(mut rec) = txn.state.workflow.outbox_intent(*org, *intent_id).cloned() else {
+                return finalize_rejected(txn, entry, content_digest, Cause::NotFound);
+            };
+            if *lease_until_ns <= entry.admitted_at_ns {
+                Err(Cause::Invalid(InvalidReason::Batch))
+            } else if rec.outcome.is_terminal()
+                || (rec.outcome == OutboxDeliveryOutcome::Claimed
+                    && rec.lease_until_ns > entry.admitted_at_ns)
+            {
+                Err(Cause::Conflict)
+            } else if rec.attempts >= MAX_OUTBOX_ATTEMPTS {
+                Err(Cause::QuotaExceeded)
+            } else {
+                rec.claim_epoch = rec.claim_epoch.saturating_add(1);
+                rec.claimed_by = Some(*worker_id);
+                rec.lease_until_ns = *lease_until_ns;
+                rec.attempts = rec.attempts.saturating_add(1);
+                rec.outcome = OutboxDeliveryOutcome::Claimed;
+                rec.updated_at_ns = entry.admitted_at_ns;
+                rec.version = rec.version.saturating_add(1);
+                let (k, v) = txn.state.workflow.put_outbox_intent(rec);
+                txn.delta.push_put(TableKind::Workflow, k, v);
+                Ok(vec![RecordKey::OutboxIntent {
+                    org: *org,
+                    intent_id: *intent_id,
+                }])
+            }
+        }
+        Body::CompleteOutboxIntent {
+            org,
+            intent_id,
+            claim_epoch,
+            outcome,
+        } => {
+            let Some(mut rec) = txn.state.workflow.outbox_intent(*org, *intent_id).cloned() else {
+                return finalize_rejected(txn, entry, content_digest, Cause::NotFound);
+            };
+            // C08-2: leader/claim fencing rejects completions from stale claim epochs.
+            if rec.outcome != OutboxDeliveryOutcome::Claimed || rec.claim_epoch != *claim_epoch {
+                Err(Cause::Conflict)
+            } else {
+                // `delivery_id` is preserved unchanged across Retry and Unknown (`C08-2`).
+                rec.outcome = *outcome;
+                rec.claimed_by = None;
+                rec.lease_until_ns = 0;
+                rec.updated_at_ns = entry.admitted_at_ns;
+                rec.version = rec.version.saturating_add(1);
+                let (k, v) = txn.state.workflow.put_outbox_intent(rec);
+                txn.delta.push_put(TableKind::Workflow, k, v);
+                Ok(vec![RecordKey::OutboxIntent {
+                    org: *org,
+                    intent_id: *intent_id,
+                }])
+            }
+        }
+        Body::UpsertRelease {
+            org,
+            project,
+            release_id,
+            version_label,
+            commit_sha,
+            parent_releases,
+        } => {
+            let prev = txn.state.workflow.release(*org, *project, *release_id);
+            let rec = ReleaseRecord {
+                org: *org,
+                project: *project,
+                release_id: *release_id,
+                version_label: version_label.clone(),
+                commit_sha: commit_sha.clone(),
+                parent_releases: parent_releases.clone(),
+                created_at_ns: prev.map_or(entry.admitted_at_ns, |r| r.created_at_ns),
+                version: prev.map_or(0, |r| r.version).saturating_add(1),
+            };
+            let (k, v) = txn.state.workflow.put_release(rec);
+            txn.delta.push_put(TableKind::Workflow, k, v);
+            Ok(vec![RecordKey::Release {
+                org: *org,
+                project: *project,
+                release_id: *release_id,
+            }])
+        }
+        Body::RecordDeploy {
+            org,
+            project,
+            deploy_id,
+            release_id,
+            environment,
+            actor,
+        } => {
+            if txn
+                .state
+                .workflow
+                .release(*org, *project, *release_id)
+                .is_none()
+            {
+                return finalize_rejected(txn, entry, content_digest, Cause::NotFound);
+            }
+            let ver = txn
+                .state
+                .workflow
+                .deploy_version(*org, *project, *deploy_id)
+                .saturating_add(1);
+            let rec = DeployRecord {
+                org: *org,
+                project: *project,
+                deploy_id: *deploy_id,
+                release_id: *release_id,
+                environment: environment.clone(),
+                deployed_at_ns: entry.admitted_at_ns,
+                actor: *actor,
+                version: ver,
+            };
+            let (k, v) = txn.state.workflow.put_deploy(rec);
+            txn.delta.push_put(TableKind::Workflow, k, v);
+            Ok(vec![RecordKey::Deploy {
+                org: *org,
+                project: *project,
+                deploy_id: *deploy_id,
+            }])
+        }
+        Body::UpsertGitLabLink {
+            org,
+            project,
+            link_id,
+            entity_id,
+            project_path,
+            external_iid,
+            external_url,
+        } => {
+            let prev = txn.state.workflow.gitlab_link(*org, *project, *link_id);
+            let rec = GitLabLinkRecord {
+                org: *org,
+                project: *project,
+                link_id: *link_id,
+                entity_id: *entity_id,
+                project_path: project_path.clone(),
+                external_iid: *external_iid,
+                external_url: external_url.clone(),
+                created_at_ns: prev.map_or(entry.admitted_at_ns, |r| r.created_at_ns),
+                version: prev.map_or(0, |r| r.version).saturating_add(1),
+            };
+            let (k, v) = txn.state.workflow.put_gitlab_link(rec);
+            txn.delta.push_put(TableKind::Workflow, k, v);
+            Ok(vec![RecordKey::GitLabLink {
+                org: *org,
+                project: *project,
+                link_id: *link_id,
+            }])
+        }
+        Body::DeleteGitLabLink {
+            org,
+            project,
+            link_id,
+        } => {
+            if let Some(dk) = txn
+                .state
+                .workflow
+                .delete_gitlab_link(*org, *project, *link_id)
+            {
+                txn.delta.push_delete(TableKind::Workflow, dk);
+            }
+            Ok(vec![RecordKey::GitLabLink {
+                org: *org,
+                project: *project,
+                link_id: *link_id,
+            }])
+        }
+        Body::UpsertEventWebhook {
+            org,
+            project,
+            webhook_id,
+            name,
+            url,
+            secret_key_id,
+            events_mask,
+            enabled,
+        } => {
+            let ver = txn
+                .state
+                .workflow
+                .event_webhook_version(*org, *project, *webhook_id)
+                .saturating_add(1);
+            let rec = EventWebhookRecord {
+                org: *org,
+                project: *project,
+                webhook_id: *webhook_id,
+                name: name.clone(),
+                url: url.clone(),
+                secret_key_id: secret_key_id.clone(),
+                events_mask: *events_mask,
+                enabled: *enabled,
+                version: ver,
+            };
+            let (k, v) = txn.state.workflow.put_event_webhook(rec);
+            txn.delta.push_put(TableKind::Workflow, k, v);
+            Ok(vec![RecordKey::EventWebhook {
+                org: *org,
+                project: *project,
+                webhook_id: *webhook_id,
+            }])
+        }
+        Body::DeleteEventWebhook {
+            org,
+            project,
+            webhook_id,
+        } => {
+            if let Some(dk) = txn
+                .state
+                .workflow
+                .delete_event_webhook(*org, *project, *webhook_id)
+            {
+                txn.delta.push_delete(TableKind::Workflow, dk);
+            }
+            Ok(vec![RecordKey::EventWebhook {
+                org: *org,
+                project: *project,
+                webhook_id: *webhook_id,
+            }])
+        }
+        Body::UpsertNotificationDest {
+            org,
+            dest_id,
+            name,
+            kind,
+            endpoint,
+            secret_ref,
+            recipient_tz,
+            enabled,
+        } => {
+            let ver = txn
+                .state
+                .workflow
+                .notification_destination_version(*org, *dest_id)
+                .saturating_add(1);
+            let rec = NotificationDestinationRecord {
+                org: *org,
+                dest_id: *dest_id,
+                name: name.clone(),
+                kind: *kind,
+                endpoint: endpoint.clone(),
+                secret_ref: secret_ref.clone(),
+                recipient_tz: recipient_tz.clone(),
+                enabled: *enabled,
+                version: ver,
+            };
+            let (k, v) = txn.state.workflow.put_notification_dest(rec);
+            txn.delta.push_put(TableKind::Workflow, k, v);
+            Ok(vec![RecordKey::NotificationDest {
+                org: *org,
+                dest_id: *dest_id,
+            }])
+        }
+        Body::DeleteNotificationDest { org, dest_id } => {
+            if let Some(dk) = txn.state.workflow.delete_notification_dest(*org, *dest_id) {
+                txn.delta.push_delete(TableKind::Workflow, dk);
+            }
+            Ok(vec![RecordKey::NotificationDest {
+                org: *org,
+                dest_id: *dest_id,
+            }])
+        }
+        Body::CommitArtifactRef {
+            org,
+            project,
+            artifact_id,
+            owner_slot,
+            reservation_id,
+            fragment_count,
+            total_bytes,
+            content_sha256,
+            fragments_verified,
+        } => {
+            if !*fragments_verified {
+                Err(Cause::Invalid(InvalidReason::Batch))
+            } else if let Some(existing) =
+                txn.state
+                    .workflow
+                    .artifact_ref(*org, *project, *artifact_id)
+            {
+                if existing.state.is_no_use_fence() {
+                    // P-artifacts-4: cancelled / GC-fenced artifact can NEVER be committed.
+                    Err(Cause::Conflict)
+                } else if existing.content_sha256 == *content_sha256
+                    && existing.total_bytes == *total_bytes
+                    && existing.fragment_count == *fragment_count
+                {
+                    Ok(vec![RecordKey::ArtifactRef {
+                        org: *org,
+                        project: *project,
+                        artifact_id: *artifact_id,
+                    }])
+                } else {
+                    Err(Cause::Conflict)
+                }
+            } else {
+                let rec = ArtifactRefRecord {
+                    org: *org,
+                    project: *project,
+                    artifact_id: *artifact_id,
+                    owner_slot: *owner_slot,
+                    reservation_id: *reservation_id,
+                    fragment_count: *fragment_count,
+                    total_bytes: *total_bytes,
+                    content_sha256: *content_sha256,
+                    fragments_verified: true,
+                    quota_refunded: false,
+                    state: ArtifactRefState::Committed,
+                    created_at_ns: entry.admitted_at_ns,
+                    version: 1,
+                };
+                let (k, v) = txn.state.workflow.put_artifact_ref(rec);
+                txn.delta.push_put(TableKind::Workflow, k, v);
+                Ok(vec![RecordKey::ArtifactRef {
+                    org: *org,
+                    project: *project,
+                    artifact_id: *artifact_id,
+                }])
+            }
+        }
+        Body::CancelArtifactRef {
+            org,
+            project,
+            artifact_id,
+            owner_slot,
+            reservation_id,
+        } => {
+            // P-artifacts-4: cancel writes a terminal no-use fence WITHOUT any quota refund.
+            if let Some(existing) = txn
+                .state
+                .workflow
+                .artifact_ref(*org, *project, *artifact_id)
+            {
+                if existing.state == ArtifactRefState::Committed {
+                    Err(Cause::Conflict)
+                } else {
+                    Ok(vec![RecordKey::ArtifactRef {
+                        org: *org,
+                        project: *project,
+                        artifact_id: *artifact_id,
+                    }])
+                }
+            } else {
+                let rec = ArtifactRefRecord {
+                    org: *org,
+                    project: *project,
+                    artifact_id: *artifact_id,
+                    owner_slot: *owner_slot,
+                    reservation_id: *reservation_id,
+                    fragment_count: 0,
+                    total_bytes: 0,
+                    content_sha256: [0u8; 32],
+                    fragments_verified: false,
+                    quota_refunded: false,
+                    state: ArtifactRefState::Cancelled,
+                    created_at_ns: entry.admitted_at_ns,
+                    version: 1,
+                };
+                let (k, v) = txn.state.workflow.put_artifact_ref(rec);
+                txn.delta.push_put(TableKind::Workflow, k, v);
+                Ok(vec![RecordKey::ArtifactRef {
+                    org: *org,
+                    project: *project,
+                    artifact_id: *artifact_id,
+                }])
+            }
+        }
+        Body::AppendReplayCheckpoint {
+            org,
+            project,
+            replay_id,
+            seq,
+            timestamp_ns,
+            chunk_id,
+            chunk_digest,
+            retention_deadline_ns,
+        } => {
+            let org_closing = txn.state.authority.org(*org).is_some_and(|o| o.closing);
+            let proj_closing = txn
+                .state
+                .authority
+                .projects()
+                .get(&(*org, *project))
+                .is_some_and(|p| p.closing);
+            if org_closing || proj_closing {
+                Err(Cause::Forbidden)
+            } else {
+                let mut hdr = txn
+                    .state
+                    .workflow
+                    .replay_index_header(*org, *project, *replay_id)
+                    .copied()
+                    .unwrap_or(ReplayIndexHeader {
+                        org: *org,
+                        project: *project,
+                        replay_id: *replay_id,
+                        checkpoint_count: 0,
+                        sealed_digest: replay_index_genesis_digest(*org, *project, *replay_id),
+                        retention_deadline_ns: *retention_deadline_ns,
+                        version: 0,
+                    });
+                if *seq < hdr.checkpoint_count {
+                    // Idempotent replay of exact prior checkpoint vs rollback/edit attempt (`P-replay-4`).
+                    if let Some(existing_cp) = txn
+                        .state
+                        .workflow
+                        .replay_checkpoint(*org, *project, *replay_id, *seq)
+                        && existing_cp.timestamp_ns == *timestamp_ns
+                        && existing_cp.chunk_id == *chunk_id
+                        && existing_cp.chunk_digest == *chunk_digest
+                    {
+                        Ok(vec![RecordKey::ReplayIndex {
+                            org: *org,
+                            project: *project,
+                            replay_id: *replay_id,
+                        }])
+                    } else {
+                        Err(Cause::Corrupt)
+                    }
+                } else if *seq != hdr.checkpoint_count {
+                    Err(Cause::Conflict)
+                } else if (hdr.checkpoint_count as usize) >= MAX_REPLAY_CHECKPOINTS {
+                    Err(Cause::QuotaExceeded)
+                } else {
+                    let prev_digest = hdr.sealed_digest;
+                    let next_digest = replay_checkpoint_sealed_digest(
+                        &prev_digest,
+                        *seq,
+                        *timestamp_ns,
+                        *chunk_id,
+                        chunk_digest,
+                    );
+                    let cp = ReplayCheckpointRecord {
+                        org: *org,
+                        project: *project,
+                        replay_id: *replay_id,
+                        seq: *seq,
+                        timestamp_ns: *timestamp_ns,
+                        chunk_id: *chunk_id,
+                        chunk_digest: *chunk_digest,
+                        prev_sealed_digest: prev_digest,
+                        sealed_digest: next_digest,
+                    };
+                    hdr.checkpoint_count = hdr.checkpoint_count.saturating_add(1);
+                    hdr.sealed_digest = next_digest;
+                    hdr.retention_deadline_ns = *retention_deadline_ns;
+                    hdr.version = hdr.version.saturating_add(1);
+                    let (ck, cv) = txn.state.workflow.put_replay_checkpoint(cp);
+                    txn.delta.push_put(TableKind::Workflow, ck, cv);
+                    let (hk, hv) = txn.state.workflow.put_replay_header(hdr);
+                    txn.delta.push_put(TableKind::Workflow, hk, hv);
+                    Ok(vec![RecordKey::ReplayIndex {
+                        org: *org,
+                        project: *project,
+                        replay_id: *replay_id,
+                    }])
+                }
+            }
+        }
+        Body::AppendLifecycleEvidence {
+            org,
+            project,
+            source_cursor_index,
+            summary_digest,
+            reason,
+            outbox_intent,
+        } => {
+            if let Some(spec) = outbox_intent
+                && txn
+                    .state
+                    .workflow
+                    .outbox_intent(*org, spec.intent_id)
+                    .is_some()
+            {
+                Err(Cause::Conflict)
+            } else {
+                let mut bp = txn
+                    .state
+                    .workflow
+                    .lifecycle_backpressure(*org, *project)
+                    .cloned()
+                    .unwrap_or(LifecycleBackpressureRecord {
+                        org: *org,
+                        project: *project,
+                        admission_backpressure: false,
+                        held_oldest_unprocessed_seq: 0,
+                        worker_checkpoint_seq: 0,
+                        last_gap_seq: 0,
+                        next_seq: 1,
+                        last_expire_now_ns: 0,
+                        reason: String::new(),
+                        version: 0,
+                    });
+                let seq = bp.next_seq.max(1);
+                bp.next_seq = seq.saturating_add(1);
+                bp.version = bp.version.saturating_add(1);
+                let rec = LifecycleEvidenceRecord {
+                    org: *org,
+                    project: *project,
+                    seq,
+                    kind: LifecycleEvidenceKind::Event,
+                    created_at_ns: entry.admitted_at_ns,
+                    expires_at_ns: entry
+                        .admitted_at_ns
+                        .saturating_add(LIFECYCLE_EVIDENCE_RETENTION_NS),
+                    processed: false,
+                    source_cursor_index: *source_cursor_index,
+                    summary_digest: *summary_digest,
+                    reason: reason.clone(),
+                    version: 1,
+                };
+                let (ek, ev) = txn.state.workflow.put_lifecycle_evidence(rec);
+                txn.delta.push_put(TableKind::Workflow, ek, ev);
+                let (bk, bv) = txn.state.workflow.put_lifecycle_backpressure(bp);
+                txn.delta.push_put(TableKind::Workflow, bk, bv);
+                let mut affected = vec![RecordKey::LifecycleEvidence {
+                    org: *org,
+                    project: *project,
+                    seq,
+                }];
+                if let Some(spec) = outbox_intent {
+                    emit_workflow_outbox_intent(
+                        txn,
+                        *org,
+                        *project,
+                        spec,
+                        entry.admitted_at_ns,
+                        &mut affected,
+                    );
+                }
+                Ok(affected)
+            }
+        }
+        Body::CheckpointLifecycleWorker {
+            org,
+            project,
+            checkpoint_seq,
+            outbox_intent,
+        } => {
+            if let Some(spec) = outbox_intent
+                && txn
+                    .state
+                    .workflow
+                    .outbox_intent(*org, spec.intent_id)
+                    .is_some()
+            {
+                Err(Cause::Conflict)
+            } else {
+                let mut bp = txn
+                    .state
+                    .workflow
+                    .lifecycle_backpressure(*org, *project)
+                    .cloned()
+                    .unwrap_or(LifecycleBackpressureRecord {
+                        org: *org,
+                        project: *project,
+                        admission_backpressure: false,
+                        held_oldest_unprocessed_seq: 0,
+                        worker_checkpoint_seq: 0,
+                        last_gap_seq: 0,
+                        next_seq: 1,
+                        last_expire_now_ns: 0,
+                        reason: String::new(),
+                        version: 0,
+                    });
+                if *checkpoint_seq < bp.worker_checkpoint_seq || *checkpoint_seq >= bp.next_seq {
+                    Err(Cause::Conflict)
+                } else {
+                    let from_seq = bp.worker_checkpoint_seq.saturating_add(1);
+                    let to_mark: Vec<LifecycleEvidenceRecord> = txn
+                        .state
+                        .workflow
+                        .lifecycle_evidence()
+                        .range((*org, *project, from_seq)..=(*org, *project, *checkpoint_seq))
+                        .map(|(_, r)| r.clone())
+                        .collect();
+                    for mut r in to_mark {
+                        if !r.processed {
+                            r.processed = true;
+                            r.version = r.version.saturating_add(1);
+                            let (ek, ev) = txn.state.workflow.put_lifecycle_evidence(r);
+                            txn.delta.push_put(TableKind::Workflow, ek, ev);
+                        }
+                    }
+                    bp.worker_checkpoint_seq = *checkpoint_seq;
+                    bp.version = bp.version.saturating_add(1);
+                    let (bk, bv) = txn.state.workflow.put_lifecycle_backpressure(bp);
+                    txn.delta.push_put(TableKind::Workflow, bk, bv);
+                    let mut affected = vec![RecordKey::LifecycleEvidence {
+                        org: *org,
+                        project: *project,
+                        seq: *checkpoint_seq,
+                    }];
+                    if let Some(spec) = outbox_intent {
+                        emit_workflow_outbox_intent(
+                            txn,
+                            *org,
+                            *project,
+                            spec,
+                            entry.admitted_at_ns,
+                            &mut affected,
+                        );
+                    }
+                    Ok(affected)
+                }
+            }
+        }
+        Body::ExpireLifecycleEvidence {
+            org,
+            project,
+            now_ns,
+            gap_commit_allowed,
+            gap_reason,
+        } => {
+            let bp_existed = txn
+                .state
+                .workflow
+                .lifecycle_backpressure(*org, *project)
+                .is_some();
+            let mut bp = txn
+                .state
+                .workflow
+                .lifecycle_backpressure(*org, *project)
+                .cloned()
+                .unwrap_or(LifecycleBackpressureRecord {
+                    org: *org,
+                    project: *project,
+                    admission_backpressure: false,
+                    held_oldest_unprocessed_seq: 0,
+                    worker_checkpoint_seq: 0,
+                    last_gap_seq: 0,
+                    next_seq: 1,
+                    last_expire_now_ns: 0,
+                    reason: String::new(),
+                    version: 0,
+                });
+            // D12-9: monotonic expiry clock watermark prevents an out-of-order earlier `now_ns`
+            // from hiding already-expired unprocessed entries or prematurely lifting backpressure.
+            let effective_now_ns = (*now_ns).max(bp.last_expire_now_ns);
+            let watermark_advanced = effective_now_ns > bp.last_expire_now_ns;
+            bp.last_expire_now_ns = effective_now_ns;
+
+            let expired: Vec<LifecycleEvidenceRecord> = txn
+                .state
+                .workflow
+                .lifecycle_evidence()
+                .range((*org, *project, 0)..=(*org, *project, u64::MAX))
+                .filter(|(_, r)| r.expires_at_ns <= effective_now_ns)
+                .map(|(_, r)| r.clone())
+                .collect();
+            let oldest_unprocessed = expired
+                .iter()
+                .find(|r| !r.processed && r.kind == LifecycleEvidenceKind::Event)
+                .map(|r| r.seq);
+
+            if let Some(oldest_seq) = oldest_unprocessed {
+                if !*gap_commit_allowed {
+                    // D12-9: gap cannot commit -> hold journal (delete NOTHING) and engage
+                    // durable admission backpressure!
+                    bp.admission_backpressure = true;
+                    bp.held_oldest_unprocessed_seq = oldest_seq;
+                    bp.reason = gap_reason.clone();
+                    bp.version = bp.version.saturating_add(1);
+                    let (bk, bv) = txn.state.workflow.put_lifecycle_backpressure(bp);
+                    txn.delta.push_put(TableKind::Workflow, bk, bv);
+                    Ok(vec![RecordKey::LifecycleEvidence {
+                        org: *org,
+                        project: *project,
+                        seq: oldest_seq,
+                    }])
+                } else {
+                    // D12-9: write explicit durable gap record BEFORE deleting expired evidence!
+                    let gap_seq = bp.next_seq.max(1);
+                    let gap_rec = LifecycleEvidenceRecord {
+                        org: *org,
+                        project: *project,
+                        seq: gap_seq,
+                        kind: LifecycleEvidenceKind::ExplicitGap,
+                        created_at_ns: effective_now_ns,
+                        expires_at_ns: effective_now_ns
+                            .saturating_add(LIFECYCLE_EVIDENCE_RETENTION_NS),
+                        processed: true,
+                        source_cursor_index: oldest_seq,
+                        summary_digest: sp_model::sha256(gap_reason.as_bytes()),
+                        reason: gap_reason.clone(),
+                        version: 1,
+                    };
+                    let (gk, gv) = txn.state.workflow.put_lifecycle_evidence(gap_rec);
+                    txn.delta.push_put(TableKind::Workflow, gk, gv);
+
+                    for r in &expired {
+                        if let Some(dk) = txn
+                            .state
+                            .workflow
+                            .delete_lifecycle_evidence(*org, *project, r.seq)
+                        {
+                            txn.delta.push_delete(TableKind::Workflow, dk);
+                        }
+                    }
+
+                    bp.admission_backpressure = false;
+                    bp.held_oldest_unprocessed_seq = 0;
+                    bp.last_gap_seq = gap_seq;
+                    bp.next_seq = gap_seq.saturating_add(1);
+                    bp.reason.clear();
+                    bp.version = bp.version.saturating_add(1);
+                    let (bk, bv) = txn.state.workflow.put_lifecycle_backpressure(bp);
+                    txn.delta.push_put(TableKind::Workflow, bk, bv);
+                    Ok(vec![RecordKey::LifecycleEvidence {
+                        org: *org,
+                        project: *project,
+                        seq: gap_seq,
+                    }])
+                }
+            } else {
+                for r in &expired {
+                    if let Some(dk) = txn
+                        .state
+                        .workflow
+                        .delete_lifecycle_evidence(*org, *project, r.seq)
+                    {
+                        txn.delta.push_delete(TableKind::Workflow, dk);
+                    }
+                }
+                let held_still_unprocessed = bp.held_oldest_unprocessed_seq != 0
+                    && txn
+                        .state
+                        .workflow
+                        .lifecycle_evidence_entry(*org, *project, bp.held_oldest_unprocessed_seq)
+                        .is_some_and(|r| !r.processed);
+                let mut bp_dirty = bp_existed && watermark_advanced;
+                if bp.admission_backpressure && !held_still_unprocessed {
+                    bp.admission_backpressure = false;
+                    bp.held_oldest_unprocessed_seq = 0;
+                    bp.reason.clear();
+                    bp_dirty = true;
+                }
+                if bp_dirty {
+                    bp.version = bp.version.saturating_add(1);
+                    let (bk, bv) = txn.state.workflow.put_lifecycle_backpressure(bp);
+                    txn.delta.push_put(TableKind::Workflow, bk, bv);
+                }
+                Ok(Vec::new())
+            }
+        }
+        Body::BeginEntityDeletion {
+            op_id,
+            org,
+            project,
+            kind,
+            entity_id,
+            coverage_epoch,
+            required_voters,
+        } => {
+            if txn
+                .state
+                .workflow
+                .entity_deletion(*org, *project, *op_id)
+                .is_some()
+            {
+                Err(Cause::Conflict)
+            } else {
+                let predicate = ErasureModePredicate::Entity {
+                    org: *org,
+                    project: *project,
+                    kind: *kind,
+                    entity_id: *entity_id,
+                };
+                if txn
+                    .state
+                    .erasure
+                    .holds()
+                    .values()
+                    .any(|h| h.overlaps(&predicate))
+                {
+                    // O110-22 / O110-20: active overlapping legal hold blocks entity deletion.
+                    Err(Cause::Forbidden)
+                } else {
+                    let req_set: BTreeSet<VoterDiskId> = required_voters.iter().copied().collect();
+                    // Immediately forget replay index or mark artifact GC-fenced as part of entity
+                    // deletion start (`P-replay-4`, `P-artifacts-4`).
+                    if *kind == EntityKind::Replay {
+                        for dk in txn
+                            .state
+                            .workflow
+                            .forget_replay_root(*org, *project, *entity_id)
+                        {
+                            txn.delta.push_delete(TableKind::Workflow, dk);
+                        }
+                    } else if *kind == EntityKind::Artifact
+                        && let Some(mut art) = txn
+                            .state
+                            .workflow
+                            .artifact_ref(*org, *project, *entity_id)
+                            .copied()
+                    {
+                        art.state = ArtifactRefState::GcProven;
+                        art.version = art.version.saturating_add(1);
+                        let (ak, av) = txn.state.workflow.put_artifact_ref(art);
+                        txn.delta.push_put(TableKind::Workflow, ak, av);
+                    }
+                    let rec = EntityDeletionRecord {
+                        op_id: *op_id,
+                        org: *org,
+                        project: *project,
+                        kind: *kind,
+                        entity_id: *entity_id,
+                        coverage_epoch: *coverage_epoch,
+                        required_voters: req_set,
+                        acked_voters: BTreeMap::new(),
+                        legal_hold_checked: true,
+                        complete: false,
+                        receipt_digest: [0u8; 32],
+                        version: 1,
+                    };
+                    let (k, v) = txn.state.workflow.put_entity_deletion(rec);
+                    txn.delta.push_put(TableKind::Workflow, k, v);
+                    Ok(vec![RecordKey::EntityDeletion {
+                        org: *org,
+                        project: *project,
+                        op_id: *op_id,
+                    }])
+                }
+            }
+        }
+        Body::RecordEntityDeletionAck {
+            org,
+            project,
+            op_id,
+            ack,
+        } => {
+            let Some(mut rec) = txn
+                .state
+                .workflow
+                .entity_deletion(*org, *project, *op_id)
+                .cloned()
+            else {
+                return finalize_rejected(txn, entry, content_digest, Cause::NotFound);
+            };
+            let disk = VoterDiskId {
+                voter: ack.voter,
+                incarnation: ack.incarnation,
+            };
+            if !rec.required_voters.contains(&disk) {
+                Err(Cause::Conflict)
+            } else if rec.acked_voters.get(&disk) == Some(ack) {
+                // O43-2 / O110-20: idempotent duplicate ack produces zero state churn.
+                Ok(Vec::new())
+            } else if rec.acked_voters.contains_key(&disk) || rec.complete {
+                // Completed receipts and already-recorded voter proofs are immutable.
+                Err(Cause::Conflict)
+            } else {
+                rec.acked_voters.insert(disk, *ack);
+                if rec.acked_voters.len() == rec.required_voters.len() {
+                    rec.complete = true;
+                    rec.receipt_digest = rec.compute_receipt_digest();
+                }
+                rec.version = rec.version.saturating_add(1);
+                let (k, v) = txn.state.workflow.put_entity_deletion(rec);
+                txn.delta.push_put(TableKind::Workflow, k, v);
+                Ok(vec![RecordKey::EntityDeletion {
+                    org: *org,
+                    project: *project,
+                    op_id: *op_id,
+                }])
+            }
+        }
     };
 
     match applied_result {
@@ -3174,6 +4963,46 @@ pub fn apply_entry(
     let outcome = apply(&mut txn, entry);
     let (delta, effects) = txn.into_parts();
     (outcome, delta, effects)
+}
+
+fn emit_workflow_outbox_intent(
+    txn: &mut Txn<'_>,
+    org: Id,
+    project: Id,
+    spec: &OutboxIntentSpec,
+    now_ns: i64,
+    affected: &mut Vec<RecordKey>,
+) {
+    let rec = OutboxIntentRecord {
+        org,
+        project,
+        intent_id: spec.intent_id,
+        kind: spec.kind,
+        target_id: spec.target_id,
+        delivery_id: spec.delivery_id,
+        claim_epoch: 0,
+        claimed_by: None,
+        lease_until_ns: 0,
+        attempts: 0,
+        outcome: OutboxDeliveryOutcome::Pending,
+        created_at_ns: now_ns,
+        updated_at_ns: now_ns,
+        payload_digest: spec.payload_digest,
+        payload: spec.payload.clone(),
+        version: 1,
+    };
+    let (ok, ov) = txn.state.workflow.put_outbox_intent(rec);
+    txn.delta.push_put(TableKind::Workflow, ok, ov);
+    txn.emit_effect(ControlEffect::WorkflowOutboxQueued {
+        org,
+        project,
+        intent_id: spec.intent_id,
+        kind_code: spec.kind.code(),
+    });
+    affected.push(RecordKey::OutboxIntent {
+        org,
+        intent_id: spec.intent_id,
+    });
 }
 
 fn finalize_rejected(

@@ -7,3 +7,25 @@ publish.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+sp-model = { version = "0.0.0", path = "../sp-model" }
+sp-auth = { version = "0.0.0", path = "../sp-auth" }
+base64 = "0.23.1"
+bytes = "1.12.2"
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "client"] }
+hyper-util = { version = "0.1", features = ["tokio", "http1", "client", "client-legacy"] }
+ring = "0.17.14"
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std"] }
+rustls-pki-types = { version = "1.16.0", features = ["std"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+sha2 = { version = "0.11.2", default-features = false }
+tokio = { version = "1.54.1", default-features = false, features = ["rt-multi-thread", "net", "io-util", "sync", "time", "macros"] }
+tokio-rustls = { version = "0.26.4", default-features = false }
+zeroize = "1.9.2"
+
+[dev-dependencies]
+sp-sim = { version = "0.0.0", path = "../sp-sim" }

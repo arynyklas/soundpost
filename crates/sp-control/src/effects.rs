@@ -38,6 +38,14 @@ pub enum ControlEffect {
         closing_epoch: u64,
         slots: Vec<u16>,
     },
+    /// Signals that a Phase 4/5 workflow or rule outbox intent was durably committed in the same
+    /// control transaction (`C05-7`, `C07-6`, `C08-2`).
+    WorkflowOutboxQueued {
+        org: Id,
+        project: Id,
+        intent_id: Id,
+        kind_code: u8,
+    },
 }
 
 /// One persisted outbox record stored in [`crate::table::OutboxLedger`].
@@ -123,6 +131,18 @@ impl OutboxRecord {
                     out.extend_from_slice(&s.to_le_bytes());
                 }
             }
+            ControlEffect::WorkflowOutboxQueued {
+                org,
+                project,
+                intent_id,
+                kind_code,
+            } => {
+                out.push(6);
+                out.extend_from_slice(org.as_bytes());
+                out.extend_from_slice(project.as_bytes());
+                out.extend_from_slice(intent_id.as_bytes());
+                out.push(*kind_code);
+            }
         }
         out
     }
@@ -194,6 +214,12 @@ impl OutboxRecord {
                     slots,
                 }
             }
+            6 => ControlEffect::WorkflowOutboxQueued {
+                org: read_id(src, &mut pos)?,
+                project: read_id(src, &mut pos)?,
+                intent_id: read_id(src, &mut pos)?,
+                kind_code: read_u8(src, &mut pos)?,
+            },
             _ => return Err(CommandError::InvalidField("outbox_effect_tag")),
         };
         if pos != src.len() {

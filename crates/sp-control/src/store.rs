@@ -93,6 +93,8 @@ const TBL_PLAN: TableDefinition<&[u8], &[u8]> = TableDefinition::new("plan_ledge
 const TBL_EVALUATION: TableDefinition<&[u8], &[u8]> = TableDefinition::new("evaluation_ledger");
 const TBL_ERASURE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("erasure_ledger");
 const TBL_REGISTRY: TableDefinition<&[u8], &[u8]> = TableDefinition::new("registry_ledger");
+const TBL_RULES: TableDefinition<&[u8], &[u8]> = TableDefinition::new("rules_ledger");
+const TBL_WORKFLOW: TableDefinition<&[u8], &[u8]> = TableDefinition::new("workflow_ledger");
 const META_HEADER_KEY: &[u8] = b"header";
 
 // ------------------------------------------------------------------------------------------------
@@ -758,6 +760,12 @@ where
             let _ = tx
                 .open_table(TBL_REGISTRY)
                 .map_err(|e| ControlStoreError::Redb(e.to_string()))?;
+            let _ = tx
+                .open_table(TBL_RULES)
+                .map_err(|e| ControlStoreError::Redb(e.to_string()))?;
+            let _ = tx
+                .open_table(TBL_WORKFLOW)
+                .map_err(|e| ControlStoreError::Redb(e.to_string()))?;
             tx.commit()
                 .map_err(|e| ControlStoreError::Redb(e.to_string()))?;
         }
@@ -845,6 +853,8 @@ where
                 TableKind::Evaluation => TBL_EVALUATION,
                 TableKind::Erasure => TBL_ERASURE,
                 TableKind::Registry => TBL_REGISTRY,
+                TableKind::Rules => TBL_RULES,
+                TableKind::Workflow => TBL_WORKFLOW,
             };
             let mut tbl = tx
                 .open_table(def)
@@ -1079,6 +1089,24 @@ where
                 .open_table(TBL_REGISTRY)
                 .map_err(|e| ControlStoreError::Redb(e.to_string()))?;
             for (k, v) in state.registry().iter_rows() {
+                t.insert(k.as_slice(), v.as_slice())
+                    .map_err(|e| ControlStoreError::Redb(e.to_string()))?;
+            }
+        }
+        {
+            let mut t = tx
+                .open_table(TBL_RULES)
+                .map_err(|e| ControlStoreError::Redb(e.to_string()))?;
+            for (k, v) in state.rules().iter_rows() {
+                t.insert(k.as_slice(), v.as_slice())
+                    .map_err(|e| ControlStoreError::Redb(e.to_string()))?;
+            }
+        }
+        {
+            let mut t = tx
+                .open_table(TBL_WORKFLOW)
+                .map_err(|e| ControlStoreError::Redb(e.to_string()))?;
+            for (k, v) in state.workflow().iter_rows() {
                 t.insert(k.as_slice(), v.as_slice())
                     .map_err(|e| ControlStoreError::Redb(e.to_string()))?;
             }
@@ -1376,6 +1404,38 @@ where
                 .registry
                 .load_row(k.value(), v.value())
                 .map_err(|e| ControlStoreError::Corrupt(e.to_string()))?;
+        }
+        match tx.open_table(TBL_RULES) {
+            Ok(tbl) => {
+                for row in tbl
+                    .iter()
+                    .map_err(|e| ControlStoreError::Redb(e.to_string()))?
+                {
+                    let (k, v) = row.map_err(|e| ControlStoreError::Redb(e.to_string()))?;
+                    state
+                        .rules
+                        .load_row(k.value(), v.value())
+                        .map_err(|e| ControlStoreError::Corrupt(e.to_string()))?;
+                }
+            }
+            Err(redb::TableError::TableDoesNotExist(_)) => {}
+            Err(e) => return Err(ControlStoreError::Redb(e.to_string())),
+        }
+        match tx.open_table(TBL_WORKFLOW) {
+            Ok(tbl) => {
+                for row in tbl
+                    .iter()
+                    .map_err(|e| ControlStoreError::Redb(e.to_string()))?
+                {
+                    let (k, v) = row.map_err(|e| ControlStoreError::Redb(e.to_string()))?;
+                    state
+                        .workflow
+                        .load_row(k.value(), v.value())
+                        .map_err(|e| ControlStoreError::Corrupt(e.to_string()))?;
+                }
+            }
+            Err(redb::TableError::TableDoesNotExist(_)) => {}
+            Err(e) => return Err(ControlStoreError::Redb(e.to_string())),
         }
         state.reconcile_audit_hwms();
 
@@ -3040,4 +3100,203 @@ where
         }
     }
     Ok(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rules_ledger::{ConditionStatus, RuleKind};
+    use crate::table::LedgerTable;
+    use crate::workflow_ledger::IssueStatus;
+    use sp_sim::{DiskConfig, Seed, SimClock, SimDisk, Trace, Wall};
+
+    fn test_id(tag: u8, n: u64) -> Id {
+        let mut b = [0u8; 16];
+        b[0] = tag;
+        b[8..16].copy_from_slice(&n.to_be_bytes());
+        Id::from_bytes(b).expect("nonzero id")
+    }
+
+    // obligation: O84-2, O85-2
+    // pending Task 4.7: O108-1
+    #[test]
+    fn open_existing_upgrades_pre_phase4_redb_without_rules_or_workflow_tables() {
+        let ctl = test_id(0xC0, 77);
+        let cluster = test_id(0xAA, 77);
+        let org = test_id(0x01, 77);
+        let project = test_id(0x02, 77);
+        let book_id = test_id(0x03, 77);
+        let rule_id = test_id(0x20, 77);
+        let group_id = test_id(0x21, 77);
+
+        let disk = SimDisk::new(
+            DiskConfig::default(),
+            Seed(7701),
+            Trace::new(SimClock::new(Wall::from_nanos(1_000))),
+        );
+        let cfg = ControlDomainConfig {
+            identity: ControlIdentity::new(cluster, 1, 1, ctl),
+            retry: RetryConfig::default(),
+            cut: ControlCutPolicy::default(),
+            segment_bytes: 8 * 1024 * 1024,
+            initial_layout: None,
+        };
+        let mut dom = ControlDomain::create(disk, Path::new("ctl"), cfg.clone()).expect("create");
+        let (out, _) = dom
+            .commit_command(
+                Command {
+                    id: test_id(0x10, 1),
+                    issued_at_ns: 1_000,
+                    scope: CommandScope::OrgScoped { org },
+                    precondition: Precondition::None,
+                    body: Body::PutBookRecord {
+                        org,
+                        book_id,
+                        value: b"pre-phase4-book".to_vec(),
+                    },
+                },
+                1_000,
+                1,
+            )
+            .expect("commit book");
+        assert!(matches!(out, Outcome::Applied(_)));
+        let db_child = dom.db_child.clone();
+        let disk = dom.into_disk().expect("into_disk");
+
+        // Drop `rules_ledger` and `workflow_ledger` from the on-disk `control.redb` to synthesize
+        // an exact pre-Phase-4 database file lacking both tables.
+        let raw_domain = Domain::open(disk, Path::new("ctl")).expect("reopen domain");
+        let redb = ControlRedb::open_existing(raw_domain.disk(), &db_child).expect("open redb");
+        {
+            let tx = redb.begin_2pc().expect("begin 2pc");
+            assert!(tx.delete_table(TBL_RULES).expect("delete rules table"));
+            assert!(
+                tx.delete_table(TBL_WORKFLOW)
+                    .expect("delete workflow table")
+            );
+            tx.commit().expect("commit table drop");
+        }
+        let _ = redb.close_and_take_disk();
+        let disk = raw_domain.into_disk().ok().expect("release domain");
+
+        // Opening the pre-Phase-4 redb MUST succeed via `TableError::TableDoesNotExist` fallback!
+        let (mut upgraded, _) =
+            ControlDomain::open_existing(disk, Path::new("ctl"), cfg.clone()).expect("upgrade");
+        assert_eq!(
+            upgraded.state().books().get(org, book_id).unwrap().value,
+            b"pre-phase4-book"
+        );
+        assert_eq!(upgraded.state().rules().record_count(), 0);
+        assert_eq!(upgraded.state().workflow().record_count(), 0);
+
+        // Committing Phase 4 & Phase 5 records lazily creates `TBL_RULES` and `TBL_WORKFLOW`.
+        let (out, _) = upgraded
+            .commit_command(
+                Command {
+                    id: test_id(0x10, 2),
+                    issued_at_ns: 2_000,
+                    scope: CommandScope::OrgScoped { org },
+                    precondition: Precondition::None,
+                    body: Body::UpsertRule {
+                        org,
+                        project,
+                        rule_id,
+                        kind: RuleKind::Alert,
+                        name: "upgraded-rule".to_owned(),
+                        profile: "promql-prometheus-3.13.5".to_owned(),
+                        expr: "up == 0".to_owned(),
+                        interval_ns: 60_000_000_000,
+                        for_duration_ns: 0,
+                        keep_firing_for_ns: 0,
+                        allow_partial: false,
+                        enabled: true,
+                        labels: Vec::new(),
+                        annotations: Vec::new(),
+                    },
+                },
+                2_000,
+                1,
+            )
+            .expect("commit rule");
+        assert!(matches!(out, Outcome::Applied(_)));
+
+        let (out, _) = upgraded
+            .commit_command(
+                Command {
+                    id: test_id(0x10, 3),
+                    issued_at_ns: 3_000,
+                    scope: CommandScope::OrgScoped { org },
+                    precondition: Precondition::None,
+                    body: Body::CommitRuleEval {
+                        org,
+                        project,
+                        rule_id,
+                        rule_version: 1,
+                        eval_at_ns: 3_000,
+                        leader_epoch: 1,
+                        payload_digest: [0x55; 32],
+                        status: ConditionStatus::Firing,
+                        since_ns: 3_000,
+                        active_series_count: 1,
+                        condition_payload: b"ok".to_vec(),
+                        outbox_intents: Vec::new(),
+                    },
+                },
+                3_000,
+                1,
+            )
+            .expect("commit rule eval");
+        assert!(matches!(out, Outcome::Applied(_)));
+
+        let (out, _) = upgraded
+            .commit_command(
+                Command {
+                    id: test_id(0x10, 4),
+                    issued_at_ns: 4_000,
+                    scope: CommandScope::OrgScoped { org },
+                    precondition: Precondition::None,
+                    body: Body::UpsertIssueGroup {
+                        org,
+                        project,
+                        group_id,
+                        fingerprint: [0x66; 32],
+                        grouping_version: 1,
+                        status: IssueStatus::Open,
+                        owner: None,
+                        title: "upgraded-issue".to_owned(),
+                        seen_at_ns: 4_000,
+                        add_occurrences: 1,
+                        resolved_in_release: None,
+                    },
+                },
+                4_000,
+                1,
+            )
+            .expect("commit issue");
+        assert!(matches!(out, Outcome::Applied(_)));
+
+        let expected_digest = upgraded.state().state_digest();
+        let disk = upgraded.into_disk().expect("into_disk");
+        let (reopened, _) =
+            ControlDomain::open_existing(disk, Path::new("ctl"), cfg).expect("reopen upgraded");
+        assert_eq!(reopened.state().state_digest(), expected_digest);
+        assert_eq!(
+            reopened.state().books().get(org, book_id).unwrap().value,
+            b"pre-phase4-book"
+        );
+        assert!(
+            reopened
+                .state()
+                .rules()
+                .rule(org, project, rule_id)
+                .is_some()
+        );
+        assert!(
+            reopened
+                .state()
+                .workflow()
+                .issue_group(org, project, group_id)
+                .is_some()
+        );
+    }
 }

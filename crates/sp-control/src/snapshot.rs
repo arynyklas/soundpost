@@ -29,8 +29,8 @@ use crate::reserve::{ProjectSeriesRecord, QuotaRecord, ReservationRecord};
 use crate::retry::{RetryConfig, RetryRecord};
 use crate::state::ControlState;
 use crate::table::{
-    AdmissionRecord, BookRecord, EvaluationRecord, InstanceRecord, LayoutLedger, LoginRecord,
-    PlanRecord, SettlementRecord, TableKind,
+    AdmissionRecord, BookRecord, EvaluationRecord, InstanceRecord, LayoutLedger, LedgerTable,
+    LoginRecord, PlanRecord, SettlementRecord, TableKind,
 };
 
 /// Magic prefix of an encoded [`ControlSnapshotManifest`] (`"SPCS"`).
@@ -484,6 +484,12 @@ pub fn build_control_snapshot(
     for (k, v) in state.registry().iter_rows() {
         push_record(TableKind::Registry, &k, &v)?;
     }
+    for (k, v) in state.rules().iter_rows() {
+        push_record(TableKind::Rules, &k, &v)?;
+    }
+    for (k, v) in state.workflow().iter_rows() {
+        push_record(TableKind::Workflow, &k, &v)?;
+    }
 
     if !cur.is_empty() || packed_chunks.is_empty() {
         packed_chunks.push(cur);
@@ -798,6 +804,18 @@ pub fn verify_and_restore_snapshot(
                         .load_row(key, val)
                         .map_err(|e| SnapshotError::CorruptRecord(e.to_string()))?;
                 }
+                TableKind::Rules => {
+                    state
+                        .rules
+                        .load_row(key, val)
+                        .map_err(|e| SnapshotError::CorruptRecord(e.to_string()))?;
+                }
+                TableKind::Workflow => {
+                    state
+                        .workflow
+                        .load_row(key, val)
+                        .map_err(|e| SnapshotError::CorruptRecord(e.to_string()))?;
+                }
             }
             seen_records += 1;
         }
@@ -819,7 +837,11 @@ pub fn verify_and_restore_snapshot(
     }
     state.reconcile_audit_hwms();
 
-    if state.state_digest() != m.state_digest {
+    let digest_matches = state.state_digest() == m.state_digest
+        || (state.rules().record_count() == 0
+            && state.workflow().record_count() == 0
+            && state.legacy_pre_phase4_state_digest() == m.state_digest);
+    if !digest_matches {
         return Err(SnapshotError::StateDigestMismatch);
     }
     Ok(state)

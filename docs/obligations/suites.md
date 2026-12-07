@@ -75,6 +75,9 @@ Registration is bound to execution: a `sim` test runs its suite through `sp_sim:
 | erase-voters-kill | process-kill | sp-storage | — | — |
 | readiness-sim | sim | sp-replica | 16 | 10000 |
 | cluster-65g-sim | sim | sp-replica | 16 | 1000 |
+| artifacts-crash-sim | sim | sp-artifacts | 16 | 10000 |
+| workflow-outbox-sim | sim | sp-workflow | 16 | 10000 |
+| workflow-backup-sim | sim | sp-workflow | 16 | 10000 |
 
 | suite | test |
 |---|---|
@@ -224,3 +227,6 @@ Registration is bound to execution: a `sim` test runs its suite through `sp_sim:
 | readiness-sim | crates/sp-replica/tests/readiness_sim.rs::a_latched_voter_domain_ceases_campaigning_and_persistence_responses_while_healthy_domains_keep_serving |
 | readiness-sim | crates/sp-replica/tests/readiness_sim.rs::a_stalled_leader_disk_moves_leadership_to_a_healthy_voter_and_no_ack_is_released_by_the_stalled_node |
 | cluster-65g-sim | crates/sp-replica/tests/cluster_65g_sim.rs::three_voters_65_groups_skewed_intake_faults_and_checked_histories_sim |
+| artifacts-crash-sim | crates/sp-artifacts/tests/artifacts_and_sourcemap.rs::sim_crash_after_fragments_before_publish_leaves_unreadable_orphan_then_resumes_or_cancels_and_gcs |
+| workflow-outbox-sim | crates/sp-workflow/tests/incidents_notify_providers.rs::outbox_fencing_and_lifecycle_journal_sim_campaign |
+| workflow-backup-sim | crates/sp-workflow/tests/retention_backup_restore.rs::retention_deletion_and_backup_restore_sim_campaign |
