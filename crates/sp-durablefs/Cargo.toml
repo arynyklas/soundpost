@@ -1,0 +1,34 @@
+[package]
+name = "sp-durablefs"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# This crate is one of the listed syscall modules of the plan (Global Constraints): it sets its own lints instead of
+# inheriting the workspace's `forbid`. It still has no `unsafe` block: std's `File::sync_data`/`sync_all`, positional
+# I/O and directory opens cover everything it needs, so no FFI crate was added. `deny` (not `forbid`) is what the plan
+# prescribes, so that a later syscall can be allowed on one module with a `// SAFETY:` comment and a test.
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+
+[features]
+# The raw document codecs of the generation layer (`generation::raw`), for the fuzz targets and their regression tests.
+# A dev-dependency edge may enable it; `cargo xtask deps check` fails when any non-dev edge does. It is never a default
+# feature (the pattern of `sp-storage` and `sp-auth`).
+testing = []
+
+[dependencies]
+sp-sim = { version = "0.0.0", path = "../sp-sim" }
+sha2 = { version = "0.11.2", default-features = false }
+
+# Task 1.9, ruling R-34 (`getrlimit`/`setrlimit`) and Task 2.19 (`statvfs`, PR-11): safe Rust syscalls (no `unsafe`).
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1.1.6", default-features = false, features = ["fs", "process", "std"] }
+
+[dev-dependencies]
+# The integration tests reach the raw codecs through this dev-only edge.
+sp-durablefs = { version = "0.0.0", path = ".", features = ["testing"] }

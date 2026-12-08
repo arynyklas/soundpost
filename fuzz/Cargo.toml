@@ -1,0 +1,144 @@
+# The fuzz targets of Task 1.9 (cargo-fuzz): the decoders of the storage formats and WAL recovery over arbitrary bytes.
+#
+# A lab tool, not part of the product: this crate is its own workspace (the empty `[workspace]` table below keeps it out
+# of the repository workspace, so no `cargo build --workspace` or release plan sees it) with its own `Cargo.lock`, and
+# nothing in the release graph depends on it. Its one third-party crate beyond the repository's lock is `libfuzzer-sys`
+# (and what it pulls), recorded in `docs/support/rust-dependencies.md` under "Lab-only fuzz crate". Run with the pinned
+# nightly through `cargo fuzz` (`docs/support/rust-toolchain.md`).
+
+[package]
+name = "sp-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+http = "1"
+libfuzzer-sys = "0.4"
+sp-auth = { version = "0.0.0", path = "../crates/sp-auth", features = ["testing"] }
+sp-control = { version = "0.0.0", path = "../crates/sp-control" }
+sp-durablefs = { version = "0.0.0", path = "../crates/sp-durablefs", features = ["testing"] }
+sp-httpapi = { version = "0.0.0", path = "../crates/sp-httpapi" }
+sp-ingest = { version = "0.0.0", path = "../crates/sp-ingest" }
+sp-model = { version = "0.0.0", path = "../crates/sp-model" }
+sp-replica = { version = "0.0.0", path = "../crates/sp-replica" }
+sp-sim = { version = "0.0.0", path = "../crates/sp-sim" }
+sp-storage = { version = "0.0.0", path = "../crates/sp-storage", features = ["testing"] }
+
+[[bin]]
+name = "wal_frame"
+path = "fuzz_targets/wal_frame.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "frontier_slot"
+path = "fuzz_targets/frontier_slot.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "segment_decode"
+path = "fuzz_targets/segment_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "snapshot_decode"
+path = "fuzz_targets/snapshot_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "generation_decode"
+path = "fuzz_targets/generation_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "wal_recover"
+path = "fuzz_targets/wal_recover.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "peer_wire"
+path = "fuzz_targets/peer_wire.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "peer_x509"
+path = "fuzz_targets/peer_x509.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "snapshot_chunk"
+path = "fuzz_targets/snapshot_chunk.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "control_decode"
+path = "fuzz_targets/control_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "entry_probe"
+path = "fuzz_targets/entry_probe.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "peer_handshake"
+path = "fuzz_targets/peer_handshake.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "http_headers_and_cursor"
+path = "fuzz_targets/http_headers_and_cursor.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ingest_normalize_and_adapters"
+path = "fuzz_targets/ingest_normalize_and_adapters.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "yaml_install_config"
+path = "fuzz_targets/yaml_install_config.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "oidc_jwks_and_jwt"
+path = "fuzz_targets/oidc_jwks_and_jwt.rs"
+test = false
+doc = false
+bench = false

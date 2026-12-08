@@ -1,0 +1,57 @@
+{
+  "version": 1,
+  "tools": {
+    "rustc": "1.100.1",
+    "nightly": "rustc 1.102.0-nightly (c82ce1563 2026-11-27)",
+    "procedure": "cargo test --release --locked --offline -p sp-storage x3 on an 8-core lab VM (de5d8e9e); ThreadSanitizer (-Zsanitizer=thread -Zbuild-std --target x86_64-unknown-linux-gnu --release --locked --offline) on a 16-core lab VM with zero suppressions for sp-storage (2cbfa611, identical sp-storage closure) and sp-durablefs (de5d8e9e)"
+  },
+  "records": [
+    {
+      "id": "sp-storage-release-x3",
+      "kind": "repeat",
+      "verdict": "PASS",
+      "digest": "69bbf758859a434c3b24bda996aa57b86c094563f2a78ab81ee98a76ba404ae0",
+      "commit": "de5d8e9e5b8a1d28c6713975372107133457db00",
+      "packages": [
+        "sp-storage"
+      ],
+      "counts": {
+        "runs": 3,
+        "tests_passed": 395,
+        "failures": 0
+      }
+    },
+    {
+      "id": "tsan-sp-storage",
+      "kind": "sanitizer",
+      "verdict": "PASS",
+      "digest": "298833765c425262ab06edc44b89bc7c641f494405c6b71400f7295d47151d09",
+      "commit": "2cbfa611d5fe3b2a2120d63c0f84c3ee2df50e8f",
+      "packages": [
+        "sp-storage"
+      ],
+      "counts": {
+        "runs": 1,
+        "tests_passed": 395,
+        "failures": 0,
+        "sanitizer_reports": 0
+      }
+    },
+    {
+      "id": "tsan-sp-durablefs",
+      "kind": "sanitizer",
+      "verdict": "PASS",
+      "digest": "69bbf758859a434c3b24bda996aa57b86c094563f2a78ab81ee98a76ba404ae0",
+      "commit": "de5d8e9e5b8a1d28c6713975372107133457db00",
+      "packages": [
+        "sp-durablefs"
+      ],
+      "counts": {
+        "runs": 1,
+        "tests_passed": 117,
+        "failures": 0,
+        "sanitizer_reports": 0
+      }
+    }
+  ]
+}

@@ -1,0 +1,6 @@
+# Lab-only workspace of the vendored raft-rs tree (third_party/raft-rs/PATCHES.md). It exists to run the upstream test
+# suites (`raft` unit and datadriven tests, the `harness` integration tests) on a lab VM with its own Cargo.lock; the
+# repository workspace excludes this directory, and the product build reaches only `raft/` and `proto/` by path.
+[workspace]
+resolver = "2"
+members = ["raft", "proto", "harness", "datadriven"]

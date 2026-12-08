@@ -1,0 +1,33 @@
+[package]
+name = "harness"
+version = "0.1.0"
+authors = ["The TiKV Project Developers"]
+license = "Apache-2.0"
+keywords = []
+repository = "https://github.com/pingcap/raft-rs/harness"
+homepage = "https://github.com/pingcap/raft-rs/harness"
+description = "A testing harness for Raft."
+categories = []
+edition = "2018"
+
+# Lab only: never in the product graph (third_party/raft-rs/PATCHES.md, "Harness manifest"). Soundpost changes to this
+# manifest only: paths of the vendored layout, `prost-codec` as the only codec, no `protobuf` and no `criterion`
+# dev-dependency. The test sources are upstream's, byte for byte.
+[features]
+default = ["prost-codec", "raft/default-logger"]
+# Enable failpoints
+failpoints = ["fail/failpoints"]
+prost-codec = ["raft/prost-codec"]
+
+# Make sure to synchronize updates with Raft.
+[dependencies]
+raft = { path = "../raft", default-features = false }
+raft-proto = { path = "../proto", default-features = false }
+fail = { version = "0.4", optional = true }
+rand = "0.9.3"
+slog = "2.2"
+
+[dev-dependencies]
+fxhash = "0.2.1"
+lazy_static = "1"
+regex = "1"

@@ -1,0 +1,66 @@
+{
+  "version": 1,
+  "tools": {
+    "rustc": "1.100.1",
+    "nightly": "rustc 1.102.0-nightly (c82ce1563 2026-11-27)",
+    "procedure": "cargo test --release --locked --offline -p sp-replica -p sp-control -p sp-storage x3 on an 8-core lab VM; ThreadSanitizer (-Zsanitizer=thread -Zbuild-std --target x86_64-unknown-linux-gnu --release --locked --offline) on a 16-core lab VM for sp-storage, sp-control, and sp-replica (--lib --tests + --doc)",
+    "tsan_suppression_note": "sp-storage (395 tests) and sp-control (63 tests) ran with zero suppressions and zero reports; sp-replica --doc (6 doctests) ran with zero suppressions and zero reports; sp-replica --lib --tests (193 tests) suppressed known upstream Linux epoll_ctl->epoll_wait false positives in tokio/mio (mio::sys::unix::selector::epoll, tokio::runtime::io::{registration,scheduled_io}, tokio::runtime::scheduler::inject::synced) with halt_on_error=1 and reported zero Soundpost or raft-rs data races"
+  },
+  "records": [
+    {
+      "id": "phase2-crates-release-x3",
+      "kind": "repeat",
+      "verdict": "PASS",
+      "digest": "69bbf758859a434c3b24bda996aa57b86c094563f2a78ab81ee98a76ba404ae0",
+      "commit": "de5d8e9e5b8a1d28c6713975372107133457db00",
+      "packages": ["sp-replica", "sp-control", "sp-storage"],
+      "counts": {
+        "runs": 3,
+        "tests_passed": 657,
+        "failures": 0
+      }
+    },
+    {
+      "id": "tsan-sp-storage",
+      "kind": "sanitizer",
+      "verdict": "PASS",
+      "digest": "298833765c425262ab06edc44b89bc7c641f494405c6b71400f7295d47151d09",
+      "commit": "2cbfa611d5fe3b2a2120d63c0f84c3ee2df50e8f",
+      "packages": ["sp-storage"],
+      "counts": {
+        "runs": 1,
+        "tests_passed": 395,
+        "failures": 0,
+        "sanitizer_reports": 0
+      }
+    },
+    {
+      "id": "tsan-sp-control",
+      "kind": "sanitizer",
+      "verdict": "PASS",
+      "digest": "298833765c425262ab06edc44b89bc7c641f494405c6b71400f7295d47151d09",
+      "commit": "2cbfa611d5fe3b2a2120d63c0f84c3ee2df50e8f",
+      "packages": ["sp-control"],
+      "counts": {
+        "runs": 1,
+        "tests_passed": 63,
+        "failures": 0,
+        "sanitizer_reports": 0
+      }
+    },
+    {
+      "id": "tsan-sp-replica",
+      "kind": "sanitizer",
+      "verdict": "PASS",
+      "digest": "69bbf758859a434c3b24bda996aa57b86c094563f2a78ab81ee98a76ba404ae0",
+      "commit": "de5d8e9e5b8a1d28c6713975372107133457db00",
+      "packages": ["sp-replica"],
+      "counts": {
+        "runs": 1,
+        "tests_passed": 199,
+        "failures": 0,
+        "sanitizer_reports": 0
+      }
+    }
+  ]
+}

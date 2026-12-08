@@ -1,0 +1,22 @@
+{
+  "version": 1,
+  "name": "recovery_ignores_truncate",
+  "model": "models/wal/WalApplyAck.tla",
+  "config": "recovery_ignores_truncate",
+  "violates": "RecoveryNeverDropsAProvenDurableFrame",
+  "constants": {"Batches": ["b1", "b2"], "MaxIdx": 1, "SegSize": 1},
+  "events": [
+    {"ev": "propose", "batch": "b1"},
+    {"ev": "wal_write", "gen": 0, "index": 1, "ok": true},
+    {"ev": "wal_sync", "ok": true},
+    {"ev": "frontier_write", "gen": 0, "ok": true, "seq": 2, "slot": 0},
+    {"ev": "frontier_sync", "ok": true},
+    {"ev": "truncate_from", "batch": "b2", "from": 1},
+    {"ev": "wal_truncate", "from": 1, "gen": 0, "ok": true},
+    {"ev": "wal_write", "gen": 0, "index": 1, "ok": true},
+    {"ev": "wal_sync", "ok": true},
+    {"ev": "frontier_write", "gen": 0, "ok": true, "seq": 3, "slot": 1},
+    {"ev": "crash", "survive": [{"kept": "unsynced", "sector": {"file": "frontier", "gen": 0, "n": 1}, "version": {"bad": false, "fb": "b2", "idx": 1, "inc": 0, "seq": 3}}]},
+    {"ev": "reopen"}
+  ]
+}

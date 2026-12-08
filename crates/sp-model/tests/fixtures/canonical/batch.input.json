@@ -1,0 +1,31 @@
+{
+  "version": 1,
+  "source": "22222222222222222222222222222222",
+  "records": [
+    {
+      "payload": {
+        "unit": "1",
+        "value": "3ff0000000000000",
+        "type": "counter",
+        "name": "requests_total",
+        "labels": [],
+        "sample_kind": "float"
+      },
+      "resource": {
+        "labels": [ ],
+        "instance_pseudonym": "registered-opaque-instance",
+        "build_id": "33333333333333333333333333333333",
+        "environment_id": "22222222222222222222222222222222",
+        "service_id": "11111111111111111111111111111111"
+      },
+      "kind": "metric",
+      "observed_at_ns": "9007199254740993",
+      "id": "44444444444444444444444444444444"
+    }
+  ],
+  "route_slot": 0,
+  "project": "11111111111111111111111111111111",
+  "producer": "55555555555555555555555555555555",
+  "policy_revision": "1",
+  "id": "66666666666666666666666666666666"
+}

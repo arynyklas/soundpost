@@ -1,0 +1,15 @@
+{
+  "version": 2,
+  "name": "SwitchIgnoresSuffix",
+  "model": "models/erasure/ErasureVoters.tla",
+  "config": "SwitchIgnoresSuffix",
+  "violates": "SwitchOnlyWithProvenFreeSuffix",
+  "constants": {"Voters": ["v1", "v2", "v3"], "EraseModes": ["retire_org"], "MaxLog": 3, "MaxGens": 1, "MaxSnaps": 0, "MaxInstalls": 0},
+  "events": [
+    {"ev": "append_entry", "idx": 2, "kind": "deny_fence", "mode": "retire_org"},
+    {"ev": "append_entry", "idx": 3, "kind": "match_data", "mode": "none"},
+    {"ev": "replicate", "idx": 3, "voter": "v1"},
+    {"ev": "apply", "idx": 2, "voter": "v1"},
+    {"ev": "switch_gen", "cut": 2, "gen": 1, "voter": "v1"}
+  ]
+}

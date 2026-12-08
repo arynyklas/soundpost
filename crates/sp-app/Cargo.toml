@@ -1,0 +1,30 @@
+[package]
+name = "sp-app"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+sp-model = { version = "0.0.0", path = "../sp-model" }
+sp-auth = { version = "0.0.0", path = "../sp-auth" }
+sp-sim = { version = "0.0.0", path = "../sp-sim" }
+sp-durablefs = { version = "0.0.0", path = "../sp-durablefs" }
+sp-storage = { version = "0.0.0", path = "../sp-storage" }
+sp-replica = { version = "0.0.0", path = "../sp-replica" }
+sp-control = { version = "0.0.0", path = "../sp-control" }
+sp-ingest = { version = "0.0.0", path = "../sp-ingest" }
+sp-httpapi = { version = "0.0.0", path = "../sp-httpapi" }
+sp-workflow = { version = "0.0.0", path = "../sp-workflow" }
+sp-artifacts = { version = "0.0.0", path = "../sp-artifacts" }
+sp-query = { version = "0.0.0", path = "../sp-query" }
+sp-rules = { version = "0.0.0", path = "../sp-rules" }
+tokio = { version = "1.54.1", default-features = false, features = ["rt-multi-thread", "net", "io-util", "sync", "time", "macros", "signal"] }
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std"] }
+tokio-rustls = { version = "0.26.4", default-features = false }
+rustls-pki-types = { version = "1.16.0", features = ["std"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"

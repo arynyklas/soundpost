@@ -1,0 +1,52 @@
+{
+  "version": 1,
+  "tools": {
+    "rustc": "1.100.1",
+    "harness": "drills/phase2/orchestrate.py + drills/phase2/relay.py + crates/sp-replica/examples/qual_node.rs (release sha256 05d88f6f52d0c29769f8fbf72fc9748a50de441afa01bdd10179f45e0e7a7c15)",
+    "storage_identity": {
+      "node-1": "/ /dev/sda1 ext4 rw,relatime,discard,errors=remount-ro (60G QEMU HARDDISK, ROTA=0)",
+      "node-2": "/ /dev/sda1 ext4 rw,relatime,discard,errors=remount-ro (60G QEMU HARDDISK, ROTA=0)",
+      "node-3": "/ /dev/sda1 ext4 rw,relatime,discard,errors=remount-ro (60G QEMU HARDDISK, ROTA=0)"
+    },
+    "nic_cap": {
+      "node-1": "eth0:virtio (measured-cross-vm-tcp:108Mbps)",
+      "node-2": "eth0:virtio (measured-cross-vm-tcp:107Mbps)",
+      "node-3": "eth0:virtio (measured-cross-vm-tcp:108Mbps)"
+    },
+    "pr13_honesty_statement": "Executed across 3 separate Linux lab VMs plus a dedicated relay VM and a disposable reboot VM on one shared hypervisor; this qualification proves process kill, directory loss, user-space TCP relay partitions/drops, and VM-level sysrq-b abrupt reboot recovery, and explicitly does NOT claim independent physical failure domains or physical power-loss immunity (PR-13)",
+    "items_summary": "a=PASS (600s, 200 proposers x 65 groups, 427,718 ACKs, p99 tick lag 5%, 0 leader changes), b=PASS (SIGKILL resume 2,646 ms, 0 missing ACKs), c=PASS (dir loss + inc=2 snapshot rejoin 65/65 groups, 0 missing ACKs), d=PASS (mid-stream relay drop + retry cut=24), e=PASS (voter replacement 3->4 on 65/65 groups + rolling restart), f=PASS (all 4 leader-call kinds drop+retry identical receipt), g=PASS (symmetric + asymmetric partition + minority write refused), h=PASS (3/3 sysrq-b cycles, 0 missing ACKs), i=PASS (ctl 1.210x, storage 1.107x), j=PASS (healthy p95 ACK 24.98 ms, peak 2,592 fsyncs/s), k=PASS (8,759 B in 2 chunks), m=PASS (182 ms open-to-ready at 100k records), n=PASS (3-voter erasure: pre-erasure canary on 3/3 voters, pinned reader held reclamation, offline voter blocked receipt while logical deny stayed unblocked, 0 raw/format canary hits on 3/3 voters after rejoin)"
+  },
+  "records": [
+    {
+      "id": "phase2-items-a-through-n-aggregate",
+      "kind": "dist_items",
+      "verdict": "PASS",
+      "digest": "69bbf758859a434c3b24bda996aa57b86c094563f2a78ab81ee98a76ba404ae0",
+      "commit": "de5d8e9e5b8a1d28c6713975372107133457db00",
+      "packages": ["sp-replica", "sp-control", "sp-storage"],
+      "counts": {
+        "items_passed": 13,
+        "items_failed": 0
+      }
+    },
+    {
+      "id": "phase2-item-n-multi-voter-erasure",
+      "kind": "dist_erasure",
+      "verdict": "PASS",
+      "digest": "69bbf758859a434c3b24bda996aa57b86c094563f2a78ab81ee98a76ba404ae0",
+      "commit": "de5d8e9e5b8a1d28c6713975372107133457db00",
+      "packages": ["sp-replica", "sp-control", "sp-storage"],
+      "counts": {
+        "voters": 3,
+        "pre_erasure_raw_voters": 3,
+        "pre_erasure_format_voters": 3,
+        "reclaimed_voters": 3,
+        "acks_while_offline": 0,
+        "offline_blocked_receipt": 1,
+        "logical_deny_blocked": 0,
+        "raw_canary_hits": 0,
+        "format_canary_hits": 0
+      }
+    }
+  ]
+}

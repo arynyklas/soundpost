@@ -1,0 +1,61 @@
+{
+  "version": 1,
+  "tools": {
+    "drill-vm": "Debian Linux KVM, QEMU HARDDISK ext4",
+    "harness": "crates/sp-storage/examples/drill.rs at de5d8e9e5b8a1d28c6713975372107133457db00 (release build, sha256 b32434f5853e8416f107574ce014d5f0c69a8f212c7f9df5aea1352d916412a1)",
+    "recorder": "drills/power-loss/recorder.py on a separate lab host, one fsync per received chunk",
+    "orchestrator": "drills/power-loss/orchestrate.py, run P2G1: --cycles 10 --init --cut-commands 24 --min-delay 10 --max-delay 16 --seed 2 (PR-13: VM-level sysrq-b abrupt reboot, not physical power loss)",
+    "gated-tree-digest": "69bbf758859a434c3b24bda996aa57b86c094563f2a78ab81ee98a76ba404ae0"
+  },
+  "records": [
+    {
+      "id": "sysrq-P2G1-sealed-segments-final-tree",
+      "kind": "drill",
+      "verdict": "PASS",
+      "digest": "69bbf758859a434c3b24bda996aa57b86c094563f2a78ab81ee98a76ba404ae0",
+      "commit": "de5d8e9e5b8a1d28c6713975372107133457db00",
+      "packages": [
+        "sp-storage",
+        "sp-durablefs"
+      ],
+      "counts": {
+        "cycles": 10,
+        "acked": 7741,
+        "rows_verified": 309640,
+        "missing_acks": 0,
+        "rows_missing": 0,
+        "failed_slots": 0,
+        "failed_cycles": 0
+      }
+    }
+  ],
+  "supporting": {
+    "note": "Earlier Phase 1 exit drills at 905273d8 (10 sysrq cycles, 22,283 acked, 0 missing) and 70d3a8c (10 hypervisor hard stops, 133,342 acked, 0 missing) are preserved as supporting evidence.",
+    "records": [
+      {
+        "id": "sysrq-B2-sealed-segments-phase1",
+        "commit": "905273d8adb5ed30c2ed8a0651d38908fec27b64",
+        "counts": {
+          "cycles": 10,
+          "acked": 22283,
+          "missing_acks": 0,
+          "rows_missing": 0,
+          "failed_slots": 0,
+          "failed_cycles": 0
+        }
+      },
+      {
+        "id": "hypervisor-hard-stop-VMID-9215",
+        "commit": "70d3a8ca23c54e1996ad7bc288a504ac28f2b64f",
+        "counts": {
+          "cycles": 10,
+          "acked": 133342,
+          "missing_acks": 0,
+          "rows_missing": 0,
+          "failed_slots": 0,
+          "failed_cycles": 0
+        }
+      }
+    ]
+  }
+}
