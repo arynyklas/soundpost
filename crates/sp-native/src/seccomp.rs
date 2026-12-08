@@ -225,6 +225,21 @@ impl SeccompProfile {
         {
             return Err("ppoll must restrict nfds == 1 and sigmask == 0".to_owned());
         }
+        // poll (when present for Rust std pre-main sanitize_standard_fds) must restrict nfds == 3 and timeout == 0.
+        let poll_rules = self.find_all_rules("poll");
+        if !poll_rules.is_empty()
+            && !poll_rules.iter().all(|r| {
+                r.action == "SCMP_ACT_ALLOW"
+                    && r.args
+                        .iter()
+                        .any(|a| a.index == 1 && a.value == 3 && a.op == "SCMP_CMP_EQ")
+                    && r.args
+                        .iter()
+                        .any(|a| a.index == 2 && a.value == 0 && a.op == "SCMP_CMP_EQ")
+            })
+        {
+            return Err("poll must restrict nfds == 3 and timeout == 0".to_owned());
+        }
         // clone3 returns ENOSYS (38) across every matching rule so glibc falls back to filtered clone.
         let clone3_rules = self.find_all_rules("clone3");
         if clone3_rules.is_empty()
@@ -336,8 +351,10 @@ pub fn current_seccomp_mode() -> Option<u32> {
     if rc >= 0 {
         return Some(rc as u32);
     }
-    // Fallback to `/proc/self/status` if `PR_GET_SECCOMP` is blocked by an outer filter.
-    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    // Fallback to `/proc/self/status` via `openat` if `PR_GET_SECCOMP` is blocked by an outer filter.
+    let status =
+        crate::syscall::read_to_string_openat(std::path::Path::new("/proc/self/status"), 65_536)
+            .ok()?;
     for line in status.lines() {
         if let Some(rest) = line.strip_prefix("Seccomp:") {
             return rest.trim().parse().ok();

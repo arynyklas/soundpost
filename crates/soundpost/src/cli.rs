@@ -237,7 +237,7 @@ pub async fn dispatch(
 ) -> Result<(), CliError> {
     let Some(cmd) = args.first().map(String::as_str) else {
         return Err(CliError::Usage(
-            "usage: soundpost <serve|cluster-seed|version|ready|membership|config> [flags]"
+            "usage: soundpost <serve|cluster-seed|version|ready|membership|config|backup> [flags]"
                 .to_owned(),
         ));
     };
@@ -248,9 +248,10 @@ pub async fn dispatch(
         "ready" => run_ready(rest, out).await,
         "membership" => run_membership(rest, out).await,
         "config" => run_config(rest, out),
+        "backup" => run_backup(rest, out),
         "serve" => run_serve(rest, err_out).await,
         _ => Err(CliError::Usage(
-            "usage: soundpost <serve|cluster-seed|version|ready|membership|config> [flags]"
+            "usage: soundpost <serve|cluster-seed|version|ready|membership|config|backup> [flags]"
                 .to_owned(),
         )),
     }
@@ -664,7 +665,8 @@ pub async fn run_serve(args: &[String], err_out: &mut dyn Write) -> Result<(), C
             "node-id",
             "startup-hold-file",
             "trusted-proxy",
-            // Auxiliary worker / symbolicator / scrape / authority flags accepted cleanly for CLI compat:
+            // Auxiliary worker / symbolicator / scrape / authority flags:
+            "symbolicate-bin",
             "symbolicate-sandbox",
             "symbolicate-config",
             "symbolicate-cgroup-root",
@@ -815,6 +817,32 @@ pub async fn run_serve(args: &[String], err_out: &mut dyn Write) -> Result<(), C
     cfg.version = VERSION.to_owned();
     cfg.watchdog = WatchdogConfig::default();
     cfg.acknowledge_uncertain = fp.get_bool("acknowledge-uncertain");
+    cfg.symbolicate_bin = fp
+        .get_str("symbolicate-bin")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    cfg.symbolicate_cgroup_root = fp
+        .get_str("symbolicate-cgroup-root")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    if let Some(wi) = fp.get_str("worker-interval").filter(|s| !s.is_empty()) {
+        cfg.worker_interval = parse_go_duration(wi)?;
+    }
+    if let Some(allow) = fp.get_str("notify-egress-allow").filter(|s| !s.is_empty()) {
+        cfg.notify_egress_allow = allow
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect();
+    }
+    cfg.notify_ca_file = fp
+        .get_str("notify-ca-file")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    if let Some(tmo) = fp.get_str("notify-send-timeout").filter(|s| !s.is_empty()) {
+        cfg.notify_send_timeout = parse_go_duration(tmo)?;
+    }
 
     let core_res = AppCore::open_host(cfg).await;
     let core = match core_res {
@@ -890,6 +918,174 @@ fn parse_trusted_proxies(raw: &str) -> Result<TrustedProxySelector, CliError> {
         .collect();
     TrustedProxySelector::from_cidrs(&parts)
         .map_err(|e| CliError::Usage(format!("invalid --trusted-proxy CIDR: {e}")))
+}
+
+/// `soundpost backup <take|verify|restore|authority> ...`
+pub fn run_backup(args: &[String], out: &mut dyn Write) -> Result<(), CliError> {
+    let Some(action) = args.first().map(String::as_str) else {
+        return Err(CliError::Usage(
+            "usage: soundpost backup <take|verify|restore|authority> [flags]".to_owned(),
+        ));
+    };
+    let rest = &args[1..];
+    match action {
+        "authority" => {
+            let Some(sub) = rest.first().map(String::as_str) else {
+                return Err(CliError::Usage(
+                    "usage: soundpost backup authority <init|verify> --dir DIR --key-file PATH"
+                        .to_owned(),
+                ));
+            };
+            let mut fp = FlagParser::new(&["json"], &["dir", "key-file", "installation", "key-id"]);
+            fp.parse(&rest[1..])?;
+            let dir = fp
+                .get_str("dir")
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| CliError::Usage("--dir DIR is required".to_owned()))?;
+            let key_file = fp
+                .get_str("key-file")
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| CliError::Usage("--key-file PATH is required".to_owned()))?;
+            match sub {
+                "init" => {
+                    let key_id = fp.get_str("key-id").unwrap_or("backup-k1");
+                    let res = sp_app::backup_ops::authority_init(
+                        Path::new(dir),
+                        Path::new(key_file),
+                        fp.get_str("installation"),
+                        key_id,
+                    )
+                    .map_err(CliError::App)?;
+                    write_backup_output(out, fp.get_bool("json"), &res, "authority initialized")
+                }
+                "verify" => {
+                    let (res, _, _, _, _) =
+                        sp_app::backup_ops::authority_verify(Path::new(dir), Path::new(key_file))
+                            .map_err(CliError::App)?;
+                    write_backup_output(out, fp.get_bool("json"), &res, "authority verified")
+                }
+                _ => Err(CliError::Usage(
+                    "usage: soundpost backup authority <init|verify> --dir DIR --key-file PATH"
+                        .to_owned(),
+                )),
+            }
+        }
+        "take" => {
+            let mut fp = FlagParser::new(
+                &["json"],
+                &[
+                    "data-dir",
+                    "dest",
+                    "key-file",
+                    "authority-dir",
+                    "backup-id",
+                    "retention-days",
+                ],
+            );
+            fp.parse(rest)?;
+            let data_dir = fp
+                .get_str("data-dir")
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| CliError::Usage("--data-dir DIR is required".to_owned()))?;
+            let dest = fp
+                .get_str("dest")
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| CliError::Usage("--dest DIR is required".to_owned()))?;
+            let key_file = fp
+                .get_str("key-file")
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| CliError::Usage("--key-file PATH is required".to_owned()))?;
+            let retention_days = fp.get_u64("retention-days")?.unwrap_or(14);
+            let retention_u16 = u16::try_from(retention_days)
+                .map_err(|_| CliError::Usage("invalid --retention-days".to_owned()))?;
+            let res = sp_app::backup_ops::backup_take(
+                Path::new(data_dir),
+                Path::new(dest),
+                Path::new(key_file),
+                fp.get_str("authority-dir").map(Path::new),
+                fp.get_str("backup-id"),
+                retention_u16,
+            )
+            .map_err(CliError::App)?;
+            write_backup_output(out, fp.get_bool("json"), &res, "backup complete")
+        }
+        "verify" => {
+            let mut fp = FlagParser::new(
+                &["json"],
+                &["dest", "key-file", "authority-dir", "backup-id"],
+            );
+            fp.parse(rest)?;
+            let dest = fp
+                .get_str("dest")
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| CliError::Usage("--dest DIR is required".to_owned()))?;
+            let key_file = fp
+                .get_str("key-file")
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| CliError::Usage("--key-file PATH is required".to_owned()))?;
+            let res = sp_app::backup_ops::backup_verify(
+                Path::new(dest),
+                Path::new(key_file),
+                fp.get_str("backup-id"),
+                fp.get_str("authority-dir").map(Path::new),
+            )
+            .map_err(CliError::App)?;
+            write_backup_output(out, fp.get_bool("json"), &res, "backup verified")
+        }
+        "restore" => {
+            let mut fp = FlagParser::new(
+                &["json"],
+                &[
+                    "dest",
+                    "target-dir",
+                    "key-file",
+                    "authority-dir",
+                    "backup-id",
+                    "recovery-admin",
+                ],
+            );
+            fp.parse(rest)?;
+            let dest = fp
+                .get_str("dest")
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| CliError::Usage("--dest DIR is required".to_owned()))?;
+            let target_dir = fp
+                .get_str("target-dir")
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| CliError::Usage("--target-dir DIR is required".to_owned()))?;
+            let key_file = fp
+                .get_str("key-file")
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| CliError::Usage("--key-file PATH is required".to_owned()))?;
+            let recovery_admin = fp.get_str("recovery-admin").unwrap_or("recovery-admin");
+            let res = sp_app::backup_ops::backup_restore(
+                Path::new(dest),
+                Path::new(target_dir),
+                Path::new(key_file),
+                fp.get_str("backup-id"),
+                fp.get_str("authority-dir").map(Path::new),
+                recovery_admin,
+            )
+            .map_err(CliError::App)?;
+            write_backup_output(out, fp.get_bool("json"), &res, "restore complete")
+        }
+        _ => Err(CliError::Usage(
+            "usage: soundpost backup <take|verify|restore|authority> [flags]".to_owned(),
+        )),
+    }
+}
+
+fn write_backup_output(
+    out: &mut dyn Write,
+    json: bool,
+    val: &serde_json::Value,
+    label: &str,
+) -> Result<(), CliError> {
+    if json {
+        writeln!(out, "{val}").map_err(|e| CliError::Io(e.to_string()))
+    } else {
+        writeln!(out, "{label}: {val}").map_err(|e| CliError::Io(e.to_string()))
+    }
 }
 
 async fn shutdown_signal() {

@@ -17,8 +17,9 @@ mod unicode_data;
 pub use scope::{ExecuteScope, FoldQuirk, Limits, LiteralSet, Mode, RegexError, Regexp};
 pub use syntax::{ErrorCode, Flags, SyntaxError};
 pub use unicode::{
-    Edition, decode_rune_bytes, equal_fold_bytes, is_digit, is_letter, is_space, map_bytes_utf8,
-    simple_fold, to_lower, to_lower_rune, to_title, to_title_rune, to_upper, to_upper_rune,
+    Edition, decode_rune_bytes, equal_fold_bytes, is_digit, is_letter, is_print, is_space,
+    map_bytes_utf8, simple_fold, to_lower, to_lower_rune, to_title, to_title_rune, to_upper,
+    to_upper_rune,
 };
 
 /// Crate marker version for Wave 0 workspace wiring.

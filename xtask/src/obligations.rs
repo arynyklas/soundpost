@@ -1685,7 +1685,7 @@ fn registry() -> BTreeMap<Kind, Box<dyn Runner>> {
     runners
 }
 
-/// Judges each cited qualification test by its evidence file (`qualification/evidence/phase1/<test>.json`).
+/// Judges each cited qualification test by its evidence file (`qualification/evidence/phase{1..6}/<test>.json`).
 struct QualificationRunner;
 
 impl Runner for QualificationRunner {

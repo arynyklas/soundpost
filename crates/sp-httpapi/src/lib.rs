@@ -20,23 +20,24 @@ pub mod uibundle;
 pub use axum::Router;
 pub use backends::{
     ActionRequest, AdapterKind, AdminBackend, AdminCommandKind, AdminCommandRequest,
-    AdminCommandResponse, AdminReadKind, AdminReadRequest, ApiBackends, ArtifactReadOp,
-    ArtifactReadRequest, ArtifactsBackend, AuthBackend, AuthContext, BootstrapRequest, BoxFuture,
-    CallerIdentity, CapabilitiesQuery, Completeness, ConsoleBackend, ContractIndexesRequest,
-    ControlAuthorizeRequest, ControlAuthorizeResponse, CursorDto, DeletionCreateRequest,
-    DeletionMode, DeletionResumeRequest, DiscoverRequest, DiscoverResponse, ElevationRequest,
-    ElevationResponse, ExemplarsRequest, ExportRequest, FeedRevalidator, HealthBackend,
-    HoldCreateRequest, HoldReleaseRequest, IngestBackend, IngestBatchResponse, InvestigateRequest,
-    LifecycleOperationView, LiveBackend, LiveFeedItem, LiveFeedStream, LiveTicketRequest,
-    LiveTicketResponse, LoginRequest, OidcStartRequest, OidcStartResponse, PolicyMutationRequest,
-    QueryBackend, QueryFormatRequest, QueryProjectResult, QueryRequest, QueryResponse,
-    QuotaChangeRequest, ReadyzReport, ReauthRequest, RestoreItemsRequest, RestorePendingView,
-    RestoreReconcileRequest, RulesBackend, RulesRequest, SavedViewsRequest, ScopedEntityRequest,
-    SessionIssueResponse, SessionView, SourceOnboardRequest, SourcePolicyChangeRequest,
-    SourceRevokeRequest, StorageFeedAdapter, SystemClock, TokenIssueRequest, TokenListRequest,
-    TokenRevokeRequest, TotpConfirmRequest, TotpConfirmResponse, TotpStartResponse,
-    UnsupportedArtifactsBackend, UnsupportedConsoleBackend, UnsupportedQueryBackend,
-    UnsupportedRulesBackend, UnsupportedWorkflowBackend, WorkflowBackend,
+    AdminCommandResponse, AdminReadKind, AdminReadRequest, ApiBackends, ArtifactDownloadResponse,
+    ArtifactReadOp, ArtifactReadRequest, ArtifactsBackend, AuthBackend, AuthContext,
+    BootstrapRequest, BoxFuture, ByteChunkStream, CallerIdentity, CapabilitiesQuery, Completeness,
+    ConsoleBackend, ContractIndexesRequest, ControlAuthorizeRequest, ControlAuthorizeResponse,
+    CursorDto, DeletionCreateRequest, DeletionMode, DeletionResumeRequest, DiscoverRequest,
+    DiscoverResponse, ElevationRequest, ElevationResponse, ExemplarsRequest, ExportRequest,
+    FeedRevalidator, HealthBackend, HoldCreateRequest, HoldReleaseRequest, IngestBackend,
+    IngestBatchResponse, InvestigateRequest, LifecycleOperationView, LiveBackend, LiveFeedItem,
+    LiveFeedStream, LiveTicketRequest, LiveTicketResponse, LoginRequest, OidcStartRequest,
+    OidcStartResponse, PolicyMutationRequest, QueryBackend, QueryFormatRequest, QueryProjectResult,
+    QueryRequest, QueryResponse, QuotaChangeRequest, ReadyzReport, ReauthRequest,
+    ReplayStreamResponse, RestoreItemsRequest, RestorePendingView, RestoreReconcileRequest,
+    RulesBackend, RulesRequest, SavedViewsRequest, ScopedEntityRequest, SessionIssueResponse,
+    SessionView, SourceOnboardRequest, SourcePolicyChangeRequest, SourceRevokeRequest,
+    StorageFeedAdapter, SystemClock, TokenIssueRequest, TokenListRequest, TokenRevokeRequest,
+    TotpConfirmRequest, TotpConfirmResponse, TotpStartResponse, UnsupportedArtifactsBackend,
+    UnsupportedConsoleBackend, UnsupportedQueryBackend, UnsupportedRulesBackend,
+    UnsupportedWorkflowBackend, WorkflowBackend,
 };
 pub use bytes::Bytes;
 pub use cursor::{
@@ -47,6 +48,7 @@ pub use fault_table::{
     RouteHint, STATUS_CLIENT_CLOSED, SeededRetryAfter, SourceRange, WireFaultEnvelope,
     is_safe_reason_code, map_fault, sanitize_reason_code,
 };
+pub use http::Method;
 pub use live_sse::{
     DEFAULT_LIVE_WRITE_TIMEOUT, LiveReplayBuffer, LiveSseConfig, MAX_LIVE_POLL_INTERVAL,
     MAX_LIVE_REPLAY_WINDOW, ReplayOutcome, build_sse_response, format_sse_frame, parse_live_params,

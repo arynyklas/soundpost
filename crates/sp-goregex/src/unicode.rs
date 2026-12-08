@@ -92,6 +92,26 @@ pub fn is_space(edition: Edition, r: u32) -> bool {
     is_in_ranges(r, table_slice(tid))
 }
 
+/// Reports whether `r` is printable in `edition` (matching Go `unicode.IsPrint`:
+/// ASCII `0x20..=0x7E`, Latin-1 `0xA1..=0xFF` except `0xAD`, or categories `L|M|N|P|S`).
+pub fn is_print(edition: Edition, r: u32) -> bool {
+    if r <= 0xFF {
+        return (0x20..=0x7E).contains(&r) || ((0xA1..=0xFF).contains(&r) && r != 0xAD);
+    }
+    let cats = match edition {
+        Edition::Go123 | Edition::Go124 => CATEGORIES_123,
+        Edition::Go126 => CATEGORIES_126,
+    };
+    for name in ["L", "M", "N", "P", "S"] {
+        if let Some(tid) = lookup_str_id(cats, name)
+            && is_in_ranges(r, table_slice(tid))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn lookup_case_range(r: u32, ranges: &[CaseRange]) -> Option<&CaseRange> {
     let mut lo = 0usize;
     let mut hi = ranges.len();

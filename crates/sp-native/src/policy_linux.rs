@@ -501,8 +501,9 @@ mod linux_policy {
 
     use crate::elf::{MAX_ELF_BYTES, read_elf_build_id};
     use crate::syscall::{
-        fstat_meta, geteuid, open_dir_nofollow_cloexec, open_readonly_nofollow_cloexec,
-        openat_readonly, page_size, pidfd_check_alive, pidfd_open,
+        fstat_meta, geteuid, open_dir_nofollow_cloexec, open_readonly_cloexec,
+        open_readonly_nofollow_cloexec, openat_readonly, page_size, pidfd_check_alive, pidfd_open,
+        read_dir_names_openat, read_file_openat, read_to_string_openat,
     };
 
     /// Loads `/etc/soundpost/perf-policy.json` enforcing:
@@ -558,7 +559,7 @@ mod linux_policy {
 
     /// Returns `true` iff this process runs in the initial Linux PID namespace (`PROC_PID_INIT_INO`).
     pub fn is_init_pid_namespace() -> bool {
-        let Ok(file) = File::open("/proc/self/ns/pid") else {
+        let Ok(file) = open_readonly_cloexec(Path::new("/proc/self/ns/pid")) else {
             return false;
         };
         let Ok((_dev, ino, _uid, _mode, _sz)) = fstat_meta(&file) else {
@@ -580,10 +581,10 @@ mod linux_policy {
     /// Reads the local host/boot clock domain from `/etc/machine-id` (or fallback) and
     /// `/proc/sys/kernel/random/boot_id`.
     pub fn local_clock_domain() -> Result<NativeClockDomain, NativeError> {
-        let boot_raw = fs::read_to_string("/proc/sys/kernel/random/boot_id")
+        let boot_raw = read_to_string_openat(Path::new("/proc/sys/kernel/random/boot_id"), 256)
             .map_err(|_| NativeError::AcquisitionFailed)?;
         let boot_id = boot_raw.trim().to_owned();
-        let host_id = fs::read_to_string("/etc/machine-id")
+        let host_id = read_to_string_openat(Path::new("/etc/machine-id"), 256)
             .ok()
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty())
@@ -597,16 +598,8 @@ mod linux_policy {
 
     /// Reads online CPUs from `/sys/devices/system/cpu/online`.
     pub fn online_cpus() -> Result<Vec<u32>, NativeError> {
-        let mut f = File::open("/sys/devices/system/cpu/online")
+        let buf = read_to_string_openat(Path::new("/sys/devices/system/cpu/online"), 4096)
             .map_err(|_| NativeError::ResourceBudget)?;
-        let mut buf = String::new();
-        (&mut f)
-            .take(4097)
-            .read_to_string(&mut buf)
-            .map_err(|_| NativeError::ResourceBudget)?;
-        if buf.len() > 4096 {
-            return Err(NativeError::ResourceBudget);
-        }
         parse_online_cpus_list(&buf)
     }
 
@@ -615,7 +608,7 @@ mod linux_policy {
         if pid <= 0 {
             return Err(NativeError::ResourceBudget);
         }
-        let text = fs::read_to_string(format!("/proc/{pid}/statm"))
+        let text = read_to_string_openat(Path::new(&format!("/proc/{pid}/statm")), 4096)
             .map_err(|_| NativeError::ResourceBudget)?;
         let mut fields = text.split_whitespace();
         let _size = fields.next().ok_or(NativeError::ResourceBudget)?;
@@ -630,16 +623,9 @@ mod linux_policy {
 
     /// Counts open file descriptors of the current process via `/proc/self/fd`.
     pub fn open_fd_count() -> Result<u64, NativeError> {
-        let entries = fs::read_dir("/proc/self/fd").map_err(|_| NativeError::ResourceBudget)?;
-        let mut count = 0u64;
-        for entry in entries {
-            let _ = entry.map_err(|_| NativeError::ResourceBudget)?;
-            count += 1;
-            if count > 4096 {
-                return Err(NativeError::ResourceBudget);
-            }
-        }
-        Ok(count)
+        let entries = read_dir_names_openat(Path::new("/proc/self/fd"), 4096)
+            .map_err(|_| NativeError::ResourceBudget)?;
+        Ok(entries.len() as u64)
     }
 
     /// Resolves local process identity metadata ONLY (`/proc/<pid>/ns/pid`, `/proc/<pid>/stat`
@@ -668,28 +654,31 @@ mod linux_policy {
             .ok_or(NativeError::Invalid)?;
         let pid_namespace: u64 = inner.parse().map_err(|_| NativeError::Invalid)?;
 
-        let stat_bytes = fs::read(format!("{base}/stat")).map_err(|e| {
-            if matches!(e.raw_os_error(), Some(libc::EACCES) | Some(libc::EPERM)) {
-                NativeError::PermissionDenied
-            } else {
-                NativeError::Invalid
-            }
-        })?;
+        let stat_bytes =
+            read_file_openat(Path::new(&format!("{base}/stat")), 4096).map_err(|errno| {
+                if errno == libc::EACCES || errno == libc::EPERM {
+                    NativeError::PermissionDenied
+                } else {
+                    NativeError::Invalid
+                }
+            })?;
         let ticks = parse_proc_stat_starttime_ticks(&stat_bytes, pid)?;
-        let status_bytes = fs::read(format!("{base}/status")).map_err(|_| NativeError::Invalid)?;
+        let status_bytes = read_file_openat(Path::new(&format!("{base}/status")), 65_536)
+            .map_err(|_| NativeError::Invalid)?;
         let tgid = parse_status_tgid(&status_bytes)?;
         if tgid != pid {
             return Err(NativeError::Invalid);
         }
-        let self_ns_file =
-            File::open("/proc/self/ns/pid").map_err(|_| NativeError::PidNamespaceUnproven)?;
+        let self_ns_file = open_readonly_cloexec(Path::new("/proc/self/ns/pid"))
+            .map_err(|_| NativeError::PidNamespaceUnproven)?;
         let (_d, own_ns, _u, _m, _s) =
             fstat_meta(&self_ns_file).map_err(|_| NativeError::PidNamespaceUnproven)?;
         let nspid = parse_status_nspid(&status_bytes).ok_or(NativeError::PidNamespaceUnproven)?;
         if !nspid_proves(&nspid, tgid, pid_namespace, own_ns) {
             return Err(NativeError::PidNamespaceUnproven);
         }
-        let cgroup_bytes = fs::read(format!("{base}/cgroup")).unwrap_or_default();
+        let cgroup_bytes =
+            read_file_openat(Path::new(&format!("{base}/cgroup")), 65_536).unwrap_or_default();
         let cgroup_id = cgroup_inode_from_proc(&cgroup_bytes).unwrap_or(0);
         let target = Target {
             cgroup_id,
@@ -706,18 +695,23 @@ mod linux_policy {
     pub fn resolve_local_task(tgid: u32, tid: u32) -> Result<TaskKey, NativeError> {
         let target = resolve_local_target(tgid)?;
         let domain = local_clock_domain()?;
-        let stat_bytes = fs::read(format!("/proc/{tgid}/task/{tid}/stat"))
+        let stat_bytes =
+            read_file_openat(Path::new(&format!("/proc/{tgid}/task/{tid}/stat")), 4096)
+                .map_err(|_| NativeError::TargetIdentity)?;
+        let _thread_ticks = parse_proc_stat_starttime_ticks(&stat_bytes, tid)?;
+        let exe = open_readonly_cloexec(Path::new(&format!("/proc/{tgid}/exe")))
             .map_err(|_| NativeError::TargetIdentity)?;
-        let thread_ticks = parse_proc_stat_starttime_ticks(&stat_bytes, tid)?;
-        let exe =
-            File::open(format!("/proc/{tgid}/exe")).map_err(|_| NativeError::TargetIdentity)?;
         let (dev, ino, _u, _m, _s) = fstat_meta(&exe).map_err(|_| NativeError::TargetIdentity)?;
+        // Process execution generation is shared across all threads of the same `(pid_namespace,
+        // tgid, process_start_ticks, exe dev/ino)` so multi-threaded processes map to one
+        // `ProcessKey` in `Correlator` and `MappingEpochs` while still changing on `exec`/PID reuse.
+        let proc_ticks = target.process_start_ns / 10_000_000;
         let generation = task_identity_digest(
             target.pid_namespace,
             tgid,
-            tid,
-            target.process_start_ns / 10_000_000,
-            thread_ticks,
+            tgid,
+            proc_ticks,
+            proc_ticks,
             dev,
             ino,
         );
@@ -733,13 +727,11 @@ mod linux_policy {
 
     /// Resolves all live threads of process `tgid` by reading numeric `/proc/<tgid>/task/` names.
     pub fn resolve_process_tasks(tgid: u32) -> Result<Vec<TaskKey>, NativeError> {
-        let entries =
-            fs::read_dir(format!("/proc/{tgid}/task")).map_err(|_| NativeError::TargetIdentity)?;
+        let entries = read_dir_names_openat(Path::new(&format!("/proc/{tgid}/task")), 4096)
+            .map_err(|_| NativeError::TargetIdentity)?;
         let mut tids = Vec::new();
-        for entry in entries {
-            let entry = entry.map_err(|_| NativeError::TargetIdentity)?;
-            if let Some(name) = entry.file_name().to_str()
-                && let Ok(tid) = name.parse::<u32>()
+        for name in entries {
+            if let Ok(tid) = name.parse::<u32>()
                 && tid > 0
             {
                 tids.push(tid);

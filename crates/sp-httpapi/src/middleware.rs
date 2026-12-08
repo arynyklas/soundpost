@@ -151,6 +151,7 @@ fn forbidden_response(request_id: Id) -> Response {
         request_id: request_id.to_string(),
         route_hints: Vec::new(),
         stale_shards: Vec::new(),
+        current_version: None,
     };
     let body = serde_json::to_string(&env).unwrap_or_else(|_| {
         format!(
@@ -174,6 +175,7 @@ fn header_too_large_response(request_id: Id) -> Response {
         request_id: request_id.to_string(),
         route_hints: Vec::new(),
         stale_shards: Vec::new(),
+        current_version: None,
     };
     let body = serde_json::to_string(&env).unwrap_or_else(|_| {
         format!(

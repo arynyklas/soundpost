@@ -199,28 +199,12 @@ impl<'a> Decoder<'a> {
                 out.push(b as char);
                 self.pos += 1;
             } else {
-                // Decode UTF-8 rune, replacing invalid UTF-8 sequences with U+FFFD like Go encoding/json.
-                let rest = &self.data[self.pos..];
-                match std::str::from_utf8(rest) {
-                    Ok(s) => {
-                        let ch = s.chars().next().ok_or(JsonError::MalformedString)?;
-                        out.push(ch);
-                        self.pos += ch.len_utf8();
-                    }
-                    Err(e) => {
-                        let valid = e.valid_up_to();
-                        if valid > 0 {
-                            let s = std::str::from_utf8(&rest[..valid])
-                                .map_err(|_| JsonError::MalformedString)?;
-                            let ch = s.chars().next().ok_or(JsonError::MalformedString)?;
-                            out.push(ch);
-                            self.pos += ch.len_utf8();
-                        } else {
-                            out.push('\u{FFFD}');
-                            self.pos += e.error_len().unwrap_or(1);
-                        }
-                    }
-                }
+                // O(1) UTF-8 rune decode matching Go encoding/json + utf8.DecodeRune:
+                // inspect at most 4 bytes (avoiding O(N^2) scanning of the remainder) and
+                // consume 1 byte per U+FFFD replacement on invalid UTF-8.
+                let (ch, w) = decode_utf8_rune_go(&self.data[self.pos..]);
+                out.push(ch);
+                self.pos += w;
             }
         }
         Err(JsonError::MalformedString)
@@ -288,4 +272,67 @@ impl<'a> Decoder<'a> {
         }
         Ok(f)
     }
+}
+
+/// Decodes one UTF-8 rune from `bytes` in O(1) matching Go `utf8.DecodeRune`:
+/// returns `(ch, width)` for valid UTF-8 and `('\u{FFFD}', 1)` for any invalid byte.
+#[inline]
+fn decode_utf8_rune_go(bytes: &[u8]) -> (char, usize) {
+    let b0 = bytes[0];
+    if b0 < 0x80 {
+        return (b0 as char, 1);
+    }
+    if (0xC2..=0xDF).contains(&b0) {
+        if bytes.len() >= 2 && (bytes[1] & 0xC0) == 0x80 {
+            let cp = (((b0 & 0x1F) as u32) << 6) | ((bytes[1] & 0x3F) as u32);
+            if let Some(ch) = char::from_u32(cp) {
+                return (ch, 2);
+            }
+        }
+        return ('\u{FFFD}', 1);
+    }
+    if (0xE0..=0xEF).contains(&b0) {
+        if bytes.len() >= 3 && (bytes[1] & 0xC0) == 0x80 && (bytes[2] & 0xC0) == 0x80 {
+            let b1 = bytes[1];
+            let valid = match b0 {
+                0xE0 => b1 >= 0xA0,
+                0xED => b1 <= 0x9F,
+                _ => true,
+            };
+            if valid {
+                let cp = (((b0 & 0x0F) as u32) << 12)
+                    | (((b1 & 0x3F) as u32) << 6)
+                    | ((bytes[2] & 0x3F) as u32);
+                if let Some(ch) = char::from_u32(cp) {
+                    return (ch, 3);
+                }
+            }
+        }
+        return ('\u{FFFD}', 1);
+    }
+    if (0xF0..=0xF4).contains(&b0) {
+        if bytes.len() >= 4
+            && (bytes[1] & 0xC0) == 0x80
+            && (bytes[2] & 0xC0) == 0x80
+            && (bytes[3] & 0xC0) == 0x80
+        {
+            let b1 = bytes[1];
+            let valid = match b0 {
+                0xF0 => b1 >= 0x90,
+                0xF4 => b1 <= 0x8F,
+                _ => true,
+            };
+            if valid {
+                let cp = (((b0 & 0x07) as u32) << 18)
+                    | (((b1 & 0x3F) as u32) << 12)
+                    | (((bytes[2] & 0x3F) as u32) << 6)
+                    | ((bytes[3] & 0x3F) as u32);
+                if let Some(ch) = char::from_u32(cp) {
+                    return (ch, 4);
+                }
+            }
+        }
+        return ('\u{FFFD}', 1);
+    }
+    ('\u{FFFD}', 1)
 }

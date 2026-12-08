@@ -30,8 +30,8 @@ pub fn probe_native(targets: &[Target]) -> Result<NativeCapabilities, NativeErro
 
 #[cfg(target_os = "linux")]
 mod linux_sched {
-    use std::fs::{self, File};
     use std::io::Read;
+    use std::path::Path;
 
     use crate::budget::CaptureConfig;
     use crate::capability::{
@@ -51,7 +51,8 @@ mod linux_sched {
     };
     use crate::syscall::{
         PERF_COUNT_SW_CPU_CLOCK, PERF_FLAG_FD_CLOEXEC, PERF_TYPE_SOFTWARE, PERF_TYPE_TRACEPOINT,
-        PerfEventAttr, clock_monotonic_ns, perf_event_open,
+        PerfEventAttr, clock_monotonic_ns, open_readonly_cloexec, perf_event_open,
+        read_to_string_openat,
     };
     use crate::types::{
         AcquisitionItem, AcquisitionProof, NativeClockDomain, NativeError, Reason, SamplingMethod,
@@ -64,7 +65,8 @@ mod linux_sched {
     ];
 
     fn read_bounded_file(path: &str, limit: usize) -> Result<Vec<u8>, std::io::Error> {
-        let mut f = File::open(path)?;
+        let mut f =
+            open_readonly_cloexec(Path::new(path)).map_err(std::io::Error::from_raw_os_error)?;
         let mut buf = Vec::new();
         (&mut f).take((limit + 1) as u64).read_to_end(&mut buf)?;
         if buf.len() > limit {
@@ -157,17 +159,19 @@ mod linux_sched {
     /// `D10.2-1`).
     pub fn probe_linux(targets: &[Target]) -> Result<NativeCapabilities, NativeError> {
         validate_targets(targets)?;
-        let kernel = fs::read_to_string("/proc/sys/kernel/osrelease")
+        let kernel = read_to_string_openat(Path::new("/proc/sys/kernel/osrelease"), 256)
             .unwrap_or_default()
             .trim()
             .to_owned();
-        let paranoid = fs::read_to_string("/proc/sys/kernel/perf_event_paranoid")
+        let paranoid = read_to_string_openat(Path::new("/proc/sys/kernel/perf_event_paranoid"), 64)
             .ok()
             .and_then(|s| s.trim().parse::<i32>().ok());
-        let cap_eff = fs::read_to_string("/proc/self/status").ok().and_then(|s| {
-            s.lines()
-                .find_map(|l| l.strip_prefix("CapEff:").map(|v| v.trim().to_owned()))
-        });
+        let cap_eff = read_to_string_openat(Path::new("/proc/self/status"), 65_536)
+            .ok()
+            .and_then(|s| {
+                s.lines()
+                    .find_map(|l| l.strip_prefix("CapEff:").map(|v| v.trim().to_owned()))
+            });
 
         let mut cpu_status = CapabilityStatus::Supported;
         let mut cpu_detail = None;
@@ -419,6 +423,8 @@ mod linux_sched {
         sequence: u64,
         topology_sent: bool,
         final_sent: bool,
+        next_cpu_idx: usize,
+        next_sched_idx: usize,
     }
 
     impl LiveSchedulerSession {
@@ -487,6 +493,8 @@ mod linux_sched {
                 sequence: 0,
                 topology_sent: false,
                 final_sent: false,
+                next_cpu_idx: 0,
+                next_sched_idx: 0,
             })
         }
 
@@ -536,70 +544,25 @@ mod linux_sched {
             let authorized_tasks = self.authorized.authorized_tasks().to_vec();
             let domain = self.domain.clone();
             let mut had_record = false;
+            let mut all_rings_emptied = true;
 
-            for sr in &mut self.sched_rings {
-                while items.len() < max_items {
-                    let mut produced: Option<SanitizedEvent> = None;
-                    let consumed = sr.ring.consume(|view| {
-                        let rec_type = view.u32_at(0).unwrap_or(0);
-                        if rec_type == PERF_RECORD_SAMPLE {
-                            if view.len() < 32 || view.u32_at(24) != Some(sr.cpu) {
-                                return Err(NativeError::RingMalformed);
-                            }
-                            produced = decode_scheduler_record(
-                                view,
-                                &sr.layout,
-                                &domain,
-                                &authorized_tasks,
-                            )?;
-                            Ok(())
-                        } else if matches!(
-                            rec_type,
-                            PERF_RECORD_LOST
-                                | PERF_RECORD_LOST_SAMPLES
-                                | PERF_RECORD_THROTTLE
-                                | PERF_RECORD_UNTHROTTLE
-                        ) {
-                            let (loss, t) = decode_cpu_loss(view)?;
-                            produced = Some(SanitizedEvent {
-                                time_ns: t,
-                                cpu: sr.cpu,
-                                sequence: 0,
-                                domain: domain.clone(),
-                                task: None,
-                                payload: SanitizedPayload::Loss(loss),
-                            });
-                            Ok(())
-                        } else {
-                            Err(NativeError::RingMalformed)
-                        }
-                    })?;
-                    if !consumed {
+            // Drain per-thread CPU rings first (round-robin) so `PERF_RECORD_COMM` (execve),
+            // `PERF_RECORD_FORK`/`EXIT`, and CPU samples are never starved by scheduler bursts.
+            let cpu_len = self.cpu_rings.len();
+            let cpu_start = if cpu_len > 0 {
+                self.next_cpu_idx % cpu_len
+            } else {
+                0
+            };
+            for step in 0..cpu_len {
+                let idx = (cpu_start + step) % cpu_len;
+                let cr = &mut self.cpu_rings[idx];
+                loop {
+                    if items.len() >= max_items {
+                        all_rings_emptied = false;
+                        self.next_cpu_idx = (idx + 1) % cpu_len;
                         break;
                     }
-                    had_record = true;
-                    if let Some(mut ev) = produced {
-                        if matches!(ev.payload, SanitizedPayload::Loss(_)) {
-                            if let Some(end) = self.end_ns
-                                && ev.time_ns > end
-                            {
-                                ev.time_ns = end;
-                            }
-                        } else if ev.time_ns < self.start_ns
-                            || self.end_ns.is_some_and(|e| ev.time_ns > e)
-                        {
-                            continue;
-                        }
-                        self.sequence += 1;
-                        ev.sequence = self.sequence;
-                        ev.validate()?;
-                        items.push(AcquisitionItem::Event(ev));
-                    }
-                }
-            }
-
-            for cr in &mut self.cpu_rings {
-                while items.len() < max_items {
                     let before = cr.tail();
                     if let Some(mut ev) = cr.drain_cpu_event(&domain)? {
                         had_record = true;
@@ -624,9 +587,92 @@ mod linux_sched {
                     }
                     had_record = true;
                 }
+                if !all_rings_emptied {
+                    break;
+                }
             }
 
-            if !had_record
+            // Drain per-CPU scheduler rings round-robin so a busy CPU never starves other CPUs.
+            let sched_len = self.sched_rings.len();
+            let sched_start = if sched_len > 0 {
+                self.next_sched_idx % sched_len
+            } else {
+                0
+            };
+            if all_rings_emptied {
+                for step in 0..sched_len {
+                    let idx = (sched_start + step) % sched_len;
+                    let sr = &mut self.sched_rings[idx];
+                    loop {
+                        if items.len() >= max_items {
+                            all_rings_emptied = false;
+                            self.next_sched_idx = (idx + 1) % sched_len;
+                            break;
+                        }
+                        let mut produced: Option<SanitizedEvent> = None;
+                        let consumed = sr.ring.consume(|view| {
+                            let rec_type = view.u32_at(0).unwrap_or(0);
+                            if rec_type == PERF_RECORD_SAMPLE {
+                                if view.len() < 32 || view.u32_at(24) != Some(sr.cpu) {
+                                    return Err(NativeError::RingMalformed);
+                                }
+                                produced = decode_scheduler_record(
+                                    view,
+                                    &sr.layout,
+                                    &domain,
+                                    &authorized_tasks,
+                                )?;
+                                Ok(())
+                            } else if matches!(
+                                rec_type,
+                                PERF_RECORD_LOST
+                                    | PERF_RECORD_LOST_SAMPLES
+                                    | PERF_RECORD_THROTTLE
+                                    | PERF_RECORD_UNTHROTTLE
+                            ) {
+                                let (loss, t) = decode_cpu_loss(view)?;
+                                produced = Some(SanitizedEvent {
+                                    time_ns: t,
+                                    cpu: sr.cpu,
+                                    sequence: 0,
+                                    domain: domain.clone(),
+                                    task: None,
+                                    payload: SanitizedPayload::Loss(loss),
+                                });
+                                Ok(())
+                            } else {
+                                Err(NativeError::RingMalformed)
+                            }
+                        })?;
+                        if !consumed {
+                            break;
+                        }
+                        had_record = true;
+                        if let Some(mut ev) = produced {
+                            if matches!(ev.payload, SanitizedPayload::Loss(_)) {
+                                if let Some(end) = self.end_ns
+                                    && ev.time_ns > end
+                                {
+                                    ev.time_ns = end;
+                                }
+                            } else if ev.time_ns < self.start_ns
+                                || self.end_ns.is_some_and(|e| ev.time_ns > e)
+                            {
+                                continue;
+                            }
+                            self.sequence += 1;
+                            ev.sequence = self.sequence;
+                            ev.validate()?;
+                            items.push(AcquisitionItem::Event(ev));
+                        }
+                    }
+                    if !all_rings_emptied {
+                        break;
+                    }
+                }
+            }
+
+            if all_rings_emptied
                 && want_progress
                 && pass_start_ns > self.start_ns
                 && pass_start_ns > self.last_progress_ns

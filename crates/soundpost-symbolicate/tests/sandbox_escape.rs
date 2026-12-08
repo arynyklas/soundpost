@@ -372,7 +372,7 @@ impl ArtifactAuthorizer for StubArtifactAuth {
 }
 
 // obligation: C07-1
-// pending Task 4.6: D4-7
+// obligation: D4-7
 // obligation: D9-5
 // obligation: O7-1
 #[cfg(target_os = "linux")]

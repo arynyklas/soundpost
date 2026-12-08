@@ -345,7 +345,7 @@ fn measure_domain_rule_commit_cost(prior_entities: u64, samples: u64) -> f64 {
 }
 
 // obligation: O85-2, O84-2
-// pending Task 4.7: O108-1
+// obligation: O108-1
 #[test]
 fn rule_issue_job_commits_are_o1_encoded_bytes_and_o1_decoded_records_from_10_to_1000() {
     let ctl = id(0xC0, 1);
@@ -517,7 +517,7 @@ fn rule_issue_job_commits_are_o1_encoded_bytes_and_o1_decoded_records_from_10_to
     );
 }
 
-// pending Task 4.7: C07-6
+// obligation: C07-6
 #[test]
 fn rule_eval_fence_first_payload_wins_and_alert_forbids_allow_partial() {
     let ctl = id(0xC0, 2);
@@ -2442,7 +2442,7 @@ fn entity_deletion_multi_voter_protocol_and_legal_hold_enforcement() {
 }
 
 // obligation: O84-2, O85-2
-// pending Task 4.7: O108-1
+// obligation: O108-1
 #[test]
 fn snapshot_and_reopen_roundtrip_all_phase4_and_phase5_tables_and_legacy_snapshot_compat() {
     let ctl = id(0xC0, 10);
@@ -2926,7 +2926,7 @@ fn snapshot_and_reopen_roundtrip_all_phase4_and_phase5_tables_and_legacy_snapsho
 }
 
 // obligation: O84-2, O85-2
-// pending Task 4.7: O108-1
+// obligation: O108-1
 #[test]
 fn upsert_rule_enforces_aggregate_encoded_size_ceiling_and_roundtrips_near_limit() {
     let ctl = id(0xC0, 11);
@@ -3031,7 +3031,7 @@ fn upsert_rule_enforces_aggregate_encoded_size_ceiling_and_roundtrips_near_limit
     assert_eq!(reopened.state().state_digest(), expected_digest);
 }
 
-// pending Task 4.7: C07-6, O108-1
+// obligation: C07-6, O108-1
 #[test]
 fn commit_rule_eval_fences_stale_leader_epoch_prevents_time_regression_and_delete_cleans_fences() {
     let ctl = id(0xC0, 12);

@@ -344,17 +344,24 @@ pub fn build_sse_response(
             return;
         }
 
-        let mut seq: u64 = replay_buffer
-            .as_ref()
-            .map(|b| {
-                b.lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .last_seq()
-            })
-            .unwrap_or(0);
+        let owns_replay = stream.manages_own_replay();
+        let mut seq: u64 = if owns_replay {
+            0
+        } else {
+            replay_buffer
+                .as_ref()
+                .map(|b| {
+                    b.lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .last_seq()
+                })
+                .unwrap_or(0)
+        };
 
-        // If reconnecting with Last-Event-ID and a replay buffer is attached, replay only within 60 s.
-        if let (Some(after_id), Some(buf_arc)) = (last_event_id, replay_buffer.as_ref()) {
+        // If reconnecting with Last-Event-ID and an external replay buffer is attached, replay only within 60 s.
+        if !owns_replay
+            && let (Some(after_id), Some(buf_arc)) = (last_event_id, replay_buffer.as_ref())
+        {
             let outcome = {
                 let mut guard = buf_arc
                     .lock()
@@ -505,6 +512,26 @@ pub fn build_sse_response(
                         let frame = format_sse_frame(None, "error", &json);
                         let _ = send_frame(&tx, frame, write_timeout).await;
                         return;
+                    }
+                    LiveFeedItem::Raw {
+                        seq: raw_seq,
+                        event,
+                        payload,
+                        terminal,
+                    } => {
+                        if !terminal && let Err(fault) = stream.revalidate().await {
+                            let _ = emit_terminal_fault(&tx, fault, write_timeout).await;
+                            return;
+                        }
+                        if let Ok(json) = serde_json::to_string(&payload) {
+                            let frame = format_sse_frame(raw_seq, event, &json);
+                            if !send_frame(&tx, frame, write_timeout).await {
+                                return;
+                            }
+                        }
+                        if terminal {
+                            return;
+                        }
                     }
                     LiveFeedItem::Row { watermark, row } => {
                         if let Err(fault) = stream.revalidate().await {

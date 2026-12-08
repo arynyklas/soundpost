@@ -29,6 +29,8 @@ impl Tree {
             "pub fn gotemplate() {}\n",
         );
         tree.write("crates/sp-gojson/src/lib.rs", "pub fn gojson() {}\n");
+        tree.write("crates/sp-query/src/lib.rs", "pub fn query() {}\n");
+        tree.write("crates/sp-rules/src/lib.rs", "pub fn rules() {}\n");
         tree
     }
 
@@ -791,7 +793,7 @@ fn sp_replica_and_sp_control_are_scanned_cores_and_pass_cleanly() {
     );
     assert!(out.status.success(), "real repo lint-seams failed: {text}");
     assert!(
-        text.starts_with("ok 10 core crate(s)"),
+        text.starts_with("ok 12 core crate(s)"),
         "unexpected output: {text}"
     );
 }
@@ -823,6 +825,18 @@ fn phase4_primitive_crates_are_scanned_as_sans_io_cores() {
             "crates/sp-gojson/src/lib.rs",
             "pub fn bad() { let _ = rand::thread_rng(); }\n",
             "crates/sp-gojson/src/lib.rs:1: rand::thread_rng in core crate sp-gojson",
+        ),
+        (
+            "query-time",
+            "crates/sp-query/src/lib.rs",
+            "pub fn bad() { let _ = std::time::SystemTime::now(); }\n",
+            "crates/sp-query/src/lib.rs:1: std::time in core crate sp-query",
+        ),
+        (
+            "rules-fs",
+            "crates/sp-rules/src/lib.rs",
+            "pub fn bad() { let _ = std::fs::read(\"x\"); }\n",
+            "crates/sp-rules/src/lib.rs:1: std::fs in core crate sp-rules",
         ),
     ] {
         let tree = Tree::new(&format!("p4-prim-{krate}"), "");

@@ -23,7 +23,7 @@ http = "1"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["http1", "client"] }
 hyper-util = { version = "0.1", features = ["tokio", "http1", "client", "client-legacy"] }
-tokio = { version = "1.54.1", default-features = false, features = ["rt-multi-thread", "net", "io-util", "sync", "time", "macros", "signal"] }
+tokio = { version = "1.54.1", default-features = false, features = ["rt-multi-thread", "net", "io-util", "sync", "time", "macros"] }
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std"] }
 tokio-rustls = { version = "0.26.4", default-features = false }
 rustls-pki-types = { version = "1.16.0", features = ["std"] }

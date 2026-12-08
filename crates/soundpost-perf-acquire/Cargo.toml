@@ -11,4 +11,4 @@ workspace = true
 [dependencies]
 sp-native = { version = "0.0.0", path = "../sp-native" }
 serde_json = "1.0.154"
-tokio = { version = "1.54.1", default-features = false, features = ["rt-multi-thread", "net", "io-util", "sync", "time", "macros", "signal"] }
+tokio = { version = "1.54.1", default-features = false, features = ["rt-multi-thread", "net", "io-util", "sync", "time", "macros"] }

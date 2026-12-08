@@ -168,6 +168,7 @@ pub enum Value {
     Bool(bool),
     Int(i64),
     Uint(u64),
+    Uint8(u8),
     Float(f64),
     Complex(f64, f64),
     String(String),
@@ -233,6 +234,7 @@ impl Value {
             Self::Bool(b) => *b,
             Self::Int(i) => *i != 0,
             Self::Uint(u) => *u != 0,
+            Self::Uint8(u) => *u != 0,
             Self::Float(f) => *f != 0.0,
             Self::Complex(re, im) => *re != 0.0 || *im != 0.0,
             Self::String(s) => !s.is_empty(),
@@ -256,6 +258,7 @@ impl Value {
             Self::Bool(_) => "bool",
             Self::Int(_) => "int",
             Self::Uint(_) => "uint64",
+            Self::Uint8(_) => "uint8",
             Self::Float(_) => "float64",
             Self::Complex(_, _) => "complex128",
             Self::String(_) => "string",
@@ -278,6 +281,7 @@ impl Value {
             Self::Bool(b) => FmtValue::Bool(*b),
             Self::Int(i) => FmtValue::Int(*i),
             Self::Uint(u) => FmtValue::Uint(*u),
+            Self::Uint8(u) => FmtValue::Uint(u64::from(*u)),
             Self::Float(f) => FmtValue::Float(*f),
             Self::Complex(r, i) => FmtValue::Complex(*r, *i),
             Self::String(s) => FmtValue::Str(s.clone()),
@@ -351,6 +355,7 @@ impl Value {
         match self {
             Self::Int(i) => *i,
             Self::Uint(u) => *u as i64,
+            Self::Uint8(u) => i64::from(*u),
             Self::Duration(d) => *d,
             Self::Month(m) => i64::from(*m),
             Self::Weekday(w) => i64::from(*w),
@@ -382,6 +387,7 @@ impl Value {
         match self {
             Self::Int(i) => *i as f64,
             Self::Uint(u) => *u as f64,
+            Self::Uint8(u) => f64::from(*u),
             Self::Float(f) => *f,
             Self::Duration(d) => *d as f64,
             Self::Month(m) => f64::from(*m),
@@ -399,8 +405,8 @@ impl Value {
     }
 
     /// Exact Go `text/template` value comparison (`eq`/`ne`/`lt`/`le`/`gt`/`ge`).
-    /// Returns `Ok((ordering_if_ordered, equal))` or `Err(reason)` if incomparable types.
-    pub fn go_compare(&self, other: &Value) -> Result<(Option<Ordering>, bool), String> {
+    /// Returns `Ok(CompareOutcome)` or `Err(reason)` if incomparable types.
+    pub fn go_compare(&self, other: &Value) -> Result<CompareOutcome, String> {
         let norm_signed = |v: &Value| -> Option<i64> {
             match v {
                 Value::Int(i) => Some(*i),
@@ -410,58 +416,78 @@ impl Value {
                 _ => None,
             }
         };
+        let norm_unsigned = |v: &Value| -> Option<u64> {
+            match v {
+                Value::Uint(u) => Some(*u),
+                Value::Uint8(u) => Some(u64::from(*u)),
+                _ => None,
+            }
+        };
 
         if matches!(self, Value::Nil) || matches!(other, Value::Nil) {
-            return Ok((
-                None,
+            return Ok(CompareOutcome::EqOnly(
                 matches!(self, Value::Nil) && matches!(other, Value::Nil),
             ));
         }
 
         if let Some(ai) = norm_signed(self) {
             if let Some(bi) = norm_signed(other) {
-                return Ok((Some(ai.cmp(&bi)), ai == bi));
+                return Ok(CompareOutcome::Ordered(ai.cmp(&bi)));
             }
-            if let Value::Uint(bu) = other {
+            if let Some(bu) = norm_unsigned(other) {
                 if ai < 0 {
-                    return Ok((Some(Ordering::Less), false));
+                    return Ok(CompareOutcome::Ordered(Ordering::Less));
                 }
                 let au = ai as u64;
-                return Ok((Some(au.cmp(bu)), au == *bu));
+                return Ok(CompareOutcome::Ordered(au.cmp(&bu)));
             }
             return Err("incompatible types for comparison".to_string());
         }
-        if let Value::Uint(au) = self {
+        if let Some(au) = norm_unsigned(self) {
             if let Some(bi) = norm_signed(other) {
                 if bi < 0 {
-                    return Ok((Some(Ordering::Greater), false));
+                    return Ok(CompareOutcome::Ordered(Ordering::Greater));
                 }
                 let bu = bi as u64;
-                return Ok((Some(au.cmp(&bu)), *au == bu));
+                return Ok(CompareOutcome::Ordered(au.cmp(&bu)));
             }
-            if let Value::Uint(bu) = other {
-                return Ok((Some(au.cmp(bu)), au == bu));
+            if let Some(bu) = norm_unsigned(other) {
+                return Ok(CompareOutcome::Ordered(au.cmp(&bu)));
             }
             return Err("incompatible types for comparison".to_string());
         }
 
         match (self, other) {
-            (Value::String(a), Value::String(b)) => Ok((Some(a.cmp(b)), a == b)),
-            (Value::Bool(a), Value::Bool(b)) => Ok((None, a == b)),
+            (Value::String(a), Value::String(b)) => Ok(CompareOutcome::Ordered(a.cmp(b))),
+            (Value::Bool(a), Value::Bool(b)) => Ok(CompareOutcome::EqOnly(a == b)),
             (Value::Float(a), Value::Float(b)) => {
                 if a.is_nan() || b.is_nan() {
-                    Ok((None, false))
+                    Ok(CompareOutcome::UnorderedFloat)
                 } else {
-                    Ok((a.partial_cmp(b), a == b))
+                    Ok(CompareOutcome::Ordered(
+                        a.partial_cmp(b).unwrap_or(Ordering::Equal),
+                    ))
                 }
             }
-            (Value::Complex(ar, ai), Value::Complex(br, bi)) => Ok((None, ar == br && ai == bi)),
-            (Value::Time(a), Value::Time(b)) => Ok((
-                None,
+            (Value::Complex(ar, ai), Value::Complex(br, bi)) => {
+                Ok(CompareOutcome::EqOnly(ar == br && ai == bi))
+            }
+            (Value::Time(a), Value::Time(b)) => Ok(CompareOutcome::EqOnly(
                 a.unix_secs == b.unix_secs && a.nsec == b.nsec && a.zone_name == b.zone_name,
             )),
-            (Value::Location(a), Value::Location(b)) => Ok((None, a == b)),
+            (Value::Location(a), Value::Location(b)) => Ok(CompareOutcome::EqOnly(a == b)),
             _ => Err("incompatible types for comparison".to_string()),
         }
     }
+}
+
+/// Result of Go `text/template` value comparison (`eq`/`ne`/`lt`/`le`/`gt`/`ge`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompareOutcome {
+    /// Values have a total ordering (`int`, `uint`, finite `float64`, `string`).
+    Ordered(Ordering),
+    /// Both values are `float64` and at least one is `NaN`: all `<, <=, >, >=, ==` are `false`, `!=` is `true`.
+    UnorderedFloat,
+    /// Values support equality (`eq`/`ne`) only (`bool`, `complex128`, `time.Time`, `*time.Location`, `nil`).
+    EqOnly(bool),
 }

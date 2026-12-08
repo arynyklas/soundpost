@@ -5,5 +5,18 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[dependencies]
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+sha2 = { version = "0.11.2", default-features = false }
+sp-auth = { version = "0.0.0", path = "../sp-auth" }
+sp-model = { version = "0.0.0", path = "../sp-model" }
+sp-query = { version = "0.0.0", path = "../sp-query" }
+sp-sim = { version = "0.0.0", path = "../sp-sim" }
+
+[dev-dependencies]
+sp-auth = { version = "0.0.0", path = "../sp-auth", features = ["testing"] }
+sp-goregex = { version = "0.0.0", path = "../sp-goregex" }
+
 [lints]
 workspace = true

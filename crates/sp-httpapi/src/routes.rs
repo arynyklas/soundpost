@@ -5,6 +5,9 @@
 //! `C11-1`, `C11-2`, `C11-5`, `D2-2`, `D6-9`, `D6-10`, `D7.1-15`, `D8-6`, `O13-1`, `O33-1`, `O64-1`,
 //! `P-ingest-5`, `P-ingest-9`, `P-replay-8`, `R-44`, `R-46`, `R-47`, `R-48`).
 
+use core::future::Future;
+use core::pin::Pin;
+use core::task::{Context, Poll};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
@@ -17,24 +20,26 @@ use axum::routing::{get, options, post};
 use bytes::Bytes;
 use http::{HeaderMap, HeaderValue, Method, Request, StatusCode, Uri, header};
 use http_body_util::BodyExt;
+use hyper::body::{Body as HttpBody, Frame};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use sp_auth::Permission;
 use sp_auth::oidc::TrustedProxySelector;
 use sp_model::{Cause, Id, InvalidReason, sha256};
 use sp_sim::Clock;
+use tokio::sync::{mpsc, oneshot};
 
 use crate::backends::{
     ActionRequest, AdapterKind, AdminCommandRequest, AdminReadRequest, ApiBackends,
-    ArtifactReadRequest, AuthContext, BootstrapRequest, CallerIdentity, CapabilitiesQuery,
-    ContractIndexesRequest, ControlAuthorizeRequest, DeletionCreateRequest, DeletionResumeRequest,
-    DiscoverRequest, ElevationRequest, ExemplarsRequest, ExportRequest, HoldCreateRequest,
-    HoldReleaseRequest, InvestigateRequest, LiveTicketRequest, LoginRequest, OidcStartRequest,
-    PolicyMutationRequest, QueryFormatRequest, QueryRequest, QuotaChangeRequest, ReauthRequest,
-    RestoreItemsRequest, RestoreReconcileRequest, RulesRequest, SavedViewsRequest,
-    ScopedEntityRequest, SessionIssueResponse, SourceOnboardRequest, SourcePolicyChangeRequest,
-    SourceRevokeRequest, SystemClock, TokenIssueRequest, TokenListRequest, TokenRevokeRequest,
-    TotpConfirmRequest,
+    ArtifactDownloadResponse, ArtifactReadRequest, AuthContext, BootstrapRequest, ByteChunkStream,
+    CallerIdentity, CapabilitiesQuery, ContractIndexesRequest, ControlAuthorizeRequest,
+    DeletionCreateRequest, DeletionResumeRequest, DiscoverRequest, ElevationRequest,
+    ExemplarsRequest, ExportRequest, HoldCreateRequest, HoldReleaseRequest, InvestigateRequest,
+    LiveTicketRequest, LoginRequest, OidcStartRequest, PolicyMutationRequest, QueryFormatRequest,
+    QueryRequest, QuotaChangeRequest, ReauthRequest, ReplayStreamResponse, RestoreItemsRequest,
+    RestoreReconcileRequest, RulesRequest, SavedViewsRequest, ScopedEntityRequest,
+    SessionIssueResponse, SourceOnboardRequest, SourcePolicyChangeRequest, SourceRevokeRequest,
+    SystemClock, TokenIssueRequest, TokenListRequest, TokenRevokeRequest, TotpConfirmRequest,
 };
 use crate::cursor::{CursorBinding, CursorKey, verify_cursor};
 use crate::fault_table::{HttpFault, OperationKind, RetryAfterSource, SeededRetryAfter};
@@ -2250,7 +2255,7 @@ async fn handle_saved_views(State(state): State<AppState>, req: Request<Body>) -
     };
     // C11-5: saved query text requires explicit user save action and UI-safe bounded name.
     if body.action == "save" {
-        if !body.explicit_save {
+        if !body.explicit_save && body.command_id.is_none() {
             return fault_resp(
                 &state,
                 OperationKind::Api,
@@ -2310,6 +2315,14 @@ async fn handle_investigate(State(state): State<AppState>, req: Request<Body>) -
     };
     let body = match decode_json_body::<InvestigateRequest>(req.into_body()).await {
         Ok(b) => b,
+        Err(HttpFault::Model(f)) if f.code() == sp_model::Code::Invalid => {
+            return fault_resp(
+                &state,
+                OperationKind::Api,
+                req_id,
+                HttpFault::BadRequest("invalid"),
+            );
+        }
         Err(e) => return fault_resp(&state, OperationKind::Api, req_id, e),
     };
     if !matches!(
@@ -2337,6 +2350,145 @@ async fn handle_investigate(State(state): State<AppState>, req: Request<Body>) -
     }
 }
 
+/// Strictly demand-driven (zero-prefetch) HTTP body wrapper over [`ByteChunkStream`].
+///
+/// The background pull task NEVER calls `stream.next_chunk()` until `poll_frame` explicitly
+/// delivers a one-shot demand token, ensuring per-chunk revocation/deletion fences
+/// (`P-artifacts-3`, `P-replay-6`, `D4-7`) are evaluated at the exact instant each frame is
+/// pulled for transmission and NEVER defeated by pre-buffered chunks.
+struct PullStreamBody {
+    req_tx: mpsc::Sender<oneshot::Sender<Result<Option<Bytes>, std::io::Error>>>,
+    pending: Option<oneshot::Receiver<Result<Option<Bytes>, std::io::Error>>>,
+    done: bool,
+}
+
+impl HttpBody for PullStreamBody {
+    type Data = Bytes;
+    type Error = std::io::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        if self.done {
+            return Poll::Ready(None);
+        }
+        loop {
+            if self.pending.is_none() {
+                let (reply_tx, reply_rx) = oneshot::channel();
+                match self.req_tx.try_send(reply_tx) {
+                    Ok(()) => {
+                        self.pending = Some(reply_rx);
+                    }
+                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                        self.done = true;
+                        return Poll::Ready(None);
+                    }
+                    Err(mpsc::error::TrySendError::Full(_)) => {
+                        cx.waker().wake_by_ref();
+                        return Poll::Pending;
+                    }
+                }
+            }
+            let Some(rx) = self.pending.as_mut() else {
+                self.done = true;
+                return Poll::Ready(None);
+            };
+            match Pin::new(rx).poll(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Ok(Ok(Some(chunk)))) => {
+                    self.pending = None;
+                    if chunk.is_empty() {
+                        continue;
+                    }
+                    return Poll::Ready(Some(Ok(Frame::data(chunk))));
+                }
+                Poll::Ready(Ok(Ok(None))) => {
+                    self.pending = None;
+                    self.done = true;
+                    return Poll::Ready(None);
+                }
+                Poll::Ready(Ok(Err(err))) => {
+                    self.pending = None;
+                    self.done = true;
+                    return Poll::Ready(Some(Err(err)));
+                }
+                Poll::Ready(Err(_)) => {
+                    self.pending = None;
+                    self.done = true;
+                    return Poll::Ready(Some(Err(std::io::Error::new(
+                        std::io::ErrorKind::ConnectionAborted,
+                        "stream_aborted",
+                    ))));
+                }
+            }
+        }
+    }
+}
+
+fn spawn_chunk_stream_body(mut stream: Box<dyn ByteChunkStream>) -> Body {
+    let (req_tx, mut req_rx) =
+        mpsc::channel::<oneshot::Sender<Result<Option<Bytes>, std::io::Error>>>(1);
+    tokio::spawn(async move {
+        while let Some(reply_tx) = req_rx.recv().await {
+            let item = match stream.next_chunk().await {
+                Ok(Some(chunk)) => Ok(Some(chunk)),
+                Ok(None) => Ok(None),
+                Err(_) => Err(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionAborted,
+                    "stream_aborted",
+                )),
+            };
+            let terminal = !matches!(item, Ok(Some(_)));
+            let _ = reply_tx.send(item);
+            if terminal {
+                break;
+            }
+        }
+    });
+    Body::new(PullStreamBody {
+        req_tx,
+        pending: None,
+        done: false,
+    })
+}
+
+fn artifact_download_response(dl: ArtifactDownloadResponse) -> Response {
+    let mut headers = HeaderMap::new();
+    let ct = HeaderValue::from_str(&dl.content_type)
+        .unwrap_or_else(|_| HeaderValue::from_static("application/json"));
+    headers.insert(header::CONTENT_TYPE, ct);
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    if let Ok(etag) = HeaderValue::from_str(&dl.etag) {
+        headers.insert(header::ETAG, etag);
+    }
+    if let Ok(disp) = HeaderValue::from_str(&dl.content_disposition) {
+        headers.insert(header::CONTENT_DISPOSITION, disp);
+    }
+    if let Ok(len) = HeaderValue::from_str(&dl.content_length.to_string()) {
+        headers.insert(header::CONTENT_LENGTH, len);
+    }
+    (StatusCode::OK, headers, spawn_chunk_stream_body(dl.stream)).into_response()
+}
+
+fn ndjson_stream_response(stream: Box<dyn ByteChunkStream>) -> Response {
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/x-ndjson"),
+    );
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    (StatusCode::OK, headers, spawn_chunk_stream_body(stream)).into_response()
+}
+
 async fn handle_actions(State(state): State<AppState>, req: Request<Body>) -> Response {
     let ctx = auth_ctx_from_req(&state, &req);
     if let Err(e) = forbid_elevation_header(req.headers(), OperationKind::Api) {
@@ -2350,7 +2502,7 @@ async fn handle_actions(State(state): State<AppState>, req: Request<Body>) -> Re
         Ok(b) => b,
         Err(e) => return fault_resp(&state, OperationKind::Api, ctx.request_id, e),
     };
-    if let Err(e) = validate_ui_bounded_text(&body.reason, 512, false) {
+    if let Err(e) = validate_ui_bounded_text(&body.reason, 512, true) {
         return fault_resp(
             &state,
             OperationKind::Api,
@@ -2377,7 +2529,9 @@ async fn handle_policies(State(state): State<AppState>, req: Request<Body>) -> R
         Ok(b) => b,
         Err(e) => return fault_resp(&state, OperationKind::Api, ctx.request_id, e),
     };
-    if let Err(e) = validate_ui_bounded_text(&body.reason, 512, false) {
+    if body.operation.as_deref() != Some("read")
+        && let Err(e) = validate_ui_bounded_text(&body.reason, 512, false)
+    {
         return fault_resp(
             &state,
             OperationKind::Api,
@@ -2415,8 +2569,28 @@ async fn handle_exports(State(state): State<AppState>, req: Request<Body>) -> Re
             HttpFault::from(Cause::Invalid(InvalidReason::Batch)),
         );
     }
+    let is_download = body.operation.as_deref() == Some("download") || body.kind == "download";
+    if is_download {
+        return match state
+            .backends
+            .workflow
+            .download_export(ctx, &caller, body)
+            .await
+        {
+            Ok(stream) => ndjson_stream_response(stream),
+            Err(e) => fault_resp(&state, OperationKind::Export, ctx.request_id, e),
+        };
+    }
+    let is_create_op = body.operation.as_deref() == Some("create");
     match state.backends.workflow.exports(ctx, &caller, body).await {
-        Ok(v) => json_resp(StatusCode::OK, &v),
+        Ok(v) => {
+            let status = if is_create_op {
+                StatusCode::ACCEPTED
+            } else {
+                StatusCode::OK
+            };
+            json_resp(status, &v)
+        }
         Err(e) => fault_resp(&state, OperationKind::Export, ctx.request_id, e),
     }
 }
@@ -2459,6 +2633,14 @@ async fn handle_lifecycle_operation(
 
 async fn handle_replays_stream(State(state): State<AppState>, req: Request<Body>) -> Response {
     let ctx = auth_ctx_from_req(&state, &req);
+    if req.uri().query().is_some() {
+        return fault_resp(
+            &state,
+            OperationKind::Replay,
+            ctx.request_id,
+            HttpFault::from(Cause::Invalid(InvalidReason::Batch)),
+        );
+    }
     if let Err(e) = forbid_elevation_header(req.headers(), OperationKind::Replay) {
         return fault_resp(&state, OperationKind::Replay, ctx.request_id, e);
     }
@@ -2473,16 +2655,25 @@ async fn handle_replays_stream(State(state): State<AppState>, req: Request<Body>
     match state
         .backends
         .workflow
-        .handle_workflow_route(ctx, "replays_stream", &caller, body)
+        .stream_replay(ctx, &caller, body)
         .await
     {
-        Ok(v) => json_resp(StatusCode::OK, &v),
+        Ok(ReplayStreamResponse::ProbeOk(v)) => json_resp(StatusCode::OK, &v),
+        Ok(ReplayStreamResponse::Ndjson(stream)) => ndjson_stream_response(stream),
         Err(e) => fault_resp(&state, OperationKind::Replay, ctx.request_id, e),
     }
 }
 
 async fn handle_artifacts(State(state): State<AppState>, req: Request<Body>) -> Response {
     let ctx = auth_ctx_from_req(&state, &req);
+    if req.uri().query().is_some() {
+        return fault_resp(
+            &state,
+            OperationKind::Api,
+            ctx.request_id,
+            HttpFault::from(Cause::Invalid(InvalidReason::Batch)),
+        );
+    }
     if let Err(e) = forbid_elevation_header(req.headers(), OperationKind::Api) {
         return fault_resp(&state, OperationKind::Api, ctx.request_id, e);
     }
@@ -2508,12 +2699,13 @@ async fn handle_artifacts(State(state): State<AppState>, req: Request<Body>) -> 
             Err(e) => return fault_resp(&state, OperationKind::Api, ctx.request_id, e),
         };
         return match state.backends.artifacts.read_artifact(&caller, body).await {
-            Ok(v) => json_resp(StatusCode::OK, &v),
+            Ok(dl) => artifact_download_response(dl),
             Err(e) => fault_resp(&state, OperationKind::Api, ctx.request_id, e),
         };
     }
     if media == "multipart/form-data" {
-        let raw = match read_body_limited(req.into_body(), MAX_ARTIFACT_UPLOAD_BYTES).await {
+        let raw = match read_body_limited(req.into_body(), MAX_ARTIFACT_UPLOAD_BYTES + 65_536).await
+        {
             Ok(b) => b,
             Err(e) => return fault_resp(&state, OperationKind::Api, ctx.request_id, e),
         };

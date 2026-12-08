@@ -540,7 +540,11 @@ pub fn expand_bytes(
                     .iter()
                     .enumerate()
                     .skip(1)
-                    .find(|(_, s)| s.as_bytes() == name)
+                    .find(|(idx, s)| {
+                        s.as_bytes() == name
+                            && idx * 2 + 1 < match_idx.len()
+                            && match_idx[idx * 2] >= 0
+                    })
                     .map(|(idx, _)| idx)
             };
             if let Some(g) = group

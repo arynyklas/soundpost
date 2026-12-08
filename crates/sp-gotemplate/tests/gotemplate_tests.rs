@@ -438,3 +438,158 @@ fn go_template_differential_edge_regressions() {
         "2023-11-14 22:13:20.5 +0000 UTC"
     );
 }
+
+#[test]
+fn to_date_in_zone_matches_go_parse_in_location_dst_gap_and_overlap() {
+    // Europe/London (GMT 0 <-> BST +1)
+    assert_eq!(
+        eval(
+            "{{ (toDateInZone \"2006-01-02 15:04:05\" \"Europe/London\" \"2026-03-29 01:30:00\").Unix }}",
+            &[]
+        ),
+        "1774747800"
+    );
+    assert_eq!(
+        eval(
+            "{{ (toDateInZone \"2006-01-02 15:04:05\" \"Europe/London\" \"2026-10-25 01:30:00\").Unix }}",
+            &[]
+        ),
+        "1792891800"
+    );
+    // America/New_York (EST -5 <-> EDT -4)
+    assert_eq!(
+        eval(
+            "{{ (toDateInZone \"2006-01-02 15:04:05\" \"America/New_York\" \"2026-03-08 02:30:00\").Unix }}",
+            &[]
+        ),
+        "1772951400"
+    );
+    assert_eq!(
+        eval(
+            "{{ (toDateInZone \"2006-01-02 15:04:05\" \"America/New_York\" \"2026-11-01 01:30:00\").Unix }}",
+            &[]
+        ),
+        "1793511000"
+    );
+    // Australia/Lord_Howe (+10:30 <-> +11:00 half-hour DST)
+    assert_eq!(
+        eval(
+            "{{ (toDateInZone \"2006-01-02 15:04:05\" \"Australia/Lord_Howe\" \"2026-10-04 02:15:00\").Unix }}",
+            &[]
+        ),
+        "1791042300"
+    );
+    assert_eq!(
+        eval(
+            "{{ (toDateInZone \"2006-01-02 15:04:05\" \"Australia/Lord_Howe\" \"2026-04-05 01:45:00\").Unix }}",
+            &[]
+        ),
+        "1775315700"
+    );
+    // Europe/Dublin (negative DST: GMT 0 <-> IST +1)
+    assert_eq!(
+        eval(
+            "{{ (toDateInZone \"2006-01-02 15:04:05\" \"Europe/Dublin\" \"2026-03-29 01:30:00\").Unix }}",
+            &[]
+        ),
+        "1774747800"
+    );
+    assert_eq!(
+        eval(
+            "{{ (toDateInZone \"2006-01-02 15:04:05\" \"Europe/Dublin\" \"2026-10-25 01:30:00\").Unix }}",
+            &[]
+        ),
+        "1792891800"
+    );
+    // Pacific/Chatham (+12:45 <-> +13:45 quarter-hour offset DST)
+    assert_eq!(
+        eval(
+            "{{ (toDateInZone \"2006-01-02 15:04:05\" \"Pacific/Chatham\" \"2026-09-27 03:00:00\").Unix }}",
+            &[]
+        ),
+        "1790432100"
+    );
+    assert_eq!(
+        eval(
+            "{{ (toDateInZone \"2006-01-02 15:04:05\" \"Pacific/Chatham\" \"2026-04-05 03:00:00\").Unix }}",
+            &[]
+        ),
+        "1775312100"
+    );
+    // America/St_Johns (-03:30 <-> -02:30 negative half-hour DST)
+    assert_eq!(
+        eval(
+            "{{ (toDateInZone \"2006-01-02 15:04:05\" \"America/St_Johns\" \"2026-03-08 02:30:00\").Unix }}",
+            &[]
+        ),
+        "1772946000"
+    );
+    assert_eq!(
+        eval(
+            "{{ (toDateInZone \"2006-01-02 15:04:05\" \"America/St_Johns\" \"2026-11-01 01:30:00\").Unix }}",
+            &[]
+        ),
+        "1793505600"
+    );
+}
+
+#[test]
+fn printf_go124_handles_dynamic_star_width_prec_extra_badindex_and_prequote_truncation() {
+    // Dynamic `*` width and precision mixed with `Value::Uint8`.
+    assert_eq!(
+        eval("{{ printf \"%*d %T\" 5 42 (index \"a\" 0) }}", &[]),
+        "   42 uint8"
+    );
+    assert_eq!(
+        eval(
+            "{{ printf \"%*.*s %T\" 6 2 \"hello\" (index \"a\" 0) }}",
+            &[]
+        ),
+        "    he uint8"
+    );
+    assert_eq!(
+        eval("{{ printf \"%[2]*[1]d %[3]T\" 42 5 (index \"a\" 0) }}", &[]),
+        "   42 uint8"
+    );
+    // Explicit index reuse with `#` flag before `[n]`.
+    assert_eq!(
+        eval("{{ printf \"%[1]T %[1]d %#[1]v\" (index \"a\" 0) }}", &[]),
+        "uint8 97 0x61"
+    );
+    // Extra trailing arguments after `Value::Uint8` MUST emit `%!(EXTRA ...)`.
+    assert_eq!(
+        eval("{{ printf \"%T\" (index \"a\" 0) \"extra\" }}", &[]),
+        "uint8%!(EXTRA string=extra)"
+    );
+    assert_eq!(
+        eval("{{ printf \"%d\" 1 (index \"a\" 0) }}", &[]),
+        "1%!(EXTRA uint8=97)"
+    );
+    // Out-of-range explicit argument index MUST emit BADINDEX (not MISSING) and suppress EXTRA.
+    assert_eq!(
+        eval("{{ printf \"%[99]T\" (index \"a\" 0) }}", &[]),
+        "%!T(BADINDEX)"
+    );
+    assert_eq!(
+        eval("{{ printf \"%[0]T\" (index \"a\" 0) }}", &[]),
+        "%!T(BADINDEX)"
+    );
+    // Precision on `%q` truncates the input string BEFORE quoting (not the quoted output).
+    assert_eq!(
+        eval("{{ printf \"%.2q\" \"abc\u{10D70}\" }}", &[]),
+        "\"ab\""
+    );
+    assert_eq!(
+        eval("{{ printf \"%15q\" \"a\u{10D70}\" }}", &[]),
+        "  \"a\\U00010d70\""
+    );
+    // `%#q` backquotes printable-for-backquote Unicode 16+ runes; `%+q` escapes to ASCII.
+    assert_eq!(
+        eval("{{ printf \"%#q\" \"a\u{10D70}\" }}", &[]),
+        "`a\u{10D70}`"
+    );
+    assert_eq!(
+        eval("{{ printf \"%+q\" \"a\u{10D70}\" }}", &[]),
+        "\"a\\U00010d70\""
+    );
+}

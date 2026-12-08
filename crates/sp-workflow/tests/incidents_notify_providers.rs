@@ -895,7 +895,7 @@ fn outbox_fencing_unknown_visibility_retry_budget_hmac_ssrf_and_sp_sim_campaign(
 }
 
 // obligation: O9-1, O11-1, O17-1, O92-1, O93-1
-// pending Task 4.6: D4-7
+// obligation: D4-7
 #[test]
 fn service_health_exports_epoch_fencing_and_console_helpers() {
     // 1. Node readiness evaluation

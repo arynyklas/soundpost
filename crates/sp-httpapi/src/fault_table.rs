@@ -173,6 +173,8 @@ pub struct WireFaultEnvelope {
     pub route_hints: Vec<RouteHint>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stale_shards: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_version: Option<String>,
 }
 
 /// Result of mapping a fault onto the HTTP wire surface.
@@ -253,6 +255,7 @@ pub fn map_fault(
                 request_id: req_id,
                 route_hints: Vec::new(),
                 stale_shards: Vec::new(),
+                current_version: None,
             },
         };
     }
@@ -315,6 +318,7 @@ pub fn map_fault(
             request_id: req_id,
             route_hints: Vec::new(),
             stale_shards: Vec::new(),
+            current_version: None,
         },
     }
 }
@@ -330,10 +334,17 @@ pub enum HttpFault {
     UnsupportedMediaType,
     /// Schema/validation failure on ingestion (`422`, `D6-9`, `P-ingest-9`) with static bounded reason code.
     SchemaInvalid(&'static str),
+    /// Generic `400 Bad Request` (`code: "invalid"`) with explicit static bounded reason code.
+    BadRequest(&'static str),
     /// Mixed-slot batch refusal (`422`, `D6-10`) carrying ONLY safe slot hints, zero raw payload.
     MixedSlot { route_hints: Vec<RouteHint> },
     /// Optimistic revision/version conflict (`409`, `retryable: false`).
     RevisionStale,
+    /// Optimistic version conflict carrying the authoritative current version (`409`, `C07-4`, `C08-1`).
+    VersionConflict {
+        detail: &'static str,
+        current_version: u64,
+    },
     /// Explicit rate-limit / throttle refusal with caller-bounded `Retry-After` (>= 1 s) (`O13-1`).
     RateLimited { retry_after_secs: u64 },
     /// Read behind requested cut naming the stale shards (`O64-1`).
@@ -347,6 +358,13 @@ pub enum HttpFault {
         category: &'static str,
         source_range: SourceRange,
         detail: &'static str,
+    },
+    /// Owned C06 query language error with owned static-safe strings from `sp-query` (`D8-6`, `400`).
+    LanguageOwned {
+        language_code: String,
+        category: String,
+        source_range: SourceRange,
+        detail: String,
     },
 }
 
@@ -452,6 +470,53 @@ impl HttpFault {
                 });
                 (StatusCode::BAD_REQUEST, headers, raw).into_response()
             }
+            HttpFault::LanguageOwned {
+                language_code,
+                category,
+                source_range,
+                detail,
+            } => {
+                let clean_code = if !language_code.is_empty()
+                    && language_code.len() <= 96
+                    && language_code
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+                {
+                    language_code
+                } else {
+                    "syntax.error".to_owned()
+                };
+                let clean_cat = sanitize_reason_code(&category, "syntax").to_owned();
+                let clean_detail: String = detail
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(256)
+                    .collect();
+                let body = LanguageFault {
+                    code: "language".to_owned(),
+                    language_code: clean_code,
+                    category: clean_cat,
+                    source_range,
+                    detail: if clean_detail.is_empty() {
+                        "language error".to_owned()
+                    } else {
+                        clean_detail
+                    },
+                    request_id: request_id.to_string(),
+                };
+                let mut headers = HeaderMap::new();
+                headers.insert(
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("application/json"),
+                );
+                headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+                let raw = serde_json::to_string(&body).unwrap_or_else(|_| {
+                    format!(
+                        "{{\"code\":\"language\",\"language_code\":\"syntax.error\",\"category\":\"syntax\",\"detail\":\"language error\",\"request_id\":\"{request_id}\"}}"
+                    )
+                });
+                (StatusCode::BAD_REQUEST, headers, raw).into_response()
+            }
             _ => unreachable!("every non-Language HttpFault produces a mapping"),
         }
     }
@@ -475,6 +540,7 @@ impl HttpFault {
                     request_id: request_id.to_string(),
                     route_hints: Vec::new(),
                     stale_shards: Vec::new(),
+                    current_version: None,
                 },
             }),
             HttpFault::SchemaInvalid(detail) => Some(HttpFaultMapping {
@@ -487,6 +553,20 @@ impl HttpFault {
                     request_id: request_id.to_string(),
                     route_hints: Vec::new(),
                     stale_shards: Vec::new(),
+                    current_version: None,
+                },
+            }),
+            HttpFault::BadRequest(detail) => Some(HttpFaultMapping {
+                status: StatusCode::BAD_REQUEST,
+                retry_after_secs: None,
+                envelope: WireFaultEnvelope {
+                    code: Code::Invalid.as_str().to_owned(),
+                    retryable: false,
+                    detail: sanitize_reason_code(detail, "invalid").to_owned(),
+                    request_id: request_id.to_string(),
+                    route_hints: Vec::new(),
+                    stale_shards: Vec::new(),
+                    current_version: None,
                 },
             }),
             HttpFault::MixedSlot { route_hints } => Some(HttpFaultMapping {
@@ -504,6 +584,7 @@ impl HttpFault {
                         .take(sp_model::MAX_RECORDS)
                         .collect(),
                     stale_shards: Vec::new(),
+                    current_version: None,
                 },
             }),
             HttpFault::RevisionStale => Some(HttpFaultMapping {
@@ -516,18 +597,36 @@ impl HttpFault {
                     request_id: request_id.to_string(),
                     route_hints: Vec::new(),
                     stale_shards: Vec::new(),
+                    current_version: None,
+                },
+            }),
+            HttpFault::VersionConflict {
+                detail,
+                current_version,
+            } => Some(HttpFaultMapping {
+                status: StatusCode::CONFLICT,
+                retry_after_secs: None,
+                envelope: WireFaultEnvelope {
+                    code: Code::Conflict.as_str().to_owned(),
+                    retryable: false,
+                    detail: sanitize_reason_code(detail, "conflict").to_owned(),
+                    request_id: request_id.to_string(),
+                    route_hints: Vec::new(),
+                    stale_shards: Vec::new(),
+                    current_version: Some(sp_model::format_canonical_u64(*current_version)),
                 },
             }),
             HttpFault::RateLimited { retry_after_secs } => Some(HttpFaultMapping {
                 status: StatusCode::TOO_MANY_REQUESTS,
                 retry_after_secs: Some((*retry_after_secs).max(1)),
                 envelope: WireFaultEnvelope {
-                    code: Code::Quota.as_str().to_owned(),
+                    code: "rate_limited".to_owned(),
                     retryable: true,
                     detail: "rate_limited".to_owned(),
                     request_id: request_id.to_string(),
                     route_hints: Vec::new(),
                     stale_shards: Vec::new(),
+                    current_version: None,
                 },
             }),
             HttpFault::StaleShards { shards, retryable } => Some(HttpFaultMapping {
@@ -544,9 +643,10 @@ impl HttpFault {
                     request_id: request_id.to_string(),
                     route_hints: Vec::new(),
                     stale_shards: sanitize_stale_shards(shards),
+                    current_version: None,
                 },
             }),
-            HttpFault::Language { .. } => None,
+            HttpFault::Language { .. } | HttpFault::LanguageOwned { .. } => None,
         }
     }
 }

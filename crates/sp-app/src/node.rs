@@ -32,11 +32,12 @@ use sp_httpapi::live_sse::LiveSseConfig;
 use sp_httpapi::uibundle::UiBundle;
 use sp_ingest::CapturePolicySigner;
 use sp_model::{
-    Cause, Ctx, Fault, Id, InvalidReason, NormalizedBatch, Outcome, Receipt, Refusal, RouteSlot,
+    Cause, Ctx, Cursor, Fault, Id, InvalidReason, NormalizedBatch, Outcome, Receipt, Refusal,
+    RouteSlot, Signal,
 };
 use sp_replica::engine::{
     DiskOpKind, DomainName, GroupIoWork, GroupOutEvent, NodeReadiness, ReplicatedGroup,
-    ReplicatedGroupConfig, ReplicatedNode, StepOutput, WatchdogConfig,
+    ReplicatedGroupConfig, ReplicatedNode, ScannedRow, StepOutput, WatchdogConfig,
 };
 use sp_replica::membership::MembershipController;
 use sp_replica::net::{
@@ -243,6 +244,12 @@ pub struct AppConfig {
     pub acknowledge_uncertain: bool,
     pub live_sse: LiveSseConfig,
     pub proposal_timeout: Duration,
+    pub symbolicate_bin: Option<PathBuf>,
+    pub symbolicate_cgroup_root: Option<PathBuf>,
+    pub worker_interval: Duration,
+    pub notify_egress_allow: Vec<String>,
+    pub notify_ca_file: Option<PathBuf>,
+    pub notify_send_timeout: Duration,
 }
 
 impl AppConfig {
@@ -266,6 +273,12 @@ impl AppConfig {
             acknowledge_uncertain: false,
             live_sse: LiveSseConfig::default(),
             proposal_timeout: DEFAULT_PROPOSAL_TIMEOUT,
+            symbolicate_bin: None,
+            symbolicate_cgroup_root: None,
+            worker_interval: Duration::from_secs(5),
+            notify_egress_allow: Vec::new(),
+            notify_ca_file: None,
+            notify_send_timeout: Duration::from_secs(5),
         }
     }
 
@@ -290,6 +303,12 @@ impl AppConfig {
             acknowledge_uncertain: false,
             live_sse: LiveSseConfig::default(),
             proposal_timeout: DEFAULT_PROPOSAL_TIMEOUT,
+            symbolicate_bin: None,
+            symbolicate_cgroup_root: None,
+            worker_interval: Duration::from_secs(5),
+            notify_egress_allow: Vec::new(),
+            notify_ca_file: None,
+            notify_send_timeout: Duration::from_secs(5),
         }
     }
 }
@@ -393,6 +412,8 @@ pub fn check_or_init_schema_version(data_dir: &Path) -> Result<u8, AppError> {
     Ok(observed)
 }
 
+type ScanSignalReply = oneshot::Sender<Result<(Vec<ScannedRow>, Vec<Cursor>), Fault>>;
+
 /// Commands delivered from callers to the single-owner Raft driver task.
 enum DriverCmd {
     Propose {
@@ -411,6 +432,15 @@ enum DriverCmd {
         slot: RouteSlot,
         key: ReceiptKey,
         reply: oneshot::Sender<Result<Option<sp_storage::meta::Receipt>, Fault>>,
+    },
+    ScanSignal {
+        scope: Box<Scope>,
+        projects: Vec<Id>,
+        signal: Signal,
+        start_ns: i64,
+        end_ns: i64,
+        now_wall_ns: u64,
+        reply: ScanSignalReply,
     },
     MembershipStatus {
         reply: oneshot::Sender<Vec<SlotMembershipStatus>>,
@@ -465,6 +495,9 @@ where
     pub closing: Arc<AtomicBool>,
     pub has_bootstrap_token_file: AtomicBool,
     pub allowed_origins_cache: Arc<Mutex<BTreeSet<String>>>,
+    pub control_group_id: Id,
+    pub phase4: Arc<crate::phase4::Phase4Runtime>,
+    pub phase5: Arc<crate::phase5::Phase5Runtime<D>>,
 }
 
 impl<D> AppCore<D>
@@ -693,13 +726,31 @@ where
                     .is_some_and(|nc| nc.initial_leader == config.node_id),
         );
 
+        let auth = Arc::new(Mutex::new(auth_svc));
+        let artifacts_root = config.data_dir.join("artifacts_store");
+        std::fs::create_dir_all(artifacts_root.join("artifacts"))?;
+        let artifacts_disk = make_disk(&artifacts_root)?;
+        let p5_envelope_key = crate::crypto::decode_hex_32(&keys.envelope_key_hex)?;
+        let phase5 = crate::phase5::Phase5Runtime::open(
+            &config.data_dir,
+            p5_envelope_key,
+            artifacts_disk,
+            control.clone(),
+            auth.clone(),
+            clock.clone(),
+            config.symbolicate_bin.as_deref(),
+            config.symbolicate_cgroup_root.clone(),
+        )?;
+        let worker_interval = config.worker_interval;
+
+        let phase4 = Arc::new(crate::phase4::Phase4Runtime::open(&config.data_dir));
         let core = Arc::new(Self {
             config,
             clock,
             keys,
             policy_signer,
             control,
-            auth: Arc::new(Mutex::new(auth_svc)),
+            auth,
             oidc: Arc::new(Mutex::new(oidc)),
             freshness,
             links: Arc::new(Mutex::new(SetLinkTargetStore::new())),
@@ -717,7 +768,22 @@ where
             closing,
             has_bootstrap_token_file: AtomicBool::new(has_bootstrap_file),
             allowed_origins_cache: Arc::new(Mutex::new(initial_origins)),
+            control_group_id: control_group,
+            phase4,
+            phase5,
         });
+        let outbox_task = crate::phase5::spawn_outbox_worker(core.clone(), worker_interval);
+        *core
+            .phase5
+            .outbox_handle
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(outbox_task);
+        let rules_task = crate::phase4::spawn_rules_worker(core.clone(), worker_interval);
+        *core
+            .phase4
+            .rules_handle
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(rules_task);
         Ok(core)
     }
 
@@ -891,6 +957,36 @@ where
         rx.await.map_err(|_| Fault::from(Cause::Closing))?
     }
 
+    /// Scans all hosted slots for `signal` records visible under `scope` across `projects`
+    /// in `[start_ns, end_ns)` via [`ReplicatedNode::scan_slot_fenced`].
+    pub async fn scan_signal_durable(
+        &self,
+        scope: &Scope,
+        projects: &[Id],
+        signal: Signal,
+        start_ns: i64,
+        end_ns: i64,
+    ) -> Result<(Vec<ScannedRow>, Vec<Cursor>), Fault> {
+        let (tx, rx) = oneshot::channel();
+        let now_wall_ns = self.clock.now_wall().as_nanos();
+        if self
+            .driver_tx
+            .send(DriverCmd::ScanSignal {
+                scope: Box::new(scope.clone()),
+                projects: projects.to_vec(),
+                signal,
+                start_ns,
+                end_ns,
+                now_wall_ns,
+                reply: tx,
+            })
+            .is_err()
+        {
+            return Err(Fault::from(Cause::Closing));
+        }
+        rx.await.map_err(|_| Fault::from(Cause::Closing))?
+    }
+
     /// Opens a real pull-only [`sp_storage::live::Feed`] over the hosted groups' live `ViewCell`s.
     pub fn subscribe_live(
         &self,
@@ -994,9 +1090,29 @@ where
             .map_err(|_| AppError::Membership("raft driver channel closed".to_owned()))?
     }
 
-    /// Gracefully shuts down the Raft driver, peer transport, and live feeds.
+    /// Gracefully shuts down the Raft driver, peer transport, outbox/rules workers, and live feeds.
     pub async fn shutdown(&self) {
         self.closing.store(true, Ordering::Release);
+        let rules_h = self
+            .phase4
+            .rules_handle
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(rh) = rules_h {
+            rh.abort();
+            let _ = tokio::time::timeout(Duration::from_secs(2), rh).await;
+        }
+        let outbox = self
+            .phase5
+            .outbox_handle
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(oh) = outbox {
+            oh.abort();
+            let _ = tokio::time::timeout(Duration::from_secs(2), oh).await;
+        }
         let (tx, rx) = oneshot::channel();
         if self
             .driver_tx
@@ -1390,6 +1506,50 @@ where
                                 None => Err(Fault::from(Cause::Invalid(InvalidReason::Route))),
                             };
                             let _ = reply.send(res);
+                        }
+                        DriverCmd::ScanSignal {
+                            scope,
+                            projects,
+                            signal,
+                            start_ns,
+                            end_ns,
+                            now_wall_ns,
+                            reply,
+                        } => {
+                            let slots: Vec<RouteSlot> = node.slots().map(|(s, _)| s).collect();
+                            let mut all_rows = Vec::new();
+                            let mut watermarks = Vec::new();
+                            let mut first_err: Option<Fault> = None;
+                            for slot in slots {
+                                match node.scan_slot_fenced(
+                                    slot,
+                                    0,
+                                    &scope,
+                                    &projects,
+                                    signal,
+                                    start_ns,
+                                    end_ns,
+                                    now_wall_ns,
+                                ) {
+                                    Ok((mut rows, wm)) => {
+                                        all_rows.append(&mut rows);
+                                        watermarks.push(Cursor {
+                                            group: wm.group,
+                                            index: wm.applied_index,
+                                        });
+                                    }
+                                    Err(err) => {
+                                        first_err = Some(err.fault());
+                                        break;
+                                    }
+                                }
+                            }
+                            if let Some(f) = first_err {
+                                let _ = reply.send(Err(f));
+                            } else {
+                                all_rows.sort_by_key(|r| (r.time_ns, r.slot.get(), r.index));
+                                let _ = reply.send(Ok((all_rows, watermarks)));
+                            }
                         }
                         DriverCmd::MembershipStatus { reply } => {
                             let statuses: Vec<SlotMembershipStatus> = node

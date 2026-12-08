@@ -78,6 +78,8 @@ Registration is bound to execution: a `sim` test runs its suite through `sp_sim:
 | artifacts-crash-sim | sim | sp-artifacts | 16 | 10000 |
 | workflow-outbox-sim | sim | sp-workflow | 16 | 10000 |
 | workflow-backup-sim | sim | sp-workflow | 16 | 10000 |
+| query-scheduler-sim | sim | sp-query | 16 | 10000 |
+| rules-fencing-sim | sim | sp-rules | 16 | 10000 |
 
 | suite | test |
 |---|---|
@@ -230,3 +232,5 @@ Registration is bound to execution: a `sim` test runs its suite through `sp_sim:
 | artifacts-crash-sim | crates/sp-artifacts/tests/artifacts_and_sourcemap.rs::sim_crash_after_fragments_before_publish_leaves_unreadable_orphan_then_resumes_or_cancels_and_gcs |
 | workflow-outbox-sim | crates/sp-workflow/tests/incidents_notify_providers.rs::outbox_fencing_and_lifecycle_journal_sim_campaign |
 | workflow-backup-sim | crates/sp-workflow/tests/retention_backup_restore.rs::retention_deletion_and_backup_restore_sim_campaign |
+| query-scheduler-sim | crates/sp-query/tests/query_contract.rs::query_admission_budget_cancellation_and_project_isolation_sim_campaign |
+| rules-fencing-sim | crates/sp-rules/tests/rules_contract.rs::rule_evaluation_fencing_first_commit_wins_and_alert_holds_sim_campaign |

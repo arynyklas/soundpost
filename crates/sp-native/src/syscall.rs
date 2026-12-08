@@ -408,13 +408,112 @@ mod linux_impl {
         unsafe { libc::syscall(libc::SYS_gettid) as u32 }
     }
 
-    /// Opens `path` with `O_RDONLY | O_NOFOLLOW | O_CLOEXEC`.
+    /// Opens `path` with `O_RDONLY | O_CLOEXEC` via `openat(AT_FDCWD, ...)` so the syscall matches
+    /// `deploy/seccomp/soundpost-perf.json` (`openat` allowlisted, legacy `open` denied).
+    pub fn open_readonly_cloexec(path: &Path) -> Result<File, i32> {
+        use std::os::unix::ffi::OsStrExt;
+        let cpath = CString::new(path.as_os_str().as_bytes()).map_err(|_| libc::EINVAL)?;
+        // SAFETY: `AT_FDCWD` is valid, `cpath` is NUL-terminated; `openat` returns a fresh fd or -1.
+        let fd = unsafe {
+            libc::openat(
+                libc::AT_FDCWD,
+                cpath.as_ptr(),
+                libc::O_RDONLY | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(last_errno());
+        }
+        // SAFETY: `fd` is a newly opened unowned descriptor.
+        Ok(unsafe { File::from_raw_fd(fd) })
+    }
+
+    /// Reads at most `limit` bytes from `path` using `openat(AT_FDCWD, ...)` (`O_RDONLY | O_CLOEXEC`).
+    /// Returns `Err(EFBIG)` if the file exceeds `limit` bytes.
+    pub fn read_file_openat(path: &Path, limit: usize) -> Result<Vec<u8>, i32> {
+        use std::io::Read;
+        let mut f = open_readonly_cloexec(path)?;
+        let mut buf = Vec::new();
+        (&mut f)
+            .take((limit as u64).saturating_add(1))
+            .read_to_end(&mut buf)
+            .map_err(|e| e.raw_os_error().unwrap_or(libc::EIO))?;
+        if buf.len() > limit {
+            return Err(libc::EFBIG);
+        }
+        Ok(buf)
+    }
+
+    /// Reads at most `limit` UTF-8 bytes from `path` using `openat(AT_FDCWD, ...)`.
+    pub fn read_to_string_openat(path: &Path, limit: usize) -> Result<String, i32> {
+        let bytes = read_file_openat(path, limit)?;
+        String::from_utf8(bytes).map_err(|_| libc::EINVAL)
+    }
+
+    /// Lists non-`.` / non-`..` entry names of directory `path` using `openat` + `getdents64`
+    /// directly (zero legacy `open` syscalls on musl, matching `deploy/seccomp/soundpost-perf.json`).
+    pub fn read_dir_names_openat(path: &Path, max_entries: usize) -> Result<Vec<String>, i32> {
+        let dir_fd = open_dir_nofollow_cloexec(path)?;
+        let mut names = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            // SAFETY: `dir_fd` is an open directory fd and `buf` is valid writable memory of `buf.len()` bytes.
+            let nread = unsafe {
+                libc::syscall(
+                    libc::SYS_getdents64,
+                    dir_fd.as_raw_fd() as libc::c_long,
+                    buf.as_mut_ptr(),
+                    buf.len(),
+                )
+            };
+            if nread < 0 {
+                return Err(last_errno());
+            }
+            if nread == 0 {
+                break;
+            }
+            let nread = nread as usize;
+            let mut offset = 0usize;
+            while offset < nread {
+                // linux_dirent64: d_ino(8), d_off(8), d_reclen(2), d_type(1), d_name[...]
+                if offset + 19 > nread {
+                    return Err(libc::EIO);
+                }
+                let reclen = usize::from(u16::from_ne_bytes([buf[offset + 16], buf[offset + 17]]));
+                if reclen < 20 || offset + reclen > nread {
+                    return Err(libc::EIO);
+                }
+                let name_slice = &buf[offset + 19..offset + reclen];
+                let nul = name_slice
+                    .iter()
+                    .position(|&b| b == 0)
+                    .unwrap_or(name_slice.len());
+                if let Ok(name) = core::str::from_utf8(&name_slice[..nul])
+                    && !name.is_empty()
+                    && name != "."
+                    && name != ".."
+                {
+                    names.push(name.to_owned());
+                    if names.len() > max_entries {
+                        return Err(libc::EFBIG);
+                    }
+                }
+                offset += reclen;
+            }
+        }
+        Ok(names)
+    }
+
+    /// Opens `path` with `O_RDONLY | O_NOFOLLOW | O_CLOEXEC` via `openat(AT_FDCWD, ...)` so the
+    /// syscall matches `deploy/seccomp/soundpost-perf.json` (`openat` allowlisted, legacy `open`
+    /// denied).
     pub fn open_readonly_nofollow_cloexec(path: &Path) -> Result<File, i32> {
         use std::os::unix::ffi::OsStrExt;
         let cpath = CString::new(path.as_os_str().as_bytes()).map_err(|_| libc::EINVAL)?;
-        // SAFETY: `cpath` is a valid NUL-terminated path; open returns a fresh fd or -1.
+        // SAFETY: `AT_FDCWD` is valid, `cpath` is NUL-terminated; `openat` returns a fresh fd or -1.
         let fd = unsafe {
-            libc::open(
+            libc::openat(
+                libc::AT_FDCWD,
                 cpath.as_ptr(),
                 libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
             )
@@ -426,13 +525,15 @@ mod linux_impl {
         Ok(unsafe { File::from_raw_fd(fd) })
     }
 
-    /// Opens a directory with `O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`.
+    /// Opens a directory with `O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` via
+    /// `openat(AT_FDCWD, ...)` matching `deploy/seccomp/soundpost-perf.json`.
     pub fn open_dir_nofollow_cloexec(path: &Path) -> Result<OwnedFd, i32> {
         use std::os::unix::ffi::OsStrExt;
         let cpath = CString::new(path.as_os_str().as_bytes()).map_err(|_| libc::EINVAL)?;
-        // SAFETY: `cpath` is a valid NUL-terminated path; open returns a fresh dir fd or -1.
+        // SAFETY: `AT_FDCWD` is valid, `cpath` is NUL-terminated; `openat` returns a fresh dir fd or -1.
         let fd = unsafe {
-            libc::open(
+            libc::openat(
+                libc::AT_FDCWD,
                 cpath.as_ptr(),
                 libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
             )
@@ -541,7 +642,10 @@ mod linux_impl {
         Ok((st.st_dev, st.st_ino, st.st_uid, st.st_mode, st.st_size))
     }
 
-    /// Calls `lstat(2)` on `path` and returns `(dev, ino, uid, mode)`.
+    /// Calls `SYS_newfstatat(AT_FDCWD, path, &st, AT_SYMLINK_NOFOLLOW)` directly and returns
+    /// `(dev, ino, uid, mode)`. Invoking `SYS_newfstatat` via `libc::syscall` prevents musl's
+    /// `fstatat` wrapper on x86_64 from lowering `AT_FDCWD + AT_SYMLINK_NOFOLLOW` back to legacy
+    /// `SYS_lstat`, keeping `lstat` blocked under `deploy/seccomp/soundpost-perf.json`.
     pub fn lstat_meta(path: &Path) -> Result<(u64, u64, u32, u32), i32> {
         use std::os::unix::ffi::OsStrExt;
         let cpath = CString::new(path.as_os_str().as_bytes()).map_err(|_| libc::EINVAL)?;
@@ -549,12 +653,94 @@ mod linux_impl {
             // SAFETY: `libc::stat` is a C POD struct valid when zero-initialized.
             unsafe { core::mem::zeroed() }
         };
-        // SAFETY: `cpath` is NUL-terminated and `st` is valid writable memory.
-        let rc = unsafe { libc::lstat(cpath.as_ptr(), &mut st) };
+        // SAFETY: `AT_FDCWD` is valid, `cpath` is NUL-terminated, and `st` matches Linux x86_64 /
+        // aarch64 `struct stat` ABI for `SYS_newfstatat`.
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_newfstatat,
+                libc::AT_FDCWD as libc::c_long,
+                cpath.as_ptr(),
+                &mut st as *mut libc::stat,
+                libc::AT_SYMLINK_NOFOLLOW as libc::c_long,
+            )
+        };
         if rc < 0 {
             return Err(last_errno());
         }
         Ok((st.st_dev, st.st_ino, st.st_uid, st.st_mode))
+    }
+
+    static SHUTDOWN_PIPE_WR: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(-1);
+
+    extern "C" fn handle_shutdown_signal(_sig: libc::c_int) {
+        let fd = SHUTDOWN_PIPE_WR.load(core::sync::atomic::Ordering::Acquire);
+        if fd >= 0 {
+            let b = 1u8;
+            // SAFETY: `write(2)` is async-signal-safe per POSIX `signal-safety(7)` and `fd` is a
+            // non-blocking pipe write end kept alive until `SIG_DFL` is restored.
+            let _ = unsafe { libc::write(fd, (&b as *const u8).cast::<libc::c_void>(), 1) };
+        }
+    }
+
+    /// Guard holding the write end of the shutdown self-pipe and restoring `SIG_DFL` on drop.
+    pub struct ShutdownSignalGuard {
+        _write_fd: OwnedFd,
+    }
+
+    impl Drop for ShutdownSignalGuard {
+        fn drop(&mut self) {
+            let mut dfl: libc::sigaction = {
+                // SAFETY: `libc::sigaction` is a C POD struct valid when zero-initialized.
+                unsafe { core::mem::zeroed() }
+            };
+            dfl.sa_sigaction = libc::SIG_DFL;
+            // SAFETY: Restoring `SIG_DFL` before clearing the pipe fd prevents any subsequent
+            // signal handler invocation from observing a closed write fd.
+            unsafe {
+                libc::sigaction(libc::SIGINT, &dfl, core::ptr::null_mut());
+                libc::sigaction(libc::SIGTERM, &dfl, core::ptr::null_mut());
+            }
+            SHUTDOWN_PIPE_WR.store(-1, core::sync::atomic::Ordering::Release);
+        }
+    }
+
+    /// Installs async-signal-safe `SIGINT`/`SIGTERM` handlers backed by a `pipe2` self-pipe,
+    /// returning `(read_fd, guard)` (zero `socketpair`, matching `deploy/seccomp/soundpost-perf.json`).
+    pub fn install_shutdown_signal_pipe() -> Result<(OwnedFd, ShutdownSignalGuard), i32> {
+        let mut fds = [-1 as libc::c_int; 2];
+        // SAFETY: `fds` is a valid 2-element output array for `pipe2`.
+        let rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) };
+        if rc < 0 {
+            return Err(last_errno());
+        }
+        // SAFETY: `pipe2` succeeded and returned two freshly opened unowned file descriptors.
+        let read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        let write_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+        SHUTDOWN_PIPE_WR.store(write_fd.as_raw_fd(), core::sync::atomic::Ordering::Release);
+
+        let mut act: libc::sigaction = {
+            // SAFETY: `libc::sigaction` is a C POD struct valid when zero-initialized.
+            unsafe { core::mem::zeroed() }
+        };
+        act.sa_sigaction = handle_shutdown_signal as *const () as usize;
+        act.sa_flags = libc::SA_RESTART;
+        // SAFETY: `handle_shutdown_signal` has `extern "C" fn(c_int)` signature and performs only
+        // atomic load + async-signal-safe `write(2)`.
+        unsafe {
+            if libc::sigaction(libc::SIGINT, &act, core::ptr::null_mut()) < 0
+                || libc::sigaction(libc::SIGTERM, &act, core::ptr::null_mut()) < 0
+            {
+                let err = last_errno();
+                SHUTDOWN_PIPE_WR.store(-1, core::sync::atomic::Ordering::Release);
+                return Err(err);
+            }
+        }
+        Ok((
+            read_fd,
+            ShutdownSignalGuard {
+                _write_fd: write_fd,
+            },
+        ))
     }
 }
 

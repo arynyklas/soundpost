@@ -686,3 +686,194 @@ fn cli_serve_startup_hold_file_ssl_cert_file_ready_and_schema_newer_hold() {
     let _ = child2.wait();
     let _ = std::fs::remove_dir_all(&dir2);
 }
+
+#[test]
+fn cli_backup_authority_take_verify_tamper_and_restore() {
+    let root = unique_temp_dir("backup");
+    let data_dir = root.join("data");
+    let auth_dir = root.join("authority");
+    let dest_dir = root.join("backups");
+    let target_dir = root.join("restored");
+    let key_file = root.join("backup.keys");
+    std::fs::create_dir_all(data_dir.join("control")).expect("create control dir");
+    std::fs::write(data_dir.join("SCHEMA_VERSION"), b"1\n").expect("write schema");
+    std::fs::write(
+        data_dir.join("control/ledger.bin"),
+        b"durable-state-payload-v1",
+    )
+    .expect("write ledger");
+    // Ephemeral bootstrap.token must be excluded from backups.
+    std::fs::write(data_dir.join("bootstrap.token"), b"do-not-backup-secret")
+        .expect("write bootstrap");
+
+    // 1. Initialize and verify authority anchor + mode 0600 backup key bundle.
+    let init = Command::new(bin_path())
+        .args([
+            "backup",
+            "authority",
+            "init",
+            "--dir",
+            auth_dir.to_str().expect("utf8"),
+            "--key-file",
+            key_file.to_str().expect("utf8"),
+            "--installation",
+            "inst-test-1",
+            "--json",
+        ])
+        .output()
+        .expect("authority init");
+    assert!(
+        init.status.success(),
+        "authority init failed: {}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+    let init_j: serde_json::Value = serde_json::from_slice(&init.stdout).expect("init json");
+    assert_eq!(init_j["ok"], true);
+    assert_eq!(init_j["installation_id"], "inst-test-1");
+
+    let verify_auth = Command::new(bin_path())
+        .args([
+            "backup",
+            "authority",
+            "verify",
+            "--dir",
+            auth_dir.to_str().expect("utf8"),
+            "--key-file",
+            key_file.to_str().expect("utf8"),
+            "--json",
+        ])
+        .output()
+        .expect("authority verify");
+    assert!(
+        verify_auth.status.success(),
+        "authority verify failed: {}",
+        String::from_utf8_lossy(&verify_auth.stderr)
+    );
+
+    // 2. Take encrypted signed backup (must NOT evict local files).
+    let take = Command::new(bin_path())
+        .args([
+            "backup",
+            "take",
+            "--data-dir",
+            data_dir.to_str().expect("utf8"),
+            "--dest",
+            dest_dir.to_str().expect("utf8"),
+            "--key-file",
+            key_file.to_str().expect("utf8"),
+            "--authority-dir",
+            auth_dir.to_str().expect("utf8"),
+            "--backup-id",
+            "bkp-cli-test-1",
+            "--retention-days",
+            "14",
+            "--json",
+        ])
+        .output()
+        .expect("backup take");
+    assert!(
+        take.status.success(),
+        "backup take failed: {}",
+        String::from_utf8_lossy(&take.stderr)
+    );
+    let take_j: serde_json::Value = serde_json::from_slice(&take.stdout).expect("take json");
+    assert_eq!(take_j["backup_id"], "bkp-cli-test-1");
+    assert_eq!(take_j["evicts_local_replicas"], false);
+    assert_eq!(take_j["objects"], 2);
+
+    // 3. Verify backup passes.
+    let verify = Command::new(bin_path())
+        .args([
+            "backup",
+            "verify",
+            "--dest",
+            dest_dir.to_str().expect("utf8"),
+            "--key-file",
+            key_file.to_str().expect("utf8"),
+            "--authority-dir",
+            auth_dir.to_str().expect("utf8"),
+            "--backup-id",
+            "bkp-cli-test-1",
+            "--json",
+        ])
+        .output()
+        .expect("backup verify");
+    assert!(
+        verify.status.success(),
+        "backup verify failed: {}",
+        String::from_utf8_lossy(&verify.stderr)
+    );
+    let verify_j: serde_json::Value = serde_json::from_slice(&verify.stdout).expect("verify json");
+    assert_eq!(verify_j["verified"], true);
+    assert_eq!(verify_j["objects_verified"], 2);
+
+    // 4. Restore into fresh target-dir and verify decrypted bytes + fresh auth_generation + no bootstrap.token.
+    let restore = Command::new(bin_path())
+        .args([
+            "backup",
+            "restore",
+            "--dest",
+            dest_dir.to_str().expect("utf8"),
+            "--target-dir",
+            target_dir.to_str().expect("utf8"),
+            "--key-file",
+            key_file.to_str().expect("utf8"),
+            "--authority-dir",
+            auth_dir.to_str().expect("utf8"),
+            "--backup-id",
+            "bkp-cli-test-1",
+            "--recovery-admin",
+            "admin-recovery-1",
+            "--json",
+        ])
+        .output()
+        .expect("backup restore");
+    assert!(
+        restore.status.success(),
+        "backup restore failed: {}",
+        String::from_utf8_lossy(&restore.stderr)
+    );
+    let restore_j: serde_json::Value =
+        serde_json::from_slice(&restore.stdout).expect("restore json");
+    assert_eq!(restore_j["restored"], true);
+    assert_eq!(restore_j["files_restored"], 2);
+    assert!(restore_j["auth_generation"].as_u64().unwrap_or(0) >= 2);
+    assert_eq!(
+        std::fs::read(target_dir.join("control/ledger.bin")).expect("read restored ledger"),
+        b"durable-state-payload-v1"
+    );
+    assert!(
+        !target_dir.join("bootstrap.token").exists(),
+        "pre-restore bootstrap.token must never be restored"
+    );
+    assert!(target_dir.join("restore_state.json").exists());
+
+    // 5. Tamper with an encrypted object -> verify MUST fail closed (non-zero exit).
+    let obj_path = dest_dir.join("bundles/bkp-cli-test-1/objects/control/ledger.bin.spb1");
+    let mut raw = std::fs::read(&obj_path).expect("read encrypted object");
+    if let Some(last) = raw.last_mut() {
+        *last ^= 0xff;
+    }
+    std::fs::write(&obj_path, &raw).expect("write tampered object");
+    let verify_tampered = Command::new(bin_path())
+        .args([
+            "backup",
+            "verify",
+            "--dest",
+            dest_dir.to_str().expect("utf8"),
+            "--key-file",
+            key_file.to_str().expect("utf8"),
+            "--authority-dir",
+            auth_dir.to_str().expect("utf8"),
+            "--backup-id",
+            "bkp-cli-test-1",
+        ])
+        .output()
+        .expect("verify tampered");
+    assert!(
+        !verify_tampered.status.success(),
+        "tampered backup must fail verification"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}

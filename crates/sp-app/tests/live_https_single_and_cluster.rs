@@ -868,7 +868,8 @@ async fn single_mode_hosts_https_ingest_auth_control_live_sse_ui_and_phase45_sea
     .expect("unknown ui route");
     assert_eq!(not_found_ui.status, 404);
 
-    // 16. Phase 4/5 seams mount behind typed `Unsupported` (HTTP 501, `R-48`).
+    // 16. Mounted Phase 4 (`/api/v1/query`, `/api/v1/rules`) and Phase 5 (`/api/v1/investigate`)
+    //     routes execute end-to-end over real HTTPS with live storage + control state (`R-48`).
     for (seam_path, seam_body) in [
         (
             "/api/v1/query",
@@ -876,8 +877,10 @@ async fn single_mode_hosts_https_ingest_auth_control_live_sse_ui_and_phase45_sea
                 "org": org_id_str,
                 "projects": [project_id_str],
                 "language": "promql",
-                "profile": "default",
-                "expression": "up"
+                "profile": "promql-prometheus-3.1.0",
+                "feature_set": "promql-prometheus-3.1.0/semantic-sha256-1def724ec80987ebd117b52fbf8500c735f913efd1d1e16a7623f01699cc76a8",
+                "expression": "up",
+                "evaluation": { "instant": true, "time": "1730000000000000000", "start": "0", "end": "0", "step": "0" }
             })
             .to_string(),
         ),
@@ -885,17 +888,8 @@ async fn single_mode_hosts_https_ingest_auth_control_live_sse_ui_and_phase45_sea
             "/api/v1/rules",
             serde_json::json!({
                 "org": org_id_str,
-                "project": project_id_str,
-                "action": "list"
-            })
-            .to_string(),
-        ),
-        (
-            "/api/v1/investigate",
-            serde_json::json!({
-                "org": org_id_str,
-                "projects": [project_id_str],
-                "kind": "incident"
+                "project_id": project_id_str,
+                "operation": "list"
             })
             .to_string(),
         ),
@@ -916,15 +910,47 @@ async fn single_mode_hosts_https_ingest_auth_control_live_sse_ui_and_phase45_sea
             64 * 1024,
         )
         .await
-        .expect("seam request");
+        .expect("mounted phase 4 request");
         assert_eq!(
             seam_resp.status,
-            501,
-            "Phase 4/5 seam {seam_path} must return 501 unsupported, got {} ({})",
+            200,
+            "Mounted Phase 4 {seam_path} must return 200, got {} ({})",
             seam_resp.status,
             String::from_utf8_lossy(&seam_resp.body)
         );
     }
+    let inv_body = serde_json::json!({
+        "org": org_id_str,
+        "projects": [project_id_str],
+        "kind": "incident"
+    })
+    .to_string();
+    let inv_resp = https_request(
+        &base_url,
+        &ca_pem,
+        "POST",
+        "/api/v1/investigate",
+        &[
+            ("Content-Type", "application/json"),
+            ("Origin", &base_url),
+            ("Cookie", &cookie_hdr),
+            ("X-CSRF-Token", &csrf),
+        ],
+        inv_body.as_bytes(),
+        timeout,
+        64 * 1024,
+    )
+    .await
+    .expect("investigate request");
+    assert_eq!(
+        inv_resp.status,
+        200,
+        "Mounted Phase 5 /api/v1/investigate must return 200, got {} ({})",
+        inv_resp.status,
+        String::from_utf8_lossy(&inv_resp.body)
+    );
+    let inv_json: serde_json::Value = serde_json::from_slice(&inv_resp.body).expect("inv json");
+    assert_eq!(inv_json["completeness"], "complete");
 
     // 17. Internal per-org worker principal (`O1-1`): org-scoped read works, InstanceAdmin refused.
     assert!(

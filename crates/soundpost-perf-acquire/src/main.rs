@@ -64,7 +64,7 @@ fn usage() {
 fn run_helper() -> Result<(), String> {
     use std::path::Path;
 
-    use sp_native::helper_linux::{HelperServer, listen_helper};
+    use sp_native::helper_linux::{HelperServer, listen_helper, wait_for_shutdown_signal};
     use sp_native::policy_linux::{DEFAULT_POLICY_PATH, load_operator_policy};
     use sp_native::syscall::disable_transparent_huge_pages;
 
@@ -93,17 +93,8 @@ fn run_helper() -> Result<(), String> {
         let listener = listen_helper().map_err(|e| e.to_string())?;
         let mut server = HelperServer::new(policy, method);
         let shutdown = async {
-            let mut sigterm =
-                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
-            tokio::select! {
-                _ = tokio::signal::ctrl_c() => {}
-                _ = async {
-                    if let Some(ref mut s) = sigterm {
-                        let _ = s.recv().await;
-                    } else {
-                        core::future::pending::<()>().await;
-                    }
-                } => {}
+            if wait_for_shutdown_signal().await.is_err() {
+                core::future::pending::<()>().await;
             }
         };
         server

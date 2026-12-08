@@ -5,5 +5,11 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[dependencies]
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+sp-conformance = { version = "0.0.0", path = "../sp-conformance" }
+sp-query = { version = "0.0.0", path = "../sp-query" }
+
 [lints]
 workspace = true

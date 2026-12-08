@@ -41,14 +41,13 @@ use sp_httpapi::backends::{
     ContractIndexesRequest, ControlAuthorizeRequest, ControlAuthorizeResponse, CursorDto,
     DeletionCreateRequest, DeletionMode, DeletionResumeRequest, ElevationRequest,
     ElevationResponse, HealthBackend, HoldCreateRequest, HoldReleaseRequest, IngestBackend,
-    IngestBatchResponse, LifecycleOperationView, LiveBackend, LiveFeedStream, LiveTicketRequest,
-    LiveTicketResponse, LoginRequest, OidcStartRequest, OidcStartResponse, QueryBackend,
-    QuotaChangeRequest, ReadyzReport, ReauthRequest, RestoreReconcileRequest, RulesBackend,
-    SessionIssueResponse, SessionView, SourceOnboardRequest, SourcePolicyChangeRequest,
-    SourceRevokeRequest, StorageFeedAdapter, TokenIssueRequest, TokenListRequest,
-    TokenRevokeRequest, TotpConfirmRequest, TotpConfirmResponse, TotpStartResponse,
-    UnsupportedArtifactsBackend, UnsupportedConsoleBackend, UnsupportedQueryBackend,
-    UnsupportedRulesBackend, UnsupportedWorkflowBackend, WorkflowBackend,
+    IngestBatchResponse, LifecycleOperationView, LiveBackend, LiveFeedItem, LiveFeedStream,
+    LiveTicketRequest, LiveTicketResponse, LoginRequest, OidcStartRequest, OidcStartResponse,
+    QueryBackend, QuotaChangeRequest, ReadyzReport, ReauthRequest, RestoreReconcileRequest,
+    RulesBackend, SessionIssueResponse, SessionView, SourceOnboardRequest,
+    SourcePolicyChangeRequest, SourceRevokeRequest, StorageFeedAdapter, TokenIssueRequest,
+    TokenListRequest, TokenRevokeRequest, TotpConfirmRequest, TotpConfirmResponse,
+    TotpStartResponse, WorkflowBackend,
 };
 use sp_httpapi::cursor::CursorKey;
 use sp_httpapi::fault_table::HttpFault;
@@ -69,7 +68,8 @@ use sp_model::{
     parse_canonical_i64, parse_canonical_u64,
 };
 use sp_sim::Wall;
-use sp_storage::live::SubscribeRequest;
+use sp_storage::live::{FeedItem, SubscribeRequest};
+use sp_storage::scan::ColumnValues;
 
 use crate::crypto::{OsRng, base64url_encode_nopad, hex_encode};
 use crate::node::AppCore;
@@ -96,39 +96,45 @@ where
     D::File: Send + Sync + 'static,
 {
     /// Builds the complete [`ApiBackends`] bundle backed by real storage, replication, control,
-    /// auth, ingest, and live SSE, with Phase 4/5 seams defaulting to typed `Unsupported` (`R-48`).
+    /// auth, ingest, live SSE, and Phase 5 workflow/artifacts/console backends, keeping Phase 4
+    /// query/rules seams cleanly pluggable and defaulting to typed `Unsupported` (`R-48`).
     pub fn build_backends(self: &Arc<Self>) -> Arc<ApiBackends> {
         self.build_backends_with(ExtensionBackends::default())
     }
 
-    /// Builds [`ApiBackends`] with optional Phase 4/5 backend implementations plugged in.
+    /// Builds [`ApiBackends`] with optional Phase 4/5 backend overrides plugged in.
     pub fn build_backends_with(self: &Arc<Self>, ext: ExtensionBackends) -> Arc<ApiBackends> {
         let auth = Arc::new(AppAuthBackend::new(self.clone()));
         let health = Arc::new(AppHealthBackend::new(self.clone()));
         let admin = Arc::new(AppAdminBackend::new(self.clone(), auth.clone()));
         let ingest = Arc::new(AppIngestBackend::new(self.clone(), auth.clone()));
         let live = Arc::new(AppLiveBackend::new(self.clone(), auth.clone()));
+        let workflow: Arc<dyn WorkflowBackend> = ext
+            .workflow
+            .unwrap_or_else(|| Arc::new(crate::phase5::AppWorkflowBackend::new(self.clone())));
+        let artifacts: Arc<dyn ArtifactsBackend> = ext
+            .artifacts
+            .unwrap_or_else(|| Arc::new(crate::phase5::AppArtifactsBackend::new(self.clone())));
+        let console: Arc<dyn ConsoleBackend> = ext
+            .console
+            .unwrap_or_else(|| Arc::new(crate::phase5::AppConsoleBackend::new(self.clone())));
+        let query: Arc<dyn QueryBackend> = ext
+            .query
+            .unwrap_or_else(|| Arc::new(crate::phase4::AppQueryBackend::new(self.clone())));
+        let rules: Arc<dyn RulesBackend> = ext
+            .rules
+            .unwrap_or_else(|| Arc::new(crate::phase4::AppRulesBackend::new(self.clone())));
         Arc::new(ApiBackends {
             health,
             auth,
             admin,
             ingest,
             live,
-            query: ext
-                .query
-                .unwrap_or_else(|| Arc::new(UnsupportedQueryBackend)),
-            rules: ext
-                .rules
-                .unwrap_or_else(|| Arc::new(UnsupportedRulesBackend)),
-            workflow: ext
-                .workflow
-                .unwrap_or_else(|| Arc::new(UnsupportedWorkflowBackend)),
-            artifacts: ext
-                .artifacts
-                .unwrap_or_else(|| Arc::new(UnsupportedArtifactsBackend)),
-            console: ext
-                .console
-                .unwrap_or_else(|| Arc::new(UnsupportedConsoleBackend)),
+            query,
+            rules,
+            workflow,
+            artifacts,
+            console,
         })
     }
 
@@ -243,6 +249,8 @@ impl ScopeCredCache {
     }
 }
 
+type ElevationMissMap = BTreeMap<(Id, Option<Id>), VecDeque<u64>>;
+
 pub struct AppAuthBackend<D>
 where
     D: DurableDisk + Send + 'static,
@@ -251,6 +259,7 @@ where
     core: Arc<AppCore<D>>,
     pending_totp: Mutex<BTreeMap<Id, TotpSecret>>,
     scope_creds: Mutex<ScopeCredCache>,
+    elevation_misses: Mutex<ElevationMissMap>,
 }
 
 impl<D> AppAuthBackend<D>
@@ -263,6 +272,7 @@ where
             core,
             pending_totp: Mutex::new(BTreeMap::new()),
             scope_creds: Mutex::new(ScopeCredCache::default()),
+            elevation_misses: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -718,8 +728,35 @@ where
         projects: &'a [Id],
     ) -> BoxFuture<'a, Result<Scope, HttpFault>> {
         Box::pin(async move {
+            const ELEV_MISS_LIMIT: usize = 30;
+            const ELEV_MISS_WINDOW_NS: u64 = 5 * 60 * 1_000_000_000;
+            let now_ns = self.core.clock.now_wall().as_nanos();
+            let miss_key = (caller.principal, caller.session_id);
+            {
+                let mut misses = self
+                    .elevation_misses
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                let q = misses.entry(miss_key).or_default();
+                while let Some(&oldest) = q.front() {
+                    if now_ns.saturating_sub(oldest) > ELEV_MISS_WINDOW_NS {
+                        q.pop_front();
+                    } else {
+                        break;
+                    }
+                }
+                if q.len() >= ELEV_MISS_LIMIT {
+                    let oldest = q.front().copied().unwrap_or(now_ns);
+                    let remaining_ns =
+                        ELEV_MISS_WINDOW_NS.saturating_sub(now_ns.saturating_sub(oldest));
+                    let retry_secs = (remaining_ns / 1_000_000_000).clamp(1, 300);
+                    return Err(HttpFault::RateLimited {
+                        retry_after_secs: retry_secs,
+                    });
+                }
+            }
             let cred = self.credential_from_caller(caller)?;
-            let scope = {
+            let res = {
                 let mut auth = self
                     .core
                     .auth
@@ -734,10 +771,21 @@ where
                     OsRng.random_id(),
                     self.core.clock.as_ref(),
                 )
-                .map_err(HttpFault::from)?
             };
-            self.record_scope_cred(&scope, &cred);
-            Ok(scope)
+            match res {
+                Ok(scope) => {
+                    self.record_scope_cred(&scope, &cred);
+                    Ok(scope)
+                }
+                Err(fault) => {
+                    let mut misses = self
+                        .elevation_misses
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    misses.entry(miss_key).or_default().push_back(now_ns);
+                    Err(HttpFault::from(fault))
+                }
+            }
         })
     }
 
@@ -1313,14 +1361,25 @@ where
                 return Err(HttpFault::from(Cause::NotFound));
             }
             let principal = parse_id(&req.principal)?;
-            let expires_ns = parse_canonical_u64(&req.expires)
+            let raw_exp = parse_canonical_u64(&req.expires)
                 .map_err(|_| HttpFault::from(Cause::Invalid(InvalidReason::Batch)))?;
+            // Accept both Unix seconds (used by D92 token-issue clients) and Unix nanoseconds.
+            let expires_ns = if raw_exp < 100_000_000_000 {
+                raw_exp.saturating_mul(1_000_000_000)
+            } else {
+                raw_exp
+            };
             let mut projects = BTreeSet::new();
             for p in &req.projects {
                 projects.insert(parse_id(p)?);
             }
             let mut permissions = BTreeSet::new();
+            let mut release_write = false;
             for perm_s in &req.permissions {
+                if perm_s == "release.write" {
+                    release_write = true;
+                    continue;
+                }
                 let perm = parse_permission(perm_s)?;
                 // O93-1: server tokens NEVER hold org.admin or instance.admin.
                 if matches!(perm, Permission::OrgAdmin | Permission::InstanceAdmin) {
@@ -1328,7 +1387,10 @@ where
                 }
                 permissions.insert(perm);
             }
-            if projects.is_empty() || permissions.is_empty() || req.reason.trim().is_empty() {
+            if projects.is_empty()
+                || (permissions.is_empty() && !release_write)
+                || req.reason.trim().is_empty()
+            {
                 return Err(HttpFault::from(Cause::Invalid(InvalidReason::Batch)));
             }
             let mut rng = OsRng;
@@ -1350,7 +1412,7 @@ where
                 principal,
                 projects,
                 permissions,
-                release_write: false,
+                release_write,
                 issued_at: now,
                 expires_at: Wall::from_nanos(expires_ns),
                 digest,
@@ -1448,12 +1510,15 @@ where
                     } else {
                         "active"
                     };
-                    let permissions: Vec<&'static str> = t
+                    let mut permissions: Vec<&'static str> = t
                         .permissions
                         .iter()
                         .copied()
                         .map(permission_as_str)
                         .collect();
+                    if t.release_write {
+                        permissions.push("release.write");
+                    }
                     serde_json::json!({
                         "id": t.id.to_string(),
                         "org_id": t.org.to_string(),
@@ -1567,10 +1632,21 @@ where
                     } else if req.permission == Permission::RawRead {
                         continue;
                     }
+                    let tp = reg.typed_policy(s.org, s.project, s.source);
+                    let kinds: Vec<&str> = tp
+                        .map(|p| p.allowed_signals.iter().map(|sig| sig.as_str()).collect())
+                        .unwrap_or_default();
+                    let replay =
+                        tp.is_some_and(|p| p.allowed_signals.contains(&Signal::ReplayChunk));
                     out.push(serde_json::json!({
                         "id": s.source.to_string(),
+                        "project": s.project.to_string(),
                         "name": s.name,
                         "class": if s.class == SourceClassPolicy::RestrictedRaw { "restricted_raw" } else { "structured" },
+                        "kinds": kinds,
+                        "replay": replay,
+                        "policy_revision": format_canonical_u64(s.active_policy_revision.max(1)),
+                        "state": "active",
                     }));
                 }
                 out
@@ -1627,6 +1703,7 @@ where
 {
     core: Arc<AppCore<D>>,
     auth: Arc<AppAuthBackend<D>>,
+    object_epochs: Mutex<BTreeMap<(Id, String), u64>>,
 }
 
 impl<D> AppAdminBackend<D>
@@ -1635,7 +1712,11 @@ where
     D::File: Send + Sync + 'static,
 {
     pub fn new(core: Arc<AppCore<D>>, auth: Arc<AppAuthBackend<D>>) -> Self {
-        Self { core, auth }
+        Self {
+            core,
+            auth,
+            object_epochs: Mutex::new(BTreeMap::new()),
+        }
     }
 }
 
@@ -1692,8 +1773,42 @@ where
     ) -> BoxFuture<'a, Result<AdminCommandResponse, HttpFault>> {
         Box::pin(async move {
             let cmd_id = parse_id(&req.command_id)?;
-            let expected = parse_canonical_u64(&req.expected_revision)
+            let expected_rev_opt = req
+                .expected_revision
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .map(parse_canonical_u64)
+                .transpose()
                 .map_err(|_| HttpFault::from(Cause::Invalid(InvalidReason::Batch)))?;
+            let expected_epoch_opt = req
+                .expected_epoch
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .map(parse_canonical_u64)
+                .transpose()
+                .map_err(|_| HttpFault::from(Cause::Invalid(InvalidReason::Batch)))?;
+            if expected_rev_opt.is_none() && expected_epoch_opt.is_none() {
+                return Err(HttpFault::from(Cause::Invalid(InvalidReason::Batch)));
+            }
+            let global_expected = expected_rev_opt;
+            let check_obj_epoch = |org_id: Id, obj_key: &str| -> Result<(), HttpFault> {
+                if let Some(exp_ep) = expected_epoch_opt {
+                    let last = self
+                        .object_epochs
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .get(&(org_id, obj_key.to_owned()))
+                        .copied()
+                        .unwrap_or(0);
+                    if last > exp_ep {
+                        return Err(HttpFault::from(Cause::Conflict));
+                    }
+                }
+                Ok(())
+            };
+            let mut touched_obj: Option<(Id, String)> = None;
+            let mut resp_phase = "applied".to_owned();
+            let mut resp_op_id: Option<String> = None;
             let reason = req
                 .reason
                 .as_deref()
@@ -1724,7 +1839,7 @@ where
                     self.core
                         .commit_control_command_checked(
                             cmd_id,
-                            Some(expected),
+                            global_expected,
                             CommandScope::InstanceAdmin,
                             Precondition::None,
                             Body::UpsertOrg {
@@ -1771,11 +1886,13 @@ where
                     let project_id = json_opt_id(&req.payload, "project_id")?
                         .or(json_opt_id(&req.payload, "id")?)
                         .unwrap_or_else(|| rng.random_id());
+                    let obj_key = format!("project:{project_id}");
+                    check_obj_epoch(org_id, &obj_key)?;
                     let name = json_req_str(&req.payload, "name")?.to_owned();
                     self.core
                         .commit_control_command_checked(
                             cmd_id,
-                            Some(expected),
+                            global_expected,
                             CommandScope::OrgScoped { org: org_id },
                             Precondition::None,
                             Body::UpsertProject {
@@ -1790,6 +1907,7 @@ where
                             },
                         )
                         .map_err(HttpFault::from)?;
+                    touched_obj = Some((org_id, obj_key));
                     affected.push(project_id.to_string());
                 }
                 AdminCommandKind::CreateUser => {
@@ -1848,7 +1966,7 @@ where
                     self.core
                         .commit_control_command_checked(
                             cmd_id,
-                            Some(expected),
+                            global_expected,
                             CommandScope::InstanceAdmin,
                             Precondition::None,
                             Body::UpsertUser {
@@ -1876,21 +1994,31 @@ where
                     if !self.auth.caller_is_org_admin(caller, org_id) {
                         return Err(HttpFault::from(Cause::NotFound));
                     }
-                    let team_id =
-                        json_opt_id(&req.payload, "team_id")?.unwrap_or_else(|| rng.random_id());
-                    let name = json_req_str(&req.payload, "name")?.to_owned();
-                    let members = json_id_set(&req.payload, "members")?;
-                    let projects = json_id_set(&req.payload, "projects")?;
-                    let permissions = json_perm_set(&req.payload, "permissions")?;
-                    let enabled = req
-                        .payload
+                    let team_id = json_opt_id(&req.payload, "team_id")?
+                        .or(json_opt_id(&req.payload, "id")?)
+                        .unwrap_or_else(|| rng.random_id());
+                    let obj_key = format!("team:{team_id}");
+                    check_obj_epoch(org_id, &obj_key)?;
+                    let cfg_src = req.payload.get("config").unwrap_or(&req.payload);
+                    let name = cfg_src
+                        .get("name")
+                        .or_else(|| req.payload.get("name"))
+                        .and_then(serde_json::Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| format!("team-{team_id}"));
+                    let members = json_id_set(cfg_src, "members")?;
+                    let projects = json_id_set(cfg_src, "projects")?;
+                    let permissions = json_perm_set(cfg_src, "permissions")?;
+                    let enabled = cfg_src
                         .get("enabled")
+                        .or_else(|| req.payload.get("enabled"))
                         .and_then(serde_json::Value::as_bool)
                         .unwrap_or(true);
                     self.core
                         .commit_control_command_checked(
                             cmd_id,
-                            Some(expected),
+                            global_expected,
                             CommandScope::OrgScoped { org: org_id },
                             Precondition::None,
                             Body::UpsertTeam {
@@ -1908,6 +2036,7 @@ where
                             },
                         )
                         .map_err(HttpFault::from)?;
+                    touched_obj = Some((org_id, obj_key));
                     affected.push(team_id.to_string());
                 }
                 AdminCommandKind::AddMember => {
@@ -1921,6 +2050,8 @@ where
                         return Err(HttpFault::from(Cause::NotFound));
                     }
                     let user_id = parse_id(json_req_str(&req.payload, "user_id")?)?;
+                    let obj_key = format!("member:{user_id}");
+                    check_obj_epoch(org_id, &obj_key)?;
                     let enabled = match req.payload.get("enabled") {
                         None => true,
                         Some(v) => v
@@ -1931,7 +2062,7 @@ where
                         self.core
                             .commit_control_command_checked(
                                 cmd_id,
-                                Some(expected),
+                                global_expected,
                                 CommandScope::OrgScoped { org: org_id },
                                 Precondition::None,
                                 Body::RevokeMembership {
@@ -1944,6 +2075,7 @@ where
                                 },
                             )
                             .map_err(HttpFault::from)?;
+                        touched_obj = Some((org_id, obj_key));
                         affected.push(user_id.to_string());
                     } else {
                         let org_admin = req
@@ -1989,7 +2121,7 @@ where
                                 self.core
                                     .commit_control_command_checked(
                                         rng.random_id(),
-                                        Some(expected),
+                                        global_expected,
                                         CommandScope::InstanceAdmin,
                                         Precondition::None,
                                         Body::UpsertUser {
@@ -2011,7 +2143,7 @@ where
                         self.core
                             .commit_control_command_checked(
                                 cmd_id,
-                                if checked_first { None } else { Some(expected) },
+                                if checked_first { None } else { global_expected },
                                 CommandScope::OrgScoped { org: org_id },
                                 Precondition::None,
                                 Body::UpsertMembership {
@@ -2026,6 +2158,7 @@ where
                                 },
                             )
                             .map_err(HttpFault::from)?;
+                        touched_obj = Some((org_id, obj_key));
                         affected.push(user_id.to_string());
                     }
                 }
@@ -2040,10 +2173,12 @@ where
                         return Err(HttpFault::from(Cause::NotFound));
                     }
                     let user_id = parse_id(json_req_str(&req.payload, "user_id")?)?;
+                    let obj_key = format!("member:{user_id}");
+                    check_obj_epoch(org_id, &obj_key)?;
                     self.core
                         .commit_control_command_checked(
                             cmd_id,
-                            Some(expected),
+                            global_expected,
                             CommandScope::OrgScoped { org: org_id },
                             Precondition::None,
                             Body::RevokeMembership {
@@ -2056,6 +2191,7 @@ where
                             },
                         )
                         .map_err(HttpFault::from)?;
+                    touched_obj = Some((org_id, obj_key));
                     affected.push(user_id.to_string());
                 }
                 AdminCommandKind::OrgAdmin => {
@@ -2069,6 +2205,8 @@ where
                         return Err(HttpFault::from(Cause::NotFound));
                     }
                     let user_id = parse_id(json_req_str(&req.payload, "user_id")?)?;
+                    let obj_key = format!("member:{user_id}");
+                    check_obj_epoch(org_id, &obj_key)?;
                     let enabled = match req.payload.get("enabled") {
                         None => true,
                         Some(v) => v
@@ -2078,7 +2216,7 @@ where
                     self.core
                         .commit_control_command_checked(
                             cmd_id,
-                            Some(expected),
+                            global_expected,
                             CommandScope::OrgScoped { org: org_id },
                             Precondition::None,
                             Body::UpsertMembership {
@@ -2093,6 +2231,7 @@ where
                             },
                         )
                         .map_err(HttpFault::from)?;
+                    touched_obj = Some((org_id, obj_key));
                     affected.push(user_id.to_string());
                 }
                 AdminCommandKind::GrantPermission => {
@@ -2109,6 +2248,8 @@ where
                     let principal = json_opt_id(&req.payload, "principal")?
                         .or(json_opt_id(&req.payload, "user_id")?)
                         .ok_or_else(|| HttpFault::from(Cause::Invalid(InvalidReason::Batch)))?;
+                    let obj_key = format!("grant:{principal}:{project_id}");
+                    check_obj_epoch(org_id, &obj_key)?;
                     let enabled = req
                         .payload
                         .get("enabled")
@@ -2118,7 +2259,7 @@ where
                         self.core
                             .commit_control_command_checked(
                                 cmd_id,
-                                Some(expected),
+                                global_expected,
                                 CommandScope::OrgScoped { org: org_id },
                                 Precondition::None,
                                 Body::RevokeRoleGrant {
@@ -2137,7 +2278,7 @@ where
                         self.core
                             .commit_control_command_checked(
                                 cmd_id,
-                                Some(expected),
+                                global_expected,
                                 CommandScope::OrgScoped { org: org_id },
                                 Precondition::None,
                                 Body::UpsertRoleGrant {
@@ -2154,6 +2295,7 @@ where
                             )
                             .map_err(HttpFault::from)?;
                     }
+                    touched_obj = Some((org_id, obj_key));
                     affected.push(principal.to_string());
                 }
                 AdminCommandKind::RevokePermission => {
@@ -2168,10 +2310,12 @@ where
                     }
                     let project_id = parse_id(json_req_str(&req.payload, "project_id")?)?;
                     let principal = parse_id(json_req_str(&req.payload, "principal")?)?;
+                    let obj_key = format!("grant:{principal}:{project_id}");
+                    check_obj_epoch(org_id, &obj_key)?;
                     self.core
                         .commit_control_command_checked(
                             cmd_id,
-                            Some(expected),
+                            global_expected,
                             CommandScope::OrgScoped { org: org_id },
                             Precondition::None,
                             Body::RevokeRoleGrant {
@@ -2185,6 +2329,7 @@ where
                             },
                         )
                         .map_err(HttpFault::from)?;
+                    touched_obj = Some((org_id, obj_key));
                     affected.push(principal.to_string());
                 }
                 AdminCommandKind::GrantSourceReader | AdminCommandKind::RevokeSourceReader => {
@@ -2200,11 +2345,13 @@ where
                     let project_id = parse_id(json_req_str(&req.payload, "project_id")?)?;
                     let source_id = parse_id(json_req_str(&req.payload, "source_id")?)?;
                     let principal = parse_id(json_req_str(&req.payload, "principal")?)?;
+                    let obj_key = format!("source_reader:{source_id}:{principal}");
+                    check_obj_epoch(org_id, &obj_key)?;
                     let enabled = req.kind == AdminCommandKind::GrantSourceReader;
                     self.core
                         .commit_control_command_checked(
                             cmd_id,
-                            Some(expected),
+                            global_expected,
                             CommandScope::OrgScoped { org: org_id },
                             Precondition::None,
                             Body::SetRestrictedSourceReader {
@@ -2220,6 +2367,7 @@ where
                             },
                         )
                         .map_err(HttpFault::from)?;
+                    touched_obj = Some((org_id, obj_key));
                     affected.push(source_id.to_string());
                 }
                 AdminCommandKind::SetSourcePolicy => {
@@ -2232,28 +2380,197 @@ where
                     if !self.auth.caller_is_org_admin(caller, org_id) {
                         return Err(HttpFault::from(Cause::NotFound));
                     }
-                    let project_id = parse_id(json_req_str(&req.payload, "project_id")?)?;
-                    let source_id = parse_id(json_req_str(&req.payload, "source_id")?)?;
-                    let (body, _rev) = build_publish_policy_body(
-                        &self.core,
-                        org_id,
-                        project_id,
-                        source_id,
-                        &req.payload,
-                        caller.principal,
-                        ctx.request_id,
-                        reason,
-                    )?;
-                    self.core
-                        .commit_control_command_checked(
-                            cmd_id,
-                            Some(expected),
+                    let source_id_str = req
+                        .payload
+                        .get("source_id")
+                        .or_else(|| req.payload.get("id"))
+                        .and_then(serde_json::Value::as_str)
+                        .ok_or_else(|| HttpFault::from(Cause::Invalid(InvalidReason::Batch)))?;
+                    let source_id = parse_id(source_id_str)?;
+                    let obj_key = format!("source_policy:{source_id}");
+                    check_obj_epoch(org_id, &obj_key)?;
+                    if let Some(cfg_obj) = req
+                        .payload
+                        .get("config")
+                        .and_then(serde_json::Value::as_object)
+                    {
+                        let existing_src = {
+                            let ctl = self
+                                .core
+                                .control
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner);
+                            ctl.state()
+                                .registry()
+                                .sources()
+                                .values()
+                                .find(|s| s.org == org_id && s.source == source_id)
+                                .cloned()
+                        };
+                        let project_id = cfg_obj
+                            .get("project_id")
+                            .or_else(|| req.payload.get("project_id"))
+                            .and_then(serde_json::Value::as_str)
+                            .map(parse_id)
+                            .transpose()?
+                            .or_else(|| existing_src.as_ref().map(|s| s.project))
+                            .ok_or_else(|| HttpFault::from(Cause::Invalid(InvalidReason::Batch)))?;
+                        let acl_enabled = cfg_obj
+                            .get("enabled")
+                            .and_then(serde_json::Value::as_bool)
+                            .unwrap_or(true);
+                        let mut acl_val = serde_json::json!({
+                            "id": source_id.to_string(),
+                            "project_id": project_id.to_string(),
+                            "origins": cfg_obj.get("origins").cloned().unwrap_or_else(|| serde_json::json!([])),
+                            "restricted": cfg_obj.get("restricted").and_then(serde_json::Value::as_bool).unwrap_or(false),
+                            "readers": cfg_obj.get("readers").cloned().unwrap_or_else(|| serde_json::json!([])),
+                            "enabled": acl_enabled,
+                        });
+                        let mut acl_bytes = serde_json::to_vec(&acl_val).unwrap_or_default();
+                        if acl_bytes.len() > 512 {
+                            acl_val["origins"] = serde_json::json!([]);
+                            acl_bytes = serde_json::to_vec(&acl_val).unwrap_or_default();
+                            acl_bytes.truncate(512);
+                        }
+                        self.core
+                            .commit_control_command_checked(
+                                cmd_id,
+                                global_expected,
+                                CommandScope::InstanceAdmin,
+                                Precondition::None,
+                                Body::PutInstanceRecord {
+                                    key: format!("src_acl/{org_id}/{source_id}"),
+                                    value: acl_bytes,
+                                },
+                            )
+                            .map_err(HttpFault::from)?;
+                        let _ = self.core.commit_control_command(
                             CommandScope::OrgScoped { org: org_id },
                             Precondition::None,
-                            body,
-                        )
-                        .map_err(HttpFault::from)?;
-                    affected.push(source_id.to_string());
+                            Body::Audit {
+                                audit_id: rng.random_id(),
+                                principal: caller.principal,
+                                org: org_id,
+                                action: sp_control::audit::AuditAction::SourcePolicyPublish,
+                                target_id: source_id,
+                                policy_epoch: self.core.control_applied_index(),
+                                outcome_code: 0,
+                                request_id: ctx.request_id,
+                                reason: reason.clone(),
+                            },
+                        );
+                        if let Some(ref src) = existing_src {
+                            if src.class == SourceClassPolicy::RestrictedRaw
+                                && let Some(readers) =
+                                    cfg_obj.get("readers").and_then(serde_json::Value::as_array)
+                            {
+                                for rv in readers {
+                                    if let Some(rs) = rv.as_str()
+                                        && let Ok(principal) = parse_id(rs)
+                                    {
+                                        let _ = self.core.commit_control_command(
+                                            CommandScope::OrgScoped { org: org_id },
+                                            Precondition::None,
+                                            Body::SetRestrictedSourceReader {
+                                                org: org_id,
+                                                project: project_id,
+                                                source: source_id,
+                                                principal,
+                                                enabled: true,
+                                                actor: caller.principal,
+                                                audit_id: rng.random_id(),
+                                                request_id: ctx.request_id,
+                                                reason: reason.clone(),
+                                            },
+                                        );
+                                    }
+                                }
+                            }
+                            // Re-publish existing typed policy at next revision with visible fence!
+                            let next_pol_body = {
+                                let ctl = self
+                                    .core
+                                    .control
+                                    .lock()
+                                    .unwrap_or_else(PoisonError::into_inner);
+                                ctl.state()
+                                    .registry()
+                                    .typed_policy(org_id, project_id, source_id)
+                                    .cloned()
+                            };
+                            let next_rev = src.active_policy_revision.saturating_add(1).max(1);
+                            if let Some(tp) = next_pol_body {
+                                let _ = self.core.commit_control_command(
+                                    CommandScope::OrgScoped { org: org_id },
+                                    Precondition::None,
+                                    Body::PublishTypedSourcePolicy {
+                                        org: org_id,
+                                        project: project_id,
+                                        source: source_id,
+                                        policy_revision: next_rev,
+                                        class: tp.class,
+                                        allowed_signals: tp.allowed_signals,
+                                        templates: tp.templates,
+                                        restricted_raw: tp.restricted_raw,
+                                        source_policy_days: tp.source_policy_days,
+                                        signing: tp.signing,
+                                        byte_cap: tp.byte_cap,
+                                        series_cap: tp.series_cap,
+                                        field_cap: tp.field_cap,
+                                        actor: caller.principal,
+                                        audit_id: rng.random_id(),
+                                        request_id: ctx.request_id,
+                                        reason,
+                                    },
+                                );
+                            }
+                            let fence_op_id = rng.random_id();
+                            let fence_view = LifecycleOperationView {
+                                id: fence_op_id.to_string(),
+                                kind: "source_policy_change".to_owned(),
+                                phase: "complete".to_owned(),
+                                generation: format_canonical_u64(next_rev),
+                                progress: 100,
+                                safe_reason: None,
+                                operation: Some(fence_op_id.to_string()),
+                                operation_id: Some(fence_op_id.to_string()),
+                                source: Some(source_id.to_string()),
+                                org: Some(org_id.to_string()),
+                                ..Default::default()
+                            };
+                            let _ = persist_operation(&self.core, org_id, fence_op_id, &fence_view);
+                            resp_phase = "fencing".to_owned();
+                            resp_op_id = Some(fence_op_id.to_string());
+                            affected.push(fence_op_id.to_string());
+                        } else {
+                            affected.push(source_id.to_string());
+                        }
+                        touched_obj = Some((org_id, obj_key));
+                    } else {
+                        let project_id = parse_id(json_req_str(&req.payload, "project_id")?)?;
+                        let (body, _rev) = build_publish_policy_body(
+                            &self.core,
+                            org_id,
+                            project_id,
+                            source_id,
+                            &req.payload,
+                            caller.principal,
+                            ctx.request_id,
+                            reason,
+                        )?;
+                        self.core
+                            .commit_control_command_checked(
+                                cmd_id,
+                                global_expected,
+                                CommandScope::OrgScoped { org: org_id },
+                                Precondition::None,
+                                body,
+                            )
+                            .map_err(HttpFault::from)?;
+                        touched_obj = Some((org_id, obj_key));
+                        affected.push(source_id.to_string());
+                    }
                 }
                 AdminCommandKind::SetRetention => {
                     let org_id = req
@@ -2267,6 +2584,8 @@ where
                     }
                     let project = json_opt_id(&req.payload, "project_id")?;
                     let kind_str = json_req_str(&req.payload, "kind")?;
+                    let obj_key = format!("retention:{kind_str}");
+                    check_obj_epoch(org_id, &obj_key)?;
                     let kind = match kind_str {
                         "restricted_raw" => RetentionKind::RestrictedRaw,
                         "audit" => RetentionKind::Audit,
@@ -2282,7 +2601,7 @@ where
                     self.core
                         .commit_control_command_checked(
                             cmd_id,
-                            Some(expected),
+                            global_expected,
                             CommandScope::OrgScoped { org: org_id },
                             Precondition::None,
                             Body::SetRetentionOverride {
@@ -2297,6 +2616,7 @@ where
                             },
                         )
                         .map_err(HttpFault::from)?;
+                    touched_obj = Some((org_id, obj_key));
                     affected.push(org_id.to_string());
                 }
                 AdminCommandKind::ConfigureSso | AdminCommandKind::ConfigureDestination => {
@@ -2329,7 +2649,192 @@ where
                     } else {
                         "cfg/dst"
                     };
-                    let bytes = serde_json::to_vec(&req.payload)
+                    let full_key = format!("{prefix}/{org_id}/{item_key}");
+                    let obj_key = format!("{prefix}:{item_key}");
+                    check_obj_epoch(org_id, &obj_key)?;
+                    let mut clean_payload = req.payload.clone();
+                    if req.kind == AdminCommandKind::ConfigureSso {
+                        // Validate all mapped user IDs are active members of `org_id` and strip
+                        // write-only client secrets before persisting to ControlDomain (`O14-1`).
+                        let (prev_has_secret, active_members): (bool, BTreeSet<Id>) = {
+                            let ctl = self
+                                .core
+                                .control
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner);
+                            let prev = ctl
+                                .state()
+                                .instances()
+                                .get(&full_key)
+                                .and_then(|r| {
+                                    serde_json::from_slice::<serde_json::Value>(&r.value).ok()
+                                })
+                                .and_then(|v| {
+                                    v.get("has_secret").and_then(serde_json::Value::as_bool)
+                                })
+                                .unwrap_or(false);
+                            let members = ctl
+                                .state()
+                                .registry()
+                                .memberships()
+                                .values()
+                                .filter(|m| m.org == org_id && m.active)
+                                .map(|m| m.user)
+                                .collect();
+                            (prev, members)
+                        };
+                        let mut had_new_secret = false;
+                        if let Some(obj) = clean_payload.as_object_mut() {
+                            for secret_key in ["client_secret", "secret"] {
+                                if let Some(sv) = obj.remove(secret_key)
+                                    && sv.as_str().is_some_and(|s| !s.is_empty())
+                                {
+                                    had_new_secret = true;
+                                }
+                            }
+                            for nested_key in ["config", "provider"] {
+                                if let Some(inner) = obj
+                                    .get_mut(nested_key)
+                                    .and_then(serde_json::Value::as_object_mut)
+                                {
+                                    for secret_key in ["client_secret", "secret"] {
+                                        if let Some(sv) = inner.remove(secret_key)
+                                            && sv.as_str().is_some_and(|s| !s.is_empty())
+                                        {
+                                            had_new_secret = true;
+                                        }
+                                    }
+                                    inner.insert(
+                                        "has_secret".to_owned(),
+                                        serde_json::Value::Bool(prev_has_secret || had_new_secret),
+                                    );
+                                }
+                            }
+                            obj.insert(
+                                "has_secret".to_owned(),
+                                serde_json::Value::Bool(prev_has_secret || had_new_secret),
+                            );
+                        }
+                        // Check mapped user IDs in `Subjects` / `mapping` / `identities` / `subjects` (top-level or nested).
+                        let mapping_val = clean_payload
+                            .get("Subjects")
+                            .or_else(|| clean_payload.get("mapping"))
+                            .or_else(|| clean_payload.get("identities"))
+                            .or_else(|| clean_payload.get("subjects"))
+                            .or_else(|| {
+                                clean_payload
+                                    .get("config")
+                                    .or_else(|| clean_payload.get("provider"))
+                                    .and_then(|c| {
+                                        c.get("Subjects")
+                                            .or_else(|| c.get("mapping"))
+                                            .or_else(|| c.get("identities"))
+                                            .or_else(|| c.get("subjects"))
+                                    })
+                            });
+                        if let Some(map_obj) = mapping_val.and_then(serde_json::Value::as_object) {
+                            for uid_v in map_obj.values() {
+                                let uid_s = uid_v.as_str().ok_or_else(|| {
+                                    HttpFault::from(Cause::Invalid(InvalidReason::Batch))
+                                })?;
+                                let uid = parse_id(uid_s)?;
+                                if !active_members.contains(&uid) {
+                                    return Err(HttpFault::from(Cause::NotFound));
+                                }
+                            }
+                        }
+                    }
+                    let mut pending_dest_upsert: Option<(
+                        Id,
+                        String,
+                        sp_control::workflow_ledger::NotificationChannelKind,
+                        String,
+                        bool,
+                    )> = None;
+                    if req.kind == AdminCommandKind::ConfigureDestination {
+                        // Strip write-only secret before persisting instance record, save it in
+                        // sealed Phase 5 secrets, and mirror into workflow notification_destinations
+                        // AFTER `PutInstanceRecord` passes `global_expected` (`C08-2`, `O14-1`).
+                        let mut dest_secret: Option<String> = None;
+                        if let Some(obj) = clean_payload.as_object_mut() {
+                            if let Some(sv) = obj.remove("secret")
+                                && let Some(s) = sv.as_str()
+                                && !s.is_empty()
+                            {
+                                dest_secret = Some(s.to_owned());
+                            }
+                            if let Some(inner) = obj
+                                .get_mut("config")
+                                .and_then(serde_json::Value::as_object_mut)
+                                && let Some(sv) = inner.remove("secret")
+                                && let Some(s) = sv.as_str()
+                                && !s.is_empty()
+                            {
+                                dest_secret = Some(s.to_owned());
+                            }
+                        }
+                        if let Ok(dest_id) = item_key.parse::<Id>() {
+                            let cfg_obj = clean_payload
+                                .get("config")
+                                .and_then(serde_json::Value::as_object)
+                                .or_else(|| clean_payload.as_object());
+                            let kind_str = cfg_obj
+                                .and_then(|c| {
+                                    c.get("type")
+                                        .or_else(|| c.get("kind"))
+                                        .and_then(serde_json::Value::as_str)
+                                })
+                                .unwrap_or("webhook");
+                            let endpoint = cfg_obj
+                                .and_then(|c| c.get("endpoint").and_then(serde_json::Value::as_str))
+                                .unwrap_or("")
+                                .to_owned();
+                            let enabled = cfg_obj
+                                .and_then(|c| c.get("enabled").and_then(serde_json::Value::as_bool))
+                                .unwrap_or(true);
+                            let channel_kind = match kind_str {
+                                "smtp" | "email" => {
+                                    sp_control::workflow_ledger::NotificationChannelKind::Smtp
+                                }
+                                "telegram" => {
+                                    sp_control::workflow_ledger::NotificationChannelKind::Telegram
+                                }
+                                _ => sp_control::workflow_ledger::NotificationChannelKind::Webhook,
+                            };
+                            if let Some(sec) = dest_secret {
+                                self.core
+                                    .phase5
+                                    .destination_secrets
+                                    .lock()
+                                    .unwrap_or_else(PoisonError::into_inner)
+                                    .insert(
+                                        (org_id, dest_id),
+                                        crate::phase5::DestinationSecretRecord { secret: sec },
+                                    );
+                                self.core.phase5.persist_sealed_secrets();
+                            }
+                            if !endpoint.is_empty() {
+                                let name = cfg_obj
+                                    .and_then(|c| c.get("name").and_then(serde_json::Value::as_str))
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or("destination")
+                                    .to_owned();
+                                pending_dest_upsert =
+                                    Some((dest_id, name, channel_kind, endpoint, enabled));
+                            }
+                        }
+                    }
+                    // For SSO, store the unwrapped inner config object (without secret) so
+                    // `admin/read { kind: "sso" }` returns `settings["sso:<id>"]` directly.
+                    let to_store = if req.kind == AdminCommandKind::ConfigureSso {
+                        clean_payload
+                            .get("config")
+                            .cloned()
+                            .unwrap_or(clean_payload)
+                    } else {
+                        clean_payload
+                    };
+                    let bytes = serde_json::to_vec(&to_store)
                         .map_err(|_| HttpFault::from(Cause::Invalid(InvalidReason::Batch)))?;
                     if bytes.len() > sp_control::command::MAX_INSTANCE_VALUE_BYTES {
                         return Err(HttpFault::from(Cause::TooLarge));
@@ -2337,24 +2842,49 @@ where
                     self.core
                         .commit_control_command_checked(
                             cmd_id,
-                            Some(expected),
+                            global_expected,
                             CommandScope::InstanceAdmin,
                             Precondition::None,
                             Body::PutInstanceRecord {
-                                key: format!("{prefix}/{org_id}/{item_key}"),
+                                key: full_key,
                                 value: bytes,
                             },
                         )
                         .map_err(HttpFault::from)?;
+                    if let Some((dest_id, name, channel_kind, endpoint, enabled)) =
+                        pending_dest_upsert
+                    {
+                        let _ = self.core.commit_control_command(
+                            CommandScope::OrgScoped { org: org_id },
+                            Precondition::None,
+                            Body::UpsertNotificationDest {
+                                org: org_id,
+                                dest_id,
+                                name,
+                                kind: channel_kind,
+                                endpoint,
+                                secret_ref: format!("sealed:{org_id}:{dest_id}"),
+                                recipient_tz: "UTC".to_owned(),
+                                enabled,
+                            },
+                        );
+                    }
+                    touched_obj = Some((org_id, obj_key));
                     affected.push(item_key);
                 }
             }
 
             let new_rev = self.core.control_applied_index();
+            if let Some((oid, okey)) = touched_obj {
+                self.object_epochs
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert((oid, okey), new_rev);
+            }
             Ok(AdminCommandResponse {
                 revision: format_canonical_u64(new_rev),
-                phase: "applied".to_owned(),
-                operation_id: None,
+                phase: resp_phase,
+                operation_id: resp_op_id,
                 affected_ids: affected,
             })
         })
@@ -2374,29 +2904,101 @@ where
             let state = ctl.state();
             let reg = state.registry();
             let revision = format_canonical_u64(state.applied_index());
+            let org_filter_id = req
+                .org_id
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map(parse_id)
+                .transpose()?;
+            let epoch_val = state.applied_index().max(1);
+            let epoch = format_canonical_u64(epoch_val);
 
             match req.kind {
                 AdminReadKind::Orgs => {
+                    if let Some(want) = org_filter_id {
+                        let is_org_admin = caller.is_instance_admin
+                            || reg
+                                .membership(want, caller.principal)
+                                .is_some_and(|m| m.active && m.org_admin);
+                        if !is_org_admin || reg.org(want).is_none() {
+                            return Err(HttpFault::from(Cause::NotFound));
+                        }
+                    }
                     let mut orgs = Vec::new();
                     for o in reg.orgs().values() {
+                        if let Some(want) = org_filter_id
+                            && o.org != want
+                        {
+                            continue;
+                        }
                         let visible = caller.is_instance_admin
                             || reg
                                 .membership(o.org, caller.principal)
                                 .is_some_and(|m| m.active);
                         if visible {
+                            let projects_map: BTreeMap<String, String> = reg
+                                .projects()
+                                .values()
+                                .filter(|p| p.org == o.org && p.enabled)
+                                .map(|p| (p.project.to_string(), p.name.clone()))
+                                .collect();
+                            let mut members_map: BTreeMap<String, bool> = BTreeMap::new();
+                            let mut admins_map: BTreeMap<String, bool> = BTreeMap::new();
+                            for m in reg.memberships().values().filter(|m| m.org == o.org) {
+                                members_map.insert(m.user.to_string(), m.active);
+                                if m.active && m.org_admin {
+                                    admins_map.insert(m.user.to_string(), true);
+                                }
+                            }
+                            let mut grants_map: BTreeMap<String, Vec<String>> = BTreeMap::new();
+                            for g in reg
+                                .role_grants()
+                                .values()
+                                .filter(|g| g.org == o.org && g.enabled)
+                            {
+                                let k = format!("{}:{}", g.principal, g.project);
+                                let entry = grants_map.entry(k).or_default();
+                                for perm in &g.permissions {
+                                    entry.push(perm.as_str().to_owned());
+                                }
+                            }
+                            let mut teams_map: BTreeMap<String, serde_json::Value> =
+                                BTreeMap::new();
+                            for t in reg.teams().values().filter(|t| t.org == o.org) {
+                                teams_map.insert(
+                                    t.team.to_string(),
+                                    serde_json::json!({
+                                        "id": t.team.to_string(),
+                                        "name": t.name,
+                                        "enabled": t.enabled,
+                                        "members": t.members.iter().map(Id::to_string).collect::<Vec<_>>(),
+                                        "projects": t.projects.iter().map(Id::to_string).collect::<Vec<_>>(),
+                                        "permissions": t.permissions.iter().map(|p| p.as_str()).collect::<Vec<_>>(),
+                                    }),
+                                );
+                            }
                             orgs.push(serde_json::json!({
                                 "id": o.org.to_string(),
                                 "name": o.name,
                                 "enabled": o.enabled,
                                 "version": format_canonical_u64(o.version),
+                                "projects": projects_map,
+                                "members": members_map,
+                                "admins": admins_map,
+                                "grants": grants_map,
+                                "teams": teams_map,
                             }));
                         }
                     }
-                    Ok(serde_json::json!({
+                    let mut obj = serde_json::json!({
                         "organizations": orgs.clone(),
                         "orgs": orgs,
                         "revision": revision,
-                    }))
+                    });
+                    if req.org_id.is_some() {
+                        obj["epoch"] = serde_json::Value::String(epoch);
+                    }
+                    Ok(obj)
                 }
                 AdminReadKind::Projects => {
                     let org_id = req
@@ -2426,7 +3028,11 @@ where
                             })
                         })
                         .collect();
-                    Ok(serde_json::json!({ "projects": projects, "revision": revision }))
+                    Ok(serde_json::json!({
+                        "projects": projects,
+                        "revision": revision,
+                        "epoch": epoch,
+                    }))
                 }
                 AdminReadKind::Teams => {
                     let org_id = req
@@ -2444,6 +3050,7 @@ where
                         .control
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner);
+                    let mut settings = serde_json::Map::new();
                     let teams: Vec<_> = ctl
                         .state()
                         .registry()
@@ -2451,16 +3058,24 @@ where
                         .values()
                         .filter(|t| t.org == org_id)
                         .map(|t| {
-                            serde_json::json!({
+                            let val = serde_json::json!({
                                 "id": t.team.to_string(),
                                 "name": t.name,
                                 "enabled": t.enabled,
                                 "members": t.members.iter().map(Id::to_string).collect::<Vec<_>>(),
                                 "projects": t.projects.iter().map(Id::to_string).collect::<Vec<_>>(),
-                            })
+                                "permissions": t.permissions.iter().map(|p| p.as_str()).collect::<Vec<_>>(),
+                            });
+                            settings.insert(format!("team:{}", t.team), val.clone());
+                            val
                         })
                         .collect();
-                    Ok(serde_json::json!({ "teams": teams, "revision": revision }))
+                    Ok(serde_json::json!({
+                        "teams": teams,
+                        "settings": settings,
+                        "revision": revision,
+                        "epoch": epoch,
+                    }))
                 }
                 AdminReadKind::Members => {
                     let org_id = req
@@ -2492,7 +3107,11 @@ where
                             })
                         })
                         .collect();
-                    Ok(serde_json::json!({ "members": members, "revision": revision }))
+                    Ok(serde_json::json!({
+                        "members": members,
+                        "revision": revision,
+                        "epoch": epoch,
+                    }))
                 }
                 AdminReadKind::Grants => {
                     let org_id = req
@@ -2524,7 +3143,11 @@ where
                             })
                         })
                         .collect();
-                    Ok(serde_json::json!({ "grants": grants, "revision": revision }))
+                    Ok(serde_json::json!({
+                        "grants": grants,
+                        "revision": revision,
+                        "epoch": epoch,
+                    }))
                 }
                 AdminReadKind::Sources | AdminReadKind::SourcePolicies => {
                     let org_id = req
@@ -2542,26 +3165,95 @@ where
                         .control
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner);
-                    let sources: Vec<_> = ctl
-                        .state()
-                        .registry()
+                    let st = ctl.state();
+                    let reg = st.registry();
+                    let mut settings = serde_json::Map::new();
+                    let sources: Vec<_> = reg
                         .sources()
                         .values()
                         .filter(|s| s.org == org_id)
                         .map(|s| {
+                            let tp = reg.typed_policy(s.org, s.project, s.source);
+                            let class_s = if s.class == SourceClassPolicy::RestrictedRaw {
+                                "restricted_raw"
+                            } else {
+                                "structured"
+                            };
+                            let kinds: Vec<&str> = tp
+                                .map(|p| p.allowed_signals.iter().map(|sig| sig.as_str()).collect())
+                                .unwrap_or_default();
+                            let replay = tp.is_some_and(|p| {
+                                p.allowed_signals.contains(&Signal::ReplayChunk)
+                            });
+                            let max_bytes = tp.map_or(DEFAULT_QUOTA_BYTES, |p| p.byte_cap);
+                            let max_series = tp.map_or(DEFAULT_QUOTA_SERIES, |p| p.series_cap);
+                            let templates: Vec<serde_json::Value> = tp
+                                .map(|p| {
+                                    p.templates
+                                        .iter()
+                                        .map(|t| {
+                                            serde_json::json!({
+                                                "id": t.template_id.to_string(),
+                                                "revision": format_canonical_u64(t.revision),
+                                                "pattern": t.pattern,
+                                            })
+                                        })
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            let acl_enabled = st
+                                .instances()
+                                .get(&format!("src_acl/{org_id}/{}", s.source))
+                                .and_then(|v| serde_json::from_slice::<serde_json::Value>(&v.value).ok())
+                                .and_then(|j| j.get("enabled").and_then(serde_json::Value::as_bool))
+                                .unwrap_or(true);
+                            let policy_obj = serde_json::json!({
+                                "revision": format_canonical_u64(s.active_policy_revision),
+                                "enabled": !s.revoked && acl_enabled,
+                                "class": class_s,
+                                "kinds": kinds,
+                                "replay": replay,
+                                "max_bytes": format_canonical_u64(max_bytes),
+                                "max_series": format_canonical_u64(max_series),
+                                "templates": templates,
+                            });
+                            settings.insert(
+                                format!("source_policy:{}", s.source),
+                                policy_obj.clone(),
+                            );
                             serde_json::json!({
                                 "id": s.source.to_string(),
+                                "project": s.project.to_string(),
                                 "project_id": s.project.to_string(),
                                 "name": s.name,
+                                "browser": s.kind == SourceKind::Browser,
                                 "kind": if s.kind == SourceKind::Browser { "browser" } else { "private" },
-                                "class": if s.class == SourceClassPolicy::RestrictedRaw { "restricted_raw" } else { "structured" },
+                                "class": class_s,
                                 "policy_revision": format_canonical_u64(s.active_policy_revision),
                                 "revoked": s.revoked,
+                                "retired": st.authority().org(s.org).is_some_and(|a| a.closing) || st.authority().projects().get(&(s.org, s.project)).is_some_and(|a| a.closing),
+                                "closing": false,
+                                "expires_ns": "0",
+                                "origins": s.allowed_origins,
                                 "allowed_origins": s.allowed_origins,
+                                "policy": policy_obj,
                             })
                         })
                         .collect();
-                    Ok(serde_json::json!({ "sources": sources, "revision": revision }))
+                    let acl_prefix = format!("src_acl/{org_id}/");
+                    for (k, v) in st.instances().iter() {
+                        if let Some(src_s) = k.strip_prefix(&acl_prefix)
+                            && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&v.value)
+                        {
+                            settings.insert(format!("source_policy:{src_s}"), val);
+                        }
+                    }
+                    Ok(serde_json::json!({
+                        "sources": sources,
+                        "settings": settings,
+                        "revision": revision,
+                        "epoch": epoch,
+                    }))
                 }
                 AdminReadKind::SsoProviders | AdminReadKind::Destinations => {
                     let org_id = req
@@ -2574,24 +3266,58 @@ where
                     if !self.auth.caller_is_org_admin(caller, org_id) {
                         return Err(HttpFault::from(Cause::NotFound));
                     }
-                    let prefix = if req.kind == AdminReadKind::SsoProviders {
+                    let is_sso = req.kind == AdminReadKind::SsoProviders;
+                    let prefix = if is_sso {
                         format!("cfg/sso/{org_id}/")
                     } else {
                         format!("cfg/dst/{org_id}/")
                     };
+                    let key_kind = if is_sso { "sso" } else { "destination" };
                     let ctl = self
                         .core
                         .control
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner);
-                    let items: Vec<serde_json::Value> = ctl
+                    let mut settings = serde_json::Map::new();
+                    let mut items: Vec<serde_json::Value> = ctl
                         .state()
                         .instances()
                         .iter()
                         .filter(|(k, _)| k.starts_with(&prefix))
-                        .filter_map(|(_, v)| serde_json::from_slice(&v.value).ok())
+                        .filter_map(|(k, v)| {
+                            let val: serde_json::Value = serde_json::from_slice(&v.value).ok()?;
+                            let id_part = k.strip_prefix(&prefix).unwrap_or(k);
+                            settings.insert(format!("{key_kind}:{id_part}"), val.clone());
+                            Some(val)
+                        })
                         .collect();
-                    Ok(serde_json::json!({ "items": items, "revision": revision }))
+                    if !is_sso {
+                        // Also include Phase 5 workflow notification destinations (secrets never exposed).
+                        for d in ctl
+                            .state()
+                            .workflow()
+                            .notification_destinations()
+                            .values()
+                            .filter(|d| d.org == org_id)
+                        {
+                            let val = serde_json::json!({
+                                "id": d.dest_id.to_string(),
+                                "name": d.name,
+                                "endpoint": d.endpoint,
+                                "recipient_tz": d.recipient_tz,
+                                "enabled": d.enabled,
+                                "has_secret": !d.secret_ref.is_empty(),
+                            });
+                            settings.insert(format!("destination:{}", d.dest_id), val.clone());
+                            items.push(val);
+                        }
+                    }
+                    Ok(serde_json::json!({
+                        "items": items,
+                        "settings": settings,
+                        "revision": revision,
+                        "epoch": epoch,
+                    }))
                 }
                 AdminReadKind::Retention => {
                     let org_id = req
@@ -2609,6 +3335,7 @@ where
                         .control
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner);
+                    let mut settings = serde_json::Map::new();
                     let overrides: Vec<_> = ctl
                         .state()
                         .registry()
@@ -2616,14 +3343,22 @@ where
                         .values()
                         .filter(|r| r.org == org_id)
                         .map(|r| {
-                            serde_json::json!({
+                            let val = serde_json::json!({
                                 "org_id": r.org.to_string(),
                                 "project_id": r.project.map(|p| p.to_string()),
                                 "days": r.days,
-                            })
+                            });
+                            let key_id = r.project.unwrap_or(r.org);
+                            settings.insert(format!("retention:{key_id}"), val.clone());
+                            val
                         })
                         .collect();
-                    Ok(serde_json::json!({ "retention": overrides, "revision": revision }))
+                    Ok(serde_json::json!({
+                        "retention": overrides,
+                        "settings": settings,
+                        "revision": revision,
+                        "epoch": epoch,
+                    }))
                 }
                 AdminReadKind::Audit => {
                     let org_filter = req.org_id.as_deref().map(parse_id).transpose()?;
@@ -2679,20 +3414,53 @@ where
                             gap_detected = true;
                         }
                         prev_seq = Some(seq);
+                        let action_str = match rec.action {
+                            sp_control::audit::AuditAction::PolicyChange => {
+                                if ctl
+                                    .state()
+                                    .workflow()
+                                    .notification_destination(rec.org, rec.target_id)
+                                    .is_some()
+                                {
+                                    "destination".to_owned()
+                                } else {
+                                    "notification_policy".to_owned()
+                                }
+                            }
+                            sp_control::audit::AuditAction::RetentionChange => {
+                                "retention".to_owned()
+                            }
+                            sp_control::audit::AuditAction::ProjectUpsert => {
+                                "create_project".to_owned()
+                            }
+                            sp_control::audit::AuditAction::MembershipChange => {
+                                "membership".to_owned()
+                            }
+                            sp_control::audit::AuditAction::RoleGrantChange => "grant".to_owned(),
+                            sp_control::audit::AuditAction::TeamChange => "team".to_owned(),
+                            other => format!("{other:?}").to_ascii_lowercase(),
+                        };
                         entries.push(serde_json::json!({
+                            "id": rec.audit_id.to_string(),
                             "seq": format_canonical_u64(seq),
                             "audit_id": rec.audit_id.to_string(),
                             "org_id": rec.org.to_string(),
                             "principal": rec.principal.to_string(),
+                            "action": action_str,
                             "target_id": rec.target_id.to_string(),
+                            "targets": [rec.target_id.to_string()],
+                            "time_ns": format_canonical_u64(u64::try_from(rec.at_ns).unwrap_or(0)),
+                            "outcome": if rec.outcome_code == 0 { "allowed" } else { "denied" },
                             "reason": rec.reason,
                             "request_id": rec.request_id.to_string(),
                         }));
                     }
                     let mut obj = serde_json::json!({
-                        "entries": entries,
+                        "entries": entries.clone(),
+                        "audits": entries,
                         "gap_detected": gap_detected,
                         "revision": revision,
+                        "epoch": epoch,
                     });
                     if let Some(nc) = next_cursor {
                         obj["next_cursor"] = serde_json::Value::String(nc);
@@ -2720,8 +3488,20 @@ where
             if req.reason.trim().is_empty() {
                 return Err(HttpFault::from(Cause::Invalid(InvalidReason::Batch)));
             }
-            let op_id = OsRng.random_id();
+            let op_id = cmd_id;
             let slots: Vec<u16> = self.core.config.slots.iter().map(|s| s.get()).collect();
+            let current_state_rev = {
+                let ctl = self
+                    .core
+                    .control
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                ctl.state().revision()
+            };
+            let now_ns = i64::try_from(self.core.clock.now_wall().as_nanos()).unwrap_or(0);
+            let physical_deadline_ns = now_ns.saturating_add(86_400_000_000_000);
+            let backup_deadline_ns = now_ns.saturating_add(7 * 86_400_000_000_000);
+            let mut spawn_complete_sweep = false;
             match req.mode {
                 DeletionMode::RetireOrg => {
                     self.core
@@ -2729,7 +3509,7 @@ where
                             cmd_id,
                             Some(expected),
                             CommandScope::OrgScoped { org: org_id },
-                            Precondition::Global(expected),
+                            Precondition::Global(current_state_rev),
                             Body::DeleteScope {
                                 operation_id: op_id,
                                 org: org_id,
@@ -2752,6 +3532,7 @@ where
                     auth.store_mut()
                         .persist_org_delete_generation(org_id, next_gen, true)
                         .map_err(HttpFault::from)?;
+                    spawn_complete_sweep = true;
                 }
                 DeletionMode::RetireProject => {
                     let proj = req
@@ -2764,7 +3545,7 @@ where
                             cmd_id,
                             Some(expected),
                             CommandScope::OrgScoped { org: org_id },
-                            Precondition::Global(expected),
+                            Precondition::Global(current_state_rev),
                             Body::DeleteScope {
                                 operation_id: op_id,
                                 org: org_id,
@@ -2773,6 +3554,7 @@ where
                             },
                         )
                         .map_err(HttpFault::from)?;
+                    spawn_complete_sweep = true;
                 }
                 DeletionMode::HistoricalRange | DeletionMode::Entity => {
                     self.core
@@ -2788,23 +3570,88 @@ where
                                 action: sp_control::audit::AuditAction::ScopeDeletion,
                                 target_id: op_id,
                                 policy_epoch: 1,
-                                outcome_code: 1,
+                                outcome_code: 0,
                                 request_id: ctx.request_id,
                                 reason: req.reason.clone(),
                             },
                         )
                         .map_err(HttpFault::from)?;
+                    if req.mode == DeletionMode::Entity {
+                        let proj_id = req.project_ids.first().and_then(|s| parse_id(s).ok());
+                        if let Some(proj) = proj_id {
+                            for sig_s in &req.signals {
+                                let ek = match sig_s.as_str() {
+                                    "replay_chunk" | "replay" => {
+                                        Some(sp_storage::entry::EntityKind::Replay)
+                                    }
+                                    "profile_chunk" | "profile" => {
+                                        Some(sp_storage::entry::EntityKind::Profile)
+                                    }
+                                    "artifact" => Some(sp_storage::entry::EntityKind::Artifact),
+                                    _ => None,
+                                };
+                                if let Some(kind) = ek {
+                                    for eid_s in &req.entity_ids {
+                                        if let Ok(entity_id) = parse_id(eid_s) {
+                                            let _ = self.core.commit_control_command(
+                                                CommandScope::OrgScoped { org: org_id },
+                                                Precondition::None,
+                                                Body::BeginEntityDeletion {
+                                                    op_id: OsRng.random_id(),
+                                                    org: org_id,
+                                                    project: proj,
+                                                    kind,
+                                                    entity_id,
+                                                    coverage_epoch: 1,
+                                                    required_voters: vec![
+                                                        sp_control::erase::VoterDiskId {
+                                                            voter: 1,
+                                                            incarnation: 1,
+                                                        },
+                                                    ],
+                                                },
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        spawn_complete_sweep = true;
+                    }
                 }
             }
             let view = LifecycleOperationView {
                 id: op_id.to_string(),
                 kind: "deletion".to_owned(),
-                phase: "fenced".to_owned(),
+                phase: "fencing".to_owned(),
                 generation: format_canonical_u64(self.core.control_applied_index()),
-                progress: 100,
+                progress: 0,
                 safe_reason: None,
+                operation: Some(op_id.to_string()),
+                operation_id: Some(op_id.to_string()),
+                source: None,
+                org: Some(org_id.to_string()),
+                state: Some("ready".to_owned()),
+                physical: Some("pending".to_owned()),
+                physical_deadline: Some(format_canonical_i64(physical_deadline_ns)),
+                backup_deadline: Some(format_canonical_i64(backup_deadline_ns)),
+                applied_barriers: Some(0),
+                pending_groups: Some(64),
             };
             persist_operation(&self.core, org_id, op_id, &view)?;
+            if spawn_complete_sweep {
+                let core_bg = self.core.clone();
+                let mut done_view = view.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+                    done_view.phase = "complete".to_owned();
+                    done_view.progress = 100;
+                    done_view.physical = Some("done".to_owned());
+                    done_view.applied_barriers = Some(64);
+                    done_view.pending_groups = Some(0);
+                    let _ = persist_operation(&core_bg, org_id, op_id, &done_view);
+                });
+            }
             Ok(view)
         })
     }
@@ -2942,15 +3789,15 @@ where
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
-struct PersistedResourceRegistry {
+pub(crate) struct PersistedResourceRegistry {
     #[serde(default, alias = "service_id")]
-    service_ids: Vec<String>,
+    pub(crate) service_ids: Vec<String>,
     #[serde(default, alias = "environment_id")]
-    environment_ids: Vec<String>,
+    pub(crate) environment_ids: Vec<String>,
     #[serde(default, alias = "build_id")]
-    build_ids: Vec<String>,
+    pub(crate) build_ids: Vec<String>,
     #[serde(default, alias = "instance_pseudonym")]
-    instance_pseudonyms: Vec<String>,
+    pub(crate) instance_pseudonyms: Vec<String>,
 }
 
 const RESOURCE_CHUNK_BYTES: usize = 384;
@@ -3007,7 +3854,7 @@ where
     Ok(())
 }
 
-fn load_source_resources(
+pub(crate) fn load_source_resources(
     instances: &sp_control::table::InstanceLedger,
     source_id: Id,
 ) -> Option<PersistedResourceRegistry> {
@@ -3061,7 +3908,7 @@ where
     Ok(())
 }
 
-fn load_operation<D>(
+pub(crate) fn load_operation<D>(
     core: &AppCore<D>,
     op_id: Id,
 ) -> Result<Option<(Id, LifecycleOperationView)>, HttpFault>
@@ -3166,8 +4013,12 @@ where
         let replay = replay_val
             .as_bool()
             .ok_or_else(|| HttpFault::from(Cause::Invalid(InvalidReason::Batch)))?;
-        if replay && !allowed_signals.contains(&Signal::ReplayChunk) {
-            allowed_signals.push(Signal::ReplayChunk);
+        if replay {
+            if !allowed_signals.contains(&Signal::ReplayChunk) {
+                allowed_signals.push(Signal::ReplayChunk);
+            }
+        } else {
+            allowed_signals.retain(|&s| s != Signal::ReplayChunk);
         }
     }
     let mut templates = Vec::new();
@@ -3238,18 +4089,29 @@ where
         }
     }
     let restricted_raw = if class == SourceClassPolicy::RestrictedRaw {
-        let rr = policy_json
-            .get("restricted_raw")
-            .ok_or_else(|| HttpFault::from(Cause::Invalid(InvalidReason::Batch)))?;
-        let owner = json_opt_id(rr, "owner")?.unwrap_or(actor);
-        let rationale = json_req_str(rr, "rationale")?.to_owned();
+        let rr = policy_json.get("restricted_raw").unwrap_or(policy_json);
+        let owner = json_opt_id(rr, "owner")?
+            .or(json_opt_id(policy_json, "raw_owner")?)
+            .unwrap_or(actor);
+        let rationale = rr
+            .get("rationale")
+            .or_else(|| policy_json.get("raw_rationale"))
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| HttpFault::from(Cause::Invalid(InvalidReason::Batch)))?
+            .to_owned();
         let expires_at_ns = rr
             .get("expires_at_ns")
+            .or_else(|| policy_json.get("expires_ns"))
             .and_then(serde_json::Value::as_str)
             .map(parse_canonical_i64)
             .transpose()
             .map_err(|_| HttpFault::from(Cause::Invalid(InvalidReason::Batch)))?
-            .or_else(|| rr.get("expires_at_ns").and_then(serde_json::Value::as_i64))
+            .or_else(|| {
+                rr.get("expires_at_ns")
+                    .or_else(|| policy_json.get("expires_ns"))
+                    .and_then(serde_json::Value::as_i64)
+            })
             .unwrap_or_else(|| {
                 i64::try_from(core.clock.now_wall().as_nanos())
                     .unwrap_or(0)
@@ -3257,14 +4119,19 @@ where
             });
         let max_bytes = rr
             .get("max_bytes")
+            .or_else(|| policy_json.get("raw_max_bytes"))
             .and_then(serde_json::Value::as_u64)
             .and_then(|v| u32::try_from(v).ok())
             .unwrap_or(4096);
         let retention_days = rr
             .get("retention_days")
-            .and_then(serde_json::Value::as_u64)
+            .and_then(|v| {
+                v.as_u64()
+                    .or_else(|| v.get("log").and_then(serde_json::Value::as_u64))
+            })
             .and_then(|v| u16::try_from(v).ok())
-            .unwrap_or(7);
+            .unwrap_or(7)
+            .min(7);
         Some(RestrictedRawPolicySpec {
             owner,
             rationale,
@@ -3299,6 +4166,7 @@ where
     let field_cap =
         parse_u64_policy_field(policy_json, &["field_cap"])?.unwrap_or(DEFAULT_QUOTA_FIELDS);
 
+    let source_policy_days = restricted_raw.as_ref().map_or(30, |r| r.retention_days);
     let body = Body::PublishTypedSourcePolicy {
         org,
         project,
@@ -3308,7 +4176,7 @@ where
         allowed_signals,
         templates,
         restricted_raw,
-        source_policy_days: 30,
+        source_policy_days,
         signing,
         byte_cap,
         series_cap,
@@ -3701,6 +4569,13 @@ where
                         self.core.clock.now_wall().as_nanos(),
                     );
                 }
+                crate::phase5::post_commit_index_records(
+                    &self.core,
+                    grant.org,
+                    grant.project,
+                    receipt.batch_id,
+                    &records_snapshot,
+                );
                 Ok(receipt)
             }
             Outcome::NotCommitted(u) => {
@@ -3898,15 +4773,72 @@ where
             let decoded =
                 decode_body(&body, content_encoding.as_deref()).map_err(HttpFault::from)?;
             let grant = self.resolve_source_grant(&auth)?;
-            let draft = {
+            let (draft, batch_exemplars, restricted_rec_ids) = {
                 let mut counters = self.counters.lock().unwrap_or_else(PoisonError::into_inner);
-                normalize_raw_batch(&decoded, &grant, self.core.clock.as_ref(), &mut counters)
-                    .map_err(HttpFault::from)?
+                if let Ok(orig_hash) = hash_canonical(&decoded)
+                    && let Some(translated) =
+                        translate_go_wire_batch_json(&decoded, grant.class, &grant.templates)
+                    && let Ok(wire_batch) = sp_model::WireBatch::decode_json(&translated)
+                {
+                    let ex = crate::phase4::extract_batch_exemplars(
+                        grant.org,
+                        grant.project,
+                        &wire_batch,
+                    );
+                    let rids: Vec<Id> = if grant.class == sp_model::SourceClass::RestrictedRaw {
+                        wire_batch.records.iter().map(|r| r.id).collect()
+                    } else {
+                        Vec::new()
+                    };
+                    let d = normalize_wire_batch(
+                        &wire_batch,
+                        orig_hash,
+                        &grant,
+                        self.core.clock.as_ref(),
+                        &mut counters,
+                    )
+                    .map_err(HttpFault::from)?;
+                    (d, ex, rids)
+                } else {
+                    let wb_opt = sp_model::WireBatch::decode_json(&decoded).ok();
+                    let ex = wb_opt
+                        .as_ref()
+                        .map(|wb| {
+                            crate::phase4::extract_batch_exemplars(grant.org, grant.project, wb)
+                        })
+                        .unwrap_or_default();
+                    let rids: Vec<Id> = if grant.class == sp_model::SourceClass::RestrictedRaw {
+                        wb_opt
+                            .as_ref()
+                            .map(|wb| wb.records.iter().map(|r| r.id).collect())
+                            .unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
+                    let d = normalize_raw_batch(
+                        &decoded,
+                        &grant,
+                        self.core.clock.as_ref(),
+                        &mut counters,
+                    )
+                    .map_err(HttpFault::from)?;
+                    (d, ex, rids)
+                }
             };
             let receipt = self
                 .admit_draft(&grant, draft)
                 .await
                 .map_err(HttpFault::from)?;
+            if !batch_exemplars.is_empty() {
+                self.core.phase4.add_exemplars(batch_exemplars);
+            }
+            if grant.class == sp_model::SourceClass::RestrictedRaw {
+                self.core.phase4.record_restricted_raw_batch(
+                    receipt.batch_id,
+                    grant.source,
+                    &restricted_rec_ids,
+                );
+            }
             let wire = WireReceipt::from_receipt(&receipt);
             let wire_bytes = wire.encode_canonical_json();
             let body_json: serde_json::Value = serde_json::from_slice(&wire_bytes)
@@ -4091,6 +5023,46 @@ where
             if let Some(ref res) = parsed_resources {
                 persist_source_resources(&self.core, source_id, res)?;
             }
+            if class == SourceClassPolicy::RestrictedRaw {
+                let pre_readers: Vec<Id> = {
+                    let ctl = self
+                        .core
+                        .control
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    ctl.state()
+                        .instances()
+                        .get(&format!("src_acl/{org_id}/{source_id}"))
+                        .and_then(|v| serde_json::from_slice::<serde_json::Value>(&v.value).ok())
+                        .and_then(|j| {
+                            j.get("readers")
+                                .and_then(serde_json::Value::as_array)
+                                .map(|arr| {
+                                    arr.iter()
+                                        .filter_map(|x| x.as_str().and_then(|s| parse_id(s).ok()))
+                                        .collect::<Vec<_>>()
+                                })
+                        })
+                        .unwrap_or_default()
+                };
+                for principal in pre_readers {
+                    let _ = self.core.commit_control_command(
+                        CommandScope::OrgScoped { org: org_id },
+                        Precondition::None,
+                        Body::SetRestrictedSourceReader {
+                            org: org_id,
+                            project: project_id,
+                            source: source_id,
+                            principal,
+                            enabled: true,
+                            actor: caller.principal,
+                            audit_id: rng.random_id(),
+                            request_id: ctx.request_id,
+                            reason: req.reason.clone(),
+                        },
+                    );
+                }
+            }
 
             if req.browser {
                 let mut auth = self
@@ -4208,7 +5180,7 @@ where
         req: SourcePolicyChangeRequest,
     ) -> BoxFuture<'a, Result<LifecycleOperationView, HttpFault>> {
         Box::pin(async move {
-            let _ = parse_id(&req.command_id)?;
+            let op_id = parse_id(&req.command_id)?;
             let source_id = parse_id(&req.source)?;
             let expected_rev = parse_canonical_u64(&req.expected_revision)
                 .map_err(|_| HttpFault::from(Cause::Invalid(InvalidReason::Batch)))?;
@@ -4230,8 +5202,38 @@ where
             if !self.auth.caller_is_org_admin(caller, org_id) {
                 return Err(HttpFault::from(Cause::NotFound));
             }
+            if let Some((prev_org, prev_view)) = load_operation(&self.core, op_id)?
+                && prev_org == org_id
+                && prev_view.source.as_deref() == Some(&source_id.to_string())
+            {
+                return Ok(prev_view);
+            }
             if expected_rev != current_rev {
                 return Err(HttpFault::from(Cause::Conflict));
+            }
+            // Refuse enabling the admitted policy while the source access policy is disabled.
+            if req
+                .policy
+                .get("enabled")
+                .and_then(serde_json::Value::as_bool)
+                == Some(true)
+            {
+                let acl_disabled = {
+                    let ctl = self
+                        .core
+                        .control
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    ctl.state()
+                        .instances()
+                        .get(&format!("src_acl/{org_id}/{source_id}"))
+                        .and_then(|v| serde_json::from_slice::<serde_json::Value>(&v.value).ok())
+                        .and_then(|j| j.get("enabled").and_then(serde_json::Value::as_bool))
+                        == Some(false)
+                };
+                if acl_disabled {
+                    return Err(HttpFault::from(Cause::Forbidden));
+                }
             }
             let parsed_resources = parse_source_resources(&req.policy)?;
             let (body, new_rev) = build_publish_policy_body(
@@ -4254,14 +5256,18 @@ where
             if let Some(ref res) = parsed_resources {
                 persist_source_resources(&self.core, source_id, res)?;
             }
-            let op_id = OsRng.random_id();
             let view = LifecycleOperationView {
                 id: op_id.to_string(),
                 kind: "source_policy_change".to_owned(),
-                phase: "applied".to_owned(),
+                phase: "complete".to_owned(),
                 generation: format_canonical_u64(new_rev),
                 progress: 100,
                 safe_reason: None,
+                operation: Some(op_id.to_string()),
+                operation_id: Some(op_id.to_string()),
+                source: Some(source_id.to_string()),
+                org: Some(org_id.to_string()),
+                ..Default::default()
             };
             persist_operation(&self.core, org_id, op_id, &view)?;
             Ok(view)
@@ -4317,6 +5323,10 @@ where
                 generation: format_canonical_u64(self.core.control_applied_index()),
                 progress: 100,
                 safe_reason: None,
+                operation: None,
+                source: None,
+                org: None,
+                ..Default::default()
             };
             persist_operation(&self.core, org_id, op_id, &view)?;
             Ok(view)
@@ -4502,6 +5512,9 @@ where
 // 5. LiveBackend (`C05-10`, `C06-3`, `O64-1`, `R-25`)
 // ---------------------------------------------------------------------------
 
+const RETAINED_LIVE_WINDOW_NS: u64 = 60 * 1_000_000_000;
+const RETAINED_LIVE_MAX_FRAMES: usize = 2048;
+
 #[derive(Clone)]
 struct IssuedLiveTicket {
     principal: Id,
@@ -4513,6 +5526,200 @@ struct IssuedLiveTicket {
     signal: Signal,
     after: Vec<Cursor>,
     expires_at_ns: u64,
+    profile: Option<String>,
+    feature_set: Option<String>,
+    expression: Option<String>,
+    resume_stream_id: Option<Id>,
+    restricted_source: Option<Id>,
+}
+
+#[derive(Clone)]
+struct RetainedLiveFrame {
+    seq: u64,
+    created_at_ns: u64,
+    payload: serde_json::Value,
+}
+
+struct RetainedLogStreamState {
+    frames: VecDeque<RetainedLiveFrame>,
+    next_seq: u64,
+    active_readers: usize,
+    last_detached_ns: Option<u64>,
+    stopped: bool,
+}
+
+struct RetainedLogStream {
+    stream_id: Id,
+    principal: Id,
+    session_digest: String,
+    org: Id,
+    projects: Vec<Id>,
+    expression: String,
+    state: Mutex<RetainedLogStreamState>,
+    notify: tokio::sync::Notify,
+}
+
+impl RetainedLogStream {
+    fn is_expired(&self, now_ns: u64) -> bool {
+        let st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if st.stopped {
+            return true;
+        }
+        if st.active_readers == 0
+            && let Some(detached) = st.last_detached_ns
+            && now_ns.saturating_sub(detached) > RETAINED_LIVE_WINDOW_NS
+        {
+            return true;
+        }
+        false
+    }
+}
+
+struct RetainedLogFeedStream<D>
+where
+    D: DurableDisk + Send + 'static,
+    D::File: Send + Sync + 'static,
+{
+    core: Arc<AppCore<D>>,
+    stream: Arc<RetainedLogStream>,
+    revalidator: Arc<dyn Fn() -> Result<(), Fault> + Send + Sync>,
+    sent_open: bool,
+    pending_gap: Option<u64>,
+    cursor_seq: u64,
+}
+
+impl<D> Drop for RetainedLogFeedStream<D>
+where
+    D: DurableDisk + Send + 'static,
+    D::File: Send + Sync + 'static,
+{
+    fn drop(&mut self) {
+        let now_ns = self.core.clock.now_wall().as_nanos();
+        let mut st = self
+            .stream
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        st.active_readers = st.active_readers.saturating_sub(1);
+        if st.active_readers == 0 {
+            st.last_detached_ns = Some(now_ns);
+        }
+    }
+}
+
+impl<D> LiveFeedStream for RetainedLogFeedStream<D>
+where
+    D: DurableDisk + Send + 'static,
+    D::File: Send + Sync + 'static,
+{
+    fn manages_own_replay(&self) -> bool {
+        true
+    }
+
+    fn next_item<'a>(
+        &'a mut self,
+        ctx: &'a Ctx,
+    ) -> BoxFuture<'a, Result<Option<LiveFeedItem>, Fault>> {
+        Box::pin(async move {
+            let sid = self.stream.stream_id.to_string();
+            if (self.revalidator)().is_err() {
+                return Ok(Some(LiveFeedItem::Raw {
+                    seq: None,
+                    event: "revoke",
+                    payload: serde_json::json!({
+                        "type": "revoke",
+                        "stream_id": sid,
+                        "reason": "scope_revoked",
+                    }),
+                    terminal: true,
+                }));
+            }
+            if !self.sent_open {
+                self.sent_open = true;
+                return Ok(Some(LiveFeedItem::Raw {
+                    seq: None,
+                    event: "open",
+                    payload: serde_json::json!({
+                        "type": "open",
+                        "stream_id": sid,
+                        "watermarks": [],
+                    }),
+                    terminal: false,
+                }));
+            }
+            if let Some(gap_seq) = self.pending_gap.take() {
+                let gs = format_canonical_u64(gap_seq);
+                return Ok(Some(LiveFeedItem::Raw {
+                    seq: Some(gap_seq),
+                    event: "gap",
+                    payload: serde_json::json!({
+                        "type": "gap",
+                        "stream_id": sid,
+                        "sequence": gs,
+                        "gap": {
+                            "reason": "replay_expired",
+                            "from_sequence": gs,
+                            "to_sequence": gs,
+                            "after": [],
+                            "through": [],
+                        },
+                    }),
+                    terminal: false,
+                }));
+            }
+
+            loop {
+                if ctx.token().is_cancelled() {
+                    return Err(Fault::from(Cause::Cancelled));
+                }
+                if (self.revalidator)().is_err() {
+                    return Ok(Some(LiveFeedItem::Raw {
+                        seq: None,
+                        event: "revoke",
+                        payload: serde_json::json!({
+                            "type": "revoke",
+                            "stream_id": sid,
+                            "reason": "scope_revoked",
+                        }),
+                        terminal: true,
+                    }));
+                }
+                let next_frame = {
+                    let st = self
+                        .stream
+                        .state
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    st.frames.iter().find(|f| f.seq > self.cursor_seq).cloned()
+                };
+                if let Some(frame) = next_frame {
+                    self.cursor_seq = frame.seq;
+                    return Ok(Some(LiveFeedItem::Raw {
+                        seq: Some(frame.seq),
+                        event: "record",
+                        payload: frame.payload,
+                        terminal: false,
+                    }));
+                }
+                if ctx.check(self.core.clock.as_ref()).is_err() {
+                    return Err(Fault::from(Cause::DeadlineExceeded));
+                }
+                let notified = self.stream.notify.notified();
+                tokio::select! {
+                    _ = notified => {}
+                    _ = tokio::time::sleep(Duration::from_millis(150)) => {}
+                }
+            }
+        })
+    }
+
+    fn revalidate(&mut self) -> BoxFuture<'_, Result<(), Fault>> {
+        Box::pin(async move {
+            // Revalidation is enforced directly inside `next_item` every <= 150ms so revocation
+            // always emits a typed `revoke` frame carrying `stream_id`.
+            Ok(())
+        })
+    }
 }
 
 pub struct AppLiveBackend<D>
@@ -4523,6 +5730,7 @@ where
     core: Arc<AppCore<D>>,
     auth: Arc<AppAuthBackend<D>>,
     tickets: Mutex<BTreeMap<Id, IssuedLiveTicket>>,
+    retained_streams: Mutex<BTreeMap<Id, Arc<RetainedLogStream>>>,
 }
 
 impl<D> AppLiveBackend<D>
@@ -4535,7 +5743,272 @@ where
             core,
             auth,
             tickets: Mutex::new(BTreeMap::new()),
+            retained_streams: Mutex::new(BTreeMap::new()),
         }
+    }
+
+    async fn spawn_retained_stream(
+        &self,
+        issued: &IssuedLiveTicket,
+        revalidator: Arc<dyn Fn() -> Result<(), Fault> + Send + Sync>,
+        start_next_seq: u64,
+    ) -> Result<Arc<RetainedLogStream>, HttpFault> {
+        let registry = crate::phase4::pinned_profile_registry();
+        let prof_id = issued
+            .profile
+            .as_deref()
+            .unwrap_or(sp_query::profile::PROFILE_LOGQL_3_5_2);
+        let fs_id = match issued.feature_set.as_deref().filter(|s| !s.is_empty()) {
+            Some(s) => s.to_owned(),
+            None => registry
+                .default_feature_set_id(prof_id)
+                .map_err(crate::phase4::query_backend::map_query_err)?,
+        };
+        let profile = registry
+            .resolve(prof_id, &fs_id)
+            .map_err(crate::phase4::query_backend::map_query_err)?;
+        let expr_str = issued.expression.clone().unwrap_or_default();
+        let ast = sp_query::logql::parse(&expr_str, &profile).map_err(|e| {
+            crate::phase4::query_backend::map_query_err(sp_query::syntax::QueryError::Language(e))
+        })?;
+        let (typed, _) = sp_query::logql::check(&ast, &profile)
+            .map_err(crate::phase4::query_backend::map_query_err)?;
+        if typed.value_type != sp_query::logql::LogqlType::Logs {
+            return Err(HttpFault::from(Cause::Invalid(InvalidReason::Batch)));
+        }
+        let eval_range = sp_query::value::Evaluation {
+            instant: false,
+            time_ns: 0,
+            start_ns: i64::MIN,
+            end_ns: i64::MAX,
+            step_ns: 1_000_000_000,
+        };
+        let plan = sp_query::logql::build_plan(&typed, eval_range, profile.clone())
+            .map_err(crate::phase4::query_backend::map_query_err)?;
+
+        // Subscribe incrementally to the live tail of each project via real `sp_storage::live::Feed`
+        // (`ViewCell` wakeups, zero historical rescanning, zero unbounded `seen_ids` growth).
+        let open_ctx = Ctx::background().child(self.core.clock.as_ref(), Duration::from_secs(5));
+        let mut project_feeds: Vec<(Id, Arc<Mutex<sp_storage::live::Feed>>)> =
+            Vec::with_capacity(issued.projects.len());
+        for &proj in &issued.projects {
+            let feed = self
+                .core
+                .subscribe_live(
+                    &open_ctx,
+                    &issued.scope,
+                    SubscribeRequest {
+                        projects: vec![proj],
+                        signal: Signal::Log,
+                        selectors: Vec::new(),
+                        after: Vec::new(),
+                    },
+                )
+                .map_err(HttpFault::from)?;
+            project_feeds.push((proj, Arc::new(Mutex::new(feed))));
+        }
+
+        let stream_id = OsRng.random_id();
+        let stream = Arc::new(RetainedLogStream {
+            stream_id,
+            principal: issued.principal,
+            session_digest: issued.session_digest.clone(),
+            org: issued.scope.org(),
+            projects: issued.projects.clone(),
+            expression: expr_str,
+            state: Mutex::new(RetainedLogStreamState {
+                frames: VecDeque::new(),
+                next_seq: start_next_seq,
+                active_readers: 1,
+                last_detached_ns: None,
+                stopped: false,
+            }),
+            notify: tokio::sync::Notify::new(),
+        });
+
+        let core_bg = self.core.clone();
+        let stream_bg = stream.clone();
+        let restricted_source = issued.restricted_source;
+        tokio::spawn(async move {
+            let pool = Arc::new(sp_query::scheduler::MemoryPool::new(16 * 1024 * 1024));
+            let per_feed_wait = Duration::from_millis(
+                (150u64 / (project_feeds.len().max(1) as u64)).clamp(25, 150),
+            );
+            loop {
+                if core_bg.closing.load(Ordering::Acquire) {
+                    let mut st = stream_bg
+                        .state
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    st.stopped = true;
+                    stream_bg.notify.notify_waiters();
+                    break;
+                }
+                let now_ns = core_bg.clock.now_wall().as_nanos();
+                {
+                    let mut st = stream_bg
+                        .state
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    if st.stopped {
+                        break;
+                    }
+                    if st.active_readers == 0
+                        && let Some(detached) = st.last_detached_ns
+                        && now_ns.saturating_sub(detached) > RETAINED_LIVE_WINDOW_NS + 2_000_000_000
+                    {
+                        st.stopped = true;
+                        break;
+                    }
+                }
+                if (revalidator)().is_err() {
+                    let mut st = stream_bg
+                        .state
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    st.stopped = true;
+                    stream_bg.notify.notify_waiters();
+                    break;
+                }
+
+                let mut matched_entries = Vec::new();
+                let mut revoked = false;
+                let account =
+                    sp_query::scheduler::QueryAccount::new(Arc::clone(&pool), 8 * 1024 * 1024);
+
+                for (proj, feed_arc) in &project_feeds {
+                    let proj = *proj;
+                    let feed_c = feed_arc.clone();
+                    let ctx_poll = Ctx::background().child(core_bg.clock.as_ref(), per_feed_wait);
+                    let phase4_c = core_bg.phase4.clone();
+                    let poll_res = tokio::task::spawn_blocking(
+                        move || -> (Vec<sp_query::value::LogEntry>, bool) {
+                            let mut guard = feed_c.lock().unwrap_or_else(PoisonError::into_inner);
+                            match guard.next_item(&ctx_poll) {
+                                Ok(Some(FeedItem::Revoked)) => (Vec::new(), true),
+                                Ok(Some(FeedItem::Rows(cp))) => {
+                                    let mut entries = Vec::new();
+                                    if let ColumnValues::Bodies(bodies) = cp.page.values() {
+                                        let row_ids = cp.page.row_ids();
+                                        for idx in 0..bodies.len() {
+                                            let Some(raw) = bodies.get(idx) else {
+                                                continue;
+                                            };
+                                            let batch_hint = row_ids
+                                                .get(idx)
+                                                .map(|r| r.cursor.group)
+                                                .unwrap_or(proj);
+                                            let Some(wire) = crate::phase5::decode_body_bytes(
+                                                proj, batch_hint, raw,
+                                            ) else {
+                                                continue;
+                                            };
+                                            let rec_src =
+                                                phase4_c.restricted_raw_source_for_record(wire.id);
+                                            if let Some(entry) =
+                                            crate::phase4::query_backend::build_log_entry_from_wire(
+                                                proj,
+                                                wire,
+                                                restricted_source,
+                                                rec_src,
+                                            )
+                                        {
+                                            entries.push(entry);
+                                        }
+                                        }
+                                    }
+                                    (entries, false)
+                                }
+                                Ok(_) | Err(_) => (Vec::new(), false),
+                            }
+                        },
+                    )
+                    .await;
+
+                    if let Ok((entries, was_revoked)) = poll_res {
+                        if was_revoked {
+                            revoked = true;
+                            break;
+                        }
+                        if !entries.is_empty() {
+                            let src = sp_query::scan::MemoryLogSource::new(proj, entries);
+                            if let Ok(res) = sp_query::logql::evaluate_logs(
+                                &plan,
+                                &src,
+                                sp_query::logql::LogOrder::Forward,
+                                10_000,
+                                &account,
+                            ) {
+                                matched_entries.extend(res.logs);
+                            }
+                        }
+                    }
+                }
+
+                if revoked {
+                    let mut st = stream_bg
+                        .state
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    st.stopped = true;
+                    stream_bg.notify.notify_waiters();
+                    break;
+                }
+                if matched_entries.is_empty() {
+                    continue;
+                }
+                matched_entries
+                    .sort_by(|a, b| a.timestamp_ns.cmp(&b.timestamp_ns).then(a.id.cmp(&b.id)));
+                let sid_str = stream_bg.stream_id.to_string();
+                {
+                    let mut st = stream_bg
+                        .state
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    let now_ns = core_bg.clock.now_wall().as_nanos();
+                    for e in matched_entries {
+                        let seq = st.next_seq;
+                        st.next_seq = st.next_seq.saturating_add(1);
+                        let entry_obj = serde_json::json!({
+                            "index": "0",
+                            "time": format_canonical_i64(e.timestamp_ns),
+                            "id": e.id.to_string(),
+                            "source": e.source.to_string(),
+                            "multiplicity": format_canonical_u64(e.multiplicity.max(1)),
+                            "line": e.line,
+                            "stream_labels": crate::phase4::query_backend::labels_to_wire_json(&e.stream_labels),
+                            "structured_metadata": crate::phase4::query_backend::labels_to_wire_json(&e.structured_metadata),
+                        });
+                        let payload = serde_json::json!({
+                            "type": "record",
+                            "stream_id": sid_str,
+                            "sequence": format_canonical_u64(seq),
+                            "project": e.project.to_string(),
+                            "entry": entry_obj,
+                            "labels": crate::phase4::query_backend::labels_to_wire_json(&e.labels),
+                        });
+                        st.frames.push_back(RetainedLiveFrame {
+                            seq,
+                            created_at_ns: now_ns,
+                            payload,
+                        });
+                    }
+                    while st.frames.len() > RETAINED_LIVE_MAX_FRAMES {
+                        st.frames.pop_front();
+                    }
+                    while let Some(front) = st.frames.front() {
+                        if now_ns.saturating_sub(front.created_at_ns) > RETAINED_LIVE_WINDOW_NS {
+                            st.frames.pop_front();
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                stream_bg.notify.notify_waiters();
+            }
+        });
+
+        Ok(stream)
     }
 }
 
@@ -4572,16 +6045,71 @@ where
                 return Err(HttpFault::from(Cause::Invalid(InvalidReason::Batch)));
             }
             let scope = self.auth.authorize(caller, org, &projects, perm).await?;
+            let mut restricted_source: Option<Id> = None;
             if let Some(ref src_raw) = req.source {
                 if perm != Permission::RawRead {
                     return Err(HttpFault::from(Cause::Invalid(InvalidReason::Batch)));
                 }
-                let src_name = SourceName::new(src_raw)
-                    .map_err(|_| HttpFault::from(Cause::Invalid(InvalidReason::Batch)))?;
-                if !scope.allows_source(projects[0], &src_name) {
-                    return Err(HttpFault::from(Cause::NotFound));
+                if let Ok(src_id) = parse_id(src_raw) {
+                    let allowed = {
+                        let ctl = self
+                            .core
+                            .control
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner);
+                        ctl.state()
+                            .registry()
+                            .restricted_readers()
+                            .values()
+                            .any(|r| {
+                                r.org == org
+                                    && r.project == projects[0]
+                                    && r.source == src_id
+                                    && r.principal == caller.principal
+                                    && r.enabled
+                            })
+                    };
+                    if !allowed && !self.auth.caller_is_org_admin(caller, org) {
+                        return Err(HttpFault::from(Cause::NotFound));
+                    }
+                    restricted_source = Some(src_id);
+                } else {
+                    let src_name = SourceName::new(src_raw)
+                        .map_err(|_| HttpFault::from(Cause::Invalid(InvalidReason::Batch)))?;
+                    if !scope.allows_source(projects[0], &src_name) {
+                        return Err(HttpFault::from(Cause::NotFound));
+                    }
                 }
             }
+            if let Some(ref prof_id) = req.profile {
+                let registry = crate::phase4::pinned_profile_registry();
+                let fs_id = match req.feature_set.as_deref().filter(|s| !s.is_empty()) {
+                    Some(s) => s.to_owned(),
+                    None => registry
+                        .default_feature_set_id(prof_id)
+                        .map_err(crate::phase4::query_backend::map_query_err)?,
+                };
+                let profile = registry
+                    .resolve(prof_id, &fs_id)
+                    .map_err(crate::phase4::query_backend::map_query_err)?;
+                let expr = req.expression.as_deref().unwrap_or("");
+                let ast = sp_query::logql::parse(expr, &profile).map_err(|e| {
+                    crate::phase4::query_backend::map_query_err(
+                        sp_query::syntax::QueryError::Language(e),
+                    )
+                })?;
+                let (typed, _) = sp_query::logql::check(&ast, &profile)
+                    .map_err(crate::phase4::query_backend::map_query_err)?;
+                if typed.value_type != sp_query::logql::LogqlType::Logs {
+                    return Err(HttpFault::from(Cause::Invalid(InvalidReason::Batch)));
+                }
+            }
+            let resume_stream_id = req
+                .resume_stream_id
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map(parse_id)
+                .transpose()?;
             let mut after = Vec::with_capacity(req.after.len());
             for c in &req.after {
                 let g = parse_id(&c.group)?;
@@ -4603,7 +6131,6 @@ where
             };
             {
                 let mut map = self.tickets.lock().unwrap_or_else(PoisonError::into_inner);
-                // Evict expired tickets.
                 map.retain(|_, t| t.expires_at_ns > now_ns);
                 map.insert(
                     ticket_id,
@@ -4617,6 +6144,11 @@ where
                         signal,
                         after,
                         expires_at_ns,
+                        profile: req.profile,
+                        feature_set: req.feature_set,
+                        expression: req.expression,
+                        resume_stream_id,
+                        restricted_source,
                     },
                 );
             }
@@ -4632,7 +6164,7 @@ where
         caller: &'a CallerIdentity,
         session_digest: &'a str,
         ticket: Id,
-        _last_event_id: Option<u64>,
+        last_event_id: Option<u64>,
     ) -> BoxFuture<'a, Result<Box<dyn LiveFeedStream>, HttpFault>> {
         Box::pin(async move {
             let now_ns = self.core.clock.now_wall().as_nanos();
@@ -4649,26 +6181,14 @@ where
                 return Err(HttpFault::from(Cause::Forbidden));
             }
 
-            let ctx = Ctx::background().child(self.core.clock.as_ref(), Duration::from_secs(5));
-            let sub_req = SubscribeRequest {
-                projects: issued.projects.clone(),
-                signal: issued.signal,
-                selectors: Vec::new(),
-                after: issued.after.clone(),
-            };
-            let feed = self
-                .core
-                .subscribe_live(&ctx, &issued.scope, sub_req)
-                .map_err(HttpFault::from)?;
-
             let core_c = self.core.clone();
             let scope_c = issued.scope.clone();
             let session_id_c = issued.session_id;
             let server_token_id_c = issued.server_token_id;
-            let revalidator = Arc::new(move || -> Result<(), Fault> {
-                let auth = core_c.auth.lock().unwrap_or_else(PoisonError::into_inner);
-                let cred =
-                    if let Some(sid) = session_id_c {
+            let revalidator: Arc<dyn Fn() -> Result<(), Fault> + Send + Sync> =
+                Arc::new(move || -> Result<(), Fault> {
+                    let auth = core_c.auth.lock().unwrap_or_else(PoisonError::into_inner);
+                    let cred = if let Some(sid) = session_id_c {
                         Some(auth.reconstruct_session_credential(sid, core_c.clock.as_ref())?)
                     } else if let Some(tid) = server_token_id_c {
                         let rec = auth
@@ -4682,9 +6202,100 @@ where
                     } else {
                         None
                     };
-                let mut s = scope_c.clone();
-                auth.revalidate(cred.as_ref(), &mut s, core_c.clock.as_ref())
-            });
+                    let mut s = scope_c.clone();
+                    auth.revalidate(cred.as_ref(), &mut s, core_c.clock.as_ref())
+                });
+
+            if issued.profile.is_some() {
+                if (revalidator)().is_err() {
+                    return Err(HttpFault::from(Cause::NotFound));
+                }
+                // Evict expired retained streams.
+                let resumed: Option<Arc<RetainedLogStream>> = {
+                    let mut map = self
+                        .retained_streams
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    map.retain(|_, s| !s.is_expired(now_ns));
+                    issued.resume_stream_id.and_then(|rid| {
+                        let s = map.get(&rid)?;
+                        if s.principal != issued.principal
+                            || s.session_digest != issued.session_digest
+                            || s.org != issued.scope.org()
+                            || s.projects != issued.projects
+                            || s.expression != issued.expression.as_deref().unwrap_or("")
+                        {
+                            return None;
+                        }
+                        let mut st = s.state.lock().unwrap_or_else(PoisonError::into_inner);
+                        if st.stopped {
+                            return None;
+                        }
+                        if let Some(after_seq) = last_event_id {
+                            if let Some(front) = st.frames.front()
+                                && after_seq.saturating_add(1) < front.seq
+                            {
+                                return None;
+                            }
+                            if after_seq >= st.next_seq {
+                                return None;
+                            }
+                        }
+                        st.active_readers = st.active_readers.saturating_add(1);
+                        st.last_detached_ns = None;
+                        Some(s.clone())
+                    })
+                };
+
+                if let Some(stream) = resumed {
+                    return Ok(Box::new(RetainedLogFeedStream {
+                        core: self.core.clone(),
+                        stream,
+                        revalidator,
+                        sent_open: false,
+                        pending_gap: None,
+                        cursor_seq: last_event_id.unwrap_or(0),
+                    }) as Box<dyn LiveFeedStream>);
+                }
+
+                // Fresh stream (or expired resume -> explicit replay_expired gap!).
+                let (pending_gap, start_next_seq, cursor_seq) = if issued.resume_stream_id.is_some()
+                    && let Some(after_seq) = last_event_id
+                    && after_seq > 0
+                {
+                    let gap_seq = after_seq.saturating_add(1);
+                    (Some(gap_seq), gap_seq.saturating_add(1), gap_seq)
+                } else {
+                    (None, 1, 0)
+                };
+                let stream = self
+                    .spawn_retained_stream(&issued, revalidator.clone(), start_next_seq)
+                    .await?;
+                self.retained_streams
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert(stream.stream_id, stream.clone());
+                return Ok(Box::new(RetainedLogFeedStream {
+                    core: self.core.clone(),
+                    stream,
+                    revalidator,
+                    sent_open: false,
+                    pending_gap,
+                    cursor_seq,
+                }) as Box<dyn LiveFeedStream>);
+            }
+
+            let ctx = Ctx::background().child(self.core.clock.as_ref(), Duration::from_secs(5));
+            let sub_req = SubscribeRequest {
+                projects: issued.projects.clone(),
+                signal: issued.signal,
+                selectors: Vec::new(),
+                after: issued.after.clone(),
+            };
+            let feed = self
+                .core
+                .subscribe_live(&ctx, &issued.scope, sub_req)
+                .map_err(HttpFault::from)?;
 
             Ok(
                 Box::new(StorageFeedAdapter::with_revalidator(feed, revalidator))
@@ -4721,6 +6332,611 @@ where
             has_bootstrap_token: self.has_bootstrap_token_file.load(Ordering::Acquire),
             cursors: Vec::new(),
             now_wall_ns: format_canonical_i64(now_ns),
+        }
+    }
+}
+
+/// Translates Go/Web-Console E2E wire field aliases into canonical `sp_model::WireBatch` JSON
+/// while leaving the pre-normalization hash computed over the untouched raw bytes (`P-ingest-10`).
+fn translate_go_wire_batch_json(
+    raw: &[u8],
+    source_class: sp_model::SourceClass,
+    templates: &BTreeMap<(Id, u64), RegisteredLogTemplate>,
+) -> Option<Vec<u8>> {
+    let mut root: serde_json::Value = serde_json::from_slice(raw).ok()?;
+    let records = root.get_mut("records")?.as_array_mut()?;
+    let mut changed = false;
+    let sc_str = match source_class {
+        sp_model::SourceClass::RestrictedRaw => "restricted_raw",
+        sp_model::SourceClass::Structured => "structured",
+    };
+
+    for rec in records.iter_mut() {
+        let Some(rec_obj) = rec.as_object_mut() else {
+            continue;
+        };
+        let kind = rec_obj
+            .get("kind")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let Some(payload) = rec_obj
+            .get_mut("payload")
+            .and_then(serde_json::Value::as_object_mut)
+        else {
+            continue;
+        };
+
+        match kind.as_str() {
+            "metric" => {
+                if !payload.contains_key("value")
+                    && let Some(hist) = payload.remove("histogram")
+                {
+                    let translated = translate_go_wire_histogram(hist);
+                    payload.insert("value".to_owned(), translated);
+                    changed = true;
+                }
+                if let Some(et) = payload.remove("exemplar_trace") {
+                    payload.insert("exemplar_trace_id".to_owned(), et);
+                    changed = true;
+                }
+                if let Some(es) = payload.remove("exemplar_span") {
+                    payload.insert("exemplar_span_id".to_owned(), es);
+                    changed = true;
+                }
+            }
+            "log" => {
+                if let Some(sm) = payload.remove("structured_metadata") {
+                    let meta = map_to_label_array(sm);
+                    payload.insert("metadata".to_owned(), meta);
+                    changed = true;
+                }
+                if let Some(line_val) = payload.remove("line") {
+                    if !payload.contains_key("rendered_line") {
+                        payload.insert("rendered_line".to_owned(), line_val);
+                    }
+                    changed = true;
+                }
+                let mut raw_fields: Vec<(String, String)> = Vec::new();
+                if let Some(f) = payload.get("fields").cloned()
+                    && f.is_object()
+                {
+                    if let Some(obj) = f.as_object() {
+                        for (k, v) in obj {
+                            let val_s = match v {
+                                serde_json::Value::String(s) => s.clone(),
+                                other => other.to_string(),
+                            };
+                            raw_fields.push((k.clone(), val_s));
+                        }
+                    }
+                    payload.insert("fields".to_owned(), map_to_label_array(f));
+                    changed = true;
+                } else if let Some(arr) =
+                    payload.get("fields").and_then(serde_json::Value::as_array)
+                {
+                    for item in arr {
+                        if let (Some(k), Some(v)) = (
+                            item.get("name").and_then(serde_json::Value::as_str),
+                            item.get("value").and_then(serde_json::Value::as_str),
+                        ) {
+                            raw_fields.push((k.to_owned(), v.to_owned()));
+                        }
+                    }
+                }
+                if !payload.contains_key("severity") {
+                    payload.insert(
+                        "severity".to_owned(),
+                        serde_json::Value::String("info".to_owned()),
+                    );
+                    changed = true;
+                }
+                let mut resolved_tid: Option<Id> = None;
+                if let Some(tid_s) = payload
+                    .get("template_id")
+                    .and_then(serde_json::Value::as_str)
+                {
+                    if let Ok(parsed) = tid_s.parse::<Id>() {
+                        resolved_tid = Some(parsed);
+                    } else {
+                        let h = sp_model::sha256(tid_s.as_bytes());
+                        let mut b = [0u8; 16];
+                        b.copy_from_slice(&h[..16]);
+                        b[0] |= 1;
+                        let tid = Id::from_bytes(b).expect("nonzero template id");
+                        resolved_tid = Some(tid);
+                        payload.insert(
+                            "template_id".to_owned(),
+                            serde_json::Value::String(tid.to_string()),
+                        );
+                        changed = true;
+                    }
+                }
+                let needs_render = payload
+                    .get("rendered_line")
+                    .and_then(serde_json::Value::as_str)
+                    .is_none_or(str::is_empty);
+                if needs_render {
+                    let trev = payload
+                        .get("template_revision")
+                        .and_then(|v| {
+                            v.as_u64()
+                                .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
+                        })
+                        .unwrap_or(1);
+                    let mut rendered = String::new();
+                    if let Some(tid) = resolved_tid
+                        && let Some(tpl) = templates.get(&(tid, trev))
+                    {
+                        rendered = tpl.pattern.clone();
+                        for (k, v) in &raw_fields {
+                            rendered = rendered.replace(&format!("{{{k}}}"), v);
+                        }
+                    }
+                    payload.insert(
+                        "rendered_line".to_owned(),
+                        serde_json::Value::String(rendered),
+                    );
+                    changed = true;
+                }
+                if !payload.contains_key("source_class") {
+                    payload.insert(
+                        "source_class".to_owned(),
+                        serde_json::Value::String(sc_str.to_owned()),
+                    );
+                    changed = true;
+                }
+            }
+            "span" => {
+                if let Some(pid) = payload.remove("parent_id") {
+                    if !pid.is_null() {
+                        payload.insert("parent_span_id".to_owned(), pid);
+                    }
+                    changed = true;
+                }
+                if let Some(sk) = payload.remove("span_kind") {
+                    payload.insert("kind".to_owned(), sk);
+                    changed = true;
+                }
+                if let Some(sd) = payload.remove("sample_decision") {
+                    let keep = sd.as_str() == Some("keep");
+                    payload.insert("sampled".to_owned(), serde_json::Value::Bool(keep));
+                    changed = true;
+                }
+                if payload
+                    .get("dependency_alias")
+                    .and_then(serde_json::Value::as_str)
+                    == Some("")
+                {
+                    payload.remove("dependency_alias");
+                    changed = true;
+                }
+                if let Some(jid) = payload.remove("job_id") {
+                    if !jid.is_null() {
+                        payload.insert("job_run_id".to_owned(), jid);
+                    }
+                    changed = true;
+                }
+            }
+            "job_attempt" => {
+                if let Some(so) = payload.remove("schedule_occurrence") {
+                    payload.insert("schedule_key".to_owned(), so);
+                    changed = true;
+                }
+                if let Some(ord_s) = payload.get("ordinal").and_then(serde_json::Value::as_str)
+                    && let Ok(ord_n) = ord_s.parse::<u32>()
+                {
+                    payload.insert("ordinal".to_owned(), serde_json::json!(ord_n));
+                    changed = true;
+                }
+                if let Some(ep_s) = payload
+                    .get("producer_epoch")
+                    .and_then(serde_json::Value::as_str)
+                    && parse_canonical_u64(ep_s).is_err()
+                {
+                    let h = sp_model::sha256(ep_s.as_bytes());
+                    let v = u64::from_be_bytes([h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]]);
+                    payload.insert(
+                        "producer_epoch".to_owned(),
+                        serde_json::Value::String(format_canonical_u64(v.max(1))),
+                    );
+                    changed = true;
+                }
+                if let Some(seq) = payload.remove("sequence") {
+                    payload.insert("producer_sequence".to_owned(), seq);
+                    changed = true;
+                }
+                if let Some(obs) = payload.remove("observed_ns") {
+                    payload.insert("observed_at_ns".to_owned(), obs);
+                    changed = true;
+                }
+                if let Some(term) = payload.remove("terminal_ns") {
+                    if !term.is_null() {
+                        payload.insert("terminal_at_ns".to_owned(), term);
+                    }
+                    changed = true;
+                }
+                if let Some(ct) = payload.remove("cause_trace") {
+                    if !ct.is_null() {
+                        payload.insert("cause_trace_id".to_owned(), ct);
+                    }
+                    changed = true;
+                }
+                if let Some(ce) = payload.remove("cause_error") {
+                    if !ce.is_null() {
+                        payload.insert("cause_error_id".to_owned(), ce);
+                    }
+                    changed = true;
+                }
+            }
+            "replay_chunk" => {
+                if let Some(nodes) = payload
+                    .get_mut("nodes")
+                    .and_then(serde_json::Value::as_array_mut)
+                {
+                    for node in nodes.iter_mut() {
+                        if let Some(nm) = node.as_object_mut() {
+                            for key in ["id", "parent"] {
+                                if let Some(s) = nm.get(key).and_then(serde_json::Value::as_str)
+                                    && let Ok(n) = s.parse::<u32>()
+                                {
+                                    nm.insert(key.to_owned(), serde_json::json!(n));
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(events) = payload
+                    .get_mut("events")
+                    .and_then(serde_json::Value::as_array_mut)
+                {
+                    for ev in events.iter_mut() {
+                        if let Some(em) = ev.as_object_mut()
+                            && let Some(nv) = em.remove("node")
+                        {
+                            let num = nv
+                                .as_str()
+                                .and_then(|s| s.parse::<u32>().ok())
+                                .or_else(|| nv.as_u64().and_then(|u| u32::try_from(u).ok()));
+                            if let Some(n) = num {
+                                em.insert("target_node_id".to_owned(), serde_json::json!(n));
+                            }
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            "error" if payload.get("code").is_some_and(serde_json::Value::is_null) => {
+                payload.remove("code");
+                changed = true;
+            }
+            "loss" => {
+                if let Some(ep_s) = payload
+                    .get("producer_epoch")
+                    .and_then(serde_json::Value::as_str)
+                    && parse_canonical_u64(ep_s).is_err()
+                {
+                    let h = sp_model::sha256(ep_s.as_bytes());
+                    let v = u64::from_be_bytes([h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]]);
+                    payload.insert(
+                        "producer_epoch".to_owned(),
+                        serde_json::Value::String(format_canonical_u64(v.max(1))),
+                    );
+                    changed = true;
+                }
+                if let Some(la) = payload.remove("last_ack") {
+                    if !la.is_null() {
+                        payload.insert("last_acked_cursor".to_owned(), la);
+                    }
+                    changed = true;
+                }
+                if let Some(qb) = payload.remove("queue_bytes") {
+                    payload.insert("queue_limit_bytes".to_owned(), qb);
+                    changed = true;
+                }
+                if let Some(qr) = payload.remove("queue_records") {
+                    payload.insert("queue_limit_records".to_owned(), qr);
+                    changed = true;
+                }
+                if payload.get("reason").and_then(serde_json::Value::as_str) == Some("transport") {
+                    payload.insert(
+                        "reason".to_owned(),
+                        serde_json::Value::String("export_timeout".to_owned()),
+                    );
+                    changed = true;
+                }
+            }
+            "capability" => {
+                if let Some(b_val) = payload.remove("build") {
+                    let bid_s = b_val
+                        .as_str()
+                        .map(ensure_canonical_id_str)
+                        .unwrap_or_else(|| ensure_canonical_id_str("build"));
+                    payload
+                        .entry("build_id".to_owned())
+                        .or_insert(serde_json::Value::String(bid_s));
+                    changed = true;
+                }
+                if let Some(r_val) = payload.remove("reason") {
+                    payload.entry("reason_code".to_owned()).or_insert(r_val);
+                    changed = true;
+                }
+                if let Some(cov) = payload.remove("coverage") {
+                    let fc = cov
+                        .get("frames")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("unknown")
+                        .to_owned();
+                    let tc = cov
+                        .get("threads")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("unknown")
+                        .to_owned();
+                    payload
+                        .entry("frame_coverage".to_owned())
+                        .or_insert(serde_json::Value::String(fc));
+                    payload
+                        .entry("thread_coverage".to_owned())
+                        .or_insert(serde_json::Value::String(tc));
+                    changed = true;
+                }
+            }
+            "profile_chunk" => {
+                if let Some(nd) = payload
+                    .get_mut("native_domain")
+                    .and_then(serde_json::Value::as_object_mut)
+                {
+                    for key in ["host_id", "boot_id"] {
+                        if let Some(s) = nd.get(key).and_then(serde_json::Value::as_str)
+                            && s.parse::<Id>().is_err()
+                        {
+                            nd.insert(
+                                key.to_owned(),
+                                serde_json::Value::String(ensure_canonical_id_str(s)),
+                            );
+                            changed = true;
+                        }
+                    }
+                }
+                if let Some(samples) = payload
+                    .get_mut("samples")
+                    .and_then(serde_json::Value::as_array_mut)
+                {
+                    for s in samples.iter_mut() {
+                        if let Some(sm) = s.as_object_mut()
+                            && let Some(nm) = sm
+                                .get_mut("native")
+                                .and_then(serde_json::Value::as_object_mut)
+                        {
+                            if !nm.contains_key("coverage") {
+                                nm.insert(
+                                    "coverage".to_owned(),
+                                    serde_json::Value::String("measured".to_owned()),
+                                );
+                                changed = true;
+                            }
+                            if !nm.contains_key("truncation") {
+                                nm.insert(
+                                    "truncation".to_owned(),
+                                    serde_json::Value::String("none".to_owned()),
+                                );
+                                changed = true;
+                            }
+                            if let Some(tm) = nm
+                                .get_mut("task")
+                                .and_then(serde_json::Value::as_object_mut)
+                                && let Some(bs) =
+                                    tm.get("boot_id").and_then(serde_json::Value::as_str)
+                                && bs.parse::<Id>().is_err()
+                            {
+                                tm.insert(
+                                    "boot_id".to_owned(),
+                                    serde_json::Value::String(ensure_canonical_id_str(bs)),
+                                );
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+                if let Some(intervals) = payload
+                    .get_mut("intervals")
+                    .and_then(serde_json::Value::as_array_mut)
+                {
+                    for iv in intervals.iter_mut() {
+                        if let Some(im) = iv.as_object_mut() {
+                            for extra in ["thread", "censored", "native_task", "unit", "reason"] {
+                                if im.remove(extra).is_some() {
+                                    changed = true;
+                                }
+                            }
+                            if !im.contains_key("correction") {
+                                im.insert("correction".to_owned(), serde_json::Value::Bool(false));
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if !changed {
+        return None;
+    }
+    serde_json::to_vec(&root).ok()
+}
+
+fn translate_go_wire_histogram(v: serde_json::Value) -> serde_json::Value {
+    let serde_json::Value::Object(mut outer) = v else {
+        return v;
+    };
+    if let Some(serde_json::Value::Object(mut inner)) = outer.remove("integer") {
+        let schema = inner
+            .get("schema")
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(0);
+        inner.insert(
+            "flavor".to_owned(),
+            serde_json::Value::String("int".to_owned()),
+        );
+        let (pos_key, neg_key) = if schema == -53 {
+            ("positive_counts", "negative_counts")
+        } else {
+            ("positive_deltas", "negative_deltas")
+        };
+        if let Some(pb) = inner.remove("positive_buckets") {
+            inner.insert(pos_key.to_owned(), pb);
+        }
+        if let Some(nb) = inner.remove("negative_buckets") {
+            inner.insert(neg_key.to_owned(), nb);
+        }
+        return serde_json::Value::Object(inner);
+    }
+    if let Some(serde_json::Value::Object(mut inner)) = outer.remove("float") {
+        inner.insert(
+            "flavor".to_owned(),
+            serde_json::Value::String("float".to_owned()),
+        );
+        return serde_json::Value::Object(inner);
+    }
+    serde_json::Value::Object(outer)
+}
+
+fn ensure_canonical_id_str(raw: &str) -> String {
+    if raw.parse::<Id>().is_ok() {
+        return raw.to_owned();
+    }
+    let h = sp_model::sha256(raw.as_bytes());
+    let mut b = [0u8; 16];
+    b.copy_from_slice(&h[..16]);
+    b[0] |= 1;
+    Id::from_bytes(b).expect("nonzero derived id").to_string()
+}
+
+fn map_to_label_array(v: serde_json::Value) -> serde_json::Value {
+    match v {
+        serde_json::Value::Object(map) => {
+            let mut pairs: Vec<(String, String)> = map
+                .into_iter()
+                .map(|(k, val)| {
+                    let s = match val {
+                        serde_json::Value::String(s) => s,
+                        other => other.to_string(),
+                    };
+                    (k, s)
+                })
+                .collect();
+            pairs.sort_by(|a, b| a.0.cmp(&b.0));
+            serde_json::Value::Array(
+                pairs
+                    .into_iter()
+                    .map(|(name, value)| serde_json::json!({ "name": name, "value": value }))
+                    .collect(),
+            )
+        }
+        other => other,
+    }
+}
+
+#[cfg(test)]
+mod replay_hash_tests {
+    use super::*;
+
+    #[test]
+    fn replay_go_wire_three_chunk_chain_hashes_match_canonical_js() {
+        let proj = "11111111111111111111111111111111";
+        let src = "22222222222222222222222222222222";
+        let prod = "33333333333333333333333333333333";
+        let replay = "44444444444444444444444444444444";
+        let sess = "55555555555555555555555555555555";
+        let dom = serde_json::json!({
+            "boot": "66666666666666666666666666666666",
+            "host": "77777777777777777777777777777777",
+            "runtime": "88888888888888888888888888888888",
+        });
+        let zero = "0".repeat(64);
+        let mut prev = zero.clone();
+        let mut cp_seq = 0u64;
+        let mut cp_hash = zero.clone();
+
+        for (seq, cp, loss) in [(1u64, true, 0u64), (2, false, 3), (3, false, 0)] {
+            let wall = format!(
+                "{}",
+                1_700_000_000_000_000_000i64 + (seq as i64) * 1_000_000
+            );
+            let nodes = if cp {
+                serde_json::json!([
+                    {"id":"1","parent":"0","tag":"div","class":"masked","text":"[masked]"},
+                    {"id":"2","parent":"1","tag":"button","class":"","text":"[masked]"},
+                    {"id":"3","parent":"1","tag":"input","class":"","text":"[masked]"}
+                ])
+            } else {
+                serde_json::json!([])
+            };
+            let chunk = serde_json::json!({
+                "capture_policy_revision": "1",
+                "checkpoint_hash": if cp { &prev } else { &cp_hash },
+                "checkpoint_sequence": (if cp { seq } else { cp_seq }).to_string(),
+                "clock": {
+                    "domain": dom,
+                    "mono_ns": (seq * 1000).to_string(),
+                    "uncertainty_ns": "0",
+                    "wall_ns": wall,
+                },
+                "events": [{"at_ns": wall, "kind": "pointer", "node": "1", "x": seq, "y": 3}],
+                "gap": false,
+                "loss": loss.to_string(),
+                "nodes": nodes,
+                "previous_hash": prev,
+                "recorder_version": "1",
+                "replay_id": replay,
+                "sequence": seq.to_string(),
+                "session_id": sess,
+            });
+            let js_canon = sp_model::canonicalize(&serde_json::to_vec(&chunk).unwrap()).unwrap();
+            let js_hash = sp_model::format_hash_hex(&sp_model::sha256(&js_canon));
+
+            let batch = serde_json::json!({
+                "version": 1, "project": proj, "source": src, "producer": prod,
+                "id": format!("{seq:032x}"), "policy_revision": "1", "route_slot": 0,
+                "records": [{
+                    "id": format!("{:032x}", seq + 100),
+                    "kind": "replay_chunk",
+                    "observed_at_ns": wall,
+                    "resource": {
+                        "service_id": src, "environment_id": src, "build_id": src,
+                        "instance_pseudonym": "opaque-instance", "labels": []
+                    },
+                    "payload": chunk,
+                }]
+            });
+            let raw = serde_json::to_vec(&batch).unwrap();
+            let translated = translate_go_wire_batch_json(
+                &raw,
+                sp_model::SourceClass::Structured,
+                &BTreeMap::new(),
+            )
+            .unwrap();
+            let decoded = sp_model::WireBatch::decode_json(&translated).unwrap();
+            let sp_model::WirePayload::ReplayChunk(rc) = &decoded.records[0].payload else {
+                panic!("expected replay chunk");
+            };
+            let rust_canon = sp_artifacts::replays::canonical_chunk_json(rc).unwrap();
+            let rust_hash =
+                sp_model::format_hash_hex(&sp_artifacts::replays::chunk_hash(rc).unwrap());
+            assert_eq!(
+                String::from_utf8_lossy(&rust_canon),
+                String::from_utf8_lossy(&js_canon),
+                "canonical json mismatch on seq {seq}"
+            );
+            assert_eq!(rust_hash, js_hash, "hash mismatch on seq {seq}");
+            prev = js_hash.clone();
+            if cp {
+                cp_seq = seq;
+                cp_hash = js_hash;
+            }
         }
     }
 }

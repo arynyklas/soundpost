@@ -1035,6 +1035,12 @@ dependencies = [
 [[package]]
 name = "soundpost-querycheck"
 version = "0.0.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sp-conformance",
+ "sp-query",
+]
 
 [[package]]
 name = "soundpost-symbolicate"
@@ -1058,15 +1064,19 @@ dependencies = [
  "rustls-pki-types",
  "serde",
  "serde_json",
+ "sp-artifacts",
  "sp-auth",
  "sp-control",
  "sp-durablefs",
  "sp-httpapi",
  "sp-ingest",
  "sp-model",
+ "sp-query",
  "sp-replica",
+ "sp-rules",
  "sp-sim",
  "sp-storage",
+ "sp-workflow",
  "tokio",
  "tokio-rustls",
 ]
@@ -1104,6 +1114,24 @@ dependencies = [
 [[package]]
 name = "sp-conformance"
 version = "0.0.0"
+dependencies = [
+ "flate2",
+ "serde",
+ "serde-saphyr",
+ "serde_json",
+ "sha2",
+ "sp-auth",
+ "sp-control",
+ "sp-durablefs",
+ "sp-gofmt",
+ "sp-goregex",
+ "sp-gotemplate",
+ "sp-model",
+ "sp-query",
+ "sp-rules",
+ "sp-sim",
+ "sp-storage",
+]
 
 [[package]]
 name = "sp-control"
@@ -1244,6 +1272,19 @@ dependencies = [
 [[package]]
 name = "sp-query"
 version = "0.0.0"
+dependencies = [
+ "base64",
+ "serde",
+ "serde-saphyr",
+ "serde_json",
+ "sp-auth",
+ "sp-gofmt",
+ "sp-gojson",
+ "sp-goregex",
+ "sp-gotemplate",
+ "sp-model",
+ "sp-sim",
+]
 
 [[package]]
 name = "sp-replica"
@@ -1268,6 +1309,16 @@ dependencies = [
 [[package]]
 name = "sp-rules"
 version = "0.0.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2",
+ "sp-auth",
+ "sp-goregex",
+ "sp-model",
+ "sp-query",
+ "sp-sim",
+]
 
 [[package]]
 name = "sp-sim"

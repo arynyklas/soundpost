@@ -35,6 +35,8 @@ pub mod links;
 pub mod membership;
 pub mod node;
 pub mod oidc_http;
+pub mod phase4;
+pub mod phase5;
 pub mod registry_store;
 pub mod tls;
 
@@ -65,6 +67,11 @@ pub use node::{
     DEFAULT_PROPOSAL_TIMEOUT, HostDisk, MembershipStatusReport, MembershipStepOutcome,
     OidcFileConfig, OidcFileProvider, OidcRuntime, SCHEMA_VERSION_FILE, SlotMembershipStatus,
     SystemClock, all_route_slots, check_or_init_schema_version, write_cluster_seed,
+};
+pub use phase4::{AppQueryBackend, AppRulesBackend, Phase4Runtime, run_rules_pass_once};
+pub use phase5::{
+    AppArtifactsBackend, AppConsoleBackend, AppWorkflowBackend, Phase5Runtime, backup_ops,
+    discover_symbolicate_bin, run_outbox_pass_once,
 };
 pub use registry_store::ControlRegistryStore;
 pub use tls::{

@@ -14,11 +14,12 @@ use sp_gofmt::{
 };
 use sp_gojson::parse_json_value;
 use sp_goregex::{
-    Edition, ExecuteScope, Mode, is_digit, is_letter, is_space, to_lower, to_title_rune, to_upper,
+    Edition, ExecuteScope, Mode, is_digit, is_letter, is_print, is_space, to_lower, to_title_rune,
+    to_upper,
 };
-use sp_model::timezone::{LocalResolution, Zone};
+use sp_model::timezone::Zone;
 
-use crate::value::{TemplateTime, Value};
+use crate::value::{CompareOutcome, TemplateTime, Value};
 
 /// Selects the active function whitelist for template compilation and execution.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -302,52 +303,72 @@ pub fn invoke_function(
                 expect_arity(name, &args, 2)?;
             }
             for b in &args[1..] {
-                let (ord, eq) = args[0]
+                let cmp = args[0]
                     .go_compare(b)
                     .map_err(|e| CallFail::helper(name, e))?;
                 match name {
                     "eq" => {
-                        if eq {
+                        let is_eq = matches!(
+                            cmp,
+                            CompareOutcome::Ordered(Ordering::Equal) | CompareOutcome::EqOnly(true)
+                        );
+                        if is_eq {
                             return Ok(Value::Bool(true));
                         }
                     }
-                    "ne" => return Ok(Value::Bool(!eq)),
-                    "lt" => {
-                        let Some(o) = ord else {
+                    "ne" => {
+                        let is_eq = matches!(
+                            cmp,
+                            CompareOutcome::Ordered(Ordering::Equal) | CompareOutcome::EqOnly(true)
+                        );
+                        return Ok(Value::Bool(!is_eq));
+                    }
+                    "lt" => match cmp {
+                        CompareOutcome::Ordered(o) => return Ok(Value::Bool(o == Ordering::Less)),
+                        CompareOutcome::UnorderedFloat => return Ok(Value::Bool(false)),
+                        CompareOutcome::EqOnly(_) => {
                             return Err(CallFail::helper(
                                 name,
                                 "incompatible types for comparison",
                             ));
-                        };
-                        return Ok(Value::Bool(o == Ordering::Less));
-                    }
-                    "le" => {
-                        let Some(o) = ord else {
+                        }
+                    },
+                    "le" => match cmp {
+                        CompareOutcome::Ordered(o) => {
+                            return Ok(Value::Bool(o != Ordering::Greater));
+                        }
+                        CompareOutcome::UnorderedFloat => return Ok(Value::Bool(false)),
+                        CompareOutcome::EqOnly(_) => {
                             return Err(CallFail::helper(
                                 name,
                                 "incompatible types for comparison",
                             ));
-                        };
-                        return Ok(Value::Bool(o != Ordering::Greater));
-                    }
-                    "gt" => {
-                        let Some(o) = ord else {
+                        }
+                    },
+                    "gt" => match cmp {
+                        CompareOutcome::Ordered(o) => {
+                            return Ok(Value::Bool(o == Ordering::Greater));
+                        }
+                        // Go `text/template/funcs.go` defines `gt(a, b) = !le(a, b)` -> `true` on NaN.
+                        CompareOutcome::UnorderedFloat => return Ok(Value::Bool(true)),
+                        CompareOutcome::EqOnly(_) => {
                             return Err(CallFail::helper(
                                 name,
                                 "incompatible types for comparison",
                             ));
-                        };
-                        return Ok(Value::Bool(o == Ordering::Greater));
-                    }
-                    "ge" => {
-                        let Some(o) = ord else {
+                        }
+                    },
+                    "ge" => match cmp {
+                        CompareOutcome::Ordered(o) => return Ok(Value::Bool(o != Ordering::Less)),
+                        // Go `text/template/funcs.go` defines `ge(a, b) = !lt(a, b)` -> `true` on NaN.
+                        CompareOutcome::UnorderedFloat => return Ok(Value::Bool(true)),
+                        CompareOutcome::EqOnly(_) => {
                             return Err(CallFail::helper(
                                 name,
                                 "incompatible types for comparison",
                             ));
-                        };
-                        return Ok(Value::Bool(o != Ordering::Less));
-                    }
+                        }
+                    },
                     _ => unreachable!(),
                 }
             }
@@ -393,7 +414,7 @@ pub fn invoke_function(
                                 format!("index out of range: {idx}"),
                             ));
                         }
-                        Value::Uint(u64::from(b[idx]))
+                        Value::Uint8(b[idx])
                     }
                     Value::String(s) => {
                         let idx = parse_nonneg_index(key, name)?;
@@ -403,7 +424,7 @@ pub fn invoke_function(
                                 format!("index out of range: {idx}"),
                             ));
                         }
-                        Value::Uint(u64::from(s.as_bytes()[idx]))
+                        Value::Uint8(s.as_bytes()[idx])
                     }
                     other => {
                         return Err(CallFail::helper(
@@ -488,8 +509,7 @@ pub fn invoke_function(
         "printf" => {
             expect_min_arity(name, &args, 1)?;
             let fmt_str = expect_str(&args[0])?;
-            let fvals: Vec<FmtValue> = args[1..].iter().map(Value::to_fmt_value).collect();
-            let s = sprintf(fmt_str, &fvals);
+            let s = format_printf_go124(fmt_str, &args[1..]);
             check_out_size(s.len(), env.max_output_bytes)?;
             Ok(Value::String(s))
         }
@@ -952,7 +972,7 @@ pub fn invoke_function(
                 )));
             }
             let val = args[0].to_f64_coerce();
-            let prec = expect_int(&args[1])? as i32;
+            let prec = expect_int(&args[1])?.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
             let threshold = if args.len() == 3 {
                 expect_f64(&args[2])?
             } else {
@@ -1231,6 +1251,42 @@ fn invoke_time_method(t: &TemplateTime, name: &str, args: Vec<Value>) -> Result<
             let (zt, _) = t.zoned();
             Ok(Value::String(format_time_layout(&zt, layout)))
         }
+        "AppendFormat" => {
+            expect_arity(name, &args, 2)?;
+            let mut buf = expect_bytes_or_nil(&args[0])?;
+            let layout = expect_str(&args[1])?;
+            let (zt, _) = t.zoned();
+            buf.extend_from_slice(format_time_layout(&zt, layout).as_bytes());
+            Ok(Value::Bytes(buf))
+        }
+        "AppendText" => {
+            expect_arity(name, &args, 1)?;
+            let mut buf = expect_bytes_or_nil(&args[0])?;
+            let (zt, _) = t.zoned();
+            if zt.year < 0 || zt.year >= 10_000 {
+                return Err(CallFail::helper(
+                    name,
+                    "Time.MarshalText: year outside of range [0,9999]",
+                ));
+            }
+            buf.extend_from_slice(
+                format_time_layout(&zt, "2006-01-02T15:04:05.999999999Z07:00").as_bytes(),
+            );
+            Ok(Value::Bytes(buf))
+        }
+        "MarshalText" => {
+            expect_arity(name, &args, 0)?;
+            let (zt, _) = t.zoned();
+            if zt.year < 0 || zt.year >= 10_000 {
+                return Err(CallFail::helper(
+                    name,
+                    "Time.MarshalText: year outside of range [0,9999]",
+                ));
+            }
+            Ok(Value::Bytes(
+                format_time_layout(&zt, "2006-01-02T15:04:05.999999999Z07:00").into_bytes(),
+            ))
+        }
         "UTC" => {
             expect_arity(name, &args, 0)?;
             Ok(Value::Time(TemplateTime::from_unix(
@@ -1494,6 +1550,7 @@ fn parse_nonneg_index(v: &Value, func: &str) -> Result<usize, CallFail> {
         Value::Uint(u) => {
             usize::try_from(*u).map_err(|_| CallFail::helper(func, "index out of range"))
         }
+        Value::Uint8(u) => Ok(usize::from(*u)),
         _ => Err(CallFail::helper(
             func,
             "cannot index with non-integer or negative index",
@@ -2065,22 +2122,20 @@ fn parse_time_in_zone(layout: &str, val: &str, zone_name: &str) -> TemplateTime 
     } else {
         Zone::load(zone_name).unwrap_or_else(|_| Zone::utc())
     };
-    let unix_secs =
-        match zone.resolve_local(pt.year, pt.month, pt.day, pt.hour, pt.minute, pt.second) {
-            Ok(LocalResolution::Unique(s)) => s,
-            Ok(LocalResolution::Ambiguous { fold0, .. }) => fold0,
-            Ok(LocalResolution::Gap {
-                next_valid_unix_secs,
-                ..
-            }) => next_valid_unix_secs,
-            Err(_) => {
-                let days = days_from_civil(pt.year, pt.month, pt.day);
-                days * 86_400
-                    + i64::from(pt.hour) * 3600
-                    + i64::from(pt.minute) * 60
-                    + i64::from(pt.second)
-            }
-        };
+    let days = days_from_civil(pt.year, pt.month, pt.day);
+    let mut unix_secs = days * 86_400
+        + i64::from(pt.hour) * 3600
+        + i64::from(pt.minute) * 60
+        + i64::from(pt.second);
+    // Match Go `time.Date` (called by `time.ParseInLocation`): look up offset at wall-clock
+    // seconds treated as UTC; if non-zero, subtract that offset and re-lookup at the candidate
+    // UTC instant so DST spring gaps and autumn overlaps match Go across all UTC offset signs.
+    let (offset, _, _) = zone.offset_at(unix_secs);
+    if offset != 0 {
+        let utc = unix_secs - i64::from(offset);
+        let (final_offset, _, _) = zone.offset_at(utc);
+        unix_secs -= i64::from(final_offset);
+    }
     TemplateTime::from_unix(unix_secs, pt.nanosecond, zone.name())
 }
 
@@ -2235,9 +2290,443 @@ fn js_escape(s: &str) -> String {
             '=' => out.push_str("\\u003D"),
             '\u{2028}' => out.push_str("\\u2028"),
             '\u{2029}' => out.push_str("\\u2029"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04X}", c as u32)),
+            c if !is_print(Edition::Go124, c as u32) => {
+                out.push_str(&format!("\\u{:04X}", c as u32));
+            }
             c => out.push(c),
         }
+    }
+    out
+}
+
+fn expect_bytes_or_nil(v: &Value) -> Result<Vec<u8>, CallFail> {
+    match v {
+        Value::Nil => Ok(Vec::new()),
+        Value::Bytes(b) => Ok(b.clone()),
+        other => Err(CallFail::Reason(format!(
+            "wrong type for value; expected []uint8; got {}",
+            other.type_name()
+        ))),
+    }
+}
+
+fn quote_go124(s: &str, ascii_only: bool) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\x07' => out.push_str("\\a"),
+            '\x08' => out.push_str("\\b"),
+            '\x0c' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\x0b' => out.push_str("\\v"),
+            c => {
+                let cp = c as u32;
+                let printable = if ascii_only {
+                    (0x20..=0x7E).contains(&cp)
+                } else {
+                    is_print(Edition::Go124, cp)
+                };
+                if printable {
+                    out.push(c);
+                } else if cp < 0x10000 {
+                    let _ = write!(out, "\\u{cp:04x}");
+                } else {
+                    let _ = write!(out, "\\U{cp:08x}");
+                }
+            }
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn can_backquote_go(s: &str) -> bool {
+    for ch in s.chars() {
+        let cp = ch as u32;
+        if cp < 0x20 || ch == '`' || cp == 0x7f || cp == 0xFEFF {
+            return false;
+        }
+    }
+    true
+}
+
+fn truncate_runes(s: &str, max_runes: usize) -> &str {
+    match s.char_indices().nth(max_runes) {
+        Some((idx, _)) => &s[..idx],
+        None => s,
+    }
+}
+
+fn value_to_fmt_uint8_custom(v: &Value) -> FmtValue {
+    match v {
+        Value::Uint8(b) => FmtValue::Custom {
+            type_name: "uint8".to_string(),
+            string_val: b.to_string(),
+            go_string_val: format!("0x{b:02x}"),
+        },
+        other => other.to_fmt_value(),
+    }
+}
+
+fn value_as_star_int(v: &Value) -> Option<isize> {
+    match v {
+        Value::Int(i) => isize::try_from(*i).ok(),
+        Value::Uint(u) => isize::try_from(*u).ok(),
+        Value::Uint8(u) => Some(isize::from(*u)),
+        _ => None,
+    }
+}
+
+fn format_printf_go124(fmt_str: &str, args: &[Value]) -> String {
+    let has_uint8 = args.iter().any(|v| matches!(v, Value::Uint8(_)));
+    let has_go124_q_diff = fmt_str.contains('q')
+        && args.iter().any(|v| match v {
+            Value::String(s) => s
+                .chars()
+                .any(|c| is_print(Edition::Go124, c as u32) != sp_gofmt::is_print(c)),
+            _ => false,
+        });
+    if !has_uint8 && !has_go124_q_diff {
+        let fvals: Vec<FmtValue> = args.iter().map(Value::to_fmt_value).collect();
+        return sprintf(fmt_str, &fvals);
+    }
+
+    // Scan verbs following Go `fmt/print.go` `doPrintf`, delegating each single verb to
+    // `sp_gofmt::sprintf` while applying Go 1.24 adjustments for `%T`/`EXTRA` on `uint8`
+    // and `%q` on strings containing post-Unicode-15.0 runes.
+    let bytes = fmt_str.as_bytes();
+    let mut out = String::with_capacity(fmt_str.len() + 16);
+    let mut i = 0usize;
+    let mut arg_num = 0usize;
+    let mut reordered = false;
+
+    let parse_bracket_idx = |pos: &mut usize| -> Option<Result<usize, ()>> {
+        if *pos < bytes.len() && bytes[*pos] == b'[' {
+            let mut j = *pos + 1;
+            let mut num = 0usize;
+            let mut any = false;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                any = true;
+                num = num
+                    .saturating_mul(10)
+                    .saturating_add((bytes[j] - b'0') as usize);
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b']' {
+                *pos = j + 1;
+                if any && num >= 1 && num <= args.len() {
+                    return Some(Ok(num));
+                }
+                return Some(Err(()));
+            }
+            // Malformed `[` without closing `]`
+            *pos = j;
+            return Some(Err(()));
+        }
+        None
+    };
+
+    while i < bytes.len() {
+        let start = i;
+        while i < bytes.len() && bytes[i] != b'%' {
+            i += 1;
+        }
+        out.push_str(&fmt_str[start..i]);
+        if i >= bytes.len() {
+            break;
+        }
+        let pct_start = i;
+        i += 1;
+        if i >= bytes.len() {
+            out.push_str("%!(NOVERB)");
+            break;
+        }
+        if bytes[i] == b'%' {
+            out.push('%');
+            i += 1;
+            continue;
+        }
+
+        // Flags
+        let mut sharp = false;
+        let mut plus = false;
+        let mut clean_flags = String::new();
+        while i < bytes.len() {
+            match bytes[i] {
+                b'#' => {
+                    sharp = true;
+                    clean_flags.push('#');
+                    i += 1;
+                }
+                b'+' => {
+                    plus = true;
+                    clean_flags.push('+');
+                    i += 1;
+                }
+                b'0' | b'-' | b' ' => {
+                    clean_flags.push(bytes[i] as char);
+                    i += 1;
+                }
+                _ => break,
+            }
+        }
+
+        // Optional [n] before width
+        let mut bad_arg_num = false;
+        let mut after_index = false;
+        let mut pending_idx: Option<usize> = None;
+        if let Some(res) = parse_bracket_idx(&mut i) {
+            reordered = true;
+            after_index = true;
+            match res {
+                Ok(n) => {
+                    pending_idx = Some(n - 1);
+                    arg_num = n - 1;
+                }
+                Err(()) => bad_arg_num = true,
+            }
+        }
+
+        // Width: `*` or digits
+        let mut width_arg: Option<FmtValue> = None;
+        let mut width_is_star = false;
+        let mut width_digits = String::new();
+        let mut width_bad_star = false;
+        if i < bytes.len() && bytes[i] == b'*' {
+            i += 1;
+            width_is_star = true;
+            after_index = false;
+            if bad_arg_num {
+                out.push_str("%!(BADWIDTH)");
+                width_bad_star = true;
+            } else {
+                let w_idx = pending_idx.take().unwrap_or(arg_num);
+                arg_num = w_idx + 1;
+                match args.get(w_idx) {
+                    Some(v) => width_arg = Some(v.to_fmt_value()),
+                    None => {
+                        out.push_str("%!(BADWIDTH)");
+                        width_bad_star = true;
+                    }
+                }
+            }
+        } else {
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                width_digits.push(bytes[i] as char);
+                i += 1;
+            }
+            if !width_digits.is_empty() && after_index {
+                bad_arg_num = true;
+            }
+        }
+
+        // Optional `.prec`
+        let mut has_prec = false;
+        let mut prec_is_star = false;
+        let mut prec_digits = String::new();
+        let mut prec_arg: Option<FmtValue> = None;
+        let mut prec_int: Option<usize> = None;
+        let mut prec_bad_star = false;
+        if i < bytes.len() && bytes[i] == b'.' {
+            has_prec = true;
+            i += 1;
+            if after_index {
+                bad_arg_num = true;
+            }
+            let mut prec_idx: Option<usize> = None;
+            let mut prec_bad_idx = false;
+            if let Some(res) = parse_bracket_idx(&mut i) {
+                reordered = true;
+                after_index = true;
+                match res {
+                    Ok(n) => {
+                        prec_idx = Some(n - 1);
+                        arg_num = n - 1;
+                    }
+                    Err(()) => {
+                        prec_bad_idx = true;
+                        bad_arg_num = true;
+                    }
+                }
+            }
+            if i < bytes.len() && bytes[i] == b'*' {
+                i += 1;
+                prec_is_star = true;
+                after_index = false;
+                if prec_bad_idx {
+                    out.push_str("%!(BADPREC)");
+                    prec_bad_star = true;
+                } else {
+                    let p_idx = prec_idx.take().unwrap_or(arg_num);
+                    arg_num = p_idx + 1;
+                    match args.get(p_idx) {
+                        Some(v) => {
+                            prec_int = value_as_star_int(v).and_then(|n| usize::try_from(n).ok());
+                            prec_arg = Some(v.to_fmt_value());
+                        }
+                        None => {
+                            out.push_str("%!(BADPREC)");
+                            prec_bad_star = true;
+                        }
+                    }
+                }
+            } else {
+                while i < bytes.len() && bytes[i].is_ascii_digit() {
+                    prec_digits.push(bytes[i] as char);
+                    i += 1;
+                }
+                if !prec_digits.is_empty() && after_index {
+                    bad_arg_num = true;
+                }
+                prec_int = Some(prec_digits.parse::<usize>().unwrap_or(0));
+            }
+        }
+
+        // Optional [n] before verb
+        if !after_index && let Some(res) = parse_bracket_idx(&mut i) {
+            reordered = true;
+            match res {
+                Ok(n) => {
+                    pending_idx = Some(n - 1);
+                    arg_num = n - 1;
+                }
+                Err(()) => bad_arg_num = true,
+            }
+        }
+
+        if i >= bytes.len() {
+            out.push_str("%!(NOVERB)");
+            break;
+        }
+        let ch = fmt_str[i..].chars().next().unwrap_or('?');
+        let verb_end = i + ch.len_utf8();
+        let verb_slice = &fmt_str[pct_start..verb_end];
+        i = verb_end;
+
+        if ch == '%' {
+            out.push('%');
+            continue;
+        }
+
+        if bad_arg_num {
+            out.push_str(&format!("%!{ch}(BADINDEX)"));
+            continue;
+        }
+
+        let idx = match pending_idx.take() {
+            Some(n) => {
+                arg_num = n + 1;
+                n
+            }
+            None => {
+                let cur = arg_num;
+                arg_num += 1;
+                cur
+            }
+        };
+
+        let Some(val) = args.get(idx) else {
+            out.push_str(&format!("%!{ch}(MISSING)"));
+            continue;
+        };
+
+        // Reconstruct a single-verb format string without `[n]` (and dropping any `*` whose
+        // width/prec already errored with BADWIDTH/BADPREC) plus its matching `verb_args`.
+        let build_clean_verb = |drop_sharp_plus: bool, drop_prec: bool, verb_ch: char| -> String {
+            let mut s = String::from("%");
+            for fc in clean_flags.chars() {
+                if drop_sharp_plus && (fc == '#' || fc == '+') {
+                    continue;
+                }
+                s.push(fc);
+            }
+            if width_is_star {
+                if !width_bad_star {
+                    s.push('*');
+                }
+            } else {
+                s.push_str(&width_digits);
+            }
+            if has_prec && !drop_prec {
+                s.push('.');
+                if prec_is_star {
+                    if !prec_bad_star {
+                        s.push('*');
+                    }
+                } else {
+                    s.push_str(&prec_digits);
+                }
+            }
+            s.push(verb_ch);
+            s
+        };
+
+        if ch == 'T'
+            && let Value::Uint8(_) = val
+        {
+            let mut verb_args = Vec::with_capacity(3);
+            if let Some(w) = width_arg {
+                verb_args.push(w);
+            }
+            if let Some(p) = prec_arg {
+                verb_args.push(p);
+            }
+            verb_args.push(value_to_fmt_uint8_custom(val));
+            let clean = build_clean_verb(false, false, 'T');
+            out.push_str(&sprintf(&clean, &verb_args));
+            continue;
+        }
+
+        if ch == 'q'
+            && let Value::String(s) = val
+            && s.chars()
+                .any(|c| is_print(Edition::Go124, c as u32) != sp_gofmt::is_print(c))
+            && (!prec_is_star || prec_int.is_some())
+        {
+            let truncated = match prec_int {
+                Some(limit) if has_prec => truncate_runes(s, limit),
+                _ => s.as_str(),
+            };
+            let quoted = if sharp && can_backquote_go(truncated) {
+                format!("`{truncated}`")
+            } else {
+                quote_go124(truncated, plus)
+            };
+            let mut verb_args = Vec::with_capacity(2);
+            if let Some(w) = width_arg {
+                verb_args.push(w);
+            }
+            verb_args.push(FmtValue::Str(quoted));
+            let as_s = build_clean_verb(true, true, 's');
+            out.push_str(&sprintf(&as_s, &verb_args));
+            continue;
+        }
+
+        let _ = verb_slice;
+        let mut verb_args = Vec::with_capacity(3);
+        if let Some(w) = width_arg {
+            verb_args.push(w);
+        }
+        if let Some(p) = prec_arg {
+            verb_args.push(p);
+        }
+        verb_args.push(val.to_fmt_value());
+        let clean = build_clean_verb(false, false, ch);
+        out.push_str(&sprintf(&clean, &verb_args));
+    }
+
+    if !reordered && arg_num < args.len() {
+        let extras: Vec<FmtValue> = args[arg_num..]
+            .iter()
+            .map(value_to_fmt_uint8_custom)
+            .collect();
+        out.push_str(&sprintf("", &extras));
     }
     out
 }

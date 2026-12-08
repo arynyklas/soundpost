@@ -3118,7 +3118,7 @@ mod tests {
     }
 
     // obligation: O84-2, O85-2
-    // pending Task 4.7: O108-1
+    // obligation: O108-1
     #[test]
     fn open_existing_upgrades_pre_phase4_redb_without_rules_or_workflow_tables() {
         let ctl = test_id(0xC0, 77);

@@ -344,7 +344,7 @@ impl<'a> State<'a> {
                             for (idx, b) in bytes.into_iter().enumerate() {
                                 self.charge(1)?;
                                 iterated = true;
-                                let elem = Value::Uint(u64::from(b));
+                                let elem = Value::Uint8(b);
                                 self.update_range_vars(pipe, Value::Int(idx as i64), elem.clone())?;
                                 let flow = self.walk(list, &elem)?;
                                 match flow {
@@ -601,6 +601,7 @@ impl<'a> State<'a> {
                     &cmd.display_expr(),
                 )
             }
+            Arg::Nil { span } => Err(self.fail(span, &cmd.display_expr(), "nil is not a command")),
             _ => {
                 if !rest.is_empty() || prior.is_some() {
                     return Err(self.fail(

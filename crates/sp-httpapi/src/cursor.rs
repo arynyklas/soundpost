@@ -40,6 +40,11 @@ impl CursorKey {
         Self(bytes)
     }
 
+    /// Returns the raw 32-byte key material.
+    pub const fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+
     /// Computes domain-separated RFC 2104 HMAC-SHA256 over `payload`.
     fn mac(&self, payload: &[u8]) -> [u8; 32] {
         hmac_sha256(&self.0, CURSOR_MAC_DOMAIN, payload)

@@ -281,3 +281,174 @@ fn duration_min_int64_and_time_parse_edge_cases() {
         (2024, 1, 2, 15, 4)
     );
 }
+
+// obligation: D8-2
+#[test]
+fn differential_1m_fuzz_regressions() {
+    use sp_gofmt::{is_print, modf, quote, quote_rune};
+    use std::collections::BTreeMap;
+
+    // 1. Dynamic width/precision tooLarge (>1_000_000) must reject with BADWIDTH/BADPREC, never OOM
+    assert_eq!(
+        sprintf(
+            "%*d",
+            &[FmtValue::Int(6_279_510_659_981_472_310), FmtValue::Int(1)]
+        ),
+        "%!(BADWIDTH)1"
+    );
+    assert_eq!(
+        sprintf("%*d", &[FmtValue::Int(-1_000_001), FmtValue::Int(1)]),
+        "%!(BADWIDTH)1"
+    );
+    assert_eq!(
+        sprintf("%.*d", &[FmtValue::Int(1_000_001), FmtValue::Int(1)]),
+        "%!(BADPREC)1"
+    );
+    assert_eq!(
+        sprintf("%.*d", &[FmtValue::Uint(1_000_001), FmtValue::Int(1)]),
+        "%!(BADPREC)1"
+    );
+    // Unsigned integers <= 1_000_000 are valid dynamic width/precision args
+    assert_eq!(
+        sprintf("%*d", &[FmtValue::Uint(5), FmtValue::Int(1)]),
+        "    1"
+    );
+    assert_eq!(
+        sprintf("%.*d", &[FmtValue::Uint(4), FmtValue::Int(7)]),
+        "0007"
+    );
+
+    // 2. []uint8 (`FmtValue::Bytes`) slice formatting for non-string verbs & %#v precision
+    assert_eq!(sprintf("%+b", &[FmtValue::Bytes(vec![82])]), "[+1010010]");
+    assert_eq!(sprintf("% d", &[FmtValue::Bytes(vec![113])]), "[ 113]");
+    assert_eq!(sprintf("%O", &[FmtValue::Bytes(vec![82])]), "[0o122]");
+    assert_eq!(
+        sprintf("%f", &[FmtValue::Bytes(vec![65])]),
+        "[%!f(uint8=65)]"
+    );
+    assert_eq!(
+        sprintf("%#03.2v", &[FmtValue::Bytes(vec![1, 15, 255])]),
+        "[]byte{0x01, 0x0f, 0xff}"
+    );
+    assert_eq!(
+        sprintf("%#.3v", &[FmtValue::Bytes(vec![120, 107])]),
+        "[]byte{0x078, 0x06b}"
+    );
+
+    // 3. %T on Nil pads without precision truncation; %#v on StringMap respects precision
+    assert_eq!(sprintf("%+.3T", &[FmtValue::Nil]), "<nil>");
+    assert_eq!(sprintf("%8.2T", &[FmtValue::Nil]), "   <nil>");
+    assert_eq!(sprintf("%5.2T", &[FmtValue::Int(1)]), "   in");
+    let mut sm = BTreeMap::new();
+    sm.insert("a".to_owned(), "xyz".to_owned());
+    assert_eq!(
+        sprintf("%-#.v", &[FmtValue::StringMap(sm)]),
+        "map[string]string{\"\":\"\"}"
+    );
+
+    // 4. strconv::is_print / quote rejects Unicode non-characters & unassigned runes
+    assert!(!is_print('\u{ffff}'));
+    assert!(!is_print('\u{10ffff}'));
+    assert!(!is_print('\u{127dc}'));
+    assert_eq!(quote("\u{ffff}\u{10ffff}"), "\"\\uffff\\U0010ffff\"");
+    assert_eq!(quote_rune('\u{10ffff}'), "'\\U0010ffff'");
+
+    // 5. portablemath::modf preserves negative zero sign bit on both outputs
+    let (ip, fp) = modf(-0.0);
+    assert_eq!(ip.to_bits(), (-0.0f64).to_bits());
+    assert_eq!(fp.to_bits(), (-0.0f64).to_bits());
+
+    // 6. portablemath::sin/cos/tan exact 0-ULP Go 1.27 bit parity on huge arguments (|x| >= 2^29)
+    assert_eq!(
+        cos(f64::from_bits(0x4975_6fa8_46e2_3e74)).to_bits(),
+        0xbfe8_a9c3_5a7e_639a
+    );
+    assert_eq!(
+        sin(f64::from_bits(0x76b3_e145_145d_7ea0)).to_bits(),
+        0x3fa2_2014_c90a_ef95
+    );
+    assert_eq!(
+        sin(f64::from_bits(0xffef_ffff_ffff_ffff)).to_bits(),
+        0xbf74_52fc_98b3_4eb0
+    );
+    assert_eq!(
+        sin(f64::from_bits(0x72b3_cf2b_c66c_3bb8)).to_bits(),
+        0x3f8e_34c4_ba1d_1f5e
+    );
+    assert_eq!(
+        sin(f64::from_bits(0xe2eb_cb11_35f4_86b5)).to_bits(),
+        0xbf50_154f_80a8_c0b5
+    );
+
+    // 7. Invalid UTF-8 bytes in %q / %+q / %#q / %.Nq / %Ns must emit \xHH (never U+FFFD or backquotes)
+    let raw_bad = vec![0xffu8, 0xfe, 0x80, 0xc3, 0x28, 0x00, 0x7f, b'A'];
+    assert_eq!(
+        sprintf("%q", &[FmtValue::Bytes(raw_bad.clone())]),
+        "\"\\xff\\xfe\\x80\\xc3(\\x00\\x7fA\""
+    );
+    assert_eq!(
+        sprintf("%+q", &[FmtValue::Bytes(raw_bad.clone())]),
+        "\"\\xff\\xfe\\x80\\xc3(\\x00\\x7fA\""
+    );
+    assert_eq!(
+        sprintf("%#q", &[FmtValue::Bytes(vec![0xff, b'A'])]),
+        "\"\\xffA\""
+    );
+    assert_eq!(
+        sprintf("%.1q", &[FmtValue::Bytes(vec![0xff, b'A'])]),
+        "\"\\xff\""
+    );
+    assert_eq!(
+        sprintf("%.2q", &[FmtValue::Bytes(vec![0xf0, 0x90, 0x80, b'a'])]),
+        "\"\\xf0\\x90\""
+    );
+    assert_eq!(
+        sprintf("%.2q", &[FmtValue::Bytes("中\u{0000}".as_bytes().to_vec())]),
+        "\"中\\x00\""
+    );
+    assert_eq!(
+        sprintf("%10q", &[FmtValue::Bytes(vec![0xff, b'A'])]),
+        "   \"\\xffA\""
+    );
+    assert_eq!(
+        sprintf("%#q", &[FmtValue::Bytes(vec![b'\t', b'a'])]),
+        "`\ta`"
+    );
+
+    // 8. %#v on Slice and Map renders Nil elements as interface {}(nil), while top-level Nil is <nil>
+    assert_eq!(sprintf("%#v", &[FmtValue::Nil]), "<nil>");
+    assert_eq!(
+        sprintf(
+            "%#v",
+            &[FmtValue::Slice(vec![
+                FmtValue::Int(1),
+                FmtValue::Str("hi".into()),
+                FmtValue::Nil,
+            ])]
+        ),
+        "[]interface {}{1, \"hi\", interface {}(nil)}"
+    );
+    assert_eq!(
+        sprintf("%#10v", &[FmtValue::Slice(vec![FmtValue::Nil])]),
+        "[]interface {}{interface {}(nil)}"
+    );
+    let mut m_nil = BTreeMap::new();
+    m_nil.insert("a".to_owned(), FmtValue::Nil);
+    m_nil.insert("b".to_owned(), FmtValue::Int(1));
+    assert_eq!(
+        sprintf("%#v", &[FmtValue::Map(m_nil.clone())]),
+        "map[string]interface {}{\"a\":interface {}(nil), \"b\":1}"
+    );
+    // Non-%#v verbs on Slice/Map render Nil elements as raw <nil> (never %!d(<nil>) or padded)
+    assert_eq!(
+        sprintf(
+            "%10d",
+            &[FmtValue::Slice(vec![FmtValue::Int(1), FmtValue::Nil])]
+        ),
+        "[         1 <nil>]"
+    );
+    assert_eq!(
+        sprintf("%q", &[FmtValue::Map(m_nil)]),
+        "map[\"a\":<nil> \"b\":'\\x01']"
+    );
+}

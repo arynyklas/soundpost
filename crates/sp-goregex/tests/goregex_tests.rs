@@ -296,3 +296,98 @@ fn differential_regression_edge_cases() {
     let lit = compile_label_bytes(Edition::Go123, b"foo|\xff").unwrap();
     assert_eq!(lit.subexp_names(), &[String::new()]);
 }
+
+#[test]
+fn nested_repeat_product_enforces_go_repeat_is_valid_1000_bound() {
+    for ed in [Edition::Go123, Edition::Go124, Edition::Go126] {
+        // Exact boundary: 10*10*10 == 1000 is allowed, 10*10*10*2 == 2000 is rejected.
+        assert!(compile(ed, "((a{10}){10}){10}").is_ok());
+        assert!(compile(ed, "(a{500}){2}").is_ok());
+        assert!(compile(ed, "(a{1000}){1}").is_ok());
+        assert!(compile(ed, "(a{1000}){0}").is_ok());
+        assert!(compile(ed, "((a{1000}){0}){1000}").is_ok());
+        assert!(compile(ed, "(a{500}|b{500}){2}").is_ok());
+        assert!(compile(ed, "(a{1000})*").is_ok());
+        assert!(compile_label(ed, "(a{10}){100}").is_ok());
+
+        for bad in [
+            "(a{1000}){1000}",
+            "(a{501}){2}",
+            "(a{500}|b{501}){2}",
+            "((a{10}){10}){11}",
+            "(a{100,}){11}",
+            "(?:a{32}){32}",
+            "(a{1000}){2}?",
+            "((a{1000})*){2}",
+            "((a{1000})+){2}",
+            "((a{1000})?){2}",
+        ] {
+            let err = compile(ed, bad).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    RegexError::Syntax(ref s) if s.code == sp_goregex::ErrorCode::InvalidRepeatSize
+                ),
+                "expected InvalidRepeatSize for {bad} in {ed:?}, got {err:?}"
+            );
+            let lerr = compile_label(ed, bad).unwrap_err();
+            assert!(
+                matches!(
+                    lerr,
+                    RegexError::Syntax(ref s) if s.code == sp_goregex::ErrorCode::InvalidRepeatSize
+                ),
+                "expected InvalidRepeatSize for label {bad} in {ed:?}, got {lerr:?}"
+            );
+        }
+    }
+}
+
+// obligation: D8-2
+#[test]
+fn differential_1m_fuzz_regressions() {
+    for ed in [Edition::Go123, Edition::Go124, Edition::Go126] {
+        // 1. (?i)\w and (?i)\W fold ASCII letters to Unicode fold equivalents (ſ U+017F, K U+212A)
+        let w_ci = compile(ed, r"(?i)\w").unwrap();
+        assert!(w_ci.is_match("ſ"));
+        assert!(w_ci.is_match("K"));
+        assert!(w_ci.is_match("s"));
+
+        let nw_ci = compile(ed, r"(?i)\W").unwrap();
+        assert!(!nw_ci.is_match("ſ"));
+        assert!(!nw_ci.is_match("K"));
+        assert!(nw_ci.is_match("!"));
+
+        let w_cls = compile(ed, r"(?i)[\w]").unwrap();
+        assert!(w_cls.is_match("ſ"));
+        assert!(w_cls.is_match("K"));
+
+        let nw_cls = compile(ed, r"(?i)[\W]").unwrap();
+        assert!(!nw_cls.is_match("ſ"));
+        assert!(!nw_cls.is_match("K"));
+
+        // 2. Duplicate named capture groups resolve to the first group with that name that matched
+        let dup = compile(ed, r"(?P<g0>a)|(?P<g0>b)|(?P<g0>c)").unwrap();
+        assert_eq!(dup.replace_all("a", "$g0"), "a");
+        assert_eq!(dup.replace_all("b", "$g0"), "b");
+        assert_eq!(dup.replace_all("c", "${g0}"), "c");
+
+        let dup_both = compile(ed, r"(?P<g0>a)(?P<g0>b)").unwrap();
+        assert_eq!(dup_both.replace_all("ab", "$g0"), "a");
+
+        // 3. Negated POSIX classes under (?i) fold before negation (without redundant post-negation refold)
+        let nlower = compile(ed, "(?i)[[:^lower:]]").unwrap();
+        assert!(!nlower.is_match("a"));
+        assert!(!nlower.is_match("A"));
+        assert!(!nlower.is_match("ſ"));
+        assert!(!nlower.is_match("K"));
+        assert!(nlower.is_match("0"));
+        assert!(nlower.is_match("α"));
+
+        let nascii = compile(ed, "(?i)[[:^ascii:]]").unwrap();
+        assert!(!nascii.is_match("a"));
+        assert!(!nascii.is_match("ſ"));
+        assert!(!nascii.is_match("K"));
+        assert!(nascii.is_match("α"));
+        assert!(nascii.is_match("中"));
+    }
+}

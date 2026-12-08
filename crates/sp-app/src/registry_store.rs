@@ -243,11 +243,15 @@ where
 
         for src in reg.sources().values() {
             if src.class == sp_control::registry::SourceClassPolicy::RestrictedRaw
-                && let Ok(sn) = SourceName::new(&src.name)
                 && let Some(org) = self.orgs.get_mut(&src.org)
                 && let Some(proj) = org.projects.get_mut(&src.project)
             {
-                proj.restricted_raw_sources.insert(sn);
+                if let Ok(sn) = SourceName::new(&src.name) {
+                    proj.restricted_raw_sources.insert(sn);
+                }
+                if let Ok(sid) = SourceName::new(&src.source.to_string()) {
+                    proj.restricted_raw_sources.insert(sid);
+                }
             }
         }
 
@@ -301,13 +305,72 @@ where
             if !rr.enabled {
                 continue;
             }
-            if let Ok(sn) = SourceName::new(&rr.source_name)
-                && let Some(org) = self.orgs.get_mut(&rr.org)
-            {
-                org.source_reader_grants
+            if let Some(org) = self.orgs.get_mut(&rr.org) {
+                let entry = org
+                    .source_reader_grants
                     .entry((rr.principal, rr.project))
-                    .or_default()
-                    .insert(sn);
+                    .or_default();
+                if let Ok(sn) = SourceName::new(&rr.source_name) {
+                    entry.insert(sn);
+                }
+                if let Ok(sid) = SourceName::new(&rr.source.to_string()) {
+                    entry.insert(sid);
+                }
+            }
+        }
+
+        // Also project named source-reader ACLs persisted under `src_acl/{org}/{source}` so
+        // structured sources that explicitly list artifact/source readers grant `allows_source`.
+        for (k, v) in state.instances().iter() {
+            let Some(rest) = k.strip_prefix("src_acl/") else {
+                continue;
+            };
+            let Some((org_s, src_s)) = rest.split_once('/') else {
+                continue;
+            };
+            let (Ok(org_id), Ok(src_id)) = (org_s.parse::<Id>(), src_s.parse::<Id>()) else {
+                continue;
+            };
+            let Ok(acl) = serde_json::from_slice::<serde_json::Value>(&v.value) else {
+                continue;
+            };
+            if acl.get("enabled").and_then(serde_json::Value::as_bool) == Some(false) {
+                continue;
+            }
+            let Some(src_rec) = reg
+                .sources()
+                .values()
+                .find(|s| s.org == org_id && s.source == src_id && !s.revoked)
+            else {
+                continue;
+            };
+            let Ok(sn) = SourceName::new(&src_rec.name) else {
+                continue;
+            };
+            if let Some(readers) = acl.get("readers").and_then(serde_json::Value::as_array)
+                && !readers.is_empty()
+                && let Some(org) = self.orgs.get_mut(&org_id)
+            {
+                if let Some(proj) = org.projects.get_mut(&src_rec.project) {
+                    proj.restricted_raw_sources.insert(sn.clone());
+                    if let Ok(sid) = SourceName::new(&src_rec.source.to_string()) {
+                        proj.restricted_raw_sources.insert(sid);
+                    }
+                }
+                for rv in readers {
+                    if let Some(rs) = rv.as_str()
+                        && let Ok(principal) = rs.parse::<Id>()
+                    {
+                        let entry = org
+                            .source_reader_grants
+                            .entry((principal, src_rec.project))
+                            .or_default();
+                        entry.insert(sn.clone());
+                        if let Ok(sid) = SourceName::new(&src_rec.source.to_string()) {
+                            entry.insert(sid);
+                        }
+                    }
+                }
             }
         }
 
@@ -341,7 +404,7 @@ where
             }
         }
 
-        // 5. Server tokens (directly from RegistryLedger::api_tokens).
+        // 5. Server tokens (directly from RegistryLedger::api_tokens + release.write InstanceLedger records).
         self.server_tokens.clear();
         for tok in reg.api_tokens().values() {
             let digest = TokenDigest::from_bytes(tok.token_hash);
@@ -360,6 +423,58 @@ where
                     revoked: tok.revoked,
                 },
             );
+        }
+        for (k, inst) in state.instances().iter() {
+            if !k.starts_with("tok/release/") {
+                continue;
+            }
+            if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&inst.value)
+                && let (Some(id_s), Some(org_s), Some(p_s), Some(d_s)) = (
+                    v.get("id").and_then(serde_json::Value::as_str),
+                    v.get("org").and_then(serde_json::Value::as_str),
+                    v.get("p").and_then(serde_json::Value::as_str),
+                    v.get("d").and_then(serde_json::Value::as_str),
+                )
+                && let (Ok(id), Ok(org), Ok(principal), Ok(digest_bytes)) = (
+                    id_s.parse::<Id>(),
+                    org_s.parse::<Id>(),
+                    p_s.parse::<Id>(),
+                    decode_hex_32(d_s),
+                )
+            {
+                let digest = TokenDigest::from_bytes(digest_bytes);
+                let mut projects = BTreeSet::new();
+                if let Some(arr) = v.get("pr").and_then(serde_json::Value::as_array) {
+                    for pv in arr {
+                        if let Some(ps) = pv.as_str()
+                            && let Ok(pid) = ps.parse::<Id>()
+                        {
+                            projects.insert(pid);
+                        }
+                    }
+                }
+                let issued_at = v.get("i").and_then(serde_json::Value::as_u64).unwrap_or(0);
+                let expires_at = v.get("e").and_then(serde_json::Value::as_u64).unwrap_or(0);
+                let revoked = v
+                    .get("r")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                self.server_tokens.insert(
+                    digest,
+                    ServerTokenRecord {
+                        id,
+                        org,
+                        principal,
+                        projects,
+                        permissions: BTreeSet::new(),
+                        release_write: true,
+                        issued_at: Wall::from_nanos(issued_at),
+                        expires_at: Wall::from_nanos(expires_at),
+                        digest,
+                        revoked,
+                    },
+                );
+            }
         }
 
         // 6. Browser keys: hydrate directly from durable `RegistryLedger::sources()` (no 512-byte
@@ -770,6 +885,31 @@ where
 
     fn put_server_token(&mut self, token: ServerTokenRecord) -> Result<(), Fault> {
         let rng = OsRng;
+        if token.release_write && token.permissions.is_empty() {
+            // `Body::IssueApiToken` requires non-empty standard permissions in `sp-control`;
+            // persist narrow `release.write`-only tokens durably in InstanceLedger.
+            let key = format!("tok/release/{}/{}", token.org, token.id);
+            let doc = serde_json::json!({
+                "id": token.id.to_string(),
+                "org": token.org.to_string(),
+                "p": token.principal.to_string(),
+                "pr": token.projects.iter().map(Id::to_string).collect::<Vec<_>>(),
+                "d": sp_model::format_hash_hex(token.digest.as_bytes()),
+                "i": token.issued_at.as_nanos(),
+                "e": token.expires_at.as_nanos(),
+                "r": token.revoked,
+            });
+            if let Ok(val) = serde_json::to_vec(&doc)
+                && val.len() <= sp_control::command::MAX_INSTANCE_VALUE_BYTES
+            {
+                let _ = self.commit_control_body(
+                    CommandScope::InstanceAdmin,
+                    Body::PutInstanceRecord { key, value: val },
+                );
+            }
+            self.server_tokens.insert(token.digest, token);
+            return Ok(());
+        }
         let exists_in_ctl = {
             let ctl = self.control.lock().unwrap_or_else(PoisonError::into_inner);
             ctl.state()

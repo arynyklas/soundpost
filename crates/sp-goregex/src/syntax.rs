@@ -309,18 +309,20 @@ impl<'a> Parser<'a> {
                     last_was_repeat = true;
                 }
                 '{' => {
-                    if let Some((min, max, end_pos, raw_span)) = self.try_parse_repeat_brace()? {
+                    if let Some((min, max, end_pos, _raw_span)) = self.try_parse_repeat_brace()? {
+                        let op_start = self.pos;
                         self.pos = end_pos;
                         let mut non_greedy = self.flags.non_greedy;
                         if self.peek() == Some('?') {
                             self.pos += 1;
                             non_greedy = !non_greedy;
                         }
+                        let op_str = &self.src[op_start..self.pos];
                         let Some(mut prev) = items.pop() else {
-                            return Err(self.err(ErrorCode::MissingRepeatArgument, raw_span));
+                            return Err(self.err(ErrorCode::MissingRepeatArgument, op_str));
                         };
                         if last_was_repeat {
-                            return Err(self.err(ErrorCode::InvalidRepeatOp, raw_span));
+                            return Err(self.err(ErrorCode::InvalidRepeatOp, op_str));
                         }
                         if let Expr::Literal {
                             ref mut chars,
@@ -335,12 +337,16 @@ impl<'a> Parser<'a> {
                                 fold_case,
                             };
                         }
-                        items.push(Expr::Repeat {
+                        let repeat_expr = Expr::Repeat {
                             sub: Box::new(prev),
                             min,
                             max,
                             non_greedy,
-                        });
+                        };
+                        if (min >= 2 || max >= 2) && !repeat_is_valid(&repeat_expr, MAX_REPEAT) {
+                            return Err(self.err(ErrorCode::InvalidRepeatSize, op_str));
+                        }
+                        items.push(repeat_expr);
                         last_was_repeat = true;
                     } else {
                         self.pos += 1;
@@ -614,12 +620,12 @@ impl<'a> Parser<'a> {
             }
             first = false;
 
-            // POSIX class [:name:]
+            // POSIX class [:name:] (try_parse_posix_class already applies fold_case before negation)
             if ch == '['
                 && self.rest().starts_with("[:")
                 && let Some(cls_ranges) = self.try_parse_posix_class()?
             {
-                self.append_class_ranges(&mut ranges, &cls_ranges);
+                ranges.extend(cls_ranges);
                 continue;
             }
 
@@ -671,16 +677,6 @@ impl<'a> Parser<'a> {
         Ok(Expr::CharClass(ranges))
     }
 
-    fn append_class_ranges(&self, dst: &mut Vec<(u32, u32)>, src: &[(u32, u32)]) {
-        if self.flags.fold_case {
-            for &(lo, hi) in src {
-                append_folded_range(self.edition, lo, hi, dst);
-            }
-        } else {
-            dst.extend_from_slice(src);
-        }
-    }
-
     fn parse_class_char(&mut self, class_start: usize) -> Result<u32, SyntaxError> {
         let Some(ch) = self.peek() else {
             return Err(self.err(ErrorCode::MissingBracket, &self.src[class_start..]));
@@ -726,23 +722,27 @@ impl<'a> Parser<'a> {
                     (0x20, 0x20),
                 ])))
             }
-            b'w' => {
+            b'w' | b'W' => {
+                let neg = b[1] == b'W';
                 self.pos += 2;
-                Ok(Some(vec![
+                let mut ranges = vec![
                     (b'0' as u32, b'9' as u32),
                     (b'A' as u32, b'Z' as u32),
                     (b'_' as u32, b'_' as u32),
                     (b'a' as u32, b'z' as u32),
-                ]))
-            }
-            b'W' => {
-                self.pos += 2;
-                Ok(Some(negate_ranges(&[
-                    (b'0' as u32, b'9' as u32),
-                    (b'A' as u32, b'Z' as u32),
-                    (b'_' as u32, b'_' as u32),
-                    (b'a' as u32, b'z' as u32),
-                ])))
+                ];
+                if self.flags.fold_case {
+                    let mut folded = Vec::new();
+                    for &(lo, hi) in &ranges {
+                        append_folded_range(self.edition, lo, hi, &mut folded);
+                    }
+                    clean_ranges(&mut folded);
+                    ranges = folded;
+                }
+                if neg {
+                    ranges = negate_ranges(&ranges);
+                }
+                Ok(Some(ranges))
             }
             b'p' | b'P' => {
                 let ranges = self.parse_unicode_class()?;
@@ -1021,6 +1021,41 @@ fn parse_repeat_int(s: &str) -> i32 {
         }
     }
     n
+}
+
+/// Reports whether the nested repetition product of `expr` does not exceed `n`,
+/// matching Go `regexp/syntax.repeatIsValid`.
+fn repeat_is_valid(expr: &Expr, mut n: i32) -> bool {
+    match expr {
+        Expr::Repeat { sub, min, max, .. } => {
+            let mut m = *max;
+            if m == 0 {
+                return true;
+            }
+            if m < 0 {
+                m = *min;
+            }
+            if m > n {
+                return false;
+            }
+            if m > 0 {
+                n /= m;
+            }
+            repeat_is_valid(sub, n)
+        }
+        Expr::Capture { sub, .. }
+        | Expr::Star { sub, .. }
+        | Expr::Plus { sub, .. }
+        | Expr::Quest { sub, .. } => repeat_is_valid(sub, n),
+        Expr::Concat(subs) | Expr::Alternate(subs) => subs.iter().all(|s| repeat_is_valid(s, n)),
+        Expr::EmptyMatch
+        | Expr::NoMatch
+        | Expr::Literal { .. }
+        | Expr::CharClass(_)
+        | Expr::AnyCharNotNL
+        | Expr::AnyChar
+        | Expr::Empty(_) => true,
+    }
 }
 
 // ---------------------------------------------------------------------------

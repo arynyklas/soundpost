@@ -3,8 +3,8 @@
 
 Every test of the Rust build cites an obligation: a testable statement taken from the specification, never from the Go build. A test's expected value comes from the row it cites (plan, Global Constraints, "Authority"). The ledger is this directory; `cargo xtask obligations check` and `cargo xtask obligations run --phase N` enforce it.
 
-Landed tasks: 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 0.10, 1.1, 1.2, 1.3, 1.4, 1.5, 1.6, 1.6b, 1.7, 1.8, 1.8b, 1.9, 2.1, 2.2, 2.3, 2.4, 2.5, 2.6, 2.7, 2.8, 2.9, 2.10, 2.11, 2.12, 2.13, 2.14, 2.15, 2.16, 2.17, 2.18, 2.19, 2.20, 2.21, 2.22, 2.23, 3.1, 3.2, 3.3, 3.4, 3.5, 3.6, 3.7, 3.8, 3.9, 3.10, 4.1, 4.2, 5.1, 5.2, 5.3, 5.4, 5.5, 5.6, 5.7, 6.1, 6.2, 6.3, 6.4
-Current phase: 4
+Landed tasks: 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 0.10, 1.1, 1.2, 1.3, 1.4, 1.5, 1.6, 1.6b, 1.7, 1.8, 1.8b, 1.9, 2.1, 2.2, 2.3, 2.4, 2.5, 2.6, 2.7, 2.8, 2.9, 2.10, 2.11, 2.12, 2.13, 2.14, 2.15, 2.16, 2.17, 2.18, 2.19, 2.20, 2.21, 2.22, 2.23, 3.1, 3.2, 3.3, 3.4, 3.5, 3.6, 3.7, 3.8, 3.9, 3.10, 4.1, 4.2, 4.3, 4.4, 4.5, 4.6, 4.7, 4.8, 4.9, 5.1, 5.2, 5.3, 5.4, 5.5, 5.6, 5.7, 5.8, 6.1, 6.2, 6.3, 6.4, 6.5
+Current phase: 6
 
 `Landed tasks` lists the tasks of the plan whose code is committed; a row owned by a landed task must be cited by a test. A task adds itself to that line in the commit that lands it, and fills the `tests` column of its rows in the same commit. `Current phase` is set by the phase gate (Task 0.6 sets 1, Task 1.9 sets 2).
 

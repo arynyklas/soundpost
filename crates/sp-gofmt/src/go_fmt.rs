@@ -54,6 +54,7 @@ impl FmtValue {
     fn as_int(&self) -> Option<i64> {
         match self {
             Self::Int(v) => Some(*v),
+            Self::Uint(v) => i64::try_from(*v).ok(),
             _ => None,
         }
     }
@@ -393,6 +394,27 @@ impl Printer {
         self.pad_str(&q);
     }
 
+    fn fmt_q_bytes(&mut self, bytes: &[u8]) {
+        let bytes = if self.flags.prec_present {
+            strconv::truncate_bytes_runes(bytes, self.prec)
+        } else {
+            bytes
+        };
+        if self.flags.sharp
+            && let Ok(s) = std::str::from_utf8(bytes)
+            && strconv::can_backquote(s)
+        {
+            let mut out = String::with_capacity(s.len() + 2);
+            out.push('`');
+            out.push_str(s);
+            out.push('`');
+            self.pad_str(&out);
+            return;
+        }
+        let q = strconv::quote_bytes(bytes, self.flags.plus);
+        self.pad_str(&q);
+    }
+
     fn fmt_sbx(&mut self, bytes: &[u8], digits: &[u8; 17]) {
         let length = if self.flags.prec_present && self.prec < bytes.len() {
             self.prec
@@ -575,9 +597,36 @@ impl Printer {
         self.buf.push(b')');
     }
 
+    fn print_uint8(&mut self, b: u8, verb: char) {
+        let u = u64::from(b);
+        match verb {
+            'v' | 'd' => self.fmt_integer(u, 10, false, verb, LDIGITS),
+            'b' => self.fmt_integer(u, 2, false, verb, LDIGITS),
+            'o' | 'O' => self.fmt_integer(u, 8, false, verb, LDIGITS),
+            'x' => self.fmt_integer(u, 16, false, verb, LDIGITS),
+            'X' => self.fmt_integer(u, 16, false, verb, UDIGITS),
+            'c' => self.fmt_c(u),
+            'q' => self.fmt_qc(u),
+            'U' => self.fmt_unicode(u),
+            _ => {
+                self.buf.extend_from_slice(b"%!");
+                let mut cbuf = [0u8; 4];
+                self.buf
+                    .extend_from_slice(verb.encode_utf8(&mut cbuf).as_bytes());
+                self.buf.extend_from_slice(b"(uint8=");
+                self.fmt_integer(u, 10, false, 'v', LDIGITS);
+                self.buf.push(b')');
+            }
+        }
+    }
+
     fn print_arg(&mut self, arg: &FmtValue, verb: char) {
         if verb == 'T' {
-            self.fmt_s(arg.type_name());
+            if matches!(arg, FmtValue::Nil) {
+                self.pad_str("<nil>");
+            } else {
+                self.fmt_s(arg.type_name());
+            }
             return;
         }
         match arg {
@@ -612,39 +661,37 @@ impl Printer {
             },
             FmtValue::Bytes(b) => match verb {
                 's' => {
-                    let s = String::from_utf8_lossy(b);
-                    self.fmt_s(&s);
+                    let sliced = if self.flags.prec_present {
+                        strconv::truncate_bytes_runes(b, self.prec)
+                    } else {
+                        b.as_slice()
+                    };
+                    let s = strconv::bytes_to_string_go(sliced);
+                    self.pad_str(&s);
                 }
-                'q' => {
-                    let s = String::from_utf8_lossy(b);
-                    self.fmt_q(&s);
-                }
+                'q' => self.fmt_q_bytes(b),
                 'x' => self.fmt_sbx(b, LDIGITS),
                 'X' => self.fmt_sbx(b, UDIGITS),
-                'v' => {
-                    if self.flags.sharp_v {
-                        self.buf.extend_from_slice(b"[]byte{");
-                        for (i, &byte) in b.iter().enumerate() {
-                            if i > 0 {
-                                self.buf.extend_from_slice(b", ");
-                            }
-                            self.buf.extend_from_slice(b"0x");
-                            self.buf.push(LDIGITS[(byte >> 4) as usize]);
-                            self.buf.push(LDIGITS[(byte & 0xF) as usize]);
+                'v' if self.flags.sharp_v => {
+                    self.buf.extend_from_slice(b"[]byte{");
+                    for (i, &byte) in b.iter().enumerate() {
+                        if i > 0 {
+                            self.buf.extend_from_slice(b", ");
                         }
-                        self.buf.push(b'}');
-                    } else {
-                        self.buf.push(b'[');
-                        for (i, &byte) in b.iter().enumerate() {
-                            if i > 0 {
-                                self.buf.push(b' ');
-                            }
-                            self.fmt_integer(byte as u64, 10, false, 'v', LDIGITS);
-                        }
-                        self.buf.push(b']');
+                        self.print_int(u64::from(byte), false, 'v');
                     }
+                    self.buf.push(b'}');
                 }
-                _ => self.bad_verb(verb, arg),
+                _ => {
+                    self.buf.push(b'[');
+                    for (i, &byte) in b.iter().enumerate() {
+                        if i > 0 {
+                            self.buf.push(b' ');
+                        }
+                        self.print_uint8(byte, verb);
+                    }
+                    self.buf.push(b']');
+                }
             },
             FmtValue::Slice(items) => {
                 if self.flags.sharp_v {
@@ -653,7 +700,11 @@ impl Printer {
                         if i > 0 {
                             self.buf.extend_from_slice(b", ");
                         }
-                        self.print_arg(item, verb);
+                        if matches!(item, FmtValue::Nil) {
+                            self.buf.extend_from_slice(b"interface {}(nil)");
+                        } else {
+                            self.print_arg(item, verb);
+                        }
                     }
                     self.buf.push(b'}');
                 } else {
@@ -662,7 +713,11 @@ impl Printer {
                         if i > 0 {
                             self.buf.push(b' ');
                         }
-                        self.print_arg(item, verb);
+                        if matches!(item, FmtValue::Nil) {
+                            self.buf.extend_from_slice(b"<nil>");
+                        } else {
+                            self.print_arg(item, verb);
+                        }
                     }
                     self.buf.push(b']');
                 }
@@ -674,9 +729,13 @@ impl Printer {
                         if i > 0 {
                             self.buf.extend_from_slice(b", ");
                         }
-                        self.buf.extend_from_slice(strconv::quote(k).as_bytes());
+                        self.fmt_q(k);
                         self.buf.push(b':');
-                        self.print_arg(v, verb);
+                        if matches!(v, FmtValue::Nil) {
+                            self.buf.extend_from_slice(b"interface {}(nil)");
+                        } else {
+                            self.print_arg(v, verb);
+                        }
                     }
                     self.buf.push(b'}');
                 } else {
@@ -687,7 +746,11 @@ impl Printer {
                         }
                         self.print_arg(&FmtValue::Str(k.clone()), verb);
                         self.buf.push(b':');
-                        self.print_arg(v, verb);
+                        if matches!(v, FmtValue::Nil) {
+                            self.buf.extend_from_slice(b"<nil>");
+                        } else {
+                            self.print_arg(v, verb);
+                        }
                     }
                     self.buf.push(b']');
                 }
@@ -699,9 +762,9 @@ impl Printer {
                         if i > 0 {
                             self.buf.extend_from_slice(b", ");
                         }
-                        self.buf.extend_from_slice(strconv::quote(k).as_bytes());
+                        self.fmt_q(k);
                         self.buf.push(b':');
-                        self.buf.extend_from_slice(strconv::quote(v).as_bytes());
+                        self.fmt_q(v);
                     }
                     self.buf.push(b'}');
                 } else {
@@ -871,7 +934,9 @@ impl Printer {
                 if arg_num >= args.len() {
                     self.buf.extend_from_slice(b"%!(BADWIDTH)");
                     self.flags.wid_present = false;
-                } else if let Some(w) = args[arg_num].as_int() {
+                } else if let Some(w) = args[arg_num].as_int()
+                    && (-1_000_000..=1_000_000).contains(&w)
+                {
                     self.flags.wid_present = true;
                     if w < 0 {
                         self.wid = w.unsigned_abs() as usize;
@@ -914,14 +979,11 @@ impl Printer {
                     if arg_num >= args.len() {
                         self.buf.extend_from_slice(b"%!(BADPREC)");
                         self.flags.prec_present = false;
-                    } else if let Some(p) = args[arg_num].as_int() {
-                        if p < 0 {
-                            self.buf.extend_from_slice(b"%!(BADPREC)");
-                            self.flags.prec_present = false;
-                        } else {
-                            self.prec = p as usize;
-                            self.flags.prec_present = true;
-                        }
+                    } else if let Some(p) = args[arg_num].as_int()
+                        && (0..=1_000_000).contains(&p)
+                    {
+                        self.prec = p as usize;
+                        self.flags.prec_present = true;
                         arg_num += 1;
                     } else {
                         self.buf.extend_from_slice(b"%!(BADPREC)");

@@ -572,6 +572,7 @@ pub enum AdminCommandKind {
     CreateOrg,
     CreateProject,
     CreateUser,
+    #[serde(alias = "team")]
     CreateTeam,
     UpdateTeam,
     #[serde(alias = "membership")]
@@ -596,7 +597,10 @@ pub enum AdminCommandKind {
 #[serde(deny_unknown_fields)]
 pub struct AdminCommandRequest {
     pub command_id: String,
-    pub expected_revision: String,
+    #[serde(default)]
+    pub expected_revision: Option<String>,
+    #[serde(default)]
+    pub expected_epoch: Option<String>,
     #[serde(default)]
     pub org_id: Option<String>,
     pub kind: AdminCommandKind,
@@ -619,15 +623,20 @@ pub struct AdminCommandResponse {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AdminReadKind {
-    #[serde(alias = "organizations")]
+    #[serde(alias = "organizations", alias = "organization")]
     Orgs,
     Projects,
+    #[serde(alias = "team")]
     Teams,
     Members,
     Grants,
+    #[serde(alias = "source")]
     Sources,
+    #[serde(alias = "source_policy")]
     SourcePolicies,
+    #[serde(alias = "sso")]
     SsoProviders,
+    #[serde(alias = "destination")]
     Destinations,
     Retention,
     Audit,
@@ -710,7 +719,10 @@ pub struct ContractIndexesRequest {
 }
 
 /// Scoped lifecycle operation phase view (`C11-1`, `C11-2`).
-#[derive(Clone, Debug, Serialize, Deserialize)]
+///
+/// Includes optional `SourceFenceView`-compatible fields (`operation`, `source`, `org`) alongside
+/// canonical fields so both canonical API clients and the unchanged Web Console settings UI work.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct LifecycleOperationView {
     pub id: String,
     pub kind: String,
@@ -719,6 +731,26 @@ pub struct LifecycleOperationView {
     pub progress: u8,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub safe_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub physical: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub physical_deadline: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup_deadline: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub applied_barriers: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_groups: Option<u32>,
 }
 
 /// Administration, deletions, legal holds, scrape status, and upgrade seam.
@@ -922,11 +954,16 @@ pub trait IngestBackend: Send + Sync {
 // Live SSE Feed Seam (`C05-10`, `C06-3`, `R-25`)
 // ---------------------------------------------------------------------------
 
+fn default_log_signal() -> String {
+    "log".to_owned()
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LiveTicketRequest {
     pub org: String,
     pub projects: Vec<String>,
+    #[serde(default = "default_log_signal")]
     pub signal: String,
     #[serde(default)]
     pub permission: Option<String>,
@@ -935,7 +972,15 @@ pub struct LiveTicketRequest {
     #[serde(default)]
     pub selectors: Vec<serde_json::Value>,
     #[serde(default)]
+    pub profile: Option<String>,
+    #[serde(default)]
+    pub feature_set: Option<String>,
+    #[serde(default)]
     pub expression: Option<String>,
+    #[serde(default)]
+    pub budget: Option<serde_json::Value>,
+    #[serde(default)]
+    pub resume_stream_id: Option<String>,
     #[serde(default)]
     pub after: Vec<CursorDto>,
     /// Explicitly rejected if set: live streams forbid elevated scopes (`O64-1`).
@@ -988,6 +1033,13 @@ pub enum LiveFeedItem {
         code: &'static str,
         detail: &'static str,
     },
+    /// Pre-formatted typed C06 live event frame (`open`, `record`, `gap`, `heartbeat`, `revoke`, `error`).
+    Raw {
+        seq: Option<u64>,
+        event: &'static str,
+        payload: serde_json::Value,
+        terminal: bool,
+    },
 }
 
 /// Pull-only live stream driven by the HTTP SSE layer at least every 5 s (`C05-10`, `R-25`).
@@ -1004,6 +1056,12 @@ pub trait LiveFeedStream: Send {
 
     /// Revalidates scope/policy/delete generation before emitting each chunk (`C06-3`).
     fn revalidate(&mut self) -> BoxFuture<'_, Result<(), Fault>>;
+
+    /// Returns `true` when this stream owns its own 60 s replay buffer and sequence numbers
+    /// (e.g. `resume_stream_id` retained LogQL live stream).
+    fn manages_own_replay(&self) -> bool {
+        false
+    }
 }
 
 /// Closure used by [`StorageFeedAdapter`] to revalidate scope/epoch/delete generation per chunk (`C06-3`).
@@ -1189,6 +1247,10 @@ pub struct QueryRequest {
     pub allow_partial: bool,
     #[serde(default)]
     pub cursor: Option<String>,
+    #[serde(default)]
+    pub log_limit: Option<String>,
+    #[serde(default)]
+    pub log_order: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1233,6 +1295,8 @@ pub struct QueryFormatRequest {
     pub elevation: Option<String>,
     pub language: String,
     pub profile: String,
+    #[serde(default)]
+    pub feature_set: Option<String>,
     pub expression: String,
 }
 
@@ -1263,16 +1327,24 @@ pub struct DiscoverRequest {
     pub min_cursors: Vec<CursorDto>,
     #[serde(default)]
     pub allow_partial: bool,
+    #[serde(default)]
+    pub profile: Option<String>,
+    #[serde(default)]
+    pub feature_set: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DiscoverResponse {
     pub items: Vec<String>,
+    #[serde(default)]
+    pub more: bool,
     pub completeness: Completeness,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stale_shards: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_cursor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub freshness: Option<serde_json::Value>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -1284,13 +1356,21 @@ pub struct ExemplarsRequest {
     pub permission: Option<String>,
     #[serde(default)]
     pub elevation: Option<String>,
+    #[serde(default)]
+    pub profile: Option<String>,
+    #[serde(default)]
+    pub feature_set: Option<String>,
     pub expression: String,
+    #[serde(default)]
+    pub window: Option<serde_json::Value>,
     #[serde(default)]
     pub start: Option<String>,
     #[serde(default)]
     pub end: Option<String>,
     #[serde(default)]
     pub limit: Option<u32>,
+    #[serde(default)]
+    pub cursor: Option<String>,
     #[serde(default)]
     pub min_cursors: Vec<CursorDto>,
     #[serde(default)]
@@ -1302,13 +1382,36 @@ pub struct ExemplarsRequest {
 pub struct SavedViewsRequest {
     pub org: String,
     pub project: String,
+    #[serde(alias = "operation")]
     pub action: String,
     #[serde(default)]
+    pub command_id: Option<String>,
+    #[serde(default, alias = "id")]
     pub view_id: Option<String>,
+    #[serde(default)]
+    pub expected_revision: Option<String>,
     #[serde(default)]
     pub name: Option<String>,
     #[serde(default)]
+    pub language: Option<String>,
+    #[serde(default)]
+    pub profile: Option<String>,
+    #[serde(default)]
+    pub feature_set: Option<String>,
+    #[serde(default, alias = "expression")]
     pub query: Option<String>,
+    #[serde(default)]
+    pub projects: Vec<String>,
+    #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub step_seconds: Option<String>,
+    #[serde(default)]
+    pub allow_partial: bool,
+    #[serde(default)]
+    pub log_limit: Option<String>,
+    #[serde(default)]
+    pub log_order: Option<String>,
     #[serde(default)]
     pub explicit_save: bool,
 }
@@ -1413,9 +1516,22 @@ impl QueryBackend for UnsupportedQueryBackend {
 #[serde(deny_unknown_fields)]
 pub struct RulesRequest {
     pub org: String,
-    #[serde(default)]
+    #[serde(default, alias = "project_id")]
     pub project: Option<String>,
+    #[serde(alias = "operation")]
     pub action: String,
+    #[serde(default)]
+    pub command_id: Option<String>,
+    #[serde(default)]
+    pub rule_id: Option<String>,
+    #[serde(default)]
+    pub expected_revision: Option<String>,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub rule: Option<serde_json::Value>,
+    #[serde(default)]
+    pub replay: Option<serde_json::Value>,
     #[serde(default)]
     pub payload: serde_json::Value,
 }
@@ -1448,6 +1564,24 @@ impl RulesBackend for UnsupportedRulesBackend {
 // Phase 5 Workflow, Artifacts, and Console Seams (`C11-2`, `O13-1`, `R-48`)
 // ---------------------------------------------------------------------------
 
+/// Pull-based streaming chunk iterator used for artifact downloads (`P-artifacts-3`),
+/// NDJSON replay streaming (`P-replay-6`), and NDJSON export downloads (`D4-7`).
+///
+/// Implementations revalidate scope, policy epoch, and delete generation BEFORE EVERY chunk
+/// release and return `Err(HttpFault)` on mid-stream revocation/deletion/corruption so the HTTP
+/// transfer aborts cleanly rather than terminating as a valid EOF.
+pub trait ByteChunkStream: Send {
+    fn next_chunk(&mut self) -> BoxFuture<'_, Result<Option<Bytes>, HttpFault>>;
+}
+
+/// Response returned by `POST /api/v1/replays/stream` (`P-replay-6`).
+pub enum ReplayStreamResponse {
+    /// Answer to `{ probe: true }` revalidating access without transferring replay chunks.
+    ProbeOk(serde_json::Value),
+    /// Streaming `application/x-ndjson` body yielding per-chunk revalidated replay lines.
+    Ndjson(Box<dyn ByteChunkStream>),
+}
+
 /// Closed typed workflow/investigation/action/policy/export request DTOs (`C11-2`, `R-48`).
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1456,10 +1590,16 @@ pub struct InvestigateRequest {
     #[serde(default)]
     pub projects: Vec<String>,
     pub kind: String,
-    #[serde(default)]
+    #[serde(default, alias = "target")]
     pub target_id: Option<String>,
     #[serde(default)]
-    pub selector: serde_json::Value,
+    pub window: Option<serde_json::Value>,
+    #[serde(default)]
+    pub environment: Option<String>,
+    #[serde(default)]
+    pub limit: Option<u32>,
+    #[serde(default)]
+    pub cursor: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -1468,25 +1608,54 @@ pub struct ActionRequest {
     pub command_id: String,
     pub expected_version: String,
     pub org: String,
+    #[serde(alias = "project")]
     pub project_id: String,
     pub entity_kind: String,
     pub target_id: String,
     pub kind: String,
     #[serde(default)]
     pub payload: serde_json::Value,
+    #[serde(default)]
     pub reason: String,
+    #[serde(default)]
+    pub owner: Option<String>,
+    #[serde(default)]
+    pub note: Option<String>,
+    #[serde(default)]
+    pub until_ns: Option<String>,
+    #[serde(default)]
+    pub scope: Option<String>,
+    #[serde(default)]
+    pub resolution_frontier: Vec<String>,
+    #[serde(default)]
+    pub fixed_descendants: Vec<String>,
+    #[serde(default)]
+    pub link: Option<serde_json::Value>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PolicyMutationRequest {
+    #[serde(default)]
+    pub operation: Option<String>,
+    #[serde(default)]
     pub command_id: String,
+    #[serde(default)]
     pub expected_revision: String,
     pub org: String,
-    #[serde(default)]
+    #[serde(default, alias = "project_id")]
     pub project: Option<String>,
+    #[serde(default)]
     pub kind: String,
+    #[serde(default)]
     pub payload: serde_json::Value,
+    #[serde(default)]
+    pub notification: Option<serde_json::Value>,
+    #[serde(default)]
+    pub retention: Option<serde_json::Value>,
+    #[serde(default)]
+    pub change: Option<serde_json::Value>,
+    #[serde(default)]
     pub reason: String,
 }
 
@@ -1495,31 +1664,186 @@ pub struct PolicyMutationRequest {
 pub struct ExportRequest {
     pub org: String,
     pub project: String,
+    #[serde(default)]
+    pub operation: Option<String>,
+    #[serde(default)]
     pub kind: String,
     #[serde(default)]
     pub template: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "id")]
     pub export_id: Option<String>,
+    #[serde(default)]
+    pub signal: Option<String>,
+    #[serde(default)]
+    pub start_ns: Option<String>,
+    #[serde(default)]
+    pub end_ns: Option<String>,
+    #[serde(default)]
+    pub ticket: Option<String>,
+    #[serde(default)]
+    pub source: Option<String>,
     #[serde(default)]
     pub selector: serde_json::Value,
 }
 
-/// Closed typed request for secondary workflow routes (`incidents/*`, `queue`, `destinations`,
-/// `jobs/*`, `evidence/*`, `releases/register`, `traces/view`, `replays/stream`, `profiles/view`).
-#[derive(Clone, Debug, Deserialize)]
+/// Closed typed request for secondary workflow & console routes (`incidents/*`, `queue`,
+/// `destinations`, `jobs/*`, `evidence/*`, `releases/*`, `traces/view`, `replays/*`,
+/// `profiles/*`, `directory/*`, `services/red`, `issues/*`, `events/webhooks`, `gitlab/*`,
+/// `cutover`).
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ScopedEntityRequest {
     pub org: String,
-    #[serde(default)]
+    #[serde(default, alias = "project_id")]
     pub project: Option<String>,
     #[serde(default)]
     pub projects: Vec<String>,
-    #[serde(default)]
+    #[serde(default, alias = "target_id", alias = "incident_id")]
     pub id: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "op", alias = "operation")]
     pub action: Option<String>,
     #[serde(default)]
     pub payload: serde_json::Value,
+    #[serde(default)]
+    pub limit: Option<u32>,
+    #[serde(default)]
+    pub after: Option<String>,
+    #[serde(default)]
+    pub cursor: Option<String>,
+    #[serde(default)]
+    pub query: Option<String>,
+    #[serde(default)]
+    pub sort: Option<String>,
+    #[serde(default)]
+    pub window: Option<serde_json::Value>,
+    #[serde(default, alias = "job_id")]
+    pub job: Option<String>,
+    #[serde(default)]
+    pub run: Option<String>,
+    #[serde(default)]
+    pub runs_limit: Option<u32>,
+    #[serde(default)]
+    pub attempt: Option<String>,
+    #[serde(default)]
+    pub state: Option<String>,
+    #[serde(default)]
+    pub build: Option<String>,
+    #[serde(default)]
+    pub frames: Option<Vec<serde_json::Value>>,
+    #[serde(default)]
+    pub include_sources: Option<bool>,
+    #[serde(default)]
+    pub release: Option<serde_json::Value>,
+    #[serde(default)]
+    pub compare: Vec<String>,
+    #[serde(default)]
+    pub issue: Option<String>,
+    #[serde(default)]
+    pub occurrence: Option<String>,
+    #[serde(default)]
+    pub trace: Option<String>,
+    #[serde(default)]
+    pub profile: Option<String>,
+    #[serde(default)]
+    pub max_samples: Option<u32>,
+    #[serde(default)]
+    pub replay: Option<String>,
+    #[serde(default)]
+    pub probe: Option<bool>,
+    #[serde(default)]
+    pub from: Option<serde_json::Value>,
+    #[serde(default)]
+    pub to: Option<String>,
+    #[serde(default)]
+    pub service: Option<String>,
+    #[serde(default)]
+    pub environment: Option<String>,
+    #[serde(default)]
+    pub step_seconds: Option<u64>,
+    #[serde(default)]
+    pub deployed_at: Option<String>,
+    #[serde(default)]
+    pub deployed_after: Option<String>,
+    #[serde(default)]
+    pub has_regressions: Option<bool>,
+    #[serde(default)]
+    pub workflow: Option<Vec<String>>,
+    #[serde(default)]
+    pub owner: Option<String>,
+    #[serde(default)]
+    pub regressed: Option<bool>,
+    #[serde(default)]
+    pub last_seen_after: Option<String>,
+    #[serde(default)]
+    pub last_seen_before: Option<String>,
+    #[serde(default)]
+    pub format: Option<String>,
+    #[serde(default)]
+    pub command_id: Option<String>,
+    #[serde(default)]
+    pub expected_version: Option<String>,
+    #[serde(default)]
+    pub expected_epoch: Option<String>,
+    #[serde(default)]
+    pub expected_revision: Option<String>,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub user: Option<String>,
+    #[serde(default)]
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub endpoint: Option<serde_json::Value>,
+    #[serde(default)]
+    pub entity: Option<serde_json::Value>,
+    #[serde(default)]
+    pub connection: Option<serde_json::Value>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub labels: Option<Vec<String>>,
+    #[serde(default)]
+    pub destination: Option<serde_json::Value>,
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub parents: Vec<String>,
+    #[serde(default)]
+    pub build_id: Option<String>,
+    #[serde(default)]
+    pub build_time_ns: Option<String>,
+    #[serde(default)]
+    pub commit_sha: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub timezone: Option<String>,
+    #[serde(default)]
+    pub schedule: Option<serde_json::Value>,
+    #[serde(default)]
+    pub cron: Option<String>,
+    #[serde(default)]
+    pub grace_ns: Option<String>,
+    #[serde(default)]
+    pub timeout_ns: Option<String>,
+    #[serde(default)]
+    pub overlap: Option<String>,
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub observer: Option<String>,
+    #[serde(default, alias = "observed_ns")]
+    pub observed_at_ns: Option<String>,
+    #[serde(default)]
+    pub complete_through_ns: Option<String>,
+    #[serde(default)]
+    pub healthy: Option<bool>,
+    #[serde(default)]
+    pub definition: Option<serde_json::Value>,
 }
 
 /// Phase 5 Workflow seam (`R-48`).
@@ -1565,6 +1889,26 @@ pub trait WorkflowBackend: Send + Sync {
         caller: &'a CallerIdentity,
         req: ScopedEntityRequest,
     ) -> BoxFuture<'a, Result<serde_json::Value, HttpFault>>;
+
+    /// Streaming NDJSON replay handler (`POST /api/v1/replays/stream`, `P-replay-6`).
+    fn stream_replay<'a>(
+        &'a self,
+        _ctx: AuthContext,
+        _caller: &'a CallerIdentity,
+        _req: ScopedEntityRequest,
+    ) -> BoxFuture<'a, Result<ReplayStreamResponse, HttpFault>> {
+        Box::pin(async { Err(HttpFault::from(Cause::Unsupported)) })
+    }
+
+    /// Streaming NDJSON export download handler (`POST /api/v1/exports {operation: download}`, `D4-7`).
+    fn download_export<'a>(
+        &'a self,
+        _ctx: AuthContext,
+        _caller: &'a CallerIdentity,
+        _req: ExportRequest,
+    ) -> BoxFuture<'a, Result<Box<dyn ByteChunkStream>, HttpFault>> {
+        Box::pin(async { Err(HttpFault::from(Cause::Unsupported)) })
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -1643,13 +1987,22 @@ pub struct ArtifactReadRequest {
     pub id: String,
 }
 
+/// Streaming response returned by [`ArtifactsBackend::read_artifact`] (`P-artifacts-3`).
+pub struct ArtifactDownloadResponse {
+    pub content_type: String,
+    pub content_length: u64,
+    pub etag: String,
+    pub content_disposition: String,
+    pub stream: Box<dyn ByteChunkStream>,
+}
+
 /// Phase 5 Artifacts seam (`POST /api/v1/artifacts`, `R-48`).
 pub trait ArtifactsBackend: Send + Sync {
     fn read_artifact<'a>(
         &'a self,
         caller: &'a CallerIdentity,
         req: ArtifactReadRequest,
-    ) -> BoxFuture<'a, Result<serde_json::Value, HttpFault>>;
+    ) -> BoxFuture<'a, Result<ArtifactDownloadResponse, HttpFault>>;
 
     fn upload_artifact<'a>(
         &'a self,
@@ -1668,7 +2021,7 @@ impl ArtifactsBackend for UnsupportedArtifactsBackend {
         &'a self,
         _caller: &'a CallerIdentity,
         _req: ArtifactReadRequest,
-    ) -> BoxFuture<'a, Result<serde_json::Value, HttpFault>> {
+    ) -> BoxFuture<'a, Result<ArtifactDownloadResponse, HttpFault>> {
         Box::pin(async { Err(HttpFault::from(Cause::Unsupported)) })
     }
 

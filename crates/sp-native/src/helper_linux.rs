@@ -87,8 +87,8 @@ mod linux_helper {
     };
     use crate::sched_linux::{LiveCpuSession, LiveSchedulerSession};
     use crate::syscall::{
-        disable_transparent_huge_pages, get_nofile_limit, geteuid, lstat_meta, page_size,
-        peer_credentials, set_umask,
+        disable_transparent_huge_pages, get_nofile_limit, geteuid, install_shutdown_signal_pipe,
+        lstat_meta, page_size, peer_credentials, set_umask,
     };
     use crate::types::{AcquisitionItem, CaptureMode, NativeError, SamplingMethod};
 
@@ -109,6 +109,18 @@ mod linux_helper {
         let res = UnixListener::bind(sock).map_err(|_| NativeError::AuthorizationDenied);
         let _ = set_umask(old);
         res
+    }
+
+    /// Awaits `SIGINT` or `SIGTERM` via a `pipe2` + `rt_sigaction` self-pipe (zero `socketpair`
+    /// syscalls, matching `deploy/seccomp/soundpost-perf.json`).
+    pub async fn wait_for_shutdown_signal() -> Result<(), NativeError> {
+        let (read_fd, _guard) =
+            install_shutdown_signal_pipe().map_err(|_| NativeError::AcquisitionFailed)?;
+        let mut rx = tokio::net::unix::pipe::Receiver::from_owned_fd(read_fd)
+            .map_err(|_| NativeError::AcquisitionFailed)?;
+        let mut buf = [0u8; 1];
+        let _ = rx.read(&mut buf).await;
+        Ok(())
     }
 
     /// Binds the default production Unix socket `/run/soundpost-perf/acquire.sock`.
@@ -507,53 +519,59 @@ mod linux_helper {
                     tokio::pin!(stop_fut);
                     let mut stop_seen = false;
                     while tokio::time::Instant::now() < deadline {
-                        match session.poll_items(64) {
-                            Ok(items) => {
-                                let mut sent_final = false;
-                                for item in items {
-                                    let reply = match item {
-                                        AcquisitionItem::Event(ev) => HelperReply {
-                                            event: Some(ev),
-                                            ..HelperReply::default()
-                                        },
-                                        AcquisitionItem::Proof(p) => {
-                                            if p.final_proof {
-                                                sent_final = true;
-                                            }
-                                            HelperReply {
-                                                proof: Some(p),
+                        for _ in 0..8 {
+                            match session.poll_items(64) {
+                                Ok(items) => {
+                                    let count = items.len();
+                                    let mut sent_final = false;
+                                    for item in items {
+                                        let reply = match item {
+                                            AcquisitionItem::Event(ev) => HelperReply {
+                                                event: Some(ev),
                                                 ..HelperReply::default()
+                                            },
+                                            AcquisitionItem::Proof(p) => {
+                                                if p.final_proof {
+                                                    sent_final = true;
+                                                }
+                                                HelperReply {
+                                                    proof: Some(p),
+                                                    ..HelperReply::default()
+                                                }
                                             }
+                                        };
+                                        if write_reply(&mut writer, &reply).await.is_err() {
+                                            return "stream_write_failed";
                                         }
-                                    };
-                                    if write_reply(&mut writer, &reply).await.is_err() {
-                                        return "stream_write_failed";
+                                    }
+                                    if sent_final {
+                                        let _ = write_reply(
+                                            &mut writer,
+                                            &HelperReply {
+                                                complete: true,
+                                                ..HelperReply::default()
+                                            },
+                                        )
+                                        .await;
+                                        return "stream_complete";
+                                    }
+                                    if count < 64 {
+                                        break;
                                     }
                                 }
-                                if sent_final {
+                                Err(e) => {
+                                    let code = e.helper_error_code();
                                     let _ = write_reply(
                                         &mut writer,
                                         &HelperReply {
-                                            complete: true,
+                                            error: Some(code.to_owned()),
+                                            proven_through_ns: session.proven_through_ns(),
                                             ..HelperReply::default()
                                         },
                                     )
                                     .await;
-                                    return "stream_complete";
+                                    return code;
                                 }
-                            }
-                            Err(e) => {
-                                let code = e.helper_error_code();
-                                let _ = write_reply(
-                                    &mut writer,
-                                    &HelperReply {
-                                        error: Some(code.to_owned()),
-                                        proven_through_ns: session.proven_through_ns(),
-                                        ..HelperReply::default()
-                                    },
-                                )
-                                .await;
-                                return code;
                             }
                         }
                         if stop_seen {

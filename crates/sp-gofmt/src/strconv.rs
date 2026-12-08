@@ -1681,7 +1681,7 @@ pub fn format_uint(mut u: u64, base: u32) -> String {
 // Go string/rune quoting (matches Go 1.24 strconv.Quote / QuoteRune)
 // ---------------------------------------------------------------------------
 
-/// Reports whether `r` is printable in Go (`strconv.IsPrint`).
+/// Reports whether `r` is printable in Go (`strconv.IsPrint`, Unicode 15.0).
 pub fn is_print(r: char) -> bool {
     let cp = r as u32;
     if cp <= 0xFF {
@@ -1693,8 +1693,17 @@ pub fn is_print(r: char) -> bool {
         }
         return false;
     }
-    // Non-ASCII: printable if not control/format/surrogate/private/unassigned and not non-ASCII space.
-    !r.is_control() && !r.is_whitespace() && cp != 0x200B && cp != 0xFEFF
+    crate::is_print_table::IS_PRINT_NON_ASCII
+        .binary_search_by(|&(lo, hi)| {
+            if cp < lo {
+                std::cmp::Ordering::Greater
+            } else if cp > hi {
+                std::cmp::Ordering::Less
+            } else {
+                std::cmp::Ordering::Equal
+            }
+        })
+        .is_ok()
 }
 
 /// Reports whether `s` can be represented unchanged as a single-line backquoted string.
@@ -1737,6 +1746,124 @@ fn quote_with(s: &str, quote_ch: char, ascii_only: bool) -> String {
         append_escaped_rune(&mut out, ch, quote_ch, ascii_only);
     }
     out.push(quote_ch);
+    out
+}
+
+/// Decodes one UTF-8 rune from `bytes` identically to Go `utf8.DecodeRune`:
+/// returns `(Some(ch), width)` on valid UTF-8 and `(None, 1)` on an invalid byte.
+pub(crate) fn decode_utf8_rune_go(bytes: &[u8]) -> (Option<char>, usize) {
+    let b0 = bytes[0];
+    if b0 < 0x80 {
+        return (Some(b0 as char), 1);
+    }
+    if (0xC2..=0xDF).contains(&b0) {
+        if bytes.len() >= 2 && (bytes[1] & 0xC0) == 0x80 {
+            let cp = (((b0 & 0x1F) as u32) << 6) | ((bytes[1] & 0x3F) as u32);
+            return (char::from_u32(cp), 2);
+        }
+        return (None, 1);
+    }
+    if (0xE0..=0xEF).contains(&b0) {
+        if bytes.len() >= 3 && (bytes[1] & 0xC0) == 0x80 && (bytes[2] & 0xC0) == 0x80 {
+            let b1 = bytes[1];
+            let valid = match b0 {
+                0xE0 => b1 >= 0xA0,
+                0xED => b1 <= 0x9F,
+                _ => true,
+            };
+            if valid {
+                let cp = (((b0 & 0x0F) as u32) << 12)
+                    | (((b1 & 0x3F) as u32) << 6)
+                    | ((bytes[2] & 0x3F) as u32);
+                return (char::from_u32(cp), 3);
+            }
+        }
+        return (None, 1);
+    }
+    if (0xF0..=0xF4).contains(&b0) {
+        if bytes.len() >= 4
+            && (bytes[1] & 0xC0) == 0x80
+            && (bytes[2] & 0xC0) == 0x80
+            && (bytes[3] & 0xC0) == 0x80
+        {
+            let b1 = bytes[1];
+            let valid = match b0 {
+                0xF0 => b1 >= 0x90,
+                0xF4 => b1 <= 0x8F,
+                _ => true,
+            };
+            if valid {
+                let cp = (((b0 & 0x07) as u32) << 18)
+                    | (((b1 & 0x3F) as u32) << 12)
+                    | (((bytes[2] & 0x3F) as u32) << 6)
+                    | ((bytes[3] & 0x3F) as u32);
+                return (char::from_u32(cp), 4);
+            }
+        }
+        return (None, 1);
+    }
+    (None, 1)
+}
+
+/// Truncates `bytes` to at most `max_runes` Go UTF-8 runes (counting each invalid byte as 1 rune).
+pub(crate) fn truncate_bytes_runes(bytes: &[u8], max_runes: usize) -> &[u8] {
+    let mut pos = 0usize;
+    let mut remaining = max_runes;
+    while pos < bytes.len() {
+        if remaining == 0 {
+            return &bytes[..pos];
+        }
+        let (_, w) = decode_utf8_rune_go(&bytes[pos..]);
+        pos += w;
+        remaining -= 1;
+    }
+    bytes
+}
+
+/// Quotes arbitrary bytes like Go `strconv.Quote` / `strconv.QuoteToASCII`, emitting `\xHH`
+/// for each invalid UTF-8 byte rather than substituting `U+FFFD`.
+pub(crate) fn quote_bytes(bytes: &[u8], ascii_only: bool) -> String {
+    let mut out = String::with_capacity(bytes.len() + 2);
+    out.push('"');
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        match decode_utf8_rune_go(&bytes[pos..]) {
+            (Some(ch), w) => {
+                append_escaped_rune(&mut out, ch, '"', ascii_only);
+                pos += w;
+            }
+            (None, _) => {
+                let b = bytes[pos];
+                out.push_str("\\x");
+                out.push(LOWER_HEX[(b >> 4) as usize] as char);
+                out.push(LOWER_HEX[(b & 0xF) as usize] as char);
+                pos += 1;
+            }
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Decodes arbitrary bytes into a Rust `String` using Go's 1-byte-per-invalid-byte `U+FFFD` rule.
+pub(crate) fn bytes_to_string_go(bytes: &[u8]) -> String {
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        return s.to_owned();
+    }
+    let mut out = String::with_capacity(bytes.len());
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        match decode_utf8_rune_go(&bytes[pos..]) {
+            (Some(ch), w) => {
+                out.push(ch);
+                pos += w;
+            }
+            (None, _) => {
+                out.push('\u{FFFD}');
+                pos += 1;
+            }
+        }
+    }
     out
 }
 

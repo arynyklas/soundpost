@@ -55,7 +55,7 @@ fn linux_thp_disable_succeeds_without_privilege() {
 
 // obligation: C10-2
 // obligation: O53-1
-// pending Task 6.5: O98-1
+// Backs qualification row O98-1 (cited in xtask/tests/phase6_evidence.rs).
 #[test]
 fn shipped_seccomp_profile_and_k8s_o98_posture_verified() {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -272,7 +272,7 @@ async fn linux_helper_unix_socket_dir_checks_and_auth_denial() {
 }
 
 // obligation: C10-2
-// pending Task 6.5: O79-1
+// obligation: O79-1
 // obligation: D10.2-1
 // obligation: R08-1
 #[test]

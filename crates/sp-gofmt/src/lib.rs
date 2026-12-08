@@ -8,6 +8,7 @@
 
 pub mod duration;
 pub mod go_fmt;
+mod is_print_table;
 pub mod portablemath;
 pub mod strconv;
 pub mod time_fmt;

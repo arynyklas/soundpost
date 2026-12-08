@@ -5,5 +5,26 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[dependencies]
+flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde-saphyr = "2.2.0"
+serde_json = "1.0.154"
+sha2 = { version = "0.11.2", default-features = false }
+sp-auth = { version = "0.0.0", path = "../sp-auth" }
+sp-control = { version = "0.0.0", path = "../sp-control" }
+sp-durablefs = { version = "0.0.0", path = "../sp-durablefs" }
+sp-gofmt = { version = "0.0.0", path = "../sp-gofmt" }
+sp-goregex = { version = "0.0.0", path = "../sp-goregex" }
+sp-gotemplate = { version = "0.0.0", path = "../sp-gotemplate" }
+sp-model = { version = "0.0.0", path = "../sp-model" }
+sp-query = { version = "0.0.0", path = "../sp-query" }
+sp-rules = { version = "0.0.0", path = "../sp-rules" }
+sp-sim = { version = "0.0.0", path = "../sp-sim" }
+sp-storage = { version = "0.0.0", path = "../sp-storage" }
+
+[dev-dependencies]
+sp-auth = { version = "0.0.0", path = "../sp-auth", features = ["testing"] }
+
 [lints]
 workspace = true

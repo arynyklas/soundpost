@@ -566,6 +566,10 @@ impl AdminBackend for MockAdmin {
                 generation: "1".to_owned(),
                 progress: 0,
                 safe_reason: None,
+                operation: None,
+                source: None,
+                org: None,
+                ..Default::default()
             })
         })
     }
@@ -584,6 +588,10 @@ impl AdminBackend for MockAdmin {
                 generation: "1".to_owned(),
                 progress: 100,
                 safe_reason: None,
+                operation: None,
+                source: None,
+                org: None,
+                ..Default::default()
             })
         })
     }
@@ -715,6 +723,10 @@ impl IngestBackend for MockIngest {
                 generation: "2".to_owned(),
                 progress: 0,
                 safe_reason: None,
+                operation: None,
+                source: None,
+                org: None,
+                ..Default::default()
             })
         })
     }
@@ -732,6 +744,10 @@ impl IngestBackend for MockIngest {
                 generation: "3".to_owned(),
                 progress: 0,
                 safe_reason: None,
+                operation: None,
+                source: None,
+                org: None,
+                ..Default::default()
             })
         })
     }
@@ -757,6 +773,10 @@ impl IngestBackend for MockIngest {
                 generation: "2".to_owned(),
                 progress: 100,
                 safe_reason: None,
+                operation: None,
+                source: None,
+                org: None,
+                ..Default::default()
             })
         })
     }
@@ -881,9 +901,11 @@ impl QueryBackend for MockQuery {
         Box::pin(async move {
             Ok(DiscoverResponse {
                 items: vec![format!("offset_{}", cursor.map_or(0, |c| c.offset))],
+                more: false,
                 completeness: Completeness::Complete,
                 stale_shards: vec![],
                 next_cursor: None,
+                freshness: None,
             })
         })
     }
@@ -2753,4 +2775,509 @@ async fn regression_elevation_gate_oidc_accept_percent_decode_adapters_smuggling
         .await
         .unwrap();
     assert_eq!(post_known_ui.status(), StatusCode::METHOD_NOT_ALLOWED);
+}
+
+struct VecChunkStream {
+    chunks: std::collections::VecDeque<Result<Bytes, HttpFault>>,
+}
+
+impl sp_httpapi::ByteChunkStream for VecChunkStream {
+    fn next_chunk(&mut self) -> BoxFuture<'_, Result<Option<Bytes>, HttpFault>> {
+        let item = self.chunks.pop_front();
+        Box::pin(async move {
+            match item {
+                Some(Ok(b)) => Ok(Some(b)),
+                Some(Err(e)) => Err(e),
+                None => Ok(None),
+            }
+        })
+    }
+}
+
+struct StreamingTestArtifacts {
+    abort_on_second: bool,
+}
+
+impl sp_httpapi::ArtifactsBackend for StreamingTestArtifacts {
+    fn upload_artifact<'a>(
+        &'a self,
+        _: AuthContext,
+        _: &'a CallerIdentity,
+        _: String,
+        _: Bytes,
+    ) -> BoxFuture<'a, Result<serde_json::Value, HttpFault>> {
+        Box::pin(async { Ok(serde_json::json!({"artifact_id": id_n(99).to_string()})) })
+    }
+
+    fn read_artifact<'a>(
+        &'a self,
+        _: &'a CallerIdentity,
+        req: sp_httpapi::ArtifactReadRequest,
+    ) -> BoxFuture<'a, Result<sp_httpapi::ArtifactDownloadResponse, HttpFault>> {
+        let abort_on_second = self.abort_on_second;
+        Box::pin(async move {
+            let mut chunks = std::collections::VecDeque::new();
+            chunks.push_back(Ok(Bytes::from_static(b"chunk-one-")));
+            if abort_on_second {
+                chunks.push_back(Err(HttpFault::from(Cause::Forbidden)));
+            } else {
+                chunks.push_back(Ok(Bytes::from_static(b"chunk-two")));
+            }
+            let content_type = match req.operation {
+                sp_httpapi::ArtifactReadOp::Read => "application/octet-stream".to_owned(),
+                sp_httpapi::ArtifactReadOp::Sources => "application/json".to_owned(),
+            };
+            Ok(sp_httpapi::ArtifactDownloadResponse {
+                content_type,
+                etag: "\"sha256-deadbeef\"".to_owned(),
+                content_length: 19,
+                content_disposition: "attachment; filename=\"bundle.map\"".to_owned(),
+                stream: Box::new(VecChunkStream { chunks }),
+            })
+        })
+    }
+}
+
+struct StreamingTestWorkflow;
+
+impl sp_httpapi::WorkflowBackend for StreamingTestWorkflow {
+    fn investigate<'a>(
+        &'a self,
+        _: &'a CallerIdentity,
+        _: sp_httpapi::InvestigateRequest,
+    ) -> BoxFuture<'a, Result<serde_json::Value, HttpFault>> {
+        Box::pin(async { Ok(serde_json::json!({"ok": true})) })
+    }
+
+    fn action<'a>(
+        &'a self,
+        _: AuthContext,
+        _: &'a CallerIdentity,
+        _: sp_httpapi::ActionRequest,
+    ) -> BoxFuture<'a, Result<serde_json::Value, HttpFault>> {
+        Box::pin(async { Ok(serde_json::json!({"ok": true})) })
+    }
+
+    fn policies<'a>(
+        &'a self,
+        _: AuthContext,
+        _: &'a CallerIdentity,
+        _: sp_httpapi::PolicyMutationRequest,
+    ) -> BoxFuture<'a, Result<serde_json::Value, HttpFault>> {
+        Box::pin(async { Ok(serde_json::json!({"ok": true})) })
+    }
+
+    fn exports<'a>(
+        &'a self,
+        _: AuthContext,
+        _: &'a CallerIdentity,
+        _: sp_httpapi::ExportRequest,
+    ) -> BoxFuture<'a, Result<serde_json::Value, HttpFault>> {
+        Box::pin(async { Ok(serde_json::json!({"ok": true})) })
+    }
+
+    fn lifecycle_operation<'a>(
+        &'a self,
+        _: &'a CallerIdentity,
+        id: Id,
+        _: Option<Id>,
+    ) -> BoxFuture<'a, Result<LifecycleOperationView, HttpFault>> {
+        Box::pin(async move {
+            Ok(LifecycleOperationView {
+                id: id.to_string(),
+                kind: "op".to_owned(),
+                phase: "complete".to_owned(),
+                generation: "1".to_owned(),
+                progress: 100,
+                safe_reason: None,
+                operation: Some(id.to_string()),
+                source: None,
+                org: None,
+                ..Default::default()
+            })
+        })
+    }
+
+    fn handle_workflow_route<'a>(
+        &'a self,
+        _: AuthContext,
+        _: &'static str,
+        _: &'a CallerIdentity,
+        _: sp_httpapi::ScopedEntityRequest,
+    ) -> BoxFuture<'a, Result<serde_json::Value, HttpFault>> {
+        Box::pin(async { Ok(serde_json::json!({"ok": true})) })
+    }
+
+    fn stream_replay<'a>(
+        &'a self,
+        _: AuthContext,
+        _: &'a CallerIdentity,
+        req: sp_httpapi::ScopedEntityRequest,
+    ) -> BoxFuture<'a, Result<sp_httpapi::ReplayStreamResponse, HttpFault>> {
+        Box::pin(async move {
+            if req.probe == Some(true) {
+                return Ok(sp_httpapi::ReplayStreamResponse::ProbeOk(
+                    serde_json::json!({"ok": true, "replay": req.replay}),
+                ));
+            }
+            let mut chunks = std::collections::VecDeque::new();
+            chunks.push_back(Ok(Bytes::from_static(b"{\"kind\":\"open\"}\n")));
+            chunks.push_back(Ok(Bytes::from_static(b"{\"kind\":\"end\"}\n")));
+            Ok(sp_httpapi::ReplayStreamResponse::Ndjson(Box::new(
+                VecChunkStream { chunks },
+            )))
+        })
+    }
+}
+
+#[tokio::test]
+async fn phase5_streaming_artifacts_replays_admin_kinds_and_version_conflict() {
+    // 1. Singular admin/read kinds deserialize to canonical variants.
+    for (wire, expected) in [
+        ("organization", sp_httpapi::AdminReadKind::Orgs),
+        ("team", sp_httpapi::AdminReadKind::Teams),
+        ("sso", sp_httpapi::AdminReadKind::SsoProviders),
+        ("source", sp_httpapi::AdminReadKind::Sources),
+        ("source_policy", sp_httpapi::AdminReadKind::SourcePolicies),
+        ("destination", sp_httpapi::AdminReadKind::Destinations),
+        ("retention", sp_httpapi::AdminReadKind::Retention),
+        ("audit", sp_httpapi::AdminReadKind::Audit),
+    ] {
+        let parsed: sp_httpapi::AdminReadKind =
+            serde_json::from_str(&format!("\"{wire}\"")).unwrap();
+        assert_eq!(parsed, expected);
+    }
+
+    // 2. VersionConflict maps to 409 Conflict with current_version.
+    let mapping = sp_httpapi::HttpFault::VersionConflict {
+        detail: "incident_version_conflict",
+        current_version: 7,
+    }
+    .to_mapping(
+        sp_httpapi::OperationKind::Api,
+        id_n(99),
+        &sp_httpapi::FixedRetryAfter::new(1),
+    )
+    .expect("version conflict mapping");
+    assert_eq!(mapping.status, StatusCode::CONFLICT);
+    assert_eq!(mapping.envelope.code, "conflict");
+    assert_eq!(mapping.envelope.detail, "incident_version_conflict");
+    assert_eq!(mapping.envelope.current_version.as_deref(), Some("7"));
+
+    // 3. Streaming artifact read + ETag + query rejection + mid-stream abort.
+    let env = setup_env(false).await;
+    let make_app = |abort_on_second: bool| {
+        let mut backends = ApiBackends::phase3(
+            env.health.clone(),
+            Arc::new(RealAuthAdapter::new(
+                env.auth_svc.clone(),
+                env.clock.clone(),
+            )),
+            Arc::new(MockAdmin),
+            env.ingest.clone(),
+            Arc::new(MockLive),
+        );
+        backends.artifacts = Arc::new(StreamingTestArtifacts { abort_on_second });
+        backends.workflow = Arc::new(StreamingTestWorkflow);
+        let mut cfg = ApiRouterConfig::new(env.cursor_key.clone());
+        cfg.clock = env.clock.clone();
+        build_router(Arc::new(backends), cfg)
+    };
+    let app = make_app(false);
+    let cookie_hdr = format!("{DEFAULT_HTTP_SESSION_COOKIE}={}", env.session_cookie);
+
+    let query_rejected = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/artifacts?id=11111111111111111111111111111111")
+                .header("host", "sp.example.test")
+                .header("origin", "https://sp.example.test")
+                .header("cookie", &cookie_hdr)
+                .header(HEADER_CSRF_PRIMARY, &env.csrf_token)
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{"operation":"read","org":"11111111111111111111111111111111","project":"22222222222222222222222222222222","id":"33333333333333333333333333333333"}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(query_rejected.status(), StatusCode::BAD_REQUEST);
+
+    let read_ok = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/artifacts")
+                .header("host", "sp.example.test")
+                .header("origin", "https://sp.example.test")
+                .header("cookie", &cookie_hdr)
+                .header(HEADER_CSRF_PRIMARY, &env.csrf_token)
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{"operation":"read","org":"11111111111111111111111111111111","project":"22222222222222222222222222222222","id":"33333333333333333333333333333333"}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(read_ok.status(), StatusCode::OK);
+    assert_eq!(
+        read_ok.headers().get("etag").unwrap(),
+        "\"sha256-deadbeef\""
+    );
+    assert_eq!(read_ok.headers().get("content-length").unwrap(), "19");
+    assert_eq!(
+        read_ok.headers().get("x-content-type-options").unwrap(),
+        "nosniff"
+    );
+    let body_bytes = read_ok.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(&body_bytes[..], b"chunk-one-chunk-two");
+
+    // 4. Mid-stream revocation aborts body read cleanly with an error.
+    let abort_app = make_app(true);
+    let read_abort = abort_app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/artifacts")
+                .header("host", "sp.example.test")
+                .header("origin", "https://sp.example.test")
+                .header("cookie", &cookie_hdr)
+                .header(HEADER_CSRF_PRIMARY, &env.csrf_token)
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{"operation":"read","org":"11111111111111111111111111111111","project":"22222222222222222222222222222222","id":"33333333333333333333333333333333"}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(read_abort.status(), StatusCode::OK);
+    assert!(read_abort.into_body().collect().await.is_err());
+
+    // 5. Replay stream probe + NDJSON stream + query rejection.
+    let replay_query_rejected = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/replays/stream?session=abc")
+                .header("host", "sp.example.test")
+                .header("origin", "https://sp.example.test")
+                .header("cookie", &cookie_hdr)
+                .header(HEADER_CSRF_PRIMARY, &env.csrf_token)
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{"org":"11111111111111111111111111111111","project":"22222222222222222222222222222222","replay":"33333333333333333333333333333333"}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(replay_query_rejected.status(), StatusCode::BAD_REQUEST);
+
+    let replay_probe = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/replays/stream")
+                .header("host", "sp.example.test")
+                .header("origin", "https://sp.example.test")
+                .header("cookie", &cookie_hdr)
+                .header(HEADER_CSRF_PRIMARY, &env.csrf_token)
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{"org":"11111111111111111111111111111111","project":"22222222222222222222222222222222","replay":"33333333333333333333333333333333","probe":true}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(replay_probe.status(), StatusCode::OK);
+    let probe_json = read_body_json(replay_probe).await;
+    assert_eq!(probe_json["ok"], true);
+
+    let replay_stream = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/replays/stream")
+                .header("host", "sp.example.test")
+                .header("origin", "https://sp.example.test")
+                .header("cookie", &cookie_hdr)
+                .header(HEADER_CSRF_PRIMARY, &env.csrf_token)
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{"org":"11111111111111111111111111111111","project":"22222222222222222222222222222222","replay":"33333333333333333333333333333333"}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(replay_stream.status(), StatusCode::OK);
+    assert_eq!(
+        replay_stream.headers().get("content-type").unwrap(),
+        "application/x-ndjson"
+    );
+    let ndjson_bytes = replay_stream
+        .into_body()
+        .collect()
+        .await
+        .unwrap()
+        .to_bytes();
+    assert_eq!(
+        &ndjson_bytes[..],
+        b"{\"kind\":\"open\"}\n{\"kind\":\"end\"}\n"
+    );
+}
+
+#[tokio::test]
+async fn streaming_body_is_strictly_demand_driven_zero_prefetch_on_mid_stream_revocation() {
+    use sp_httpapi::{
+        ArtifactDownloadResponse, ArtifactReadRequest, ArtifactsBackend, ByteChunkStream,
+    };
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct LiveFenceStream {
+        step: usize,
+        revoked: Arc<AtomicBool>,
+        pulls: Arc<AtomicUsize>,
+    }
+
+    impl ByteChunkStream for LiveFenceStream {
+        fn next_chunk(&mut self) -> BoxFuture<'_, Result<Option<Bytes>, HttpFault>> {
+            Box::pin(async move {
+                self.pulls.fetch_add(1, Ordering::SeqCst);
+                if self.revoked.load(Ordering::SeqCst) {
+                    return Err(HttpFault::from(Cause::NotFound));
+                }
+                match self.step {
+                    0 => {
+                        self.step = 1;
+                        Ok(Some(Bytes::from_static(b"chunk-zero")))
+                    }
+                    1 => {
+                        self.step = 2;
+                        Ok(Some(Bytes::from_static(b"chunk-one")))
+                    }
+                    _ => Ok(None),
+                }
+            })
+        }
+    }
+
+    struct FenceArtifacts {
+        revoked: Arc<AtomicBool>,
+        pulls: Arc<AtomicUsize>,
+    }
+
+    impl ArtifactsBackend for FenceArtifacts {
+        fn upload_artifact<'a>(
+            &'a self,
+            _ctx: AuthContext,
+            _caller: &'a CallerIdentity,
+            _content_type: String,
+            _body: Bytes,
+        ) -> BoxFuture<'a, Result<serde_json::Value, HttpFault>> {
+            Box::pin(async { Err(HttpFault::from(Cause::Unsupported)) })
+        }
+
+        fn read_artifact<'a>(
+            &'a self,
+            _caller: &'a CallerIdentity,
+            _req: ArtifactReadRequest,
+        ) -> BoxFuture<'a, Result<ArtifactDownloadResponse, HttpFault>> {
+            let revoked = self.revoked.clone();
+            let pulls = self.pulls.clone();
+            Box::pin(async move {
+                Ok(ArtifactDownloadResponse {
+                    content_type: "application/json".to_owned(),
+                    content_length: 19,
+                    etag: "\"sha256-livefence\"".to_owned(),
+                    content_disposition: "attachment; filename=\"a.map\"".to_owned(),
+                    stream: Box::new(LiveFenceStream {
+                        step: 0,
+                        revoked,
+                        pulls,
+                    }),
+                })
+            })
+        }
+    }
+
+    let env = setup_env(false).await;
+    let revoked = Arc::new(AtomicBool::new(false));
+    let pulls = Arc::new(AtomicUsize::new(0));
+    let mut backends = ApiBackends::phase3(
+        env.health.clone(),
+        Arc::new(RealAuthAdapter::new(
+            env.auth_svc.clone(),
+            env.clock.clone(),
+        )),
+        Arc::new(MockAdmin),
+        env.ingest.clone(),
+        Arc::new(MockLive),
+    );
+    backends.artifacts = Arc::new(FenceArtifacts {
+        revoked: revoked.clone(),
+        pulls: pulls.clone(),
+    });
+    let mut cfg = ApiRouterConfig::new(env.cursor_key.clone());
+    cfg.clock = env.clock.clone();
+    let app = build_router(Arc::new(backends), cfg);
+    let cookie_hdr = format!("{DEFAULT_HTTP_SESSION_COOKIE}={}", env.session_cookie);
+
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/artifacts")
+                .header("host", "sp.example.test")
+                .header("origin", "https://sp.example.test")
+                .header("cookie", &cookie_hdr)
+                .header(HEADER_CSRF_PRIMARY, &env.csrf_token)
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{"operation":"read","org":"11111111111111111111111111111111","project":"22222222222222222222222222222222","id":"33333333333333333333333333333333"}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    assert_eq!(
+        pulls.load(Ordering::SeqCst),
+        0,
+        "must not prefetch chunk 0 before body is polled"
+    );
+
+    let mut body = resp.into_body();
+    let first = body
+        .frame()
+        .await
+        .expect("first frame")
+        .expect("ok frame")
+        .into_data()
+        .expect("data");
+    assert_eq!(&first[..], b"chunk-zero");
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    assert_eq!(
+        pulls.load(Ordering::SeqCst),
+        1,
+        "must not prefetch chunk 1 before caller polls again"
+    );
+
+    // Revoke BEFORE chunk 1 is pulled -> next poll MUST abort cleanly!
+    revoked.store(true, Ordering::SeqCst);
+    let second = body.frame().await.expect("abort frame");
+    assert!(
+        second.is_err(),
+        "mid-stream revocation must abort chunk 1 without releasing bytes"
+    );
 }

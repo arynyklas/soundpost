@@ -55,8 +55,15 @@ fn is_space(b: u8) -> bool {
 }
 
 #[inline]
+fn is_ident_start(ch: char) -> bool {
+    ch == '_' || sp_goregex::unicode::is_letter(sp_goregex::Edition::Go124, ch as u32)
+}
+
+#[inline]
 fn is_ident_continue(ch: char) -> bool {
-    ch == '_' || ch.is_alphanumeric()
+    ch == '_'
+        || sp_goregex::unicode::is_letter(sp_goregex::Edition::Go124, ch as u32)
+        || sp_goregex::unicode::is_digit(sp_goregex::Edition::Go124, ch as u32)
 }
 
 /// Lexes a Go `text/template` source string into a flat token stream.
@@ -66,7 +73,7 @@ pub fn lex(template_name: &str, input: &str) -> Result<Vec<Token>, TemplateError
         src: input,
         pos: 0,
         line: 1,
-        col: 1,
+        col: 0,
         paren_depth: 0,
         tokens: Vec::new(),
     };
@@ -93,9 +100,9 @@ impl<'a> Lexer<'a> {
         for ch in self.src[self.pos..self.pos + n].chars() {
             if ch == '\n' {
                 self.line += 1;
-                self.col = 1;
+                self.col = 0;
             } else {
-                self.col += 1;
+                self.col += ch.len_utf8();
             }
         }
         self.pos += n;
@@ -336,7 +343,7 @@ impl<'a> Lexer<'a> {
                     if matches!(next, Some(c) if c.is_ascii_digit()) {
                         let raw = self.lex_number()?;
                         self.push_tok(TokenKind::Number(raw.clone()), line, col, raw, sb);
-                    } else if matches!(next, Some(c) if c == '_' || c.is_alphabetic()) {
+                    } else if matches!(next, Some(c) if is_ident_start(c)) {
                         let start = self.pos;
                         self.advance(1);
                         let name_start = self.pos;
@@ -359,7 +366,7 @@ impl<'a> Lexer<'a> {
                     let raw = self.lex_number()?;
                     self.push_tok(TokenKind::Number(raw.clone()), line, col, raw, sb);
                 }
-                _ if ch == '_' || ch.is_alphabetic() => {
+                _ if is_ident_start(ch) => {
                     let start = self.pos;
                     while let Some(c) = self.rest().chars().next() {
                         if is_ident_continue(c) {

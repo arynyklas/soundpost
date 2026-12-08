@@ -180,7 +180,7 @@ fn build_synthetic_elf64(
 
 // obligation: C10-1
 // obligation: O40-1
-// pending Task 6.5: O52-1
+// obligation: O52-1
 // obligation: O53-1
 #[test]
 fn memory_cap_8kib_slot_charge_and_refusal_over_cap() {
@@ -867,7 +867,7 @@ fn duplicate_validation_guards_and_timing_constant_ordering_pinned() {
 }
 
 // obligation: O6-5
-// pending Task 6.5: O79-1
+// obligation: O79-1
 // obligation: D10.2-1
 // obligation: D10.3-1
 // obligation: R09-1

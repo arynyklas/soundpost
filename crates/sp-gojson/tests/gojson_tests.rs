@@ -281,4 +281,32 @@ fn buger_v111_differential_edge_regressions() {
         parse_float(b"NaN").unwrap().to_bits(),
         0x7ff8_0000_0000_0001
     );
+
+    // Go encoding/json calls utf8.DecodeRune on invalid UTF-8 inside strings,
+    // emitting one U+FFFD per invalid byte (not collapsing multi-byte invalid prefixes).
+    let invalid_2byte_prefix = b"\"a\xe0\xa0b\"";
+    assert_eq!(
+        parse_json_value(invalid_2byte_prefix, 16).unwrap(),
+        JsonValue::String("a\u{FFFD}\u{FFFD}b".to_owned())
+    );
+    let invalid_3byte_prefix = b"\"x\xf0\x90\x80y\"";
+    assert_eq!(
+        parse_json_value(invalid_3byte_prefix, 16).unwrap(),
+        JsonValue::String("x\u{FFFD}\u{FFFD}\u{FFFD}y".to_owned())
+    );
+    let invalid_overlong_and_surrogate = b"\"\xe0\x80\xaf\xed\xa0\x80\xf4\x90\x80\x80\"";
+    assert_eq!(
+        parse_json_value(invalid_overlong_and_surrogate, 16).unwrap(),
+        JsonValue::String("\u{FFFD}".repeat(10))
+    );
+
+    // Linear O(N) non-ASCII UTF-8 decoding (regression for O(N^2) from_utf8 remainder scan)
+    let mut large_utf8 = Vec::with_capacity(60_002);
+    large_utf8.push(b'"');
+    for _ in 0..20_000 {
+        large_utf8.extend_from_slice("中".as_bytes());
+    }
+    large_utf8.push(b'"');
+    let parsed_large = parse_json_value(&large_utf8, 16).unwrap();
+    assert_eq!(parsed_large, JsonValue::String("中".repeat(20_000)));
 }

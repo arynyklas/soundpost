@@ -2,7 +2,7 @@
 //!
 //! A qualification test (a drill, a campaign, a mutation or fuzz pass, a latency measurement, the scenario inventory)
 //! is not something `cargo test` can run; its evidence is the record a lab run left in
-//! `qualification/evidence/phase1/<test name>.json`, committed beside the code. A row cites a placeholder test whose
+//! `qualification/evidence/phase{1..6}/<test name>.json`, committed beside the code. A row cites a placeholder test whose
 //! name is the file's, and this runner judges the file, never a flag in it:
 //!
 //! ```text
@@ -39,8 +39,24 @@ pub const PHASE2_EVIDENCE_DIR: &str = "qualification/evidence/phase2";
 /// The directory of Phase 3 evidence files, from the repository root.
 pub const PHASE3_EVIDENCE_DIR: &str = "qualification/evidence/phase3";
 
+/// The directory of Phase 4 evidence files, from the repository root.
+pub const PHASE4_EVIDENCE_DIR: &str = "qualification/evidence/phase4";
+
+/// The directory of Phase 5 evidence files, from the repository root.
+pub const PHASE5_EVIDENCE_DIR: &str = "qualification/evidence/phase5";
+
+/// The directory of Phase 6 evidence files, from the repository root.
+pub const PHASE6_EVIDENCE_DIR: &str = "qualification/evidence/phase6";
+
 /// Directories searched for `<test name>.json` qualification evidence, in phase order.
-const EVIDENCE_DIRS: [&str; 3] = [EVIDENCE_DIR, PHASE2_EVIDENCE_DIR, PHASE3_EVIDENCE_DIR];
+const EVIDENCE_DIRS: [&str; 6] = [
+    EVIDENCE_DIR,
+    PHASE2_EVIDENCE_DIR,
+    PHASE3_EVIDENCE_DIR,
+    PHASE4_EVIDENCE_DIR,
+    PHASE5_EVIDENCE_DIR,
+    PHASE6_EVIDENCE_DIR,
+];
 
 /// Build inputs of every package: a change to one invalidates all evidence.
 const WORKSPACE_INPUTS: [&str; 5] = [
@@ -220,6 +236,90 @@ fn rule(kind: &str) -> Option<Rule> {
             zeros: &["failures"],
             required_tools: &[],
         },
+        // Phase 4 primitive differential fuzzing against pinned Go stdlib (`I-g4-1`, Task 4.9).
+        "diff_fuzz_p4" => Rule {
+            floors: &[("crates", 4), ("cases", 1_000_000)],
+            ceilings: &[],
+            zeros: &["mismatches", "panics"],
+            required_tools: &[],
+        },
+        // Phase 4 locked OCI upstream oracle conformance matrix (`I-g4-2`, `O109-11`, Task 4.9).
+        "oci_conformance" => Rule {
+            floors: &[
+                ("profiles", 3),
+                ("corpus_files", 19),
+                ("rows_matched", 4000),
+                ("obligations", 785),
+            ],
+            ceilings: &[],
+            zeros: &["mismatches", "skips", "unrun"],
+            required_tools: &["docker", "oracle_images"],
+        },
+        // Phase 4 query normalization, persistence and isolation smoke checks (`I-g4-3`, `D13-3`, Task 4.9).
+        "query_smoke_norm" => Rule {
+            floors: &[
+                ("normalize_passed", 30),
+                ("persistence_checks", 5),
+                ("isolation_checks", 5),
+            ],
+            ceilings: &[],
+            zeros: &["normalize_failed", "not_satisfied"],
+            required_tools: &[],
+        },
+        // Phase 4 rule evaluation throughput under sustained ingest (`I-g4-3`, `D13-3`, Task 4.9).
+        "rules_rate" => Rule {
+            floors: &[("evals_per_min", 100), ("ingest_rec_per_sec", 100)],
+            ceilings: &[],
+            zeros: &["failures"],
+            required_tools: &[],
+        },
+        // Phase 5 simulator crash campaign (`I-g5-1`, Task 5.8).
+        "crash_sim_p5" => Rule {
+            floors: &[("seeds", 10_000)],
+            ceilings: &[],
+            zeros: &["failures"],
+            required_tools: &[],
+        },
+        // Phase 5 symbolicate seccomp & cgroup sandbox escape battery (`I-g5-2`, Task 5.8).
+        "sandbox_cgroup" => Rule {
+            floors: &[("seccomp_probes", 11), ("cgroup_checks", 1)],
+            ceilings: &[],
+            zeros: &["escapes", "failures"],
+            required_tools: &[],
+        },
+        // Phase 5 full Chromium Playwright console end-to-end suite (`I-g5-3`, Task 5.8).
+        "browser_e2e_p5" => Rule {
+            floors: &[("specs_passed", 20), ("tests_passed", 150)],
+            ceilings: &[],
+            zeros: &["unruled_failures"],
+            required_tools: &[],
+        },
+        // Phase 6 real-kernel Linux 6.1 & 6.6 native profiler acceptance (`I-g6-1`, `O52-1`, `O79-1`, `O98-1`, Task 6.5).
+        "native_kernel" => Rule {
+            floors: &[
+                ("kernels", 2),
+                ("soak_seconds_per_kernel", 60),
+                ("cpu_samples", 1000),
+                ("sched_switches", 10000),
+                ("runc_checks", 2),
+                ("max_overhead_bps", 0),
+            ],
+            ceilings: &[("max_overhead_bps", 301)],
+            zeros: &[
+                "loss_events",
+                "canary_hits",
+                "seccomp_escapes",
+                "forbidden_syscalls",
+            ],
+            required_tools: &["linux_6_1", "linux_6_6", "runc"],
+        },
+        // Phase 6 O80-1 mutation testing battery (`I-g6-2`, Task 6.5).
+        "mutation_p6" => Rule {
+            floors: &[("mutants", 18), ("killed", 18)],
+            ceilings: &[],
+            zeros: &["unexplained_survivors", "unclassified_timeouts", "hung"],
+            required_tools: &[],
+        },
         _ => return None,
     })
 }
@@ -250,7 +350,12 @@ fn resolve_evidence_path(root: &Path, name: &str) -> Result<String, (&'static st
         0 => Err((
             "not run",
             format!(
-                "no evidence file ({EVIDENCE_DIR}/{name}.json, {PHASE2_EVIDENCE_DIR}/{name}.json, or {PHASE3_EVIDENCE_DIR}/{name}.json): run the lab pass and commit its record"
+                "no evidence file ({}): run the lab pass and commit its record",
+                EVIDENCE_DIRS
+                    .iter()
+                    .map(|d| format!("{d}/{name}.json"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
             ),
         )),
         1 => Ok(found.remove(0)),
@@ -681,6 +786,13 @@ mod tests {
         fn evidence_p3(&self, name: &str, tools: &str, record: &str) {
             self.put(
                 &format!("{PHASE3_EVIDENCE_DIR}/{name}.json"),
+                &format!("{{\"version\": 1, \"tools\": {tools}, \"records\": [{record}]}}"),
+            );
+        }
+
+        fn evidence_in(&self, dir: &str, name: &str, tools: &str, record: &str) {
+            self.put(
+                &format!("{dir}/{name}.json"),
                 &format!("{{\"version\": 1, \"tools\": {tools}, \"records\": [{record}]}}"),
             );
         }
@@ -1141,6 +1253,456 @@ mod tests {
         tree.evidence_p2("dup-p2-p3", tools, &dr(15, 0));
         tree.evidence_p3("dup-p2-p3", tools, &dr(15, 0));
         let detail = err(judge(&tree.0, "dup-p2-p3", DIGEST));
+        assert!(
+            detail.contains("duplicate evidence files"),
+            "expected duplicate refusal, got: {detail}"
+        );
+    }
+
+    #[test]
+    fn phase4_rules_validate_diff_fuzz_oci_conformance_smoke_norm_and_rules_rate() {
+        let tree = Tree::new();
+        let basic_tools = "{\"rustc\": \"1.100.1\"}";
+        let oci_tools =
+            "{\"rustc\": \"1.100.1\", \"docker\": \"27.5.1\", \"oracle_images\": \"locked-8\"}";
+
+        // 1. diff_fuzz_p4
+        let df = |crates: i64, cases: i64, mis: i64, panics: i64| {
+            format!(
+                "{{\"id\": \"df4\", \"kind\": \"diff_fuzz_p4\", \"verdict\": \"PASS\", \"digest\": \"{DIGEST}\", \"commit\": \"\", \"packages\": [\"sp-a\"], \"counts\": {{\"crates\": {crates}, \"cases\": {cases}, \"mismatches\": {mis}, \"panics\": {panics}}}}}"
+            )
+        };
+        tree.evidence_in(
+            PHASE4_EVIDENCE_DIR,
+            "df4-ok",
+            basic_tools,
+            &df(4, 1_000_000, 0, 0),
+        );
+        judge(&tree.0, "df4-ok", DIGEST).expect("diff_fuzz_p4 exact boundary passes");
+        tree.evidence_in(
+            PHASE4_EVIDENCE_DIR,
+            "df4-crates",
+            basic_tools,
+            &df(3, 1_000_000, 0, 0),
+        );
+        assert!(judge(&tree.0, "df4-crates", DIGEST).is_err());
+        tree.evidence_in(
+            PHASE4_EVIDENCE_DIR,
+            "df4-cases",
+            basic_tools,
+            &df(4, 999_999, 0, 0),
+        );
+        assert!(judge(&tree.0, "df4-cases", DIGEST).is_err());
+        tree.evidence_in(
+            PHASE4_EVIDENCE_DIR,
+            "df4-mis",
+            basic_tools,
+            &df(4, 1_000_000, 1, 0),
+        );
+        assert!(judge(&tree.0, "df4-mis", DIGEST).is_err());
+        tree.evidence_in(
+            PHASE4_EVIDENCE_DIR,
+            "df4-pan",
+            basic_tools,
+            &df(4, 1_000_000, 0, 1),
+        );
+        assert!(judge(&tree.0, "df4-pan", DIGEST).is_err());
+
+        // 2. oci_conformance
+        let oci = |prof: i64, files: i64, rows: i64, ob: i64, mis: i64, skips: i64, unrun: i64| {
+            format!(
+                "{{\"id\": \"oci\", \"kind\": \"oci_conformance\", \"verdict\": \"PASS\", \"digest\": \"{DIGEST}\", \"commit\": \"\", \"packages\": [\"sp-a\"], \"counts\": {{\"profiles\": {prof}, \"corpus_files\": {files}, \"rows_matched\": {rows}, \"obligations\": {ob}, \"mismatches\": {mis}, \"skips\": {skips}, \"unrun\": {unrun}}}}}"
+            )
+        };
+        tree.evidence_in(
+            PHASE4_EVIDENCE_DIR,
+            "oci-ok",
+            oci_tools,
+            &oci(3, 19, 4000, 785, 0, 0, 0),
+        );
+        judge(&tree.0, "oci-ok", DIGEST).expect("oci_conformance exact boundary passes");
+        tree.evidence_in(
+            PHASE4_EVIDENCE_DIR,
+            "oci-nometa",
+            basic_tools,
+            &oci(3, 19, 4000, 785, 0, 0, 0),
+        );
+        assert!(err(judge(&tree.0, "oci-nometa", DIGEST)).contains("docker"));
+        tree.evidence_in(
+            PHASE4_EVIDENCE_DIR,
+            "oci-noimg",
+            "{\"rustc\": \"1.100.1\", \"docker\": \"27.5\"}",
+            &oci(3, 19, 4000, 785, 0, 0, 0),
+        );
+        assert!(err(judge(&tree.0, "oci-noimg", DIGEST)).contains("oracle_images"));
+        tree.evidence_in(
+            PHASE4_EVIDENCE_DIR,
+            "oci-blankimg",
+            "{\"rustc\": \"1.100.1\", \"docker\": \"27.5\", \"oracle_images\": \"   \"}",
+            &oci(3, 19, 4000, 785, 0, 0, 0),
+        );
+        assert!(err(judge(&tree.0, "oci-blankimg", DIGEST)).contains("oracle_images"));
+        tree.evidence_in(
+            PHASE4_EVIDENCE_DIR,
+            "oci-prof",
+            oci_tools,
+            &oci(2, 19, 4000, 785, 0, 0, 0),
+        );
+        assert!(judge(&tree.0, "oci-prof", DIGEST).is_err());
+        tree.evidence_in(
+            PHASE4_EVIDENCE_DIR,
+            "oci-files",
+            oci_tools,
+            &oci(3, 18, 4000, 785, 0, 0, 0),
+        );
+        assert!(judge(&tree.0, "oci-files", DIGEST).is_err());
+        tree.evidence_in(
+            PHASE4_EVIDENCE_DIR,
+            "oci-rows",
+            oci_tools,
+            &oci(3, 19, 3999, 785, 0, 0, 0),
+        );
+        assert!(judge(&tree.0, "oci-rows", DIGEST).is_err());
+        tree.evidence_in(
+            PHASE4_EVIDENCE_DIR,
+            "oci-ob",
+            oci_tools,
+            &oci(3, 19, 4000, 784, 0, 0, 0),
+        );
+        assert!(judge(&tree.0, "oci-ob", DIGEST).is_err());
+        tree.evidence_in(
+            PHASE4_EVIDENCE_DIR,
+            "oci-mis",
+            oci_tools,
+            &oci(3, 19, 4000, 785, 1, 0, 0),
+        );
+        assert!(judge(&tree.0, "oci-mis", DIGEST).is_err());
+        tree.evidence_in(
+            PHASE4_EVIDENCE_DIR,
+            "oci-skip",
+            oci_tools,
+            &oci(3, 19, 4000, 785, 0, 1, 0),
+        );
+        assert!(judge(&tree.0, "oci-skip", DIGEST).is_err());
+        tree.evidence_in(
+            PHASE4_EVIDENCE_DIR,
+            "oci-unrun",
+            oci_tools,
+            &oci(3, 19, 4000, 785, 0, 0, 1),
+        );
+        assert!(judge(&tree.0, "oci-unrun", DIGEST).is_err());
+
+        // 3. query_smoke_norm
+        let qsn = |np: i64, pc: i64, ic: i64, nf: i64, ns: i64| {
+            format!(
+                "{{\"id\": \"qsn\", \"kind\": \"query_smoke_norm\", \"verdict\": \"PASS\", \"digest\": \"{DIGEST}\", \"commit\": \"\", \"packages\": [\"sp-a\"], \"counts\": {{\"normalize_passed\": {np}, \"persistence_checks\": {pc}, \"isolation_checks\": {ic}, \"normalize_failed\": {nf}, \"not_satisfied\": {ns}}}}}"
+            )
+        };
+        tree.evidence_in(
+            PHASE4_EVIDENCE_DIR,
+            "qsn-ok",
+            basic_tools,
+            &qsn(30, 5, 5, 0, 0),
+        );
+        judge(&tree.0, "qsn-ok", DIGEST).expect("query_smoke_norm exact boundary passes");
+        tree.evidence_in(
+            PHASE4_EVIDENCE_DIR,
+            "qsn-np",
+            basic_tools,
+            &qsn(29, 5, 5, 0, 0),
+        );
+        assert!(judge(&tree.0, "qsn-np", DIGEST).is_err());
+        tree.evidence_in(
+            PHASE4_EVIDENCE_DIR,
+            "qsn-pc",
+            basic_tools,
+            &qsn(30, 4, 5, 0, 0),
+        );
+        assert!(judge(&tree.0, "qsn-pc", DIGEST).is_err());
+        tree.evidence_in(
+            PHASE4_EVIDENCE_DIR,
+            "qsn-ic",
+            basic_tools,
+            &qsn(30, 5, 4, 0, 0),
+        );
+        assert!(judge(&tree.0, "qsn-ic", DIGEST).is_err());
+        tree.evidence_in(
+            PHASE4_EVIDENCE_DIR,
+            "qsn-nf",
+            basic_tools,
+            &qsn(30, 5, 5, 1, 0),
+        );
+        assert!(judge(&tree.0, "qsn-nf", DIGEST).is_err());
+        tree.evidence_in(
+            PHASE4_EVIDENCE_DIR,
+            "qsn-ns",
+            basic_tools,
+            &qsn(30, 5, 5, 0, 1),
+        );
+        assert!(judge(&tree.0, "qsn-ns", DIGEST).is_err());
+
+        // 4. rules_rate
+        let rr = |epm: i64, ips: i64, fail: i64| {
+            format!(
+                "{{\"id\": \"rr\", \"kind\": \"rules_rate\", \"verdict\": \"PASS\", \"digest\": \"{DIGEST}\", \"commit\": \"\", \"packages\": [\"sp-a\"], \"counts\": {{\"evals_per_min\": {epm}, \"ingest_rec_per_sec\": {ips}, \"failures\": {fail}}}}}"
+            )
+        };
+        tree.evidence_in(PHASE4_EVIDENCE_DIR, "rr-ok", basic_tools, &rr(100, 100, 0));
+        judge(&tree.0, "rr-ok", DIGEST).expect("rules_rate exact boundary passes");
+        tree.evidence_in(PHASE4_EVIDENCE_DIR, "rr-epm", basic_tools, &rr(99, 100, 0));
+        assert!(judge(&tree.0, "rr-epm", DIGEST).is_err());
+        tree.evidence_in(PHASE4_EVIDENCE_DIR, "rr-ips", basic_tools, &rr(100, 99, 0));
+        assert!(judge(&tree.0, "rr-ips", DIGEST).is_err());
+        tree.evidence_in(
+            PHASE4_EVIDENCE_DIR,
+            "rr-fail",
+            basic_tools,
+            &rr(100, 100, 1),
+        );
+        assert!(judge(&tree.0, "rr-fail", DIGEST).is_err());
+    }
+
+    #[test]
+    fn phase5_rules_validate_crash_sim_sandbox_cgroup_and_browser_e2e_p5() {
+        let tree = Tree::new();
+        let tools = "{\"rustc\": \"1.100.1\"}";
+
+        // 1. crash_sim_p5
+        let cs = |seeds: i64, failures: i64| {
+            format!(
+                "{{\"id\": \"cs5\", \"kind\": \"crash_sim_p5\", \"verdict\": \"PASS\", \"digest\": \"{DIGEST}\", \"commit\": \"\", \"packages\": [\"sp-a\"], \"counts\": {{\"seeds\": {seeds}, \"failures\": {failures}}}}}"
+            )
+        };
+        tree.evidence_in(PHASE5_EVIDENCE_DIR, "cs5-ok", tools, &cs(10_000, 0));
+        judge(&tree.0, "cs5-ok", DIGEST).expect("crash_sim_p5 exact boundary passes");
+        tree.evidence_in(PHASE5_EVIDENCE_DIR, "cs5-low", tools, &cs(9_999, 0));
+        assert!(judge(&tree.0, "cs5-low", DIGEST).is_err());
+        tree.evidence_in(PHASE5_EVIDENCE_DIR, "cs5-fail", tools, &cs(10_000, 1));
+        assert!(judge(&tree.0, "cs5-fail", DIGEST).is_err());
+
+        // 2. sandbox_cgroup
+        let sc = |probes: i64, cg: i64, esc: i64, fail: i64| {
+            format!(
+                "{{\"id\": \"sc\", \"kind\": \"sandbox_cgroup\", \"verdict\": \"PASS\", \"digest\": \"{DIGEST}\", \"commit\": \"\", \"packages\": [\"sp-a\"], \"counts\": {{\"seccomp_probes\": {probes}, \"cgroup_checks\": {cg}, \"escapes\": {esc}, \"failures\": {fail}}}}}"
+            )
+        };
+        tree.evidence_in(PHASE5_EVIDENCE_DIR, "sc-ok", tools, &sc(11, 1, 0, 0));
+        judge(&tree.0, "sc-ok", DIGEST).expect("sandbox_cgroup exact boundary passes");
+        tree.evidence_in(PHASE5_EVIDENCE_DIR, "sc-probes", tools, &sc(10, 1, 0, 0));
+        assert!(judge(&tree.0, "sc-probes", DIGEST).is_err());
+        tree.evidence_in(PHASE5_EVIDENCE_DIR, "sc-cg", tools, &sc(11, 0, 0, 0));
+        assert!(judge(&tree.0, "sc-cg", DIGEST).is_err());
+        tree.evidence_in(PHASE5_EVIDENCE_DIR, "sc-esc", tools, &sc(11, 1, 1, 0));
+        assert!(judge(&tree.0, "sc-esc", DIGEST).is_err());
+        tree.evidence_in(PHASE5_EVIDENCE_DIR, "sc-fail", tools, &sc(11, 1, 0, 1));
+        assert!(judge(&tree.0, "sc-fail", DIGEST).is_err());
+
+        // 3. browser_e2e_p5
+        let b5 = |specs: i64, tests: i64, unruled: i64| {
+            format!(
+                "{{\"id\": \"b5\", \"kind\": \"browser_e2e_p5\", \"verdict\": \"PASS\", \"digest\": \"{DIGEST}\", \"commit\": \"\", \"packages\": [\"sp-a\"], \"counts\": {{\"specs_passed\": {specs}, \"tests_passed\": {tests}, \"unruled_failures\": {unruled}}}}}"
+            )
+        };
+        tree.evidence_in(PHASE5_EVIDENCE_DIR, "b5-ok", tools, &b5(20, 150, 0));
+        judge(&tree.0, "b5-ok", DIGEST).expect("browser_e2e_p5 exact boundary passes");
+        tree.evidence_in(PHASE5_EVIDENCE_DIR, "b5-sp", tools, &b5(19, 150, 0));
+        assert!(judge(&tree.0, "b5-sp", DIGEST).is_err());
+        tree.evidence_in(PHASE5_EVIDENCE_DIR, "b5-ts", tools, &b5(20, 149, 0));
+        assert!(judge(&tree.0, "b5-ts", DIGEST).is_err());
+        tree.evidence_in(PHASE5_EVIDENCE_DIR, "b5-uf", tools, &b5(20, 150, 1));
+        assert!(judge(&tree.0, "b5-uf", DIGEST).is_err());
+    }
+
+    #[test]
+    fn phase6_rules_validate_native_kernel_mutation_p6_and_cross_phase_duplicates() {
+        let tree = Tree::new();
+        let basic_tools = "{\"rustc\": \"1.100.1\"}";
+        let kernel_tools = "{\"rustc\": \"1.100.1\", \"linux_6_1\": \"6.1.128\", \"linux_6_6\": \"6.6.74\", \"runc\": \"1.2.4\"}";
+
+        // 1. native_kernel
+        let nk = |k: i64,
+                  soak: i64,
+                  cpu: i64,
+                  sched: i64,
+                  runc: i64,
+                  bps: i64,
+                  loss: i64,
+                  canary: i64,
+                  esc: i64,
+                  forb: i64| {
+            format!(
+                "{{\"id\": \"nk\", \"kind\": \"native_kernel\", \"verdict\": \"PASS\", \"digest\": \"{DIGEST}\", \"commit\": \"\", \"packages\": [\"sp-a\"], \"counts\": {{\"kernels\": {k}, \"soak_seconds_per_kernel\": {soak}, \"cpu_samples\": {cpu}, \"sched_switches\": {sched}, \"runc_checks\": {runc}, \"max_overhead_bps\": {bps}, \"loss_events\": {loss}, \"canary_hits\": {canary}, \"seccomp_escapes\": {esc}, \"forbidden_syscalls\": {forb}}}}}"
+            )
+        };
+        tree.evidence_in(
+            PHASE6_EVIDENCE_DIR,
+            "nk-ok",
+            kernel_tools,
+            &nk(2, 60, 1000, 10000, 2, 300, 0, 0, 0, 0),
+        );
+        judge(&tree.0, "nk-ok", DIGEST).expect("native_kernel exact boundary passes");
+        tree.evidence_in(
+            PHASE6_EVIDENCE_DIR,
+            "nk-nometa",
+            basic_tools,
+            &nk(2, 60, 1000, 10000, 2, 100, 0, 0, 0, 0),
+        );
+        assert!(err(judge(&tree.0, "nk-nometa", DIGEST)).contains("linux_6_1"));
+        tree.evidence_in(
+            PHASE6_EVIDENCE_DIR,
+            "nk-no66",
+            "{\"rustc\": \"1.100.1\", \"linux_6_1\": \"6.1\", \"runc\": \"1.2.4\"}",
+            &nk(2, 60, 1000, 10000, 2, 100, 0, 0, 0, 0),
+        );
+        assert!(err(judge(&tree.0, "nk-no66", DIGEST)).contains("linux_6_6"));
+        tree.evidence_in(
+            PHASE6_EVIDENCE_DIR,
+            "nk-norunc",
+            "{\"rustc\": \"1.100.1\", \"linux_6_1\": \"6.1\", \"linux_6_6\": \"6.6\"}",
+            &nk(2, 60, 1000, 10000, 2, 100, 0, 0, 0, 0),
+        );
+        assert!(err(judge(&tree.0, "nk-norunc", DIGEST)).contains("runc"));
+        tree.evidence_in(
+            PHASE6_EVIDENCE_DIR,
+            "nk-k",
+            kernel_tools,
+            &nk(1, 60, 1000, 10000, 2, 100, 0, 0, 0, 0),
+        );
+        assert!(judge(&tree.0, "nk-k", DIGEST).is_err());
+        tree.evidence_in(
+            PHASE6_EVIDENCE_DIR,
+            "nk-soak",
+            kernel_tools,
+            &nk(2, 59, 1000, 10000, 2, 100, 0, 0, 0, 0),
+        );
+        assert!(judge(&tree.0, "nk-soak", DIGEST).is_err());
+        tree.evidence_in(
+            PHASE6_EVIDENCE_DIR,
+            "nk-cpu",
+            kernel_tools,
+            &nk(2, 60, 999, 10000, 2, 100, 0, 0, 0, 0),
+        );
+        assert!(judge(&tree.0, "nk-cpu", DIGEST).is_err());
+        tree.evidence_in(
+            PHASE6_EVIDENCE_DIR,
+            "nk-sched",
+            kernel_tools,
+            &nk(2, 60, 1000, 9999, 2, 100, 0, 0, 0, 0),
+        );
+        assert!(judge(&tree.0, "nk-sched", DIGEST).is_err());
+        tree.evidence_in(
+            PHASE6_EVIDENCE_DIR,
+            "nk-runc-cnt",
+            kernel_tools,
+            &nk(2, 60, 1000, 10000, 1, 100, 0, 0, 0, 0),
+        );
+        assert!(judge(&tree.0, "nk-runc-cnt", DIGEST).is_err());
+        tree.evidence_in(
+            PHASE6_EVIDENCE_DIR,
+            "nk-bps-hi",
+            kernel_tools,
+            &nk(2, 60, 1000, 10000, 2, 301, 0, 0, 0, 0),
+        );
+        assert!(judge(&tree.0, "nk-bps-hi", DIGEST).is_err());
+        tree.evidence_in(
+            PHASE6_EVIDENCE_DIR,
+            "nk-bps-neg",
+            kernel_tools,
+            &nk(2, 60, 1000, 10000, 2, -1, 0, 0, 0, 0),
+        );
+        assert!(judge(&tree.0, "nk-bps-neg", DIGEST).is_err());
+        tree.evidence_in(
+            PHASE6_EVIDENCE_DIR,
+            "nk-loss",
+            kernel_tools,
+            &nk(2, 60, 1000, 10000, 2, 100, 1, 0, 0, 0),
+        );
+        assert!(judge(&tree.0, "nk-loss", DIGEST).is_err());
+        tree.evidence_in(
+            PHASE6_EVIDENCE_DIR,
+            "nk-canary",
+            kernel_tools,
+            &nk(2, 60, 1000, 10000, 2, 100, 0, 1, 0, 0),
+        );
+        assert!(judge(&tree.0, "nk-canary", DIGEST).is_err());
+        tree.evidence_in(
+            PHASE6_EVIDENCE_DIR,
+            "nk-esc",
+            kernel_tools,
+            &nk(2, 60, 1000, 10000, 2, 100, 0, 0, 1, 0),
+        );
+        assert!(judge(&tree.0, "nk-esc", DIGEST).is_err());
+        tree.evidence_in(
+            PHASE6_EVIDENCE_DIR,
+            "nk-forb",
+            kernel_tools,
+            &nk(2, 60, 1000, 10000, 2, 100, 0, 0, 0, 1),
+        );
+        assert!(judge(&tree.0, "nk-forb", DIGEST).is_err());
+
+        // 2. mutation_p6
+        let mp6 = |mutants: i64, killed: i64, surv: i64, to: i64, hung: i64| {
+            format!(
+                "{{\"id\": \"mp6\", \"kind\": \"mutation_p6\", \"verdict\": \"PASS\", \"digest\": \"{DIGEST}\", \"commit\": \"\", \"packages\": [\"sp-a\"], \"counts\": {{\"mutants\": {mutants}, \"killed\": {killed}, \"unexplained_survivors\": {surv}, \"unclassified_timeouts\": {to}, \"hung\": {hung}}}}}"
+            )
+        };
+        tree.evidence_in(
+            PHASE6_EVIDENCE_DIR,
+            "mp6-ok",
+            basic_tools,
+            &mp6(18, 18, 0, 0, 0),
+        );
+        judge(&tree.0, "mp6-ok", DIGEST).expect("mutation_p6 exact boundary passes");
+        tree.evidence_in(
+            PHASE6_EVIDENCE_DIR,
+            "mp6-m",
+            basic_tools,
+            &mp6(17, 18, 0, 0, 0),
+        );
+        assert!(judge(&tree.0, "mp6-m", DIGEST).is_err());
+        tree.evidence_in(
+            PHASE6_EVIDENCE_DIR,
+            "mp6-k",
+            basic_tools,
+            &mp6(18, 17, 0, 0, 0),
+        );
+        assert!(judge(&tree.0, "mp6-k", DIGEST).is_err());
+        tree.evidence_in(
+            PHASE6_EVIDENCE_DIR,
+            "mp6-s",
+            basic_tools,
+            &mp6(18, 18, 1, 0, 0),
+        );
+        assert!(judge(&tree.0, "mp6-s", DIGEST).is_err());
+        tree.evidence_in(
+            PHASE6_EVIDENCE_DIR,
+            "mp6-t",
+            basic_tools,
+            &mp6(18, 18, 0, 1, 0),
+        );
+        assert!(judge(&tree.0, "mp6-t", DIGEST).is_err());
+        tree.evidence_in(
+            PHASE6_EVIDENCE_DIR,
+            "mp6-h",
+            basic_tools,
+            &mp6(18, 18, 0, 0, 1),
+        );
+        assert!(judge(&tree.0, "mp6-h", DIGEST).is_err());
+
+        // 3. Duplicate evidence file across phase4 and phase6 is refused.
+        tree.evidence_in(
+            PHASE4_EVIDENCE_DIR,
+            "dup-p4-p6",
+            basic_tools,
+            &mp6(18, 18, 0, 0, 0),
+        );
+        tree.evidence_in(
+            PHASE6_EVIDENCE_DIR,
+            "dup-p4-p6",
+            basic_tools,
+            &mp6(18, 18, 0, 0, 0),
+        );
+        let detail = err(judge(&tree.0, "dup-p4-p6", DIGEST));
         assert!(
             detail.contains("duplicate evidence files"),
             "expected duplicate refusal, got: {detail}"
